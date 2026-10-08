@@ -35,10 +35,12 @@ import importlib.util
 import json
 import logging
 import os
+import secrets
 import socket
 import sqlite3
 import time
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -290,6 +292,24 @@ class _DBConn:
 
     async def commit(self) -> None:
         await self._conn.commit()
+
+
+# How long an expired refresh grant is kept. Longer than the window in which
+# unrecorded tokens are accepted (30 days, migration 016), so a token cannot
+# expire, lose its row, and then pass for an unrecorded one.
+_REFRESH_GRANT_RETENTION_SECONDS = 31 * 24 * 3600
+
+
+@dataclass(frozen=True)
+class RefreshTokenBinding:
+    """What the AS proxy recorded about a refresh token it handed out."""
+
+    grant_id: str
+    client_id: str
+    client_secret_hash: str | None  # None: a public client
+    expires_at: int
+    consumed_at: int | None  # when it was rotated away
+    revoked_at: int | None  # when its whole grant was revoked
 
 
 class RefreshTokenStorage:
@@ -1713,6 +1733,225 @@ class RefreshTokenStorage:
             logger.info("Cleaned up %s expired OAuth session(s)", deleted)
 
         return deleted
+
+    # ============================================================================
+    # AS Proxy Refresh Grants (ADR-023)
+    # ============================================================================
+
+    async def bind_refresh_token_client(
+        self,
+        token_hash: str,
+        client_id: str,
+        ttl_seconds: int,
+        *,
+        client_secret_hash: str | None = None,
+    ) -> None:
+        """Open a refresh grant for *client_id*, holding the token *token_hash*.
+
+        Called once per authorization. ``client_secret_hash`` is set for a
+        confidential client, which then has to present that secret to refresh.
+        """
+        if not self._initialized:
+            await self.initialize()
+
+        async with self._db() as db:
+            await self._insert_refresh_grant(
+                db, token_hash, client_id, client_secret_hash, ttl_seconds
+            )
+            await db.commit()
+
+    async def get_refresh_token_client(
+        self, token_hash: str
+    ) -> RefreshTokenBinding | None:
+        """Return what is recorded about a refresh token, or None if nothing is.
+
+        Expired, consumed and revoked tokens are returned too: the caller must
+        tell them apart from one that was never recorded.
+        """
+        if not self._initialized:
+            await self.initialize()
+
+        async with self._db() as db:
+            async with db.execute(
+                """
+                SELECT t.grant_id, g.client_id, g.client_secret_hash,
+                       t.expires_at, t.consumed_at, g.revoked_at
+                FROM refresh_grant_tokens t
+                JOIN refresh_grants g ON g.grant_id = t.grant_id
+                WHERE t.token_hash = ?
+                """,
+                (token_hash,),
+            ) as cursor:
+                row = await cursor.fetchone()
+
+        if not row:
+            return None
+        return RefreshTokenBinding(
+            grant_id=row["grant_id"],
+            client_id=row["client_id"],
+            client_secret_hash=row["client_secret_hash"],
+            expires_at=row["expires_at"],
+            consumed_at=row["consumed_at"],
+            revoked_at=row["revoked_at"],
+        )
+
+    async def accepts_unbound_refresh_tokens(self) -> bool:
+        """Whether tokens issued before bindings were recorded still work.
+
+        The deadline is set once, by migration 016.
+        """
+        if not self._initialized:
+            await self.initialize()
+
+        async with self._db() as db:
+            async with db.execute(
+                "SELECT unbound_accepted_until FROM refresh_grant_policy WHERE id = 1"
+            ) as cursor:
+                row = await cursor.fetchone()
+        return row is not None and time.time() < row["unbound_accepted_until"]
+
+    async def rotate_refresh_token_client(
+        self,
+        token_hash: str,
+        new_token_hash: str,
+        ttl_seconds: int,
+        *,
+        client_id: str,
+        client_secret_hash: str | None = None,
+    ) -> bool:
+        """Record that *token_hash* was exchanged for *new_token_hash*.
+
+        The old token is marked consumed and the new one joins its grant. A
+        token with no grant yet gets one for *client_id* first, so its reuse is
+        recognised as well. When both hashes are equal the IdP did not rotate,
+        and only the expiry moves.
+
+        Returns False, and records nothing, when the token was consumed or its
+        grant revoked since the caller looked it up.
+        """
+        if not self._initialized:
+            await self.initialize()
+
+        now = int(time.time())
+        expires_at = now + ttl_seconds
+
+        async with self._db() as db:
+            async with db.execute(
+                "SELECT grant_id FROM refresh_grant_tokens WHERE token_hash = ?",
+                (token_hash,),
+            ) as cursor:
+                row = await cursor.fetchone()
+            if row:
+                grant_id = row["grant_id"]
+            else:
+                grant_id = await self._insert_refresh_grant(
+                    db, token_hash, client_id, client_secret_hash, ttl_seconds
+                )
+
+            # One conditional UPDATE decides which of two concurrent refreshes
+            # with the same token wins; the other matches no row.
+            cursor = await db.execute(
+                """
+                UPDATE refresh_grant_tokens SET consumed_at = ?, expires_at = ?
+                WHERE token_hash = ? AND consumed_at IS NULL
+                  AND NOT EXISTS (
+                      SELECT 1 FROM refresh_grants g
+                      WHERE g.grant_id = refresh_grant_tokens.grant_id
+                        AND g.revoked_at IS NOT NULL
+                  )
+                """,
+                (
+                    None if new_token_hash == token_hash else now,
+                    # A consumed token is kept as long as its successor, so
+                    # that its reuse is recognised while that one is usable.
+                    expires_at,
+                    token_hash,
+                ),
+            )
+            if cursor.rowcount == 0:
+                return False  # nothing was committed
+
+            if new_token_hash != token_hash:
+                await db.execute(
+                    """
+                    INSERT INTO refresh_grant_tokens
+                    (token_hash, grant_id, created_at, expires_at)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (new_token_hash, grant_id, now, expires_at),
+                )
+            await db.execute(
+                "UPDATE refresh_grants SET expires_at = ? "
+                "WHERE grant_id = ? AND expires_at < ?",
+                (expires_at, grant_id, expires_at),
+            )
+            await db.commit()
+            return True
+
+    async def revoke_refresh_grant(self, grant_id: str) -> None:
+        """Refuse every refresh token of the grant from now on."""
+        if not self._initialized:
+            await self.initialize()
+
+        async with self._db() as db:
+            await db.execute(
+                "UPDATE refresh_grants SET revoked_at = ? "
+                "WHERE grant_id = ? AND revoked_at IS NULL",
+                (int(time.time()), grant_id),
+            )
+            await db.commit()
+
+    @staticmethod
+    async def _insert_refresh_grant(
+        db: "_DBConn",
+        token_hash: str,
+        client_id: str,
+        client_secret_hash: str | None,
+        ttl_seconds: int,
+    ) -> str:
+        """Insert a grant and its first token, and sweep old ones.
+
+        Swept here because the AS proxy also runs outside login_flow mode,
+        where the hourly cleanup loop does not. Rows outlive their expiry by
+        ``_REFRESH_GRANT_RETENTION_SECONDS``: an expired token whose row is
+        gone would look like one that was never recorded, which is accepted
+        while ``accepts_unbound_refresh_tokens`` holds.
+        """
+        now = int(time.time())
+        expires_at = now + ttl_seconds
+        sweep_before = now - _REFRESH_GRANT_RETENTION_SECONDS
+        await db.execute(
+            "DELETE FROM refresh_grant_tokens WHERE expires_at < ?", (sweep_before,)
+        )
+        await db.execute(
+            "DELETE FROM refresh_grants WHERE expires_at < ?", (sweep_before,)
+        )
+
+        grant_id = secrets.token_hex(16)
+        await db.execute(
+            """
+            INSERT INTO refresh_grants
+            (grant_id, client_id, client_secret_hash, created_at, expires_at)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (grant_id, client_id, client_secret_hash, now, expires_at),
+        )
+        # An IdP may answer a new authorization with a refresh token it issued
+        # before. The user has just approved this one, so it replaces the old.
+        await db.execute(
+            """
+            INSERT INTO refresh_grant_tokens
+            (token_hash, grant_id, created_at, expires_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT (token_hash) DO UPDATE SET
+                grant_id = EXCLUDED.grant_id,
+                created_at = EXCLUDED.created_at,
+                expires_at = EXCLUDED.expires_at,
+                consumed_at = NULL
+            """,
+            (token_hash, grant_id, now, expires_at),
+        )
+        return grant_id
 
     # ============================================================================
     # App Password Storage (multi-user BasicAuth mode)
