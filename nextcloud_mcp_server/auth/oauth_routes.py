@@ -42,7 +42,7 @@ from nextcloud_mcp_server.auth.cimd import (
 )
 from nextcloud_mcp_server.auth.client_registry import get_client_registry
 from nextcloud_mcp_server.auth.grant_ownership import ocs_whoami
-from nextcloud_mcp_server.auth.storage import RefreshTokenStorage
+from nextcloud_mcp_server.auth.storage import RefreshTokenBinding, RefreshTokenStorage
 from nextcloud_mcp_server.auth.token_broker import refresh_token_lifetime
 from nextcloud_mcp_server.auth.token_utils import (
     IdTokenVerificationError,
@@ -1405,6 +1405,32 @@ def _verify_pkce_s256(code_verifier: str, code_challenge: str) -> bool:
     return secrets.compare_digest(computed_challenge, code_challenge)
 
 
+# How long a refresh grant is kept when the IdP's token response has no usable
+# ``refresh_expires_in``. Every refresh renews it, so only a client idle for
+# this long has to authorize again.
+_REFRESH_GRANT_DEFAULT_TTL = 90 * 24 * 3600
+
+
+def _sha256(value: str) -> str:
+    """Hash a credential, so that it can be recognised without storing it."""
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _refresh_grant_ttl(token_response: dict[str, Any]) -> int:
+    """Lifetime of a refresh grant: the token's own, when the IdP reports it."""
+    return (
+        refresh_token_lifetime(token_response.get("refresh_expires_in"))
+        or _REFRESH_GRANT_DEFAULT_TTL
+    )
+
+
+def _invalid_grant(description: str) -> JSONResponse:
+    return JSONResponse(
+        {"error": "invalid_grant", "error_description": description},
+        status_code=400,
+    )
+
+
 async def oauth_token_endpoint(request: Request) -> JSONResponse:
     """
     OAuth token endpoint for AS proxy (ADR-023).
@@ -1625,6 +1651,16 @@ async def _token_authorization_code(request: Request, form) -> JSONResponse:
         )
 
     has_refresh = bool(entry.nc_token_response.get("refresh_token"))
+    if has_refresh:
+        # The IdP sees only the MCP server's own client on refresh, so the
+        # binding to the MCP client has to be recorded here (RFC 6749 §6).
+        storage: RefreshTokenStorage = request.app.state.oauth_context["storage"]
+        await storage.bind_refresh_token_client(
+            _sha256(entry.nc_token_response["refresh_token"]),
+            entry.client_id,
+            _refresh_grant_ttl(entry.nc_token_response),
+        )
+
     logger.info(
         "AS proxy token: returning IdP token to client %s: refresh_token=%s "
         "scope=%s expires_in=%s fields=%s",
@@ -1641,8 +1677,25 @@ async def _token_authorization_code(request: Request, form) -> JSONResponse:
     return JSONResponse(_without_id_token(entry.nc_token_response))
 
 
+def _refresh_binding_error(binding: RefreshTokenBinding, client_id: str) -> str | None:
+    """Why *client_id* may not use the refresh token, or None if it may."""
+    if binding.client_id != client_id:
+        return "refresh_token was not issued to this client"
+    if binding.expires_at < time.time():
+        return "refresh_token has expired"
+    return None
+
+
 async def _token_refresh(request: Request, form) -> JSONResponse:
-    """Handle refresh_token grant type by proxying to Nextcloud."""
+    """Handle refresh_token grant type by proxying to Nextcloud.
+
+    The refresh token must have been issued to the requesting ``client_id``
+    (RFC 6749 §6). The IdP cannot check this: the proxy refreshes with the
+    MCP server's own credentials, so the binding recorded at the
+    authorization_code grant is checked here, before the IdP is contacted.
+    Proxying first would let any client rotate, and so invalidate, a token
+    that belongs to another.
+    """
     refresh_token = form.get("refresh_token")
     if not refresh_token:
         return JSONResponse(
@@ -1656,6 +1709,20 @@ async def _token_refresh(request: Request, form) -> JSONResponse:
     if error := _invalid_target(request, form.getlist("resource")):
         return _invalid_target_response(error)
 
+    client_id = form.get("client_id")
+    # RFC 6749 §2.3.1: clients may authenticate via HTTP Basic Auth
+    if not client_id:
+        client_id, _ = _extract_basic_auth(request)
+    if not client_id:
+        logger.warning("AS proxy refresh: Missing 'client_id' parameter")
+        return JSONResponse(
+            {
+                "error": "invalid_request",
+                "error_description": "client_id is required",
+            },
+            status_code=400,
+        )
+
     # Get OAuth context
     oauth_ctx = request.app.state.oauth_context
     if not oauth_ctx:
@@ -1666,6 +1733,27 @@ async def _token_refresh(request: Request, form) -> JSONResponse:
             },
             status_code=500,
         )
+
+    storage: RefreshTokenStorage = oauth_ctx["storage"]
+    token_hash = _sha256(refresh_token)
+    binding = await storage.get_refresh_token_client(token_hash)
+    if binding is None:
+        # Issued before bindings were recorded. The first client to refresh it
+        # claims it, and from then on it is checked like any other.
+        logger.warning(
+            "AS proxy refresh: no client recorded for refresh token %s; "
+            "claimed by %s if the IdP accepts it",
+            _fingerprint(refresh_token),
+            client_id,
+        )
+    elif error := _refresh_binding_error(binding, client_id):
+        logger.warning(
+            "AS proxy refresh: refused refresh token %s for client %s: %s",
+            _fingerprint(refresh_token),
+            client_id,
+            error,
+        )
+        return _invalid_grant(error)
 
     oauth_config = oauth_ctx["config"]
 
@@ -1761,6 +1849,22 @@ async def _token_refresh(request: Request, form) -> JSONResponse:
         refreshed.get("expires_in"),
         _redact(refreshed),
     )
+    # Record whichever token the client holds now: the rotated one, or the same
+    # one again, which renews the grant of an IdP that does not rotate.
+    if not await storage.rotate_refresh_token_client(
+        token_hash,
+        _sha256(refreshed.get("refresh_token") or refresh_token),
+        _refresh_grant_ttl(refreshed),
+        client_id=client_id,
+    ):
+        # Another request exchanged the same token while this one was at the
+        # IdP. That one's client has the grant's current token.
+        logger.warning(
+            "AS proxy refresh: refresh token %s was exchanged concurrently",
+            _fingerprint(refresh_token),
+        )
+        return _invalid_grant("refresh_token has already been used")
+
     record_oauth_grant(
         "refresh_token", "success", "issued" if has_refresh else "absent"
     )

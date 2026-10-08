@@ -117,6 +117,16 @@ The `ClientRegistry` — and therefore `ALLOWED_MCP_CLIENTS` — gates **only** 
 
 `/oauth/authorize` and both token grants accept a `resource` parameter only if it names this server: the `<NEXTCLOUD_MCP_SERVER_URL>/mcp` resource advertised in the protected-resource metadata, or the server origin. Scheme and host case and default ports are ignored. Any other value is answered with `invalid_target` (RFC 8707 §2) before a proxy code is consumed or the IdP is contacted. At `/oauth/authorize` that error is redirected to the client with its `state` and `iss`, and the token endpoint returns it as a 400. Omitting `resource` keeps working.
 
+#### 6. Refresh Tokens Are Bound to Their Client
+
+The refresh grant is proxied with the MCP server's own client credentials, so the IdP cannot tell which MCP client a refresh token was issued to. RFC 6749 §6 requires the authorization server to check that binding, so the proxy keeps it itself (#1618):
+
+- Each `authorization_code` exchange that returns a refresh token opens a *refresh grant* for the client (`refresh_grants`, `refresh_grant_tokens`, migration 016). Tokens are recorded as SHA-256 hashes, never as themselves.
+- The `refresh_token` grant requires a `client_id` (form field or HTTP Basic) and refuses a mismatch or an expired token with `invalid_grant`, **before** contacting the IdP. Proxying first would let another client rotate the token and leave its owner holding a dead one.
+- On success, the rotated token joins the grant. With an IdP that does not rotate, the grant is renewed on the same token. A grant lasts as long as the token's `refresh_expires_in` (90 days if the IdP does not send it), and every refresh renews it.
+
+Unlike proxy codes, grants outlive the OAuth flow and must survive restarts, so they are in the token database and not in memory. With the default ephemeral token database they are lost on restart.
+
 ## Alternatives Considered
 
 ### 1. Relax Audience Validation
