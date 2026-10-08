@@ -35,15 +35,19 @@ import pymupdf
 from anyio import CapacityLimiter, to_thread
 from anyio.abc import TaskGroup
 from httpx2 import HTTPStatusError
-from nextcloud_client import NextcloudClient
-from qdrant_client.models import FieldCondition, Filter, MatchValue
 
-from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.models.sar import (
     SarExportRendering,
     SarExportStatus,
     SarFailedItem,
     SarItem,
+)
+from nextcloud_mcp_server.plugin_api import (
+    NextcloudClient,
+    NotProvisionedError,
+    indexed_chunks,
+    list_accessible_owners,
+    resolve_background_client,
 )
 from nextcloud_mcp_server.providers.ner import NerClient
 from nextcloud_mcp_server.redaction import (
@@ -51,25 +55,11 @@ from nextcloud_mcp_server.redaction import (
     counts,
     detect_entities,
 )
-from nextcloud_mcp_server.search.access_filter import (
-    build_ownership_filter,
-    list_accessible_owners,
-)
-from nextcloud_mcp_server.vector.oauth_sync import (
-    NotProvisionedError,
-    resolve_background_client,
-)
-from nextcloud_mcp_server.vector.placeholder import (
-    exclude_image_points,
-    get_placeholder_filter,
-)
-from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
 
 logger = logging.getLogger(__name__)
 
 # An archive name becomes two file names; keep it to one plain path segment.
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,99}")
-_SCROLL_PAGE = 256
 _PAGE_MARGIN = 50  # points
 # An original larger than this is exported as text, as the viewer caps it.
 MAX_ORIGINAL_BYTES = 25 * 1024 * 1024
@@ -236,44 +226,16 @@ async def _indexed_chunks(
     user_id: str, owners: list[str] | None, item: SarItem
 ) -> list[dict[str, Any]]:
     """The item's indexed chunks, one per chunk index."""
-    qdrant = await get_qdrant_client()
-    scroll_filter = Filter(
-        must=[
-            exclude_image_points(),
-            build_ownership_filter(user_id, owners),
-            FieldCondition(key="doc_id", match=MatchValue(value=item.doc_id)),
-            FieldCondition(key="doc_type", match=MatchValue(value=item.doc_type)),
-            get_placeholder_filter(),
-        ]
+    chunks = await indexed_chunks(
+        user_id,
+        owners,
+        item.doc_id,
+        item.doc_type,
+        ["title", "excerpt", "chunk_start_offset", "page_number", "page_end"],
     )
-    payloads: dict[int, dict[str, Any]] = {}
-    offset = None
-    while True:
-        points, offset = await qdrant.scroll(
-            collection_name=get_settings().get_collection_name(),
-            scroll_filter=scroll_filter,
-            limit=_SCROLL_PAGE,
-            offset=offset,
-            with_payload=[
-                "title",
-                "excerpt",
-                "chunk_index",
-                "chunk_start_offset",
-                "page_number",
-                "page_end",
-            ],
-            with_vectors=False,
-        )
-        for point in points:
-            payload = point.payload or {}
-            # One chunk per index: a shared file can be indexed under more than
-            # one owner.
-            payloads.setdefault(int(payload.get("chunk_index", 0)), payload)
-        if offset is None:
-            break
-    if not payloads:
+    if not chunks:
         raise _ItemError("not in the search index")
-    return list(payloads.values())
+    return chunks
 
 
 def _in_requested_pages(
@@ -346,11 +308,9 @@ def _select_text_pages(
     Unicode and be mostly free of images, since a name in a scan or in
     unmapped glyphs has no text to find and would survive.
     """
-    from nextcloud_mcp_server.document_processors._native_locks import (  # noqa: PLC0415
+    from nextcloud_mcp_server.plugin_api import (  # noqa: PLC0415
+        page_image_coverage,
         pymupdf_serialized,
-    )
-    from nextcloud_mcp_server.document_processors.classifier import (  # noqa: PLC0415
-        _page_image_coverage,
     )
     from nextcloud_mcp_server.redaction.pdf import open_pdf  # noqa: PLC0415
 
@@ -371,7 +331,7 @@ def _select_text_pages(
             # Glyphs with no Unicode mapping: the page can show a name its
             # text layer cannot spell, so neither NER nor the check sees it.
             or _UNMAPPED_GLYPH in text
-            or _page_image_coverage(page) > _MAX_IMAGE_COVERAGE
+            or page_image_coverage(page) > _MAX_IMAGE_COVERAGE
             for page, text in zip(doc, pages, strict=True)
         ):
             return None

@@ -20,7 +20,7 @@ import re
 
 import httpx2
 
-from .gateway import TokenProvider
+from nextcloud_mcp_server.plugin_api import TokenProvider
 
 _NER_CONNECT_TIMEOUT_SECONDS = 5.0
 

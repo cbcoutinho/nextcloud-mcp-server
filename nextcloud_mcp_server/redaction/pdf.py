@@ -18,9 +18,7 @@ from typing import Annotated, Any
 import pymupdf
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from nextcloud_mcp_server.document_processors._native_locks import (
-    pymupdf_serialized,
-)
+from nextcloud_mcp_server.plugin_api import pymupdf_serialized
 from nextcloud_mcp_server.redaction import (
     ADDRESS,
     EMAIL,
