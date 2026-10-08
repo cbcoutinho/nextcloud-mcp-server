@@ -31,7 +31,6 @@ from nextcloud_mcp_server.auth.scope_authorization import check_scopes
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.context import get_client
 from nextcloud_mcp_server.document_processors.text import decode_text
-from nextcloud_mcp_server.features import redaction_available
 from nextcloud_mcp_server.links import browser_base, file_url
 from nextcloud_mcp_server.providers.ner import NerError
 from nextcloud_mcp_server.redaction import detect_entities, get_ner_client
@@ -46,6 +45,7 @@ from nextcloud_mcp_server.redaction.pdf import (
     select_pages,
     stage,
 )
+from nextcloud_mcp_server.sar_plugin import redaction_available
 from nextcloud_mcp_server.server.tag_exclusion import (
     file_access_policy,
     get_excluded_file_paths,

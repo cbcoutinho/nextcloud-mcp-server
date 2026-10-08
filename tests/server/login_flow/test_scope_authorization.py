@@ -40,7 +40,7 @@ import pytest
 from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult
 
-from nextcloud_mcp_server.models.auth import ALL_SUPPORTED_SCOPES
+from nextcloud_mcp_server.plugins import supported_scopes
 from tests.server.login_flow.conftest import LOGIN_FLOW_MCP_BASE_URL
 
 logger = logging.getLogger(__name__)
@@ -178,7 +178,7 @@ async def test_semantic_tool_callable_after_default_provisioning(
     """A semantic tool must be callable by a default-provisioned user (GH #1277).
 
     ``semantic.read`` was required by the semantic tools but absent from
-    ALL_SUPPORTED_SCOPES, so the provisioning tool — whose default was that very
+    the supported scopes, so the provisioning tool — whose default was that very
     set — could never grant it, and nc_auth_update_scopes rejected it as
     invalid. Every semantic call was denied with no supported way to recover.
 
@@ -337,7 +337,7 @@ async def test_stored_scopes_enforced_on_tool_call(nc_mcp_login_flow_client):
                 password,
                 original_scopes
                 if isinstance(original_scopes, list) and original_scopes
-                else sorted(ALL_SUPPORTED_SCOPES),
+                else sorted(supported_scopes()),
             )
         except Exception:
             logger.exception(
