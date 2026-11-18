@@ -1273,6 +1273,7 @@ def configure_calendar_tools(mcp: MCPServer):
         reminders: list[Reminder] | None = None,
         recurrence_rule: str = "",
         recurrence_end_date: str = "",
+        parent_uid: str = "",
     ):
         """Create a new todo/task in a calendar.
 
@@ -1298,6 +1299,7 @@ def configure_calendar_tools(mcp: MCPServer):
                 recurring, written as the rule's ``UNTIL``. Inclusive. Leave
                 empty when ``recurrence_rule`` already carries ``UNTIL`` or
                 ``COUNT``.
+            parent_uid: UID of the parent task, if this is a sub-task.
 
         Returns:
             Dict with todo creation result
@@ -1314,11 +1316,34 @@ def configure_calendar_tools(mcp: MCPServer):
             "categories": categories,
             "recurrence_rule": recurrence_rule,
             "recurrence_end_date": recurrence_end_date,
+            "parent_uid": parent_uid,
         }
         if reminders is not None:
             todo_data["reminders"] = _reminders_to_dicts(reminders)
 
         return await client.calendar.create_todo(calendar_name, todo_data)
+
+    @mcp.tool(
+        title="Move Todo Task",
+        annotations=ToolAnnotations(idempotent_hint=False, open_world_hint=True),
+    )
+    @require_scopes("todo.write", "calendar.read")
+    @instrument_tool
+    async def nc_calendar_move_todo(
+        source_calendar_name: str,
+        target_calendar_name: str,
+        todo_uid: str,
+        ctx: Context,
+    ) -> dict[str, Any]:
+        """Move a task between calendars while preserving its UID and data.
+
+        The destination copy is created before deleting the source. If that
+        deletion fails, both copies remain and an error identifies them.
+        """
+        client = await get_client(ctx)
+        return await client.calendar.move_todo(
+            source_calendar_name, target_calendar_name, todo_uid
+        )
 
     @mcp.tool(
         title="Update Todo Task",
@@ -1360,6 +1385,7 @@ def configure_calendar_tools(mcp: MCPServer):
         reminders: list[Reminder] | None = None,
         recurrence_rule: str | None = None,
         recurrence_end_date: str | None = None,
+        parent_uid: Optional[str] = None,
         etag: str = "",
     ) -> UpdateTodoResponse:
         """Update an existing todo/task.
@@ -1390,6 +1416,8 @@ def configure_calendar_tools(mcp: MCPServer):
                 re-bounds the *stored* rule, replacing any ``UNTIL``/``COUNT``.
                 Combined with a ``recurrence_rule`` that already bounds itself
                 it raises.
+            parent_uid: Parent task UID. Omit to keep the current parent. Pass
+                an empty string to clear it.
             etag: The ETag you read this todo with (from nc_calendar_list_todos
                 or a previous update). The write is refused if the todo changed
                 since, so your read-modify-write cycle cannot silently discard
@@ -1430,6 +1458,8 @@ def configure_calendar_tools(mcp: MCPServer):
             todo_data["recurrence_rule"] = recurrence_rule
         if recurrence_end_date is not None:
             todo_data["recurrence_end_date"] = recurrence_end_date
+        if parent_uid is not None:
+            todo_data["parent_uid"] = parent_uid
 
         try:
             result = await client.calendar.update_todo(
