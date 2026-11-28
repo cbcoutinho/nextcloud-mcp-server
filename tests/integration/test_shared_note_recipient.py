@@ -25,6 +25,11 @@ pytestmark = pytest.mark.integration
 
 DECK_SHARE = 12  # IShare::TYPE_DECK — what deck_attach_file creates
 USER_SHARE = 0
+PERMISSION_READ = 1
+
+
+class NoteHiddenFromRecipient(AssertionError):
+    """bob's Notes API 404s on a note shared with him (the upstream bug)."""
 
 
 def _user_client(username: str, password: str) -> NextcloudClient:
@@ -88,7 +93,12 @@ async def bob_card(alice_and_bob):
 
 
 async def _assert_bob_reads(bob: NextcloudClient, note: dict) -> None:
-    read = await bob.notes.get_note(note["id"])
+    try:
+        read = await bob.notes.get_note(note["id"])
+    except HTTPStatusError as e:
+        if e.response.status_code == 404:
+            raise NoteHiddenFromRecipient(f"note {note['id']}") from e
+        raise
     assert read["id"] == note["id"]
     assert read["content"] == note["content"]
 
@@ -97,7 +107,7 @@ async def test_user_shared_note_is_readable_by_recipient(alice_and_bob, alice_no
     alice, bob = alice_and_bob
     note, path = alice_note
     await alice.sharing.create_share(
-        path=path, share_with="bob", share_type=USER_SHARE, permissions=1
+        path=path, share_with="bob", share_type=USER_SHARE, permissions=PERMISSION_READ
     )
 
     await _assert_bob_reads(bob, note)
@@ -105,7 +115,8 @@ async def test_user_shared_note_is_readable_by_recipient(alice_and_bob, alice_no
 
 @pytest.mark.xfail(
     strict=True,
-    raises=HTTPStatusError,
+    # Only bob's 404 counts: a failing setup call must fail the test.
+    raises=NoteHiddenFromRecipient,
     reason="upstream: an older Deck share of the note pins bob's mount to /Deck "
     "(nextcloud/notes#1893 variant); flips to XPASS once Notes/server fix it",
 )
@@ -117,11 +128,11 @@ async def test_note_attached_to_deck_before_user_share(
     await alice.sharing.create_share(
         path=path, share_with=str(bob_card.id), share_type=DECK_SHARE
     )
-    # Precondition: bob reaches the note through the Deck share alone. Shares
-    # created in the same second tie-break on id, so the Deck share stays oldest.
+    # Precondition: bob reaches the note through the Deck share alone. It is
+    # created first, so it is the oldest share whatever the timestamps.
     assert await bob.webdav.find_files_by_ids([note["id"]])
     await alice.sharing.create_share(
-        path=path, share_with="bob", share_type=USER_SHARE, permissions=1
+        path=path, share_with="bob", share_type=USER_SHARE, permissions=PERMISSION_READ
     )
 
     await _assert_bob_reads(bob, note)
