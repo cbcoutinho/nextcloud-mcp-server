@@ -34,6 +34,29 @@ logger = logging.getLogger(__name__)
 NOTE_EXTENSIONS = frozenset({".md", ".txt", ".org", ".markdown", ".note"})
 
 
+def _modified_epoch(value: str | None, note_id: int) -> int:
+    """Unix seconds from a DAV ``getlastmodified`` value, 0 when unusable."""
+    if not value:
+        return 0
+    try:
+        return int(parsedate_to_datetime(value).timestamp())
+    except (TypeError, ValueError):
+        logger.debug("Unparseable getlastmodified %r for note %s", value, note_id)
+        return 0
+
+
+async def _try_read_shared_note(client: NextcloudClient, note_id: int) -> Note | None:
+    """:func:`_read_shared_note`, with a failed Files lookup reported as None."""
+    try:
+        return await _read_shared_note(client, note_id)
+    except (HTTPStatusError, RequestError) as e:
+        # RequestError includes the short-read RemoteProtocolError of read_file.
+        logger.warning(
+            "Shared-note lookup for note %s failed: %s", note_id, e, exc_info=True
+        )
+        return None
+
+
 async def _read_shared_note(client: NextcloudClient, note_id: int) -> Note | None:
     """Read a note shared with the user that the Notes API cannot see.
 
@@ -54,7 +77,9 @@ async def _read_shared_note(client: NextcloudClient, note_id: int) -> Note | Non
             f"<d:literal>{int(note_id)}</d:literal></d:eq>"
         ),
         properties=["fileid", "mount-type", "getlastmodified"],
-        limit=2,  # a file mounted at two paths returns one row per path
+        # One row per mount path. Headroom for a file reached through several
+        # shares (Deck + group + user), so the shared row is never cut off.
+        limit=5,
     )
     row = next(
         (
@@ -68,12 +93,12 @@ async def _read_shared_note(client: NextcloudClient, note_id: int) -> Note | Non
     if row is None:
         return None
     content, _, etag = await client.webdav.read_file(row["path"])
-    modified = row.get("last_modified")
     return Note(
         id=note_id,
         title=PurePosixPath(row["path"]).stem,
+        # Notes are UTF-8 text; a stray invalid byte must not fail a read-only view.
         content=content.decode("utf-8", errors="replace"),
-        modified=int(parsedate_to_datetime(modified).timestamp()) if modified else 0,
+        modified=_modified_epoch(row.get("last_modified"), note_id),
         etag=etag or "",
         # Outside the Notes folder the Notes API cannot write it either.
         readonly=True,
@@ -329,13 +354,7 @@ async def nc_notes_get_note(note_id: int, ctx: Context) -> Note:
         )
     except HTTPStatusError as e:
         if e.response.status_code == 404:
-            try:
-                shared = await _read_shared_note(client, note_id)
-            except (HTTPStatusError, RequestError) as fallback_error:
-                logger.warning(
-                    "Shared-note lookup for note %s failed: %s", note_id, fallback_error
-                )
-                shared = None
+            shared = await _try_read_shared_note(client, note_id)
             if shared is not None:
                 return shared
             raise MCPError(code=-1, message=f"Note {note_id} not found")

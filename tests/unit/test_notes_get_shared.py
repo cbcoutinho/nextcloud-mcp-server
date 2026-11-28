@@ -89,6 +89,32 @@ async def test_shared_note_outside_notes_folder_is_read_via_files(get_note, clie
     client.webdav.read_file.assert_awaited_once_with("/Deck/ADR.md")
 
 
+@pytest.mark.parametrize("last_modified", ["not a date", "", None])
+async def test_unusable_last_modified_still_returns_the_note(
+    get_note, client, last_modified
+):
+    """A malformed DAV date costs the timestamp, never the read."""
+    row = _row("/Deck/ADR.md") | {"last_modified": last_modified}
+    client.webdav.search_files.return_value = [row]
+
+    note = await get_note(note_id=NOTE_ID, ctx=CTX)
+
+    assert (note.content, note.modified) == ("# ADR\nbody", 0)
+
+
+async def test_short_read_is_logged_and_reported_not_found(get_note, client, caplog):
+    """read_file's short-read RemoteProtocolError is a RequestError: not found."""
+    client.webdav.search_files.return_value = [_row("/Deck/ADR.md")]
+    client.webdav.read_file.side_effect = httpx2.RemoteProtocolError("short read")
+
+    with (
+        caplog.at_level(logging.WARNING, logger="nextcloud_mcp_server.server.notes"),
+        pytest.raises(MCPError, match=f"Note {NOTE_ID} not found"),
+    ):
+        await get_note(note_id=NOTE_ID, ctx=CTX)
+    assert "Shared-note lookup" in caplog.text
+
+
 async def test_non_note_file_with_that_id_stays_not_found(get_note, client):
     """``notes.read`` must not become a way to read arbitrary files by id."""
     client.webdav.search_files.return_value = [_row("/Deck/report.pdf")]

@@ -153,7 +153,7 @@ async def test_mcp_reads_note_attached_to_deck_before_user_share(
     )
     assert await bob.webdav.find_files_by_ids([note["id"]])
     await alice.sharing.create_share(
-        path=path, share_with="bob", share_type=USER_SHARE, permissions=1
+        path=path, share_with="bob", share_type=USER_SHARE, permissions=PERMISSION_READ
     )
 
     # Only received shares qualify: for its owner the same file is not one.
