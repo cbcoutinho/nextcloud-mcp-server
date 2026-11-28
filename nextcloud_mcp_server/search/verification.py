@@ -86,6 +86,31 @@ def _is_definitive_404_or_403(exc: BaseException) -> bool:
     return False
 
 
+async def _note_reachable_via_files(
+    client: NextcloudClientProtocol, note_id: int
+) -> bool:
+    """Whether a note the Notes API 404s on is still in the user's Files tree.
+
+    A note shared with the user can be mounted outside their Notes folder
+    (nextcloud/notes#1893, Deck #1667). Note ids are file ids, so ask Files.
+    Plain accessibility suffices here, unlike ``nc_notes_get_note``'s fallback:
+    an indexed ``note`` point was indexed from its owner's Notes folder, so the
+    file is a note by construction. (The two disagree only for an owner's custom
+    note suffix, which the read path cannot recognise.) Errors fail open, like
+    every other transient error in this verifier.
+    """
+    try:
+        return await client.webdav.file_accessible_by_id(note_id)
+    except Exception as e:
+        logger.warning(
+            "Error checking shared note %s via Files: %s; keeping result",
+            note_id,
+            e,
+            exc_info=True,
+        )
+        return True
+
+
 async def _verify_notes(
     client: NextcloudClientProtocol,
     results: list[SearchResult],
@@ -118,19 +143,7 @@ async def _verify_notes(
                 accessible.add(doc_id)
             except HTTPStatusError as e:
                 if _is_definitive_404_or_403(e):
-                    # A note shared with the user can be mounted outside their
-                    # Notes folder, where the Notes API 404s (nextcloud/notes
-                    # #1893, Deck #1667). Note ids are file ids, so ask Files.
-                    try:
-                        if await client.webdav.file_accessible_by_id(note_id_int):
-                            accessible.add(doc_id)
-                    except Exception as files_error:
-                        logger.warning(
-                            "Error checking shared note %s via Files: %s; keeping result",
-                            doc_id,
-                            files_error,
-                            exc_info=True,
-                        )
+                    if await _note_reachable_via_files(client, note_id_int):
                         accessible.add(doc_id)
                     return
                 logger.warning(
