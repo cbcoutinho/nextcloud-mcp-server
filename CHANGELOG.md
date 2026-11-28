@@ -5,6 +5,18 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.227.1 (2026-11-28)
+
+### Fix
+
+- **search**: run the shared-note Files check on 404 only
+- **notes**: harden the shared-note fallback against bad metadata
+- **notes**: read notes shared outside the recipient's Notes folder
+
+### Refactor
+
+- **search**: extract the shared-note Files check from _verify_notes
+
 ## v0.227.0 (2026-11-27)
 
 ### Feat
