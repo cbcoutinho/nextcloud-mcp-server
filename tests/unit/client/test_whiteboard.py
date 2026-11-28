@@ -116,6 +116,10 @@ def _element_shapes(draw) -> dict:
         "endBinding": slot,
         "customData": lambda: one_of(slot, table, comment_data),
     }
+    # Headroom: every key above is drawn on every element, used or not, so each
+    # one adds to the size of every example. With these keys the largest of
+    # 1,000 fresh lists of up to 5 elements was 6.2 KiB of Hypothesis's 8 KiB.
+    # After adding a key, measure again (or watch gave_up in observability).
     for key, value in optional.items():
         drawn = value()
         if draw(st.booleans()):
@@ -136,7 +140,7 @@ def _fill(shape, pool: list):
 
 @st.composite
 def element_lists(
-    draw, elements: st.SearchStrategy = _element_shapes(), *, max_size: int
+    draw, elements: st.SearchStrategy | None = None, *, max_size: int
 ) -> list:
     """Lists of up to ``max_size`` elements, made with a fixed number of draws.
 
@@ -150,7 +154,11 @@ def element_lists(
     value, and ``_POOL_SIZE`` values are drawn once for all slots to share. A
     list then holds at most that many distinct arbitrary values, close to the
     ~40 the 8 KiB already allowed.
+
+    ``elements`` defaults to ``_element_shapes()``.
     """
+    if elements is None:
+        elements = _element_shapes()
     shapes = draw(fixed_draw_lists(elements, max_size=max_size))
     pool = [draw(json_values) for _ in range(_POOL_SIZE)]
     return _fill(shapes, pool)
