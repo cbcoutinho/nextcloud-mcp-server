@@ -15,11 +15,15 @@ nextcloud/notes#1893 (same symptom, custom share folder variant).
 import os
 import uuid
 
+import anyio
 import pytest
 from httpx2 import BasicAuth, HTTPStatusError
 from nextcloud_client import NextcloudClient
 
+from nextcloud_mcp_server.search.algorithms import SearchResult
+from nextcloud_mcp_server.search.verification import _verify_notes
 from nextcloud_mcp_server.server.deck import _resolve_note_attach_path
+from nextcloud_mcp_server.server.notes import _read_shared_note
 
 pytestmark = pytest.mark.integration
 
@@ -136,3 +140,29 @@ async def test_note_attached_to_deck_before_user_share(
     )
 
     await _assert_bob_reads(bob, note)
+
+
+async def test_mcp_reads_note_attached_to_deck_before_user_share(
+    alice_and_bob, alice_note, bob_card
+):
+    """The MCP server's workaround for the xfail above (Deck card #1667)."""
+    alice, bob = alice_and_bob
+    note, path = alice_note
+    await alice.sharing.create_share(
+        path=path, share_with=str(bob_card.id), share_type=DECK_SHARE
+    )
+    assert await bob.webdav.find_files_by_ids([note["id"]])
+    await alice.sharing.create_share(
+        path=path, share_with="bob", share_type=USER_SHARE, permissions=PERMISSION_READ
+    )
+
+    # Only received shares qualify: for its owner the same file is not one.
+    assert await _read_shared_note(alice, note["id"]) is None
+    read = await _read_shared_note(bob, note["id"])
+    assert read is not None
+    assert (read.id, read.content, read.readonly) == (note["id"], note["content"], True)
+
+    hit = SearchResult(
+        id=str(note["id"]), doc_type="note", title=note["title"], excerpt="", score=1.0
+    )
+    assert await _verify_notes(bob, [hit], anyio.Semaphore(1)) == {str(note["id"])}

@@ -1,10 +1,13 @@
 import logging
+from email.utils import parsedate_to_datetime
+from pathlib import PurePosixPath
 from typing import Annotated
 
 from httpx2 import HTTPStatusError, RequestError
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.shared.exceptions import MCPError
 from mcp.types import ToolAnnotations
+from nextcloud_client import NextcloudClient
 from pydantic import Field
 
 from nextcloud_mcp_server.auth import require_scopes
@@ -25,6 +28,81 @@ from nextcloud_mcp_server.observability.metrics import instrument_tool
 from nextcloud_mcp_server.request_context import current_context
 
 logger = logging.getLogger(__name__)
+
+# The Notes app's own isNote() set (NotesService::isNote); an owner's custom
+# suffix is not known to the recipient, so such notes stay unreachable here.
+_NOTE_EXTENSIONS = frozenset({".md", ".txt", ".org", ".markdown", ".note"})
+
+
+def _modified_epoch(value: str | None, note_id: int) -> int:
+    """Unix seconds from a DAV ``getlastmodified`` value, 0 when unusable."""
+    if not value:
+        return 0
+    try:
+        return int(parsedate_to_datetime(value).timestamp())
+    except (TypeError, ValueError):
+        logger.debug("Unparseable getlastmodified %r for note %s", value, note_id)
+        return 0
+
+
+async def _try_read_shared_note(client: NextcloudClient, note_id: int) -> Note | None:
+    """:func:`_read_shared_note`, with a failed Files lookup reported as None."""
+    try:
+        return await _read_shared_note(client, note_id)
+    except (HTTPStatusError, RequestError) as e:
+        # RequestError includes the short-read RemoteProtocolError of read_file.
+        logger.warning(
+            "Shared-note lookup for note %s failed: %s", note_id, e, exc_info=True
+        )
+        return None
+
+
+async def _read_shared_note(client: NextcloudClient, note_id: int) -> Note | None:
+    """Read a note shared with the user that the Notes API cannot see.
+
+    Workaround for nextcloud/notes#1893 (Deck card #1667): the Notes API serves
+    only the user's Notes folder, but a received share of a note can be mounted
+    elsewhere (an older Deck attachment of the same file, a group share, a
+    custom share folder). Note ids are global file ids, so resolve the id across
+    the user's whole tree and read the file directly.
+
+    Returns None unless the id is a note-type file reached through a received
+    share (``mount-type`` ``shared``). That keeps ``notes.read`` from becoming a
+    way to read the user's own non-note files, or arbitrary files, by id.
+    """
+    rows = await client.webdav.search_files(
+        scope="",  # user's whole files tree, incl. mounted shares
+        where_conditions=(
+            "<d:eq><d:prop><oc:fileid/></d:prop>"
+            f"<d:literal>{int(note_id)}</d:literal></d:eq>"
+        ),
+        properties=["fileid", "mount-type", "getlastmodified"],
+        # One row per mount path. Headroom for a file reached through several
+        # shares (Deck + group + user), so the shared row is never cut off.
+        limit=5,
+    )
+    row = next(
+        (
+            r
+            for r in rows
+            if r.get("mount-type") == "shared"
+            and PurePosixPath(r["path"]).suffix.lower() in _NOTE_EXTENSIONS
+        ),
+        None,
+    )
+    if row is None:
+        return None
+    content, _, etag = await client.webdav.read_file(row["path"])
+    return Note(
+        id=note_id,
+        title=PurePosixPath(row["path"]).stem,
+        # Notes are UTF-8 text; a stray invalid byte must not fail a read-only view.
+        content=content.decode("utf-8", errors="replace"),
+        modified=_modified_epoch(row.get("last_modified"), note_id),
+        etag=etag or "",
+        # Outside the Notes folder the Notes API cannot write it either.
+        readonly=True,
+    )
 
 
 @require_scopes("notes.write")
@@ -260,7 +338,12 @@ async def nc_notes_list_notes(
 @with_links
 @instrument_tool
 async def nc_notes_get_note(note_id: int, ctx: Context) -> Note:
-    """Get a specific note by its ID (requires notes.read scope)"""
+    """Get a specific note by its ID (requires notes.read scope).
+
+    Also reads a note another user shared with you, even when Nextcloud placed
+    the share outside your Notes folder. Such a note is returned read-only, with
+    an empty category.
+    """
     client = await get_client(ctx)
     try:
         note_data = await client.notes.get_note(note_id)
@@ -271,6 +354,9 @@ async def nc_notes_get_note(note_id: int, ctx: Context) -> Note:
         )
     except HTTPStatusError as e:
         if e.response.status_code == 404:
+            shared = await _try_read_shared_note(client, note_id)
+            if shared is not None:
+                return shared
             raise MCPError(code=-1, message=f"Note {note_id} not found")
         elif e.response.status_code == 403:
             raise MCPError(code=-1, message=f"Access denied to note {note_id}")
