@@ -11,7 +11,7 @@ from collections.abc import Callable
 from typing import NamedTuple
 
 import pytest
-from hypothesis import assume, example, given
+from hypothesis import assume, event, example, given
 from hypothesis import strategies as st
 from nextcloud_client.models.whiteboard import (
     MAX_GROUPS,
@@ -155,11 +155,20 @@ def element_lists(
     list then holds at most that many distinct arbitrary values, close to the
     ~40 the 8 KiB already allowed.
 
-    ``elements`` defaults to ``_element_shapes()``.
+    ``elements`` defaults to ``_element_shapes()``. A custom strategy may emit
+    ``_Slot`` values anywhere, top level included (as ``_any`` does when mixed
+    in with ``fixed_draw_one_of``): they are filled from the pool like the
+    slots inside an element. Each item is recorded as an ``event`` ("element"
+    or "bare value"), so ``--hypothesis-show-statistics`` shows the split.
     """
     if elements is None:
         elements = _element_shapes()
     shapes = draw(fixed_draw_lists(elements, max_size=max_size))
+    for shape in shapes:
+        event(
+            "element_lists item",
+            "bare value" if isinstance(shape, _Slot) else "element",
+        )
     pool = [draw(json_values) for _ in range(_POOL_SIZE)]
     return _fill(shapes, pool)
 
