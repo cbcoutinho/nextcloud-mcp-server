@@ -58,6 +58,14 @@ def _http_error(status_code: int) -> HTTPStatusError:
     return HTTPStatusError(f"{status_code}", request=request, response=response)
 
 
+def _notes_only_client(notes_client, *, shared_ids=()) -> SimpleNamespace:
+    """A client whose Files tree holds only ``shared_ids`` (none by default)."""
+    webdav = SimpleNamespace(
+        file_accessible_by_id=AsyncMock(side_effect=lambda i: i in shared_ids)
+    )
+    return SimpleNamespace(notes=notes_client, webdav=webdav, username="alice")
+
+
 # ---------------------------------------------------------------------------
 # Registry shape
 # ---------------------------------------------------------------------------
@@ -84,7 +92,7 @@ async def test_verify_notes_200_keeps_all(mocker):
     notes_client = SimpleNamespace(
         get_note=mocker.AsyncMock(return_value={"id": 1, "content": "x"})
     )
-    client = SimpleNamespace(notes=notes_client, username="alice")
+    client = _notes_only_client(notes_client)
 
     result = await _verify_notes(
         client, [_make_result(1), _make_result(2), _make_result(3)], _sem()
@@ -99,7 +107,7 @@ async def test_verify_notes_404_drops(mocker):
     notes_client = SimpleNamespace(
         get_note=mocker.AsyncMock(side_effect=_http_error(404))
     )
-    client = SimpleNamespace(notes=notes_client, username="alice")
+    client = _notes_only_client(notes_client)
 
     result = await _verify_notes(client, [_make_result(42)], _sem())
 
@@ -107,11 +115,39 @@ async def test_verify_notes_404_drops(mocker):
 
 
 @pytest.mark.unit
+async def test_verify_notes_404_kept_when_shared_outside_notes_folder(mocker):
+    """A note shared with the user but mounted outside their Notes folder (e.g.
+    under /Deck) 404s in the Notes API yet is readable via Files (#1667)."""
+    notes_client = SimpleNamespace(
+        get_note=mocker.AsyncMock(side_effect=_http_error(404))
+    )
+    client = _notes_only_client(notes_client, shared_ids={42})
+
+    result = await _verify_notes(client, [_make_result(42), _make_result(7)], _sem())
+
+    assert result == {"42"}
+
+
+@pytest.mark.unit
+async def test_verify_notes_404_files_check_error_keeps(mocker):
+    """A failing Files check fails open, like every other transient error."""
+    notes_client = SimpleNamespace(
+        get_note=mocker.AsyncMock(side_effect=_http_error(404))
+    )
+    client = _notes_only_client(notes_client)
+    client.webdav.file_accessible_by_id.side_effect = _http_error(503)
+
+    result = await _verify_notes(client, [_make_result(42)], _sem())
+
+    assert result == {"42"}
+
+
+@pytest.mark.unit
 async def test_verify_notes_403_drops(mocker):
     notes_client = SimpleNamespace(
         get_note=mocker.AsyncMock(side_effect=_http_error(403))
     )
-    client = SimpleNamespace(notes=notes_client, username="alice")
+    client = _notes_only_client(notes_client)
 
     result = await _verify_notes(client, [_make_result(42)], _sem())
 
@@ -124,7 +160,7 @@ async def test_verify_notes_transient_5xx_keeps(mocker):
     notes_client = SimpleNamespace(
         get_note=mocker.AsyncMock(side_effect=_http_error(503))
     )
-    client = SimpleNamespace(notes=notes_client, username="alice")
+    client = _notes_only_client(notes_client)
 
     result = await _verify_notes(client, [_make_result(42)], _sem())
 
@@ -142,7 +178,7 @@ async def test_verify_notes_429_keeps_as_transient(mocker):
     notes_client = SimpleNamespace(
         get_note=mocker.AsyncMock(side_effect=_http_error(429))
     )
-    client = SimpleNamespace(notes=notes_client, username="alice")
+    client = _notes_only_client(notes_client)
 
     result = await _verify_notes(client, [_make_result(42)], _sem())
 
@@ -154,7 +190,7 @@ async def test_verify_notes_unexpected_exception_keeps(mocker):
     notes_client = SimpleNamespace(
         get_note=mocker.AsyncMock(side_effect=RuntimeError("boom"))
     )
-    client = SimpleNamespace(notes=notes_client, username="alice")
+    client = _notes_only_client(notes_client)
 
     result = await _verify_notes(client, [_make_result(7)], _sem())
 
@@ -171,7 +207,7 @@ async def test_verify_notes_non_numeric_id_keeps(mocker):
     notes_client = SimpleNamespace(
         get_note=mocker.AsyncMock(side_effect=AssertionError("must not be called"))
     )
-    client = SimpleNamespace(notes=notes_client, username="alice")
+    client = _notes_only_client(notes_client)
 
     result = await _verify_notes(client, [_make_result("not-a-number")], _sem())
 
@@ -193,7 +229,7 @@ async def test_verify_notes_mixed_outcomes(mocker):
         raise AssertionError(f"unexpected id {note_id}")
 
     notes_client = SimpleNamespace(get_note=mocker.AsyncMock(side_effect=side_effect))
-    client = SimpleNamespace(notes=notes_client, username="alice")
+    client = _notes_only_client(notes_client)
 
     result = await _verify_notes(
         client, [_make_result(1), _make_result(2), _make_result(3)], _sem()
@@ -215,7 +251,7 @@ async def test_verify_notes_string_doc_id_matches_production(mocker):
     notes_client = SimpleNamespace(
         get_note=mocker.AsyncMock(return_value={"id": 42, "content": "x"})
     )
-    client = SimpleNamespace(notes=notes_client, username="alice")
+    client = _notes_only_client(notes_client)
 
     result = await _verify_notes(client, [_make_result("42", doc_type="note")], _sem())
 

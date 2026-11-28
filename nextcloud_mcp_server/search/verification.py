@@ -118,6 +118,20 @@ async def _verify_notes(
                 accessible.add(doc_id)
             except HTTPStatusError as e:
                 if _is_definitive_404_or_403(e):
+                    # A note shared with the user can be mounted outside their
+                    # Notes folder, where the Notes API 404s (nextcloud/notes
+                    # #1893, Deck #1667). Note ids are file ids, so ask Files.
+                    try:
+                        if await client.webdav.file_accessible_by_id(note_id_int):
+                            accessible.add(doc_id)
+                    except Exception as files_error:
+                        logger.warning(
+                            "Error checking shared note %s via Files: %s; keeping result",
+                            doc_id,
+                            files_error,
+                            exc_info=True,
+                        )
+                        accessible.add(doc_id)
                     return
                 logger.warning(
                     "Transient error verifying note %s: %s %s; keeping result",
