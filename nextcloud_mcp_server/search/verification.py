@@ -143,7 +143,11 @@ async def _verify_notes(
                 accessible.add(doc_id)
             except HTTPStatusError as e:
                 if _is_definitive_404_or_403(e):
-                    if await _note_reachable_via_files(client, note_id_int):
+                    # Only a 404 can mean "mounted outside the Notes folder";
+                    # a 403 drops, matching nc_notes_get_note's fallback.
+                    if e.response.status_code == 404 and (
+                        await _note_reachable_via_files(client, note_id_int)
+                    ):
                         accessible.add(doc_id)
                     return
                 logger.warning(

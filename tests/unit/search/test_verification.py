@@ -147,11 +147,14 @@ async def test_verify_notes_403_drops(mocker):
     notes_client = SimpleNamespace(
         get_note=mocker.AsyncMock(side_effect=_http_error(403))
     )
-    client = _notes_only_client(notes_client)
+    # Reachable via Files, yet dropped: only a 404 triggers the shared-note
+    # fallback, matching nc_notes_get_note.
+    client = _notes_only_client(notes_client, shared_ids={42})
 
     result = await _verify_notes(client, [_make_result(42)], _sem())
 
     assert result == set()
+    client.webdav.file_accessible_by_id.assert_not_awaited()
 
 
 @pytest.mark.unit

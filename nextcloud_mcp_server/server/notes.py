@@ -31,7 +31,7 @@ logger = logging.getLogger(__name__)
 
 # The Notes app's own isNote() set (NotesService::isNote); an owner's custom
 # suffix is not known to the recipient, so such notes stay unreachable here.
-NOTE_EXTENSIONS = frozenset({".md", ".txt", ".org", ".markdown", ".note"})
+_NOTE_EXTENSIONS = frozenset({".md", ".txt", ".org", ".markdown", ".note"})
 
 
 def _modified_epoch(value: str | None, note_id: int) -> int:
@@ -86,7 +86,7 @@ async def _read_shared_note(client: NextcloudClient, note_id: int) -> Note | Non
             r
             for r in rows
             if r.get("mount-type") == "shared"
-            and PurePosixPath(r["path"]).suffix.lower() in NOTE_EXTENSIONS
+            and PurePosixPath(r["path"]).suffix.lower() in _NOTE_EXTENSIONS
         ),
         None,
     )
