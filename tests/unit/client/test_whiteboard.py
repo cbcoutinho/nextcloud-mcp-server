@@ -5,7 +5,10 @@ parser is tested as a parser of untrusted input. The rest pins how the compact
 view reads each feature of the format.
 """
 
+import copy
 import json
+from collections.abc import Callable
+from typing import NamedTuple
 
 import pytest
 from hypothesis import assume, example, given
@@ -21,54 +24,136 @@ from nextcloud_client.models.whiteboard import (
     summarize_board,
 )
 
-from tests.strategies import json_values
+from tests.strategies import (
+    fixed_draw_lists,
+    fixed_draw_one_of,
+    json_values,
+)
 
 pytestmark = pytest.mark.unit
 
 
-#: Objects with the keys the summary reads, each holding an arbitrary value or
-#: a plausible one, so that generation reaches past the first type check.
-element_like = st.fixed_dictionaries(
-    {
-        "id": st.sampled_from(["a", "b", "\ud800"]) | json_values,
-        "type": st.sampled_from(["text", "rectangle", "frame"]) | json_values,
-    },
-    optional={
-        key: json_values
-        for key in ("x", "y", "width", "height", "link", "frameId", "isDeleted")
+#: How many arbitrary JSON values one list of elements draws.
+_POOL_SIZE = 24
+
+
+class _Slot(NamedTuple):
+    """Where an element holds an arbitrary JSON value: its index in the pool."""
+
+    index: int
+
+
+#: An arbitrary JSON value, filled in from the pool by ``element_lists``.
+_any = st.integers(0, _POOL_SIZE - 1).map(_Slot)
+
+
+@st.composite
+def _element_shapes(draw) -> dict:
+    """Objects with the keys the summary reads, each holding an arbitrary value
+    (a slot) or a plausible one, so that generation reaches past the first type
+    check.
+
+    Every branch and every optional value is drawn whether it is used or not,
+    as ``fixed_draw_one_of``, ``fixed_draw_lists`` and
+    ``dictionaries_with_optional_keys`` do. They are not called here because
+    each gives all its calls one span label whatever the arguments (as does
+    ``st.fixed_dictionaries``), and Hypothesis mutates an example by copying a
+    span over another with the same label. Copying the two-way ``id`` branch
+    over the three-way ``customData`` one then asks for more choices than the
+    example has, and it is discarded as ``gave_up``. Built from single draws,
+    every span with a given label has the same size.
+    """
+
+    def slot() -> _Slot:
+        return draw(_any)
+
+    def one_of(*branches: Callable[[], object]) -> object:
+        index = draw(st.integers(0, len(branches) - 1))
+        return [branch() for branch in branches][index]
+
+    def or_any(plausible: Callable[[], object]) -> object:
+        return one_of(plausible, slot)
+
+    def up_to_two(item: Callable[[], object]) -> list:
+        length = draw(st.integers(0, 2))
+        return [item(), item()][:length]
+
+    def sampled(*values: str) -> Callable[[], str]:
+        return lambda: draw(st.sampled_from(values))
+
+    def text() -> str:
+        return draw(st.text())
+
+    def comment() -> dict:
+        return {"text": slot(), "author": slot()}
+
+    def table() -> dict:
+        return {"isTable": draw(st.booleans()), "tableHtml": or_any(text)}
+
+    def comments() -> list:
+        return up_to_two(lambda: or_any(comment))
+
+    def comment_data() -> dict:
+        return {
+            "type": "comment",
+            "commentThread": one_of(slot, lambda: {"comments": or_any(comments)}),
+        }
+
+    out = {
+        "id": or_any(sampled("a", "b", "\ud800")),
+        "type": or_any(sampled("text", "rectangle", "frame")),
     }
-    | {
-        "text": st.text() | json_values,
-        "name": json_values,
-        "originalText": json_values,
-        "containerId": st.sampled_from(["a", "b"]) | json_values,
-        "groupIds": st.lists(json_values, max_size=2) | json_values,
-        "startBinding": st.fixed_dictionaries({"elementId": json_values}) | json_values,
-        "endBinding": json_values,
-        "customData": json_values
-        | st.fixed_dictionaries(
-            {"isTable": st.booleans(), "tableHtml": st.text() | json_values}
-        )
-        | st.fixed_dictionaries(
-            {
-                "type": st.just("comment"),
-                "commentThread": json_values
-                | st.fixed_dictionaries(
-                    {
-                        "comments": st.lists(
-                            st.fixed_dictionaries(
-                                {"text": json_values, "author": json_values}
-                            )
-                            | json_values,
-                            max_size=2,
-                        )
-                        | json_values
-                    }
-                ),
-            }
-        ),
-    },
-)
+    optional: dict[str, Callable[[], object]] = {
+        key: slot
+        for key in ("x", "y", "width", "height", "link", "frameId", "isDeleted")
+    } | {
+        "text": lambda: or_any(text),
+        "name": slot,
+        "originalText": slot,
+        "containerId": lambda: or_any(sampled("a", "b")),
+        "groupIds": lambda: or_any(lambda: up_to_two(slot)),
+        "startBinding": lambda: or_any(lambda: {"elementId": slot()}),
+        "endBinding": slot,
+        "customData": lambda: one_of(slot, table, comment_data),
+    }
+    for key, value in optional.items():
+        drawn = value()
+        if draw(st.booleans()):
+            out[key] = drawn
+    return out
+
+
+def _fill(shape, pool: list):
+    """``shape`` with each slot replaced by a copy of its pool value."""
+    if isinstance(shape, _Slot):
+        return copy.deepcopy(pool[shape.index])
+    if isinstance(shape, dict):
+        return {key: _fill(value, pool) for key, value in shape.items()}
+    if isinstance(shape, list):
+        return [_fill(value, pool) for value in shape]
+    return shape
+
+
+@st.composite
+def element_lists(
+    draw, elements: st.SearchStrategy = _element_shapes(), *, max_size: int
+) -> list:
+    """Lists of up to ``max_size`` elements, made with a fixed number of draws.
+
+    With ``st.lists`` and ``st.fixed_dictionaries`` the number of draws
+    varied, and ~12% of examples were discarded as ``gave_up``. But a
+    ``json_values`` draw takes ~190 of the 8 KiB a Hypothesis example may
+    use, and an element has ~20 places that can hold one: drawing a value for
+    each, used or not, would not fit two elements.
+
+    So the elements hold a slot (a pool index) wherever they hold an arbitrary
+    value, and ``_POOL_SIZE`` values are drawn once for all slots to share. A
+    list then holds at most that many distinct arbitrary values, close to the
+    ~40 the 8 KiB already allowed.
+    """
+    shapes = draw(fixed_draw_lists(elements, max_size=max_size))
+    pool = [draw(json_values) for _ in range(_POOL_SIZE)]
+    return _fill(shapes, pool)
 
 
 def _element(element_id: str, element_type: str, **fields) -> dict:
@@ -142,7 +227,7 @@ def test_unknown_keys_are_kept():
 # ── Summary ─────────────────────────────────────────────────────────────
 
 
-@given(elements=st.lists(element_like | json_values, max_size=5))
+@given(elements=element_lists(fixed_draw_one_of(_element_shapes(), _any), max_size=5))
 def test_summary_never_raises_and_always_serializes(elements: list):
     """A malformed field never fails the board or the response."""
     for element in summarize_board({"elements": elements}):
@@ -151,7 +236,7 @@ def test_summary_never_raises_and_always_serializes(elements: list):
         element.model_dump_json().encode()
 
 
-@given(elements=st.lists(element_like, max_size=5))
+@given(elements=element_lists(max_size=5))
 def test_absent_fields_are_not_serialized(elements: list):
     """No nulls in the output, and it still validates."""
     for element in summarize_board({"elements": elements}):
@@ -347,7 +432,7 @@ def test_overlong_link_and_references_are_dropped():
     assert len(board["a"]["groups"]) < MAX_GROUPS + 1
 
 
-@given(elements=st.lists(element_like, max_size=3), size=st.integers(0, 200_000))
+@given(elements=element_lists(max_size=3), size=st.integers(0, 200_000))
 def test_one_element_is_bounded(elements: list, size: int):
     """However large its strings, one element stays well below a page."""
     for element in elements:
