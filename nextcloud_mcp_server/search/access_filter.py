@@ -397,10 +397,10 @@ def build_base_filter_conditions(
     2. ``build_ownership_filter(...)`` — ACL-aware ``owner_id``/``user_id`` scope.
     3. ``doc_type`` exact match — only when ``doc_type`` is truthy.
     4. ``modified_at`` range — only when at least one bound is given.
-    5. ``file_path`` text match — only when a path filter is given. One folder
-       adds a single ``MatchText`` to ``must``; multiple folders are OR-ed via a
-       nested ``Filter(should=[...])`` so a file under *any* selected folder
-       matches.
+    5. Folder scope — only when a path filter is given. See
+       ``_build_folder_scope_condition``: ``folder_ancestors`` containment for
+       resolved folder ids, with a ``file_path`` ``MatchText`` fallback limited
+       to points that carry no ancestors. Multiple folders are a union.
 
     Args:
         user_id: Querying user.
@@ -416,12 +416,14 @@ def build_base_filter_conditions(
             against the text-indexed ``file_path`` and multiple folders are
             OR-ed together. ``file_path`` is only written for
             ``doc_type == "file"`` points, so any non-empty path filter
-            implicitly restricts results to files. NOTE the match semantics
-            differ by backend: server Qdrant tokenizes (AND-of-tokens, so
-            ``"/Projects/Reports"`` matches files whose path contains both the
-            ``Projects`` and ``Reports`` tokens), while the local/embedded
-            qdrant-client matches by substring containment. Both serve folder
-            scoping; neither is a strict left-anchored prefix.
+            implicitly restricts results to files. ``MatchText`` tokenizes
+            (AND-of-tokens, so ``"/Projects/Reports"`` matches files whose path
+            contains both the ``Projects`` and ``Reports`` tokens) and is not a
+            left-anchored prefix, so when ``path_prefix_folder_ids`` is given it
+            only applies to points without ``folder_ancestors``.
+        path_prefix_folder_ids: Folder fileids resolved from the path filters
+            (``resolve_prefix_folder_ids``). Scopes by ``folder_ancestors``
+            containment, which is exact.
         shared_root_ids: Fileids of the caller's incoming shares
             (``AccessibleScope.share_root_ids``), used to narrow the ACL
             owner branch to the shared subtrees. See ``build_ownership_filter``.
@@ -452,45 +454,73 @@ def build_base_filter_conditions(
             )
         )
 
-    # Folder scoping (ADR-027 Phase 2 + ADR-033 Phase 3). Two branches are OR-ed:
-    #
-    #   * folder-ancestor containment — when the caller resolved the prefixes to
-    #     folder fileids (``path_prefix_folder_ids``), a single
-    #     ``MatchAny(folder_ancestors, folder_ids)`` gives a TRUE left-anchored
-    #     containment that is user-agnostic (a shared folder's canonical fileid is
-    #     identical for every reader) and evaluated inside HNSW traversal.
-    #   * legacy ``MatchText(file_path)`` per folder — retained as a fallback for
-    #     points that predate ``folder_ancestors`` (until an admin backfill
-    #     populates them) and for prefixes that could not be resolved to a fileid.
-    #
-    # OR-ing keeps recall during migration (an un-backfilled point still matches
-    # via file_path); once a collection is fully backfilled the folder-ancestor
-    # branch is authoritative and the MatchText branch only adds the same-or-
-    # looser matches. The whole disjunction is AND-ed against the other ``must``
-    # conditions (ACL, doc_type, date).
-    folders = normalize_path_prefixes(path_prefix, path_prefixes)
-    folder_ids = [fid for fid in (path_prefix_folder_ids or []) if fid and fid.strip()]
-    if folders or folder_ids:
-        should: list[Condition] = []
-        if folder_ids:
-            should.append(
-                FieldCondition(
-                    key=payload_keys.FOLDER_ANCESTORS, match=MatchAny(any=folder_ids)
-                )
-            )
-        should.extend(
-            FieldCondition(key="file_path", match=MatchText(text=folder))
-            for folder in folders
-        )
-        # A single branch attaches directly to ``must`` (the original Phase 2
-        # shape for one folder, no resolved id); multiple branches OR under a
-        # nested ``Filter(should=...)``.
-        if len(should) == 1:
-            conditions.append(should[0])
-        elif should:
-            conditions.append(Filter(should=should))
+    folder_condition = _build_folder_scope_condition(
+        normalize_path_prefixes(path_prefix, path_prefixes),
+        [fid for fid in (path_prefix_folder_ids or []) if fid and fid.strip()],
+    )
+    if folder_condition is not None:
+        conditions.append(folder_condition)
 
     return conditions
+
+
+def _or(branches: list[Condition]) -> Condition:
+    """A single branch as-is, several OR-ed under ``Filter(should=...)``."""
+    return branches[0] if len(branches) == 1 else Filter(should=branches)
+
+
+def _build_folder_scope_condition(
+    folders: list[str], folder_ids: list[str]
+) -> Condition | None:
+    """Folder scoping (ADR-027 Phase 2 + ADR-033 Phase 3, GH #1982).
+
+    * Folder-ancestor containment — when the caller resolved the prefixes to
+      folder fileids, ``MatchAny(folder_ancestors, folder_ids)`` is a TRUE
+      left-anchored containment: a file matches only if one of the requested
+      folders is among its ancestors. It is user-agnostic (a shared folder's
+      canonical fileid is identical for every reader) and evaluated inside HNSW
+      traversal. Several folders are a union.
+    * ``MatchText(file_path)`` per folder — kept only for points that carry no
+      ``folder_ancestors`` (indexed before the key existed, or whose ancestors
+      failed to resolve), so they stay findable until an admin backfill
+      populates them. ``MatchText`` is a whole-token AND match (server Qdrant
+      and the local qdrant-client alike), not a path prefix: ``Projects``
+      matches a path containing ``AI-Projects`` and ``/A/Reports`` matches
+      ``/B/Reports``. GH #1982 was this branch being OR-ed in for EVERY point,
+      so a file that had ancestors outside the requested folder still matched
+      by sharing words with it. It is now guarded by ``IsEmpty(folder_ancestors)``
+      so a point with ancestors is judged on those alone.
+
+    When the caller passed folders but no resolved ids at all (callers that do
+    not resolve prefixes), the ``MatchText`` branch is the only scope signal
+    available and applies to every point, as before.
+    """
+    if not folders and not folder_ids:
+        return None
+    text_branches: list[Condition] = [
+        FieldCondition(key="file_path", match=MatchText(text=folder))
+        for folder in folders
+    ]
+    if not folder_ids:
+        return _or(text_branches)
+
+    should: list[Condition] = [
+        FieldCondition(
+            key=payload_keys.FOLDER_ANCESTORS, match=MatchAny(any=folder_ids)
+        )
+    ]
+    if text_branches:
+        should.append(
+            Filter(
+                must=[
+                    IsEmptyCondition(
+                        is_empty=PayloadField(key=payload_keys.FOLDER_ANCESTORS)
+                    ),
+                    _or(text_branches),
+                ]
+            )
+        )
+    return _or(should)
 
 
 async def resolve_prefix_folder_ids(
@@ -507,22 +537,38 @@ async def resolve_prefix_folder_ids(
     folder's fileid is identical for every user who mounts it, so the resolved id
     scopes correctly for owner and readers alike.
 
-    Best-effort: a prefix that does not resolve (404, not a folder, transport
-    error) is omitted — the query then falls back to that prefix's
-    ``MatchText(file_path)`` branch. Returns the resolved fileids in prefix order.
+    Strict (GH #1982): a prefix that does not resolve (404 or a transport error)
+    raises ``UnresolvedPathPrefixError`` naming every such prefix. Dropping it
+    instead would leave only the token-based ``MatchText(file_path)`` branch for
+    that folder, which matches paths that merely share words with it, so a
+    nonexistent folder would silently broaden the search rather than fail.
+    Returns the resolved fileids in prefix order.
     """
     folders = normalize_path_prefixes(path_prefix, path_prefixes)
     resolved: list[str] = []
+    unresolved: list[str] = []
     for folder in folders:
         try:
             fileid = await webdav.get_fileid(folder)
-        except Exception as exc:  # noqa: BLE001 — best-effort; fall back to MatchText
-            logger.debug(
-                "Prefix folder-id resolve failed for %r (%s); using file_path match",
-                folder,
-                exc,
+        except Exception:  # noqa: BLE001 — reported to the caller below
+            logger.warning(
+                "Prefix folder-id resolve failed for %r", folder, exc_info=True
             )
             fileid = None
         if fileid:
             resolved.append(fileid)
+        else:
+            unresolved.append(folder)
+    if unresolved:
+        raise UnresolvedPathPrefixError(unresolved)
     return resolved
+
+
+class UnresolvedPathPrefixError(ValueError):
+    """One or more folder filters did not resolve to a Nextcloud folder."""
+
+    def __init__(self, prefixes: list[str]) -> None:
+        self.prefixes = prefixes
+        super().__init__(
+            "Folder filter not found or not accessible: " + ", ".join(prefixes)
+        )

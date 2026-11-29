@@ -30,6 +30,7 @@ from nextcloud_mcp_server.observability.metrics import (
 )
 from nextcloud_mcp_server.search.access_filter import (
     MAX_PATH_PREFIXES,
+    UnresolvedPathPrefixError,
     list_accessible_scope,
     normalize_path_prefixes,
     resolve_prefix_folder_ids,
@@ -764,8 +765,9 @@ async def nc_semantic_search(  # NOSONAR(S107)
         path_prefix: Deprecated single-folder filter. Prefer path_prefixes. Restrict to files
             under this folder/path (e.g. "/Projects/Reports"). Folded into path_prefixes.
         path_prefixes: Restrict to files under any of these folders/paths (OR-ed), e.g.
-            ["/Projects/Reports", "/Shared/Specs"]. Matches the file_path of indexed files
-            only — setting it implicitly limits results to files. None/empty = no path filter
+            ["/Projects/Reports", "/Shared/Specs"]. Each must be an existing folder; files in
+            it and its subfolders match, and a folder that does not exist is an error.
+            Setting it implicitly limits results to files. None/empty = no path filter
             (default).
 
     To scope a search to one or more folders, pass `path_prefixes` — that is
@@ -862,13 +864,18 @@ async def nc_semantic_search(  # NOSONAR(S107)
     # ADR-033 Phase 3: resolve each folder prefix to its canonical Nextcloud
     # fileid so the query can scope by folder_ancestors — a true left-anchored
     # containment that is correct for every reader of a shared folder (its
-    # fileid is user-agnostic). Best-effort: unresolved prefixes fall back to
-    # the file_path MatchText branch inside build_base_filter_conditions.
-    folder_ids = (
-        await resolve_prefix_folder_ids(client.webdav, path_prefixes=folder_prefixes)
-        if folder_prefixes
-        else []
-    )
+    # fileid is user-agnostic). A prefix that does not resolve is an error
+    # (GH #1982): searching it anyway would broaden, not narrow, the results.
+    try:
+        folder_ids = (
+            await resolve_prefix_folder_ids(
+                client.webdav, path_prefixes=folder_prefixes
+            )
+            if folder_prefixes
+            else []
+        )
+    except UnresolvedPathPrefixError as e:
+        raise MCPError(code=-1, message=str(e)) from e
 
     # Expand the caller's identity to every owner whose content they
     # have read access to via Nextcloud shares. Lets a user find files

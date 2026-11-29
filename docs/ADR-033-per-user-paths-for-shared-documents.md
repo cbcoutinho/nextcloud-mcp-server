@@ -158,7 +158,12 @@ Add a user-agnostic `folder_ancestors` payload key: the list of ancestor folder
   filter (fixes card #739's loose match), applied *inside* HNSW traversal
   (filtered-ANN, the only sound ordering), and user-agnostic; the `MatchText`
   branch is retained as a fallback for points that predate `folder_ancestors`
-  (until backfilled) and for free-text path search. **Cost:** resolution is a
+  (until backfilled) and for free-text path search. Since GH #1982 that fallback
+  is AND-ed with `IsEmpty(folder_ancestors)`, so a point that has ancestors is
+  judged on them alone (the token match otherwise admitted sibling folders), and
+  a prefix that does not resolve is an error rather than a silent fallback to
+  the token match. Callers that resolve no ids at all (the `/api/v1` search
+  endpoints) still use the token match for every point. **Cost:** resolution is a
   synchronous PROPFIND per distinct prefix on the search path (currently
   uncached — a per-user TTL cache like `list_accessible_owners` is the obvious
   follow-up if it shows up in latency).

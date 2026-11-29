@@ -20,6 +20,7 @@ from qdrant_client.models import (
 from nextcloud_mcp_server.search import access_filter
 from nextcloud_mcp_server.search.access_filter import (
     MAX_PATH_PREFIXES,
+    UnresolvedPathPrefixError,
     build_base_filter_conditions,
     build_ownership_filter,
     clear_accessible_owners_cache,
@@ -608,19 +609,35 @@ class TestFolderAncestorFilter:
             path_prefix_folder_ids=["500"],
         )
         assert _folder_ancestor_matchany(conditions) == ["500"]
-        # The file_path MatchText fallback is retained in the same OR.
-        nested = [
-            c for c in conditions if isinstance(c, Filter) and c.should is not None
-        ]
-        file_path_texts = {
-            c.match.text
-            for f in nested
-            for c in f.should
-            if isinstance(c, FieldCondition)
-            and c.key == "file_path"
-            and isinstance(c.match, MatchText)
-        }
-        assert "/Projects/Reports" in file_path_texts
+        scope = next(
+            c
+            for c in conditions
+            if isinstance(c, Filter)
+            and c.should
+            and any(
+                isinstance(s, FieldCondition) and s.key == payload_keys.FOLDER_ANCESTORS
+                for s in c.should
+            )
+        )
+        # GH #1982: the file_path MatchText fallback is AND-ed with
+        # IsEmpty(folder_ancestors), so it never rescues a point that HAS
+        # ancestors outside the requested folder.
+        legacy = [s for s in scope.should if isinstance(s, Filter)]
+        assert len(legacy) == 1
+        must = legacy[0].must
+        assert isinstance(must, list)
+        assert any(
+            isinstance(m, IsEmptyCondition)
+            and m.is_empty.key == payload_keys.FOLDER_ANCESTORS
+            for m in must
+        )
+        assert any(
+            isinstance(m, FieldCondition)
+            and m.key == "file_path"
+            and isinstance(m.match, MatchText)
+            and m.match.text == "/Projects/Reports"
+            for m in must
+        )
 
     @pytest.mark.unit
     def test_no_folder_ids_keeps_legacy_matchtext_only(self) -> None:
@@ -669,20 +686,22 @@ class TestResolvePrefixFolderIds:
         assert got == ["500", "600"]
 
     @pytest.mark.unit
-    async def test_unresolved_prefix_skipped(self) -> None:
+    async def test_unresolved_prefix_raises(self) -> None:
+        # GH #1982: a nonexistent folder must fail, not fall back to the
+        # token-based file_path match (which broadened the search).
         webdav = _StubWebdav({"/Projects": "500", "/Gone": None})
-        got = await resolve_prefix_folder_ids(
-            webdav, path_prefixes=["/Projects", "/Gone"]
-        )
-        assert got == ["500"]  # falls back to MatchText for /Gone
+        with pytest.raises(UnresolvedPathPrefixError) as exc_info:
+            await resolve_prefix_folder_ids(
+                webdav, path_prefixes=["/Projects", "/Gone", "/Missing"]
+            )
+        assert exc_info.value.prefixes == ["/Gone", "/Missing"]
 
     @pytest.mark.unit
-    async def test_error_is_best_effort(self) -> None:
+    async def test_resolve_error_raises(self) -> None:
         webdav = _StubWebdav({"/Projects": "500"}, raises={"/Bad"})
-        got = await resolve_prefix_folder_ids(
-            webdav, path_prefixes=["/Projects", "/Bad"]
-        )
-        assert got == ["500"]
+        with pytest.raises(UnresolvedPathPrefixError) as exc_info:
+            await resolve_prefix_folder_ids(webdav, path_prefixes=["/Projects", "/Bad"])
+        assert exc_info.value.prefixes == ["/Bad"]
 
     @pytest.mark.unit
     async def test_no_prefixes_returns_empty(self) -> None:
