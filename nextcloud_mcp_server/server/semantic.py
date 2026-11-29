@@ -706,7 +706,7 @@ async def nc_semantic_search(  # NOSONAR(S107)
                 "(e.g. ['/Projects/Reports', '/Shared/Specs']). Folders are "
                 "OR-ed together. Matches the file_path of indexed files "
                 "only, so setting it implicitly limits results to files. "
-                "A folder that does not exist is an error; a file path matches nothing. "
+                "A folder that does not exist is an error. A file path matches nothing. "
                 f"Capped at {MAX_PATH_PREFIXES} folders to bound the "
                 "OR-filter width. None or empty = no path filter."
             ),
