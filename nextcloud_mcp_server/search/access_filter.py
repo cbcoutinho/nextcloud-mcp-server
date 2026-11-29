@@ -461,13 +461,16 @@ def build_base_filter_conditions(
     #     identical for every reader) and evaluated inside HNSW traversal.
     #   * legacy ``MatchText(file_path)`` per folder — retained as a fallback for
     #     points that predate ``folder_ancestors`` (until an admin backfill
-    #     populates them) and for prefixes that could not be resolved to a fileid.
+    #     populates them).
     #
-    # OR-ing keeps recall during migration (an un-backfilled point still matches
-    # via file_path); once a collection is fully backfilled the folder-ancestor
-    # branch is authoritative and the MatchText branch only adds the same-or-
-    # looser matches. The whole disjunction is AND-ed against the other ``must``
-    # conditions (ACL, doc_type, date).
+    # MatchText is token-based (``/A/Projects`` matches ``/A/AI-Projects/x.md``,
+    # and a nonexistent ``/A/Requirement`` matches ``/A/B/LinkProbe-Requirement.md``),
+    # so once the caller has resolved the prefixes (``path_prefix_folder_ids`` is
+    # a list, even an empty one) the MatchText branch only admits points WITHOUT
+    # ``folder_ancestors``; a point that has them is judged on them alone
+    # (GH #1982). ``None`` means "not resolved" and keeps MatchText on every
+    # point, the pre-ADR-033 behaviour, for callers that hold no WebDAV client.
+    # The whole disjunction is AND-ed against the other ``must`` conditions.
     folders = normalize_path_prefixes(path_prefix, path_prefixes)
     folder_ids = [fid for fid in (path_prefix_folder_ids or []) if fid and fid.strip()]
     if folders or folder_ids:
@@ -478,10 +481,23 @@ def build_base_filter_conditions(
                     key=payload_keys.FOLDER_ANCESTORS, match=MatchAny(any=folder_ids)
                 )
             )
-        should.extend(
+        text_matches = [
             FieldCondition(key="file_path", match=MatchText(text=folder))
             for folder in folders
-        )
+        ]
+        if path_prefix_folder_ids is None:
+            should.extend(text_matches)
+        elif text_matches:
+            should.append(
+                Filter(
+                    must=[
+                        IsEmptyCondition(
+                            is_empty=PayloadField(key=payload_keys.FOLDER_ANCESTORS)
+                        )
+                    ],
+                    should=text_matches,
+                )
+            )
         # A single branch attaches directly to ``must`` (the original Phase 2
         # shape for one folder, no resolved id); multiple branches OR under a
         # nested ``Filter(should=...)``.
@@ -493,11 +509,19 @@ def build_base_filter_conditions(
     return conditions
 
 
+class FolderNotFoundError(LookupError):
+    """A requested folder scope does not exist for the caller (GH #1982)."""
+
+    def __init__(self, folders: list[str]) -> None:
+        self.folders = folders
+        super().__init__(f"Folder(s) not found: {', '.join(folders)}")
+
+
 async def resolve_prefix_folder_ids(
     webdav: FileIdResolver,
     path_prefix: str | None = None,
     path_prefixes: Iterable[str] | None = None,
-) -> list[str]:
+) -> list[str] | None:
     """Resolve folder path-prefixes to their canonical Nextcloud fileids.
 
     ADR-033 Phase 3: the folder-scope filter matches on ``folder_ancestors``
@@ -507,22 +531,29 @@ async def resolve_prefix_folder_ids(
     folder's fileid is identical for every user who mounts it, so the resolved id
     scopes correctly for owner and readers alike.
 
-    Best-effort: a prefix that does not resolve (404, not a folder, transport
-    error) is omitted — the query then falls back to that prefix's
-    ``MatchText(file_path)`` branch. Returns the resolved fileids in prefix order.
+    Returns the resolved fileids in prefix order. A prefix that does not exist
+    raises ``FolderNotFoundError`` naming every missing one: matching it as text
+    would return files that merely share its words (GH #1982). A transport error
+    returns ``None``, which tells the filter to fall back to the unresolved,
+    text-match behaviour rather than fail the search.
     """
     folders = normalize_path_prefixes(path_prefix, path_prefixes)
     resolved: list[str] = []
+    missing: list[str] = []
     for folder in folders:
         try:
             fileid = await webdav.get_fileid(folder)
-        except Exception as exc:  # noqa: BLE001 — best-effort; fall back to MatchText
-            logger.debug(
-                "Prefix folder-id resolve failed for %r (%s); using file_path match",
+        except Exception:  # noqa: BLE001 — degrade to the text match, don't fail
+            logger.warning(
+                "Prefix folder-id resolve failed for %r; using file_path match",
                 folder,
-                exc,
+                exc_info=True,
             )
-            fileid = None
+            return None
         if fileid:
             resolved.append(fileid)
+        else:
+            missing.append(folder)
+    if missing:
+        raise FolderNotFoundError(missing)
     return resolved
