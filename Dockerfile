@@ -6,11 +6,24 @@ COPY --from=ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55
 # 1. curl (required for container healthcheck probes)
 # 2. git (required for caldav dependency from git)
 # 3. sqlite for development with token db
-RUN apt update && apt install --no-install-recommends --no-install-suggests -y \
+#
+# `apt-get upgrade` picks up Debian security fixes published after the pinned
+# base digest was built; the image scan (.github/workflows/image-scan.yml)
+# fails on any fixable High/Critical, and those land well before a new digest.
+#
+# The base image's pip is removed: nothing runs it (the app lives in
+# /opt/venv, managed by uv), and its vendored urllib3/msgpack/setuptools copies
+# lag upstream and show up as High CVEs in the scan.
+RUN apt-get update && apt-get upgrade -y \
+ && apt-get install --no-install-recommends --no-install-suggests -y \
     curl \
     git \
     tesseract-ocr \
-    sqlite3 && apt clean
+    sqlite3 \
+ && apt-get clean && rm -rf /var/lib/apt/lists/* \
+ && rm -rf /usr/local/bin/pip* /usr/local/lib/python3.*/site-packages/pip \
+    /usr/local/lib/python3.*/site-packages/pip-*.dist-info \
+    /usr/local/lib/python3.*/ensurepip/_bundled
 
 # Build in /src, run in /app, keep the venv in /opt/venv. The three have
 # different lifetimes: /opt/venv is immutable code, /app is mutable runtime

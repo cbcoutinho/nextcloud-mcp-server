@@ -24,8 +24,9 @@ dependencies = [
     "cryptography>=42.0", # auth/storage.py token encryption
     "packaging>=24.0", # capabilities.py compares advertised app versions
     # utils/image_view.py, search/pdf_highlighter.py. Major-version cap; the
-    # semantic extra's fastembed>=0.9 needs pillow 12 on Python 3.14.
-    "pillow (>=10.3.0,<13.0.0)",
+    # semantic extra's fastembed>=0.9 needs pillow 12+ on Python 3.14; 13.0
+    # fixes several Critical CVEs flagged by the image scan.
+    "pillow (>=10.3.0,<14.0.0)",
     "pydantic>=2.11.4",
     "click>=8.1.8",
     "pyjwt[crypto]>=2.8.0",
