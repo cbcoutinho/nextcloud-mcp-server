@@ -4,7 +4,7 @@ import logging
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import anyio
-from httpx2 import RequestError
+from httpx2 import HTTPStatusError, RequestError
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
@@ -878,6 +878,14 @@ async def nc_semantic_search(  # NOSONAR(S107)
         raise MCPError(
             code=-1,
             message=f"path_prefixes folder(s) not found: {', '.join(e.folders)}",
+        ) from e
+    except HTTPStatusError as e:
+        raise MCPError(
+            code=-1,
+            message=(
+                "Could not resolve path_prefixes folders: Nextcloud returned "
+                f"HTTP {e.response.status_code}"
+            ),
         ) from e
 
     # Expand the caller's identity to every owner whose content they
