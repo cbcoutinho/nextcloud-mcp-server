@@ -1,0 +1,5 @@
+# Accepted vulnerability risks for .github/workflows/image-scan.yml.
+# One CVE per line, each with why it is accepted and an expiry so it is
+# re-reviewed, e.g.:
+#   # only reachable via <path we never expose>
+#   CVE-2026-00000 exp:2027-03-01

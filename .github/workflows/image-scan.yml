@@ -1,0 +1,67 @@
+name: Image scan
+
+# Trivy scan of the published image -- the same scanner Harbor runs on push --
+# so a fixable Critical/High fails the PR that introduces it instead of
+# surfacing in Harbor after release.
+#
+#   - pull_request      -> build + scan when an image input changes.
+#   - schedule          -> weekly scan of master: new CVEs land without any
+#                          code change.
+#   - workflow_dispatch -> scan on demand.
+#
+# --ignore-unfixed: a CVE with no published fix has nothing a PR can do about
+# it, and would fail every build. Accepted risks go in .trivyignore with a
+# reason and an `exp:` date.
+
+on:
+  pull_request:
+    paths:
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'README.md'
+      - 'nextcloud_mcp_server/**'
+      - 'packages/**'
+      - '.trivyignore'
+      - '.github/workflows/image-scan.yml'
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: trivy (nextcloud-mcp-server)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build
+        run: docker build -t nextcloud-mcp-server:scan .
+
+      - name: Scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: nextcloud-mcp-server:scan
+          # renovate: datasource=github-releases depName=aquasecurity/trivy
+          version: v0.76.2
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '1'
+          format: table
+          output: trivy.txt
+          trivyignores: .trivyignore
+
+      - name: Report
+        if: always()
+        run: |
+          if [ ! -f trivy.txt ]; then
+            echo "No trivy.txt: the build or scanner failed before writing a report (see the step above)." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          cat trivy.txt
+          { echo '```'; cat trivy.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
