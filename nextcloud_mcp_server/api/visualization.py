@@ -113,6 +113,19 @@ def _search_algorithm_label(algorithm: str, fusion: str) -> str:
     return search_algorithm_label(algorithm, fusion)
 
 
+def _folder_error_response(e: FolderNotFoundError | FolderLookupError) -> JSONResponse:
+    """400 for a missing ``path_prefixes`` folder, 503 for a failed lookup."""
+    if isinstance(e, FolderNotFoundError):
+        return JSONResponse(
+            {"error": "folder_not_found", "folders": e.folders}, status_code=400
+        )
+    # 503: Nextcloud could not answer the lookup, retrying may succeed. The
+    # message carries only the folder and a fixed reason, no upstream detail.
+    return JSONResponse(
+        {"error": "folder_lookup_failed", "message": str(e)}, status_code=503
+    )
+
+
 def _embedding_unavailable_response(e: QueryEmbeddingUnavailable) -> JSONResponse:
     """503 for a search whose query could not be embedded in time.
 
@@ -307,6 +320,11 @@ async def _search_with_acl(
         retrieve_start = anyio.current_time()
         # shortcut: no client to resolve folders with, so the folder scope stays
         # the loose file_path text match; provisioning is the upgrade.
+        if path_prefixes:
+            logger.debug(
+                "User %s not provisioned; path_prefixes use the file_path text match",
+                user_id,
+            )
         results = await execute(None, None)
         record_search_stage("http", "retrieve", anyio.current_time() - retrieve_start)
     else:
@@ -864,15 +882,8 @@ async def unified_search(request: Request) -> JSONResponse:
 
         return JSONResponse(response_data)
 
-    except FolderNotFoundError as e:
-        return JSONResponse(
-            {"error": "folder_not_found", "folders": e.folders}, status_code=400
-        )
-    except FolderLookupError as e:
-        # 503: Nextcloud could not answer the lookup, retrying may succeed.
-        return JSONResponse(
-            {"error": "folder_lookup_failed", "message": str(e)}, status_code=503
-        )
+    except (FolderNotFoundError, FolderLookupError) as e:
+        return _folder_error_response(e)
     except QueryEmbeddingUnavailable as e:
         record_search_request(
             surface="http",
@@ -1253,15 +1264,8 @@ async def vector_search(request: Request) -> JSONResponse:
 
         return JSONResponse(response_data)
 
-    except FolderNotFoundError as e:
-        return JSONResponse(
-            {"error": "folder_not_found", "folders": e.folders}, status_code=400
-        )
-    except FolderLookupError as e:
-        # 503: Nextcloud could not answer the lookup, retrying may succeed.
-        return JSONResponse(
-            {"error": "folder_lookup_failed", "message": str(e)}, status_code=503
-        )
+    except (FolderNotFoundError, FolderLookupError) as e:
+        return _folder_error_response(e)
     except QueryEmbeddingUnavailable as e:
         record_search_request(
             surface="http_viz",
