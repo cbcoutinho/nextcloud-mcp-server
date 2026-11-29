@@ -351,20 +351,60 @@ jobs:
       - name: Set up the uv environment
         uses: ./.github/actions/uv-env
 
-      # The install (apt system deps + browser download) intermittently stalls
-      # with no progress; unbounded, a stall holds the job until GitHub's 6h
-      # limit. Each attempt is capped and a stalled or failed one is retried.
-      - name: Install Playwright
+      # Browsers come from a cache, or on a miss from the official Playwright
+      # image on mcr.microsoft.com, never from the Playwright CDN, whose download
+      # stalls with no progress (the same approach as astrolabe's e2e.yml). The
+      # image tag is the installed playwright version, so the browser build
+      # always matches. Only the OS libraries still come from apt (below).
+      - name: Get installed Playwright version
+        if: matrix.needs-playwright
+        id: playwright
+        run: echo "version=$(uv run --no-build --no-sync python -c 'import importlib.metadata as m; print(m.version("playwright"))')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright browsers
+        if: matrix.needs-playwright
+        id: playwright-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-chromium-${{ steps.playwright.outputs.version }}
+
+      - name: Provision Playwright browsers from official image
+        if: matrix.needs-playwright && steps.playwright-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 10
+        env:
+          PLAYWRIGHT_VERSION: ${{ steps.playwright.outputs.version }}
+        run: |
+          image="mcr.microsoft.com/playwright/python:v${PLAYWRIGHT_VERSION}-noble"
+          docker pull "${image}"
+          cid=$(docker create "${image}")
+          mkdir -p ~/.cache/ms-playwright
+          docker cp "${cid}:/ms-playwright/." ~/.cache/ms-playwright/
+          docker rm "${cid}"
+          # Only chromium is used; keep firefox/webkit out of the cache.
+          find ~/.cache/ms-playwright -mindepth 1 -maxdepth 1 \
+            \( -name 'firefox-*' -o -name 'webkit-*' \) -exec rm -rf {} +
+          if ! ls -d ~/.cache/ms-playwright/chromium-* >/dev/null 2>&1; then
+            echo "::error::Chromium was not provisioned into ~/.cache/ms-playwright"
+            ls -la ~/.cache/ms-playwright
+            exit 1
+          fi
+          ls -d ~/.cache/ms-playwright/*
+
+      # apt intermittently stalls or hits the dpkg lock; unbounded, a stall
+      # holds the job until GitHub's 6h limit. Each attempt is capped and a
+      # stalled or failed one is retried.
+      - name: Install Playwright OS dependencies
         if: matrix.needs-playwright
         timeout-minutes: 20
         run: |
           # Wait for the dpkg lock rather than failing on it at once.
           echo 'DPkg::Lock::Timeout "120";' | sudo tee /etc/apt/apt.conf.d/99-ci-lock-timeout
           for attempt in 1 2 3; do
-            if timeout 300 uv run --no-build --no-sync playwright install chromium --with-deps; then
+            if timeout 300 uv run --no-build --no-sync playwright install-deps chromium; then
               exit 0
             fi
-            echo "::warning::Playwright install attempt ${attempt} failed or stalled; retrying"
+            echo "::warning::Playwright install-deps attempt ${attempt} failed or stalled; retrying"
             # `timeout` kills playwright but not the `sudo apt-get` it spawned,
             # which keeps the dpkg lock and fails every retry with "Could not
             # get lock". Kill it, then finish any install it interrupted.
@@ -372,7 +412,7 @@ jobs:
             sleep 10
             sudo dpkg --configure -a || true
           done
-          echo "::error::Playwright install failed after 3 attempts"
+          echo "::error::Playwright install-deps failed after 3 attempts"
           exit 1
 
       # Wait for Nextcloud to be healthy
