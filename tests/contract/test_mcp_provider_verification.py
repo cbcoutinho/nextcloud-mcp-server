@@ -134,7 +134,21 @@ def _state_reranking_configured() -> None:
     # Intentionally empty: no reranker in the provider stack yet (phase 4).
 
 
+def _state_missing_search_folder() -> None:
+    """Provider state for astrolabe's folder-scope pact: ``POST /api/v1/search``
+    with a ``path_prefixes`` folder that does not exist, answered 400
+    ``folder_not_found`` (GH #1982).
+
+    A 400 needs a provisioned caller (only they resolve folders) behind a bearer
+    token, which is the ADR-029 phase-4 test hook. Until then this rides the
+    broker's pending flow like the reranked-search pacts. Registered so the
+    state is recognised by name.
+    """
+    # Intentionally empty: no bearer/provisioning hook in the provider yet (phase 4).
+
+
 _PROVIDER_STATES: dict[str, Callable[[], None]] = {
+    "the requested search folder does not exist": _state_missing_search_folder,
     "the server has reranking configured": _state_reranking_configured,
     "a user with background access can create a SAR case": _state_sar_case,
     "an open SAR case 101 exists": _state_sar_case,
