@@ -44,9 +44,12 @@ from nextcloud_mcp_server.search import (
 )
 from nextcloud_mcp_server.search.access_filter import (
     AccessibleScope,
+    FolderLookupError,
+    FolderNotFoundError,
     list_accessible_owners,
     list_accessible_scope,
     normalize_path_prefixes,
+    resolve_prefix_folder_ids,
 )
 from nextcloud_mcp_server.search.algorithms import QueryEmbeddingUnavailable
 from nextcloud_mcp_server.search.context import (
@@ -254,10 +257,16 @@ def _build_search_algorithm(
 async def _search_with_acl(
     request: Request,
     user_id: str,
-    execute: Callable[[AccessibleScope | None], Awaitable[list]],
+    execute: Callable[[AccessibleScope | None, list[str] | None], Awaitable[list]],
+    path_prefixes: list[str] | None = None,
 ) -> tuple[list, int]:
-    """Resolve the caller's Nextcloud client, run ``execute(scope)``, and
-    verify-on-read — shared by the /api/v1 search endpoints.
+    """Resolve the caller's Nextcloud client, run
+    ``execute(scope, folder_ids)``, and verify-on-read — shared by the /api/v1
+    search endpoints.
+
+    ``folder_ids`` are ``path_prefixes`` resolved to folder fileids, so the
+    folder scope is exact containment (GH #1982). A missing folder raises
+    ``FolderNotFoundError`` and a failed lookup ``FolderLookupError``.
 
     The OAuth bearer only authenticates Astrolabe → MCP Server; MCP Server →
     Nextcloud uses the provisioned app password. When the caller never
@@ -296,15 +305,24 @@ async def _search_with_acl(
     except NotProvisionedError:
         logger.debug("User %s not provisioned; self-only unverified search", user_id)
         retrieve_start = anyio.current_time()
-        results = await execute(None)
+        # shortcut: no client to resolve folders with, so the folder scope stays
+        # the loose file_path text match; provisioning is the upgrade.
+        results = await execute(None, None)
         record_search_stage("http", "retrieve", anyio.current_time() - retrieve_start)
     else:
         async with nc_client:
             # Expand to owners who shared content with the caller (same as the
             # MCP tool path) so shared documents are searchable.
             scope = await list_accessible_scope(nc_client.sharing, user_id)
+            folder_ids = (
+                await resolve_prefix_folder_ids(
+                    nc_client.webdav, path_prefixes=path_prefixes
+                )
+                if path_prefixes
+                else []
+            )
             retrieve_start = anyio.current_time()
-            results = await execute(scope)
+            results = await execute(scope, folder_ids)
             record_search_stage(
                 "http", "retrieve", anyio.current_time() - retrieve_start
             )
@@ -577,7 +595,9 @@ async def unified_search(request: Request) -> JSONResponse:
             else search_limit
         )
 
-        async def _execute(scope: AccessibleScope | None) -> list:
+        async def _execute(
+            scope: AccessibleScope | None, folder_ids: list[str] | None
+        ) -> list:
             """Run the search across requested doc_types with the given access
             scope (None ⇒ self-only)."""
             nonlocal exact_total, rerank_outcome
@@ -601,6 +621,7 @@ async def unified_search(request: Request) -> JSONResponse:
                                 modified_after=modified_after,
                                 modified_before=modified_before,
                                 path_prefixes=path_prefixes,
+                                path_prefix_folder_ids=folder_ids,
                             )
                         )
                 # Sort, then cap to a fixed over-fetch budget before the result
@@ -624,6 +645,7 @@ async def unified_search(request: Request) -> JSONResponse:
                     modified_after=modified_after,
                     modified_before=modified_before,
                     path_prefixes=path_prefixes,
+                    path_prefix_folder_ids=folder_ids,
                 )
             if exact:
                 # Every match, in a stable order so pages do not overlap. Cut
@@ -655,7 +677,9 @@ async def unified_search(request: Request) -> JSONResponse:
                 results = results[:unreranked_budget]
             return results
 
-        all_results, dropped_count = await _search_with_acl(request, user_id, _execute)
+        all_results, dropped_count = await _search_with_acl(
+            request, user_id, _execute, path_prefixes
+        )
 
         # A reranked pool is already in its final order (verify-on-read keeps
         # order). Re-sorting it would undo that: .score still holds the
@@ -840,6 +864,15 @@ async def unified_search(request: Request) -> JSONResponse:
 
         return JSONResponse(response_data)
 
+    except FolderNotFoundError as e:
+        return JSONResponse(
+            {"error": "folder_not_found", "folders": e.folders}, status_code=400
+        )
+    except FolderLookupError as e:
+        # 503: Nextcloud could not answer the lookup, retrying may succeed.
+        return JSONResponse(
+            {"error": "folder_lookup_failed", "message": str(e)}, status_code=503
+        )
     except QueryEmbeddingUnavailable as e:
         record_search_request(
             surface="http",
@@ -1038,7 +1071,9 @@ async def vector_search(request: Request) -> JSONResponse:
             else limit
         )
 
-        async def _execute(scope: AccessibleScope | None) -> list:
+        async def _execute(
+            scope: AccessibleScope | None, folder_ids: list[str] | None
+        ) -> list:
             """Run the search across requested doc_types with the given access
             scope (None ⇒ self-only)."""
             owners = scope.owners if scope else None
@@ -1061,6 +1096,7 @@ async def vector_search(request: Request) -> JSONResponse:
                                 modified_after=modified_after,
                                 modified_before=modified_before,
                                 path_prefixes=path_prefixes,
+                                path_prefix_folder_ids=folder_ids,
                             )
                         )
                 # Sort merged results by score and limit
@@ -1077,6 +1113,7 @@ async def vector_search(request: Request) -> JSONResponse:
                     modified_after=modified_after,
                     modified_before=modified_before,
                     path_prefixes=path_prefixes,
+                    path_prefix_folder_ids=folder_ids,
                 )
             # Rerank inside the closure, i.e. BEFORE verify-on-read runs in
             # _search_with_acl, and after the per-doc_type merge so one pass
@@ -1110,7 +1147,9 @@ async def vector_search(request: Request) -> JSONResponse:
                 results = results[:limit]
             return results
 
-        all_results, dropped_count = await _search_with_acl(request, user_id, _execute)
+        all_results, dropped_count = await _search_with_acl(
+            request, user_id, _execute, path_prefixes
+        )
 
         # Format results for PHP client
         formatted_results = []
@@ -1214,6 +1253,15 @@ async def vector_search(request: Request) -> JSONResponse:
 
         return JSONResponse(response_data)
 
+    except FolderNotFoundError as e:
+        return JSONResponse(
+            {"error": "folder_not_found", "folders": e.folders}, status_code=400
+        )
+    except FolderLookupError as e:
+        # 503: Nextcloud could not answer the lookup, retrying may succeed.
+        return JSONResponse(
+            {"error": "folder_lookup_failed", "message": str(e)}, status_code=503
+        )
     except QueryEmbeddingUnavailable as e:
         record_search_request(
             surface="http_viz",

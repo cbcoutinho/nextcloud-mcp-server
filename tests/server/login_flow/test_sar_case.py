@@ -29,6 +29,7 @@ from tests.integration._search_helpers import document_is_searchable
 pytestmark = [pytest.mark.integration, pytest.mark.login_flow]
 
 CASES = "http://localhost:8004/api/v1/sar/cases"
+SEARCH = "http://localhost:8004/api/v1/search"
 INDEX_TIMEOUT_SECONDS = 180
 EXPORT_TIMEOUT_SECONDS = 120
 POLL_INTERVAL_SECONDS = 3
@@ -328,8 +329,21 @@ async def test_sar_case_page_range_of_indexed_pdf(
                     "path_prefixes": [folder],
                 },
             )
+            # GH #1982 on the plain search route: an existing sibling scope finds
+            # nothing, a missing folder is a 400 (neither is logged to the case).
+            plain = {"query": term, "algorithm": "bm25", "doc_types": ["file"]}
+            sibling = await http.post(
+                SEARCH, json={**plain, "path_prefixes": [elsewhere]}
+            )
+            missing = await http.post(
+                SEARCH, json={**plain, "path_prefixes": [f"{folder}/nope"]}
+            )
         assert via_http.status_code == 200, via_http.text
         assert [str(r["id"]) for r in via_http.json()["results"]] == [str(file_id)]
+        assert sibling.status_code == 200, sibling.text
+        assert sibling.json()["results"] == []
+        assert missing.status_code == 400, missing.text
+        assert missing.json()["folders"] == [f"{folder}/nope"]
         logged = _tool_json(await mcp.call_tool("sar_case_get", {"case_id": case_id}))
         assert [q["filters"]["path_prefixes"] for q in logged["case"]["queries"]] == [
             [folder],
