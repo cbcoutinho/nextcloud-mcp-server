@@ -686,18 +686,17 @@ class TestResolvePrefixFolderIds:
         assert exc.value.folders == ["/Gone", "/Also"]
 
     @pytest.mark.unit
-    async def test_transport_error_returns_none(self) -> None:
-        # None = "unresolved": the filter keeps the text match on every point
-        # rather than failing the search.
+    async def test_network_error_raises_lookup_error(self) -> None:
+        # Never fall back to the fuzzy text match (GH #1982): a WebDAV outage
+        # is reported as "try again", not as a missing folder.
         webdav = _StubWebdav({"/Projects": "500"}, raises={"/Bad"})
-        got = await resolve_prefix_folder_ids(
-            webdav, path_prefixes=["/Projects", "/Bad"]
-        )
-        assert got is None
+        with pytest.raises(access_filter.FolderLookupError) as exc:
+            await resolve_prefix_folder_ids(webdav, path_prefixes=["/Projects", "/Bad"])
+        assert exc.value.folder == "/Bad"
+        assert "try again" in str(exc.value)
 
     @pytest.mark.unit
-    async def test_http_error_propagates(self) -> None:
-        # A 401/403/5xx must not degrade to the fuzzy text match (GH #1982).
+    async def test_http_error_raises_lookup_error(self) -> None:
         class _Forbidden:
             async def get_fileid(self, path: str):
                 raise httpx2.HTTPStatusError(
@@ -706,7 +705,7 @@ class TestResolvePrefixFolderIds:
                     response=httpx2.Response(403),
                 )
 
-        with pytest.raises(httpx2.HTTPStatusError):
+        with pytest.raises(access_filter.FolderLookupError, match="HTTP 403"):
             await resolve_prefix_folder_ids(_Forbidden(), path_prefixes=["/X"])
 
     @pytest.mark.unit

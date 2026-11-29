@@ -30,7 +30,7 @@ from collections import OrderedDict
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
-from httpx2 import RequestError
+from httpx2 import HTTPStatusError, RequestError
 from qdrant_client.models import (
     Condition,
     FieldCondition,
@@ -518,11 +518,24 @@ class FolderNotFoundError(LookupError):
         super().__init__(f"Folder(s) not found: {', '.join(folders)}")
 
 
+class FolderLookupError(RuntimeError):
+    """A folder scope could not be looked up (network error or HTTP error).
+
+    Kept apart from ``FolderNotFoundError`` so a brief WebDAV outage reads as
+    "try again", not "that folder does not exist".
+    """
+
+    def __init__(self, folder: str, reason: str) -> None:
+        self.folder = folder
+        self.reason = reason
+        super().__init__(f"Could not look up folder {folder}: {reason}")
+
+
 async def resolve_prefix_folder_ids(
     webdav: FileIdResolver,
     path_prefix: str | None = None,
     path_prefixes: Iterable[str] | None = None,
-) -> list[str] | None:
+) -> list[str]:
     """Resolve folder path-prefixes to their canonical Nextcloud fileids.
 
     ADR-033 Phase 3: the folder-scope filter matches on ``folder_ancestors``
@@ -532,11 +545,12 @@ async def resolve_prefix_folder_ids(
     folder's fileid is identical for every user who mounts it, so the resolved id
     scopes correctly for owner and readers alike.
 
-    Returns the resolved fileids in prefix order. A prefix that does not exist
-    raises ``FolderNotFoundError`` naming every missing one: matching it as text
-    would return files that merely share its words (GH #1982). A transport
-    (network) error returns ``None``, which tells the filter to fall back to the unresolved,
-    text-match behaviour rather than fail the search.
+    Returns the resolved fileids in prefix order. Never falls back to the text
+    match, which returns files that merely share a folder's words (GH #1982):
+
+    * a prefix that does not exist (404) raises ``FolderNotFoundError`` naming
+      every missing one;
+    * a network error or any other HTTP error raises ``FolderLookupError``.
     """
     folders = normalize_path_prefixes(path_prefix, path_prefixes)
     resolved: list[str] = []
@@ -544,13 +558,13 @@ async def resolve_prefix_folder_ids(
     for folder in folders:
         try:
             fileid = await webdav.get_fileid(folder)
-        except RequestError:  # network only: an HTTP 401/403/5xx propagates
-            logger.warning(
-                "Prefix folder-id resolve failed for %r; using file_path match",
-                folder,
-                exc_info=True,
-            )
-            return None
+        except HTTPStatusError as exc:  # get_fileid already maps 404 to None
+            raise FolderLookupError(
+                folder, f"Nextcloud returned HTTP {exc.response.status_code}"
+            ) from exc
+        except RequestError as exc:
+            logger.warning("Folder lookup failed for %r", folder, exc_info=True)
+            raise FolderLookupError(folder, "network error, try again") from exc
         if fileid:
             resolved.append(fileid)
         else:
