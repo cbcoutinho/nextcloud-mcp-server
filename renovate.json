@@ -52,6 +52,16 @@
   "customManagers": [
     {
       "customType": "regex",
+      "description": "Trivy scanner version in the image-scan workflow, so the scanner and its vulnerability matching don't go stale",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/image-scan\\.yml$/"
+      ],
+      "matchStrings": [
+        "#\\s?renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\n\\s*version: (?<currentValue>\\S+)"
+      ]
+    },
+    {
+      "customType": "regex",
       "description": "Nextcloud version matrix pins in CI — each entry gets a version-specific dep name",
       "managerFilePatterns": [
         "/^\\.github/workflows/test\\.yml$/"

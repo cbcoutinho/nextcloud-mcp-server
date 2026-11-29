@@ -46,6 +46,7 @@ jobs:
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: nextcloud-mcp-server:scan
+          # renovate: datasource=github-releases depName=aquasecurity/trivy
           version: v0.76.2
           scanners: vuln
           severity: CRITICAL,HIGH
@@ -58,6 +59,9 @@ jobs:
       - name: Report
         if: always()
         run: |
-          [ -f trivy.txt ] || exit 0
+          if [ ! -f trivy.txt ]; then
+            echo "No trivy.txt: the build or scanner failed before writing a report (see the step above)." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           cat trivy.txt
           { echo '```'; cat trivy.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
