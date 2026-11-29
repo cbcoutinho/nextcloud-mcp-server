@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx2
 import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
@@ -14,6 +15,7 @@ from qdrant_client.models import (
     IsEmptyCondition,
     MatchAny,
     MatchText,
+    PayloadField,
     Range,
 )
 
@@ -608,19 +610,23 @@ class TestFolderAncestorFilter:
             path_prefix_folder_ids=["500"],
         )
         assert _folder_ancestor_matchany(conditions) == ["500"]
-        # The file_path MatchText fallback is retained in the same OR.
-        nested = [
-            c for c in conditions if isinstance(c, Filter) and c.should is not None
+        # The file_path MatchText fallback is retained in the same OR, but only
+        # for points without folder_ancestors (GH #1982).
+        [scope] = [
+            c
+            for c in conditions
+            if isinstance(c, Filter)
+            and c.should
+            and any(
+                getattr(s, "key", None) == payload_keys.FOLDER_ANCESTORS
+                for s in c.should
+            )
         ]
-        file_path_texts = {
-            c.match.text
-            for f in nested
-            for c in f.should
-            if isinstance(c, FieldCondition)
-            and c.key == "file_path"
-            and isinstance(c.match, MatchText)
-        }
-        assert "/Projects/Reports" in file_path_texts
+        [legacy] = [s for s in scope.should if isinstance(s, Filter)]
+        assert legacy.must == [
+            IsEmptyCondition(is_empty=PayloadField(key=payload_keys.FOLDER_ANCESTORS))
+        ]
+        assert [c.match.text for c in legacy.should] == ["/Projects/Reports"]
 
     @pytest.mark.unit
     def test_no_folder_ids_keeps_legacy_matchtext_only(self) -> None:
@@ -655,7 +661,7 @@ class _StubWebdav:
 
     async def get_fileid(self, path: str):
         if path in self._raises:
-            raise RuntimeError("boom")
+            raise httpx2.ConnectError("boom")
         return self._mapping.get(path)
 
 
@@ -669,22 +675,157 @@ class TestResolvePrefixFolderIds:
         assert got == ["500", "600"]
 
     @pytest.mark.unit
-    async def test_unresolved_prefix_skipped(self) -> None:
+    async def test_missing_prefixes_raise_naming_each(self) -> None:
+        # GH #1982: matching a missing folder as text returns files that merely
+        # share its words, so it is an error instead.
         webdav = _StubWebdav({"/Projects": "500", "/Gone": None})
-        got = await resolve_prefix_folder_ids(
-            webdav, path_prefixes=["/Projects", "/Gone"]
-        )
-        assert got == ["500"]  # falls back to MatchText for /Gone
+        with pytest.raises(access_filter.FolderNotFoundError) as exc:
+            await resolve_prefix_folder_ids(
+                webdav, path_prefixes=["/Projects", "/Gone", "/Also"]
+            )
+        assert exc.value.folders == ["/Gone", "/Also"]
 
     @pytest.mark.unit
-    async def test_error_is_best_effort(self) -> None:
+    async def test_network_error_raises_lookup_error(self) -> None:
+        # Never fall back to the fuzzy text match (GH #1982): a WebDAV outage
+        # is reported as "try again", not as a missing folder.
         webdav = _StubWebdav({"/Projects": "500"}, raises={"/Bad"})
-        got = await resolve_prefix_folder_ids(
-            webdav, path_prefixes=["/Projects", "/Bad"]
-        )
-        assert got == ["500"]
+        with pytest.raises(access_filter.FolderLookupError) as exc:
+            await resolve_prefix_folder_ids(webdav, path_prefixes=["/Projects", "/Bad"])
+        assert exc.value.folder == "/Bad"
+        assert "try again" in str(exc.value)
+
+    @pytest.mark.unit
+    async def test_http_error_raises_lookup_error(self) -> None:
+        class _Forbidden:
+            async def get_fileid(self, path: str):
+                raise httpx2.HTTPStatusError(
+                    "403",
+                    request=httpx2.Request("PROPFIND", "http://nc/x"),
+                    response=httpx2.Response(403),
+                )
+
+        with pytest.raises(access_filter.FolderLookupError, match="HTTP 403"):
+            await resolve_prefix_folder_ids(_Forbidden(), path_prefixes=["/X"])
 
     @pytest.mark.unit
     async def test_no_prefixes_returns_empty(self) -> None:
         webdav = _StubWebdav({})
         assert await resolve_prefix_folder_ids(webdav, path_prefixes=[]) == []
+
+
+# ---------------------------------------------------------------------------
+# GH #1982 — folder scope must not match paths that merely share words
+# ---------------------------------------------------------------------------
+
+_ROOT = "/Example/AI-Projects/Link-Test"
+# folder path -> fileid; a file's ancestors are every folder above it.
+_FOLDER_IDS = {
+    "/Example": "1",
+    "/Example/AI-Projects": "2",
+    _ROOT: "3",
+    f"{_ROOT}/Requirements": "10",
+    f"{_ROOT}/Other": "11",
+    f"{_ROOT}/Projects": "12",
+    f"{_ROOT}/Projects/Nested": "13",
+}
+_FILES = [
+    "Requirements/LinkProbe-Requirement.md",
+    "Other/LinkProbe-Requirement.md",
+    "Projects/Consumer-A.md",
+    "Projects/Nested/Consumer-B.md",
+    "Projects/Reference.md",
+    "Projects/Mixed.md",
+]
+_PROJECTS = {
+    "Projects/Consumer-A.md",
+    "Projects/Nested/Consumer-B.md",
+    "Projects/Reference.md",
+    "Projects/Mixed.md",
+    "Projects/Legacy.md",
+}
+
+
+@pytest.fixture
+def issue_1982_collection():
+    """The reporter's tree in an in-memory Qdrant, plus one legacy point (no
+    folder_ancestors) inside Projects that must stay findable there."""
+    from qdrant_client import QdrantClient  # noqa: PLC0415
+    from qdrant_client.models import Distance, PointStruct, VectorParams  # noqa: PLC0415
+
+    client = QdrantClient(":memory:")
+    client.create_collection(
+        "c", vectors_config=VectorParams(size=1, distance=Distance.DOT)
+    )
+
+    def payload(path: str, ancestors: list[str] | None) -> dict[str, Any]:
+        p: dict[str, Any] = {
+            "user_id": "alice",
+            "owner_id": "alice",
+            "is_placeholder": False,
+            "doc_type": "file",
+            "file_path": path,
+        }
+        if ancestors is not None:
+            p[payload_keys.FOLDER_ANCESTORS] = ancestors
+        return p
+
+    points = []
+    for i, rel in enumerate(_FILES):
+        path = f"{_ROOT}/{rel}"
+        ancestors = [fid for f, fid in _FOLDER_IDS.items() if path.startswith(f + "/")]
+        points.append(PointStruct(id=i, vector=[1.0], payload=payload(path, ancestors)))
+    points.append(
+        PointStruct(
+            id=99, vector=[1.0], payload=payload(f"{_ROOT}/Projects/Legacy.md", None)
+        )
+    )
+    client.upsert("c", points)
+    return client
+
+
+async def _scoped_paths(client, folders: list[str]) -> set[str]:
+    folder_ids = await resolve_prefix_folder_ids(
+        _StubWebdav(_FOLDER_IDS), path_prefixes=folders
+    )
+    conditions = build_base_filter_conditions(
+        "alice", None, path_prefixes=folders, path_prefix_folder_ids=folder_ids
+    )
+    points, _ = client.scroll("c", scroll_filter=Filter(must=conditions), limit=100)
+    return {p.payload["file_path"].removeprefix(_ROOT + "/") for p in points}
+
+
+class TestIssue1982FolderScope:
+    @pytest.mark.unit
+    @pytest.mark.parametrize(
+        ("folders", "expected"),
+        [
+            (["Projects"], _PROJECTS),
+            (["Requirements"], {"Requirements/LinkProbe-Requirement.md"}),
+            (["Other"], {"Other/LinkProbe-Requirement.md"}),
+            (
+                ["Requirements", "Other"],
+                {
+                    "Requirements/LinkProbe-Requirement.md",
+                    "Other/LinkProbe-Requirement.md",
+                },
+            ),
+            (["Projects", "Other"], _PROJECTS | {"Other/LinkProbe-Requirement.md"}),
+        ],
+    )
+    async def test_scope_is_descendants_only(
+        self, issue_1982_collection, folders, expected
+    ) -> None:
+        got = await _scoped_paths(
+            issue_1982_collection, [f"{_ROOT}/{f}" for f in folders]
+        )
+        assert got == expected
+
+    @pytest.mark.unit
+    async def test_nonexistent_folder_is_an_error_not_a_text_match(
+        self, issue_1982_collection
+    ) -> None:
+        folder = f"{_ROOT}/Requirement"
+        with pytest.raises(access_filter.FolderNotFoundError) as exc:
+            await _scoped_paths(issue_1982_collection, [folder])
+        assert exc.value.folders == [folder]

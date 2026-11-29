@@ -30,6 +30,8 @@ from nextcloud_mcp_server.observability.metrics import (
 )
 from nextcloud_mcp_server.search.access_filter import (
     MAX_PATH_PREFIXES,
+    FolderLookupError,
+    FolderNotFoundError,
     list_accessible_scope,
     normalize_path_prefixes,
     resolve_prefix_folder_ids,
@@ -705,6 +707,7 @@ async def nc_semantic_search(  # NOSONAR(S107)
                 "(e.g. ['/Projects/Reports', '/Shared/Specs']). Folders are "
                 "OR-ed together. Matches the file_path of indexed files "
                 "only, so setting it implicitly limits results to files. "
+                "A folder that does not exist is an error. A file path matches nothing. "
                 f"Capped at {MAX_PATH_PREFIXES} folders to bound the "
                 "OR-filter width. None or empty = no path filter."
             ),
@@ -862,13 +865,23 @@ async def nc_semantic_search(  # NOSONAR(S107)
     # ADR-033 Phase 3: resolve each folder prefix to its canonical Nextcloud
     # fileid so the query can scope by folder_ancestors — a true left-anchored
     # containment that is correct for every reader of a shared folder (its
-    # fileid is user-agnostic). Best-effort: unresolved prefixes fall back to
-    # the file_path MatchText branch inside build_base_filter_conditions.
-    folder_ids = (
-        await resolve_prefix_folder_ids(client.webdav, path_prefixes=folder_prefixes)
-        if folder_prefixes
-        else []
-    )
+    # fileid is user-agnostic). A folder that does not exist is an error, not a
+    # text match on its name (GH #1982).
+    try:
+        folder_ids = (
+            await resolve_prefix_folder_ids(
+                client.webdav, path_prefixes=folder_prefixes
+            )
+            if folder_prefixes
+            else []
+        )
+    except FolderNotFoundError as e:
+        raise MCPError(
+            code=-1,
+            message=f"path_prefixes folder(s) not found: {', '.join(e.folders)}",
+        ) from e
+    except FolderLookupError as e:
+        raise MCPError(code=-1, message=str(e)) from e
 
     # Expand the caller's identity to every owner whose content they
     # have read access to via Nextcloud shares. Lets a user find files

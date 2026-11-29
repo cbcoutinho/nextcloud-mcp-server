@@ -301,6 +301,8 @@ async def test_sar_case_page_range_of_indexed_pdf(
 
         # Case searches take the search filters: the folder finds it, another
         # folder does not, and both searches are logged with their folders.
+        # The other folder must exist: a missing one is an error (GH #1982).
+        elsewhere = f"{folder}/SAR-pages"  # the case folder, created above
         search = {"case_id": case_id, "query": term, "doc_types": ["file"]}
         inside = _tool_json(
             await mcp.call_tool(
@@ -310,7 +312,7 @@ async def test_sar_case_page_range_of_indexed_pdf(
         assert [str(r["id"]) for r in inside["results"]] == [str(file_id)]
         outside = _tool_json(
             await mcp.call_tool(
-                "sar_case_search", {**search, "path_prefixes": ["/elsewhere"]}
+                "sar_case_search", {**search, "path_prefixes": [elsewhere]}
             )
         )
         assert outside["results"] == []
@@ -331,7 +333,7 @@ async def test_sar_case_page_range_of_indexed_pdf(
         logged = _tool_json(await mcp.call_tool("sar_case_get", {"case_id": case_id}))
         assert [q["filters"]["path_prefixes"] for q in logged["case"]["queries"]] == [
             [folder],
-            ["/elsewhere"],
+            [elsewhere],
             [folder],
         ]
 
