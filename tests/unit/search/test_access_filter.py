@@ -20,6 +20,7 @@ from qdrant_client.models import (
 from nextcloud_mcp_server.search import access_filter
 from nextcloud_mcp_server.search.access_filter import (
     MAX_PATH_PREFIXES,
+    PathPrefixLookupError,
     UnresolvedPathPrefixError,
     build_base_filter_conditions,
     build_ownership_filter,
@@ -697,11 +698,15 @@ class TestResolvePrefixFolderIds:
         assert exc_info.value.prefixes == ["/Gone", "/Missing"]
 
     @pytest.mark.unit
-    async def test_resolve_error_raises(self) -> None:
+    async def test_lookup_error_is_not_reported_as_missing(self) -> None:
+        # A transport error / 5xx must not tell the user the folder is gone.
         webdav = _StubWebdav({"/Projects": "500"}, raises={"/Bad"})
-        with pytest.raises(UnresolvedPathPrefixError) as exc_info:
+        with pytest.raises(PathPrefixLookupError) as exc_info:
             await resolve_prefix_folder_ids(webdav, path_prefixes=["/Projects", "/Bad"])
-        assert exc_info.value.prefixes == ["/Bad"]
+        assert exc_info.value.prefix == "/Bad"
+        assert not isinstance(exc_info.value, UnresolvedPathPrefixError)
+        assert "not found" not in str(exc_info.value)
+        assert isinstance(exc_info.value.__cause__, RuntimeError)
 
     @pytest.mark.unit
     async def test_no_prefixes_returns_empty(self) -> None:

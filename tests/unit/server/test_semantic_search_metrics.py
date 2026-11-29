@@ -57,6 +57,8 @@ def _run(
     search_side_effect=None,
     search_return=None,
     vector_sync=True,
+    folder_prefixes=(),
+    resolve_side_effect=None,
     **tool_kwargs,
 ):
     """Call the tool with everything below it stubbed; return the metric spy."""
@@ -94,8 +96,11 @@ def _run(
         patch(f"{mod}.get_client", new=AsyncMock(return_value=client)),
         patch(f"{mod}.list_accessible_scope", new=AsyncMock(return_value=scope)),
         patch(f"{mod}.allowed_doc_types", new=AsyncMock(return_value=allowed)),
-        patch(f"{mod}.normalize_path_prefixes", return_value=[]),
-        patch(f"{mod}.resolve_prefix_folder_ids", new=AsyncMock(return_value=[])),
+        patch(f"{mod}.normalize_path_prefixes", return_value=list(folder_prefixes)),
+        patch(
+            f"{mod}.resolve_prefix_folder_ids",
+            new=AsyncMock(return_value=[], side_effect=resolve_side_effect),
+        ),
         patch(f"{mod}.build_search_algorithm", return_value=algo),
         patch(f"{mod}.verify_search_results", new=AsyncMock(return_value=([], 0))),
         patch(f"{mod}.record_search_usage", new=AsyncMock()),
@@ -198,6 +203,39 @@ def test_valid_fusion_is_reported_verbatim():
     spy, _ = _run(fusion="dbsf")
 
     assert spy.call_args.kwargs["algorithm"] == "bm25_hybrid_dbsf"
+
+
+def test_unresolved_folder_filter_is_a_tool_error():
+    """GH #1982: a folder that does not exist fails the search rather than
+    broadening it. A malformed request is not a search, so no sample."""
+    from nextcloud_mcp_server.search.access_filter import (  # noqa: PLC0415
+        UnresolvedPathPrefixError,
+    )
+
+    spy, err = _run(
+        folder_prefixes=["/Gone"],
+        resolve_side_effect=UnresolvedPathPrefixError(["/Gone"]),
+    )
+
+    assert isinstance(err, MCPError)
+    assert "not found or not accessible: /Gone" in str(err)
+    assert spy.call_count == 0
+
+
+def test_folder_lookup_failure_is_not_reported_as_missing():
+    """A transient WebDAV failure must not tell the user the folder is gone."""
+    from nextcloud_mcp_server.search.access_filter import (  # noqa: PLC0415
+        PathPrefixLookupError,
+    )
+
+    _, err = _run(
+        folder_prefixes=["/Projects"],
+        resolve_side_effect=PathPrefixLookupError("/Projects"),
+    )
+
+    assert isinstance(err, MCPError)
+    assert "temporary error" in str(err)
+    assert "not found" not in str(err)
 
 
 def test_unavailable_query_embedding_is_a_tool_error_naming_keyword_search():

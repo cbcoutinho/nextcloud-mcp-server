@@ -523,6 +523,30 @@ def _build_folder_scope_condition(
     return _or(should)
 
 
+class UnresolvedPathPrefixError(ValueError):
+    """One or more folder filters did not resolve to a Nextcloud folder."""
+
+    def __init__(self, prefixes: list[str]) -> None:
+        self.prefixes = prefixes
+        super().__init__(
+            "Folder filter not found or not accessible: " + ", ".join(prefixes)
+        )
+
+
+class PathPrefixLookupError(RuntimeError):
+    """A folder filter could not be looked up (transport error, 5xx, ...).
+
+    Kept apart from ``UnresolvedPathPrefixError`` so a brief WebDAV outage is
+    not reported to the user as a folder that does not exist.
+    """
+
+    def __init__(self, prefix: str) -> None:
+        self.prefix = prefix
+        super().__init__(
+            f"Could not look up folder filter {prefix!r} (temporary error); try again"
+        )
+
+
 async def resolve_prefix_folder_ids(
     webdav: FileIdResolver,
     path_prefix: str | None = None,
@@ -537,12 +561,15 @@ async def resolve_prefix_folder_ids(
     folder's fileid is identical for every user who mounts it, so the resolved id
     scopes correctly for owner and readers alike.
 
-    Strict (GH #1982): a prefix that does not resolve (404 or a transport error)
-    raises ``UnresolvedPathPrefixError`` naming every such prefix. Dropping it
-    instead would leave only the token-based ``MatchText(file_path)`` branch for
-    that folder, which matches paths that merely share words with it, so a
-    nonexistent folder would silently broaden the search rather than fail.
-    Returns the resolved fileids in prefix order.
+    Strict (GH #1982): a prefix that does not resolve (404, or no fileid in the
+    response) raises ``UnresolvedPathPrefixError`` naming every such prefix.
+    Dropping it instead would leave only the token-based
+    ``MatchText(file_path)`` branch for that folder, which matches paths that
+    merely share words with it, so a nonexistent folder would silently broaden
+    the search rather than fail. A lookup that fails for any other reason
+    (transport error, 5xx) raises ``PathPrefixLookupError`` instead, so the
+    caller is not told that the folder is missing. Returns the resolved fileids
+    in prefix order.
     """
     folders = normalize_path_prefixes(path_prefix, path_prefixes)
     resolved: list[str] = []
@@ -550,11 +577,11 @@ async def resolve_prefix_folder_ids(
     for folder in folders:
         try:
             fileid = await webdav.get_fileid(folder)
-        except Exception:  # noqa: BLE001 — reported to the caller below
+        except Exception as exc:
             logger.warning(
-                "Prefix folder-id resolve failed for %r", folder, exc_info=True
+                "Prefix folder-id lookup failed for %r", folder, exc_info=True
             )
-            fileid = None
+            raise PathPrefixLookupError(folder) from exc
         if fileid:
             resolved.append(fileid)
         else:
@@ -562,13 +589,3 @@ async def resolve_prefix_folder_ids(
     if unresolved:
         raise UnresolvedPathPrefixError(unresolved)
     return resolved
-
-
-class UnresolvedPathPrefixError(ValueError):
-    """One or more folder filters did not resolve to a Nextcloud folder."""
-
-    def __init__(self, prefixes: list[str]) -> None:
-        self.prefixes = prefixes
-        super().__init__(
-            "Folder filter not found or not accessible: " + ", ".join(prefixes)
-        )

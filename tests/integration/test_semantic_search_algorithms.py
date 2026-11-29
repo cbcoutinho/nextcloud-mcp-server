@@ -89,3 +89,22 @@ async def test_every_algorithm_is_selectable_and_exact_is_a_phrase_match(
     finally:
         for note in (together, apart):
             await nc_client.notes.delete_note(note_id=note["id"])
+
+
+@pytest.mark.parametrize("algorithm", ["bm25", "exact", "semantic", "hybrid"])
+async def test_nonexistent_folder_filter_is_an_error(nc_mcp_client, algorithm):
+    """GH #1982: a folder scope that does not exist fails the search for every
+    algorithm, rather than falling back to a token match that broadens it."""
+    status = await nc_mcp_client.call_tool("nc_get_vector_sync_status", {})
+    if status.is_error:
+        pytest.skip("Vector sync not enabled")
+
+    missing = f"/NoSuchFolder-{uuid.uuid4().hex[:10]}"
+    result = await nc_mcp_client.call_tool(
+        "nc_semantic_search",
+        {"query": "anything", "algorithm": algorithm, "path_prefixes": [missing]},
+    )
+    assert result.is_error, result
+    text = result.content[0].text
+    assert "not found or not accessible" in text
+    assert missing in text
