@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx2
 import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
@@ -660,7 +661,7 @@ class _StubWebdav:
 
     async def get_fileid(self, path: str):
         if path in self._raises:
-            raise RuntimeError("boom")
+            raise httpx2.ConnectError("boom")
         return self._mapping.get(path)
 
 
@@ -693,6 +694,20 @@ class TestResolvePrefixFolderIds:
             webdav, path_prefixes=["/Projects", "/Bad"]
         )
         assert got is None
+
+    @pytest.mark.unit
+    async def test_http_error_propagates(self) -> None:
+        # A 401/403/5xx must not degrade to the fuzzy text match (GH #1982).
+        class _Forbidden:
+            async def get_fileid(self, path: str):
+                raise httpx2.HTTPStatusError(
+                    "403",
+                    request=httpx2.Request("PROPFIND", "http://nc/x"),
+                    response=httpx2.Response(403),
+                )
+
+        with pytest.raises(httpx2.HTTPStatusError):
+            await resolve_prefix_folder_ids(_Forbidden(), path_prefixes=["/X"])
 
     @pytest.mark.unit
     async def test_no_prefixes_returns_empty(self) -> None:

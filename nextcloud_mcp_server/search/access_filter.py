@@ -30,6 +30,7 @@ from collections import OrderedDict
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
+from httpx2 import RequestError
 from qdrant_client.models import (
     Condition,
     FieldCondition,
@@ -533,8 +534,8 @@ async def resolve_prefix_folder_ids(
 
     Returns the resolved fileids in prefix order. A prefix that does not exist
     raises ``FolderNotFoundError`` naming every missing one: matching it as text
-    would return files that merely share its words (GH #1982). A transport error
-    returns ``None``, which tells the filter to fall back to the unresolved,
+    would return files that merely share its words (GH #1982). A transport
+    (network) error returns ``None``, which tells the filter to fall back to the unresolved,
     text-match behaviour rather than fail the search.
     """
     folders = normalize_path_prefixes(path_prefix, path_prefixes)
@@ -543,7 +544,7 @@ async def resolve_prefix_folder_ids(
     for folder in folders:
         try:
             fileid = await webdav.get_fileid(folder)
-        except Exception:  # noqa: BLE001 — degrade to the text match, don't fail
+        except RequestError:  # network only: an HTTP 401/403/5xx propagates
             logger.warning(
                 "Prefix folder-id resolve failed for %r; using file_path match",
                 folder,
