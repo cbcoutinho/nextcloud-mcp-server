@@ -199,6 +199,12 @@ dev = [
     # Upper bound is renovate-managed (one minor at a time), so a bump arrives
     # as a PR whose CI run shows whether new strategies/shrinking surface failures.
     "hypothesis>=6.170.15,<6.171",
+]
+# Local-only lint tools, kept out of the default `dev` group on purpose.
+# actionlint-py ships only an sdist, which downloads the actionlint binary when
+# it is built, and CI syncs with --no-build (.github/actions/uv-env), so in
+# `dev` it would break every job. Run with: uv run --group lint actionlint
+lint = [
     "actionlint-py>=1.7.12.25",
 ]
 

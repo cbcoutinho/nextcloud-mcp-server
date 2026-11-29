@@ -2390,7 +2390,6 @@ semantic = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "actionlint-py" },
     { name = "commitizen" },
     { name = "deptry" },
     { name = "hypothesis" },
@@ -2411,6 +2410,9 @@ dev = [
     { name = "reportlab" },
     { name = "ruff" },
     { name = "ty" },
+]
+lint = [
+    { name = "actionlint-py" },
 ]
 
 [package.metadata]
@@ -2469,7 +2471,6 @@ provides-extras = ["semantic", "documents", "postgres", "observability"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "actionlint-py", specifier = ">=1.7.12.25" },
     { name = "commitizen", specifier = ">=4.8.2" },
     { name = "deptry", specifier = ">=0.20.0" },
     { name = "hypothesis", specifier = ">=6.170.15,<6.171" },
@@ -2491,6 +2492,7 @@ dev = [
     { name = "ruff", specifier = ">=0.11.13" },
     { name = "ty", specifier = ">=0.0.113,<0.0.114" },
 ]
+lint = [{ name = "actionlint-py", specifier = ">=1.7.12.25" }]
 
 [[package]]
 name = "niquests"
