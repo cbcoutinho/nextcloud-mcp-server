@@ -18,8 +18,8 @@ RUN apt-get update && apt-get upgrade -y \
  && apt-get install --no-install-recommends --no-install-suggests -y \
     curl \
     git \
-    tesseract-ocr \
     sqlite3 \
+    tesseract-ocr \
  && apt-get clean && rm -rf /var/lib/apt/lists/* \
  && rm -rf /usr/local/bin/pip* /usr/local/lib/python3.*/site-packages/pip \
     /usr/local/lib/python3.*/site-packages/pip-*.dist-info \
