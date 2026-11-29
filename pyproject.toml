@@ -199,6 +199,7 @@ dev = [
     # Upper bound is renovate-managed (one minor at a time), so a bump arrives
     # as a PR whose CI run shows whether new strategies/shrinking surface failures.
     "hypothesis>=6.170.15,<6.171",
+    "actionlint-py>=1.7.12.25",
 ]
 
 [project.entry-points."nextcloud_mcp_server.plugins"]
