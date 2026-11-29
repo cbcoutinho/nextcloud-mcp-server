@@ -200,6 +200,13 @@ dev = [
     # as a PR whose CI run shows whether new strategies/shrinking surface failures.
     "hypothesis>=6.170.15,<6.171",
 ]
+# Local-only lint tools, kept out of the default `dev` group on purpose.
+# actionlint-py ships only an sdist, which downloads the actionlint binary when
+# it is built, and CI syncs with --no-build (.github/actions/uv-env), so in
+# `dev` it would break every job. Run with: uv run --group lint actionlint
+lint = [
+    "actionlint-py>=1.7.12.25",
+]
 
 [project.entry-points."nextcloud_mcp_server.plugins"]
 sar = "nextcloud_mcp_server.sar_plugin:plugin"
