@@ -175,9 +175,10 @@ def test_long_trailing_whitespace_annotation_is_capped():
 def test_identical_paired_lines_get_no_trailing_annotation():
     """A replaced block can pair an unchanged line with itself (the junk
     heuristic leaves '}' unmatched), which is not a trailing-only change."""
-    assert text_diff._render_run("-", ["}\n"], ["}\n"]) == ["-}"]
+    assert list(text_diff._render_run("-", ["}\n"], ["}\n"])) == ["-}"]
     # The body keeps its own trailing space before the annotation.
-    assert text_diff._render_run("-", ["} \n"], ["}\n"]) == ['-}   [trailing " \\n"]']
+    rendered = list(text_diff._render_run("-", ["} \n"], ["}\n"]))
+    assert rendered == ['-}   [trailing " \\n"]']
 
 
 def test_output_is_cut_at_a_line_boundary_but_counts_stay_exact():
@@ -225,6 +226,30 @@ def test_repetitive_input_within_budget_stays_fast(n_before, n_after):
     result = _diff(text(n_before, "x"), text(n_after, "y"))
     assert time.perf_counter() - start < 5
     assert result.diff_skipped is False
+
+
+@pytest.mark.parametrize("empty_side", ["before", "after"])
+def test_one_sided_change_needs_no_matcher(empty_side):
+    """An empty changed side makes the cell product 0, so the budget never
+    applies. It is a pure insertion or deletion, rendered lazily under the cap."""
+    big = "".join(f"{i}\n" for i in range(200_000))
+    before, after = ("", big) if empty_side == "before" else (big, "")
+    start = time.perf_counter()
+    result = _diff(before, after)
+    assert time.perf_counter() - start < 5
+    assert result.diff_skipped is False
+    assert result.truncated is True
+    counts = (result.lines_added, result.lines_removed)
+    assert counts == ((200_000, 0) if empty_side == "before" else (0, 200_000))
+
+
+def test_lopsided_changed_region_is_skipped():
+    """One line against more than MAX_DIFF_SIDE_LINES stays under the cell
+    budget, but the matcher would still index the long side."""
+    long_side = "".join(f"{i}\n" for i in range(text_diff.MAX_DIFF_SIDE_LINES + 1))
+    result = _diff("only\n", long_side)
+    assert result.diff_skipped is True
+    assert result.diff is None
 
 
 def test_small_edit_in_a_large_repetitive_file_stays_minimal():

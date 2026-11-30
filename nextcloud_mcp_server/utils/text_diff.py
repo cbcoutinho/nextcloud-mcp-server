@@ -32,6 +32,8 @@ LineEndings = Literal["lf", "crlf", "cr", "mixed", "none"]
 # small rather than tuned to the average case. Typical edits are a few lines inside a large unchanged file, which the
 # prefix/suffix skip removes before this budget applies.
 MAX_DIFF_CELLS = 2_000_000
+# And while neither side of that region is longer than this many lines.
+MAX_DIFF_SIDE_LINES = 50_000
 # A single rendered line is cut after this many characters, so one minified
 # line cannot fill the response on its own.
 MAX_LINE_CHARS = 2_000
@@ -194,6 +196,11 @@ def _middle_opcodes(a: list[str], b: list[str]) -> list[Opcode]:
     re-added rather than unchanged. The heuristic only looks at the second
     sequence, so the longer side goes second and the opcodes are mirrored back.
     """
+    # A pure insertion or deletion needs no matcher, whose index over the other
+    # side would cost seconds for a few million lines.
+    if not a or not b:
+        tag = "insert" if b else "delete"
+        return [(tag, 0, len(a), 0, len(b))] if a or b else []
     if len(b) >= len(a):
         return list(difflib.SequenceMatcher(None, a, b).get_opcodes())
     return [
@@ -253,22 +260,23 @@ def _group(codes: list[Opcode], n: int) -> list[list[Opcode]]:
     return groups
 
 
-def _render_hunk(a: list[str], b: list[str], group: list[Opcode]) -> list[str]:
+def _render_hunk(a: list[str], b: list[str], group: list[Opcode]) -> Iterator[str]:
+    """The lines of one hunk, rendered lazily: a hunk can hold millions of
+    lines while the output cap keeps only the first few thousand."""
     first, last = group[0], group[-1]
-    hunk = [
+    yield (
         f"@@ -{_hunk_range(first[1], last[2] - first[1])} "
         f"+{_hunk_range(first[3], last[4] - first[3])} @@"
-    ]
+    )
     for tag, i1, i2, j1, j2 in group:
         if tag == "equal":
-            hunk.extend(_render_run(" ", a[i1:i2], []))
+            yield from _render_run(" ", a[i1:i2], [])
             continue
-        hunk.extend(_render_run("-", a[i1:i2], b[j1:j2]))
-        hunk.extend(_render_run("+", b[j1:j2], a[i1:i2]))
-    return hunk
+        yield from _render_run("-", a[i1:i2], b[j1:j2])
+        yield from _render_run("+", b[j1:j2], a[i1:i2])
 
 
-def _render_run(sign: str, lines: list[str], counterparts: list[str]) -> list[str]:
+def _render_run(sign: str, lines: list[str], counterparts: list[str]) -> Iterator[str]:
     """Render a run of ``lines`` prefixed with ``sign``.
 
     When a line changed only in trailing whitespace or its ending, the text
@@ -276,11 +284,9 @@ def _render_run(sign: str, lines: list[str], counterparts: list[str]) -> list[st
     are spelled out. A line is paired with the counterpart at the same position
     in the replaced block, which is how a reader compares '-' and '+' runs.
     """
-    out: list[str] = []
     for k, line in enumerate(lines):
         counterpart = counterparts[k] if k < len(counterparts) else None
-        out.extend(_prefixed(sign, _render(line, _trailing_only(line, counterpart))))
-    return out
+        yield from _prefixed(sign, _render(line, _trailing_only(line, counterpart)))
 
 
 def _count_changes(groups: list[list[Opcode]]) -> tuple[int, int]:
@@ -326,7 +332,12 @@ def diff_texts(
     # Skipping the common prefix and suffix is linear and leaves the matcher
     # only the region that changed, which is usually small.
     prefix, suffix = _common_affixes(a, b)
-    if (len(a) - prefix - suffix) * (len(b) - prefix - suffix) > MAX_DIFF_CELLS:
+    mid_a, mid_b = len(a) - prefix - suffix, len(b) - prefix - suffix
+    # The product alone does not bound a lopsided region (1 line against a
+    # million): the matcher still indexes the long side. An empty side is a
+    # pure insertion or deletion and needs no matcher (see _middle_opcodes).
+    too_long = min(mid_a, mid_b) > 0 and max(mid_a, mid_b) > MAX_DIFF_SIDE_LINES
+    if mid_a * mid_b > MAX_DIFF_CELLS or too_long:
         return DiffResult(
             diff=None,
             truncated=False,
