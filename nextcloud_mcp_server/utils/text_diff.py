@@ -35,6 +35,8 @@ MAX_DIFF_CELLS = 2_000_000
 # A single rendered line is cut after this many characters, so one minified
 # line cannot fill the response on its own.
 MAX_LINE_CHARS = 2_000
+# The escaped trailing whitespace shown for a trailing-only change is cut too.
+MAX_TRAILING_CHARS = 40
 NO_NEWLINE_MARKER = "\\ No newline at end of file"
 
 
@@ -124,7 +126,12 @@ def _render(line: str, show_trailing: bool) -> list[str]:
         body = f"{body[:MAX_LINE_CHARS]}… [{cut} more characters, sha256 {digest[:12]}]"
     if show_trailing:
         trailing = line[len(line.rstrip()) :]
-        body = f"{body}  [trailing {json.dumps(trailing)}]"
+        # Capped like the body: a line can end in megabytes of whitespace.
+        more = ""
+        if len(trailing) > MAX_TRAILING_CHARS:
+            more = f" + {len(trailing) - MAX_TRAILING_CHARS} more"
+            trailing = trailing[:MAX_TRAILING_CHARS]
+        body = f"{body}  [trailing {json.dumps(trailing)}{more}]"
     out = [body]
     if not ending:
         out.append(NO_NEWLINE_MARKER)

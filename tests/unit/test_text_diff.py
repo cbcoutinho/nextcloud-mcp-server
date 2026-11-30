@@ -161,6 +161,15 @@ def test_trailing_annotation_pairs_lines_by_position():
     assert "[trailing" not in result.diff
 
 
+def test_long_trailing_whitespace_annotation_is_capped():
+    result = _diff("x\n", "x" + " " * 1_000_000 + "\n")
+    assert '+x  [trailing "' in result.diff
+    assert "more]" in result.diff
+    assert result.truncated is False
+    # The body is cut at MAX_LINE_CHARS and the trailing run at 40 characters.
+    assert len(result.diff) < 2 * text_diff.MAX_LINE_CHARS
+
+
 def test_identical_paired_lines_get_no_trailing_annotation():
     """A replaced block can pair an unchanged line with itself (the junk
     heuristic leaves '}' unmatched), which is not a trailing-only change."""

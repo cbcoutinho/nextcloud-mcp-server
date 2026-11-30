@@ -583,11 +583,9 @@ def _text_and_facts(
     }
 
 
-def _diff_label(
-    path: str, version_id: str, wanted: dict[str, tuple[dict[str, Any], bool]]
-) -> str:
+def _diff_label(path: str, version_id: str, is_current: bool) -> str:
     """A ``---``/``+++`` header naming the path and the revision."""
-    current = " (current)" if wanted[version_id][1] else ""
+    current = " (current)" if is_current else ""
     return f"{path}@{version_id}{current}"
 
 
@@ -2220,7 +2218,8 @@ def configure_webdav_tools(mcp: MCPServer):
         settings = get_settings()
         # Sequential on purpose: the second round-trip is the only cost, and
         # peak memory stays at one spool file plus the bytes already held (at
-        # most 2 x DIFF_MAX_INPUT_BYTES, then their decoded text).
+        # most 2 x DIFF_MAX_INPUT_BYTES). Decoding and splitting then take a
+        # few times that per side, which is why the input cap is small.
         downloaded: dict[str, tuple[bytes, str, Optional[str]]] = {}
         oversize: str | None = None
         for vid, (_, is_current) in wanted.items():
@@ -2307,8 +2306,10 @@ def configure_webdav_tools(mcp: MCPServer):
                 diff_texts,
                 before,
                 after,
-                from_label=_diff_label(path, from_version_id, wanted),
-                to_label=_diff_label(path, to_version_id, wanted),
+                from_label=_diff_label(
+                    path, from_version_id, wanted[from_version_id][1]
+                ),
+                to_label=_diff_label(path, to_version_id, wanted[to_version_id][1]),
                 context=context_lines,
                 max_bytes=DIFF_MAX_OUTPUT_BYTES,
             )
