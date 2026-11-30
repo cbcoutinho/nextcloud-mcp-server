@@ -173,7 +173,9 @@ def _opcodes(a: Sequence[str], b: Sequence[str]) -> tuple[list[Opcode], bool]:
         # Default autojunk is kept on purpose: above 200 lines it may treat
         # frequent lines (blank ones) as junk and align more coarsely, but the
         # opcodes stay exact and the diff still applies back, at a lower
-        # worst-case cost than autojunk=False at the line cap.
+        # worst-case cost than autojunk=False at the line cap. Distinct lines
+        # shuffled or all replaced at the cap align in tens of milliseconds
+        # (test_worst_case_alignment_at_the_line_cap_stays_fast).
         matcher = difflib.SequenceMatcher(None, a[lo:a_end], b[lo:b_end])
         for tag, i1, i2, j1, j2 in matcher.get_opcodes():
             codes.append((tag, i1 + lo, i2 + lo, j1 + lo, j2 + lo))

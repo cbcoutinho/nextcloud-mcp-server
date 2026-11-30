@@ -1,6 +1,8 @@
 """Tests for the byte-faithful version diff behind nc_webdav_diff_versions (GH #1985)."""
 
+import random
 import re
+import time
 from unittest.mock import patch
 
 import pytest
@@ -211,6 +213,30 @@ def test_large_changed_region_falls_back_to_one_block():
     outcome = _diff(old, new, max_output_bytes=10**7)
     assert outcome.coarse
     assert apply_unified(old.decode(), outcome.diff or "") == new.decode()
+
+
+@pytest.mark.parametrize("shuffled", [True, False])
+def test_worst_case_alignment_at_the_line_cap_stays_fast(shuffled):
+    """Distinct lines at the cap, shuffled or all replaced, are still aligned.
+
+    This is the adversarial input for ``SequenceMatcher``. The bound is loose
+    so the test does not flake on a loaded runner; locally it takes well
+    under a second.
+    """
+    n = version_diff.DIFF_MAX_ALIGNED_LINES
+    old_lines = [f"line {i}\n" for i in range(n)]
+    if shuffled:
+        new_lines = list(old_lines)
+        random.Random(0).shuffle(new_lines)
+    else:
+        new_lines = [f"other {i}\n" for i in range(n)]
+    old, new = "".join(old_lines).encode(), "".join(new_lines).encode()
+    start = time.perf_counter()
+    outcome = _diff(old, new, max_output_bytes=10**7)
+    elapsed = time.perf_counter() - start
+    assert not outcome.coarse
+    assert apply_unified(old.decode(), outcome.diff or "") == new.decode()
+    assert elapsed < 10, elapsed
 
 
 def test_output_is_deterministic():
