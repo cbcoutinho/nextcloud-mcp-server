@@ -15,6 +15,34 @@
 | `nc_webdav_copy_resource` | Copy files and directories |
 | `nc_webdav_list_comments` | Read the comments on a file |
 | `nc_webdav_create_comment` | Comment on a file, mentioning people to notify them |
+| `nc_webdav_list_versions` | List a file's versions, newest first, with the current revision flagged |
+| `nc_webdav_read_version` | Read one version of a file without restoring it |
+| `nc_webdav_diff_versions` | Show what changed between two versions of a text file (read-only) |
+| `nc_webdav_restore_version` | Roll a file back to an earlier version |
+| `nc_webdav_set_version_label` | Name, rename or un-name a file version |
+
+### Comparing File Versions
+
+`nc_webdav_diff_versions` takes two `version_id`s from `nc_webdav_list_versions`
+(either may be the current revision, and the order sets the direction) and
+returns a unified diff without changing anything.
+
+- **`result`** is `equal`, `different` or `not_compared`, and refers to the
+  complete content of both sides, byte for byte, even when the diff is cut off.
+- **Nothing invisible is hidden.** Lines keep their endings, so CRLF vs LF,
+  trailing whitespace and a missing final newline (`\ No newline at end of
+  file`) show as changed lines. `change_kinds` also names `bom`,
+  `line_endings`, `final_newline` and `whitespace_only` changes.
+- **Bounded.** Each side may be at most 1 MiB. The diff is cut at 64 KiB
+  (`truncated`), even inside a single long line, and a changed region longer
+  than 2000 lines is shown as one replaced block. `context_lines` is 0 to 20
+  (default 3).
+- **Explicit outcomes.** An unknown version id or an excluded-tag path is an
+  error. A version without stored content, a current revision that changed
+  during the read, or a side over the limit gives `not_compared` with a
+  `not_compared_reason`. The current content is never used in place of a
+  missing version. Binary or non-UTF-8 content is compared, but no diff is
+  shown (`diff_omitted_reason`).
 
 ### WebDAV File System Access
 

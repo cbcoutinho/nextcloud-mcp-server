@@ -202,6 +202,71 @@ async def test_read_version_refuses_unknown_version(
     assert result.is_error is True
 
 
+async def test_diff_versions(
+    nc_mcp_client: ClientSession,
+    nc_client: NextcloudClient,
+    throwaway_file: str,
+):
+    """Diff historical against current and historical against historical,
+    and a same-id comparison is equal. The file is not touched."""
+    await _overwrite(nc_client, throwaway_file, b"second\n")
+    await _overwrite(nc_client, throwaway_file, b"second\r\n")
+    _, _, etag_before = await nc_client.webdav.read_file(throwaway_file)
+
+    versions = _payload(
+        await nc_mcp_client.call_tool(
+            "nc_webdav_list_versions", {"path": throwaway_file}
+        )
+    )["versions"]
+    current = next((v for v in versions if v["is_current"]), None)
+    historical = [v for v in versions if not v["is_current"]]
+    if current is None or len(historical) < 2:
+        pytest.skip("Instance keeps no versions for this file")
+    # Newest first: historical[0] holds "second\n", historical[1] holds "first".
+    middle, oldest = historical[0]["version_id"], historical[1]["version_id"]
+
+    async def diff(from_id: str, to_id: str) -> dict:
+        result = await nc_mcp_client.call_tool(
+            "nc_webdav_diff_versions",
+            {
+                "path": throwaway_file,
+                "from_version_id": from_id,
+                "to_version_id": to_id,
+            },
+        )
+        assert result.is_error is False, result.content
+        return _payload(result)
+
+    to_current = await diff(middle, current["version_id"])
+    assert to_current["result"] == "different"
+    assert "line_endings" in to_current["change_kinds"]
+    assert "-second\n+second\r\n" in to_current["diff"]
+    assert to_current["from_version"]["etag"] is None
+    assert to_current["to_version"]["etag"]
+
+    between = await diff(oldest, middle)
+    assert between["result"] == "different"
+    assert "final_newline" in between["change_kinds"]
+    assert "-first\n\\ No newline at end of file\n+second\n" in between["diff"]
+
+    same = await diff(oldest, oldest)
+    assert same["result"] == "equal"
+    assert same["diff"] == ""
+
+    _, _, etag_after = await nc_client.webdav.read_file(throwaway_file)
+    assert etag_after == etag_before
+
+
+async def test_diff_versions_refuses_unknown_version(
+    nc_mcp_client: ClientSession, throwaway_file: str
+):
+    result = await nc_mcp_client.call_tool(
+        "nc_webdav_diff_versions",
+        {"path": throwaway_file, "from_version_id": "1", "to_version_id": "1"},
+    )
+    assert result.is_error is True
+
+
 async def test_set_rename_and_clear_version_label(
     nc_mcp_client: ClientSession,
     nc_client: NextcloudClient,
