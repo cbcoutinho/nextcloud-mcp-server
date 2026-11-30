@@ -229,6 +229,53 @@ class EditFileResponse(BaseResponse):
     )
 
 
+class GrepMatch(BaseModel):
+    """One matching line of ``nc_webdav_grep_file``."""
+
+    line: int = Field(description="1-based line number")
+    columns: list[int] = Field(
+        description="1-based character position of every occurrence on the line"
+    )
+
+
+class GrepFileResponse(BaseResponse):
+    """Response model for a literal search within one text file."""
+
+    path: str = Field(description="File path that was searched")
+    query: str = Field(description="The literal text searched for")
+    etag: str | None = Field(
+        None, description="ETag of the content that was searched, when available"
+    )
+    content_type: str = Field(description="MIME content type")
+    size: int = Field(description="File size in bytes")
+    matches: list[GrepMatch] = Field(
+        default_factory=list,
+        description="Matching lines, at most max_matches of them, in file order",
+    )
+    matching_lines: int = Field(
+        description="Number of matching lines in the scanned part of the file, "
+        "including those left out of matches"
+    )
+    occurrences: int = Field(
+        description="Number of occurrences in the scanned part of the file"
+    )
+    lines_scanned: int = Field(description="Number of lines searched")
+    scan_complete: bool = Field(
+        description="Whether the whole file was searched. Only a complete scan "
+        "with matching_lines == 0 means the text does not occur."
+    )
+    truncated: bool = Field(
+        description="Whether matches or content leave out part of what was found"
+    )
+    content: str = Field(
+        description="Matching lines with context, each prefixed by its number and "
+        "a tab, groups separated by '--'"
+    )
+    notes: list[str] = Field(
+        default_factory=list, description="What was left out, and why"
+    )
+
+
 class CreateDirectoryResponse(StatusResponse):
     """Response model for directory creation."""
 
