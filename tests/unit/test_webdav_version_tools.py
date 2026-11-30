@@ -373,6 +373,23 @@ async def test_diff_current_changed_during_read_is_not_compared(
     assert result.to_version.etag is None
 
 
+async def test_diff_current_deleted_during_read_is_not_compared(
+    diff_versions, fake_client
+):
+    request = httpx2.Request("GET", "https://nc/x")
+    fake_client.webdav.stream_to_file.side_effect = httpx2.HTTPStatusError(
+        "404", request=request, response=httpx2.Response(404, request=request)
+    )
+    result = await diff_versions(
+        path="doc.md", from_version_id=_OLD, to_version_id=_CUR, ctx=_ctx()
+    )
+    assert result.success is False
+    assert result.result == "not_compared"
+    assert result.not_compared_reason == "changed_during_read"
+    assert result.diff is None
+    assert result.to_version.etag is None
+
+
 async def test_diff_listed_size_over_limit_skips_the_download(
     diff_versions, fake_client
 ):

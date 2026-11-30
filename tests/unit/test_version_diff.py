@@ -156,6 +156,14 @@ def test_crlf_versus_lf_keeps_the_carriage_return():
     assert any("CRLF" in n and "LF" in n for n in outcome.notes)
 
 
+def test_empty_side_is_whitespace_only_but_not_a_final_newline_change():
+    # Pinned choice: an empty file has no last line to gain or lose a newline.
+    outcome = _diff(b"", b" \n")
+    assert not outcome.equal
+    assert "final_newline" not in outcome.change_kinds
+    assert "whitespace_only" in outcome.change_kinds
+
+
 def test_first_line_break_is_not_a_line_ending_change():
     outcome = _diff(b"a", b"a\nb")
     assert "line_endings" not in outcome.change_kinds

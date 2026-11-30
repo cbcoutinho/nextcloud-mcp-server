@@ -479,7 +479,8 @@ _NotComparedReason = Literal["too_large", "content_missing", "changed_during_rea
 _NOT_COMPARED_MESSAGES: dict[_NotComparedReason, str] = {
     "too_large": (
         f"Version {{vid}} is larger than the {DIFF_MAX_INPUT_BYTES} byte limit "
-        f"for a comparison. Read parts of it with nc_webdav_read_version."
+        f"for a comparison. Read it, or a line range of it, with "
+        f"nc_webdav_read_version."
     ),
     "content_missing": (
         "Version {vid} has no stored content (it may have expired). The current "
@@ -514,9 +515,17 @@ async def _read_revision(
     try:
         with spool_target(get_settings().document_spool_dir) as target:
             if match["is_current"]:
-                _, content_type, etag = await client.webdav.stream_to_file(
-                    path, target, max_bytes=DIFF_MAX_INPUT_BYTES
-                )
+                try:
+                    _, content_type, etag = await client.webdav.stream_to_file(
+                        path, target, max_bytes=DIFF_MAX_INPUT_BYTES
+                    )
+                except HTTPStatusError as e:
+                    if e.response.status_code == 404:
+                        # Resolved a moment ago, gone now: deleted or moved
+                        # between the PROPFIND and the download.
+                        logger.debug("Current revision of %s vanished: %s", path, e)
+                        return None, None, "changed_during_read"
+                    raise
                 # As in nc_webdav_read_version: newer bytes under the listed
                 # current id would answer a different question.
                 expected = normalize_etag(live_etag)
@@ -532,6 +541,12 @@ async def _read_revision(
                     )
                 except HTTPStatusError as e:
                     if e.response.status_code == 404:
+                        logger.debug(
+                            "Version %s of %s has no stored content: %s",
+                            match["version_id"],
+                            path,
+                            e,
+                        )
                         return None, None, "content_missing"
                     raise
             content = await run_sync(target.read_bytes)
@@ -2249,9 +2264,14 @@ def configure_webdav_tools(mcp: MCPServer):
             content, content_type, reason = await _read_revision(
                 client, path, file_id, match, live_etag
             )
-            if content is None or reason is not None:
-                failure = (version_id, reason or "content_missing")
+            if reason is not None:
+                failure = (version_id, reason)
                 break
+            if content is None:  # pragma: no cover - _read_revision contract
+                raise ToolError(
+                    f"Internal error: no content and no reason for version "
+                    f"{version_id!r} of {path!r}."
+                )
             reads[version_id] = (content, content_type)
 
         def side(match: dict[str, Any]) -> VersionDiffSide:

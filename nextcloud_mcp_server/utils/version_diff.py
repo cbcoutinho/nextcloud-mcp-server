@@ -130,6 +130,9 @@ def _change_kinds(
             f"Line endings differ: the from side uses {_style_name(old_styles)}, "
             f"the to side uses {_style_name(new_styles)}."
         )
+    # An empty side has no last line, so going from or to an empty file is
+    # not a final-newline change. A whitespace-only file against an empty one
+    # is still whitespace_only, below.
     if a and b and a.endswith("\n") != b.endswith("\n"):
         kinds.append("final_newline")
         notes.append(
