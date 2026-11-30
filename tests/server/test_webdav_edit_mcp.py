@@ -275,6 +275,18 @@ async def test_grep_refuses_a_pdf(nc_mcp_client, text_file):
     assert "not a plain text file" in text
 
 
+async def test_grep_refuses_a_non_utf8_file(nc_mcp_client, text_file):
+    path = await text_file(b"ok\n\xff\xfe\n", suffix=".txt")
+
+    text = _error_text(
+        await nc_mcp_client.call_tool(
+            "nc_webdav_grep_file", {"path": path, "query": "ok"}
+        )
+    )
+
+    assert "not UTF-8" in text
+
+
 async def test_grep_missing_file_is_an_error(nc_mcp_client):
     text = _error_text(
         await nc_mcp_client.call_tool(

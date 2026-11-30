@@ -77,12 +77,14 @@ from nextcloud_mcp_server.server.webdav_download import (
 from nextcloud_mcp_server.server.webdav_image import configure_webdav_image_tools
 from nextcloud_mcp_server.utils.text_edit import (
     EditError,
+    GrepQueryError,
     GrepResult,
     LineRangeError,
     LineWindow,
     NotUtf8Error,
     TextEdit,
     apply_edits,
+    check_grep_query,
     grep_lines,
     is_editable_text,
     line_window,
@@ -1042,11 +1044,11 @@ def configure_webdav_tools(mcp: MCPServer):
             why the search stopped early. ``etag`` identifies the content
             searched.
         """
-        if "\n" in query or "\r" in query:
-            raise ToolError(
-                "The query contains a line break, but the file is searched one "
-                "line at a time. Search for a single line of the text."
-            )
+        # Checked before the download; grep_lines checks again.
+        try:
+            check_grep_query(query)
+        except GrepQueryError as e:
+            raise ToolError(str(e)) from e
 
         client = await get_client(ctx)
 
@@ -1124,11 +1126,13 @@ def configure_webdav_tools(mcp: MCPServer):
                 if result.stop_reason == "match_limit"
                 else "the response size limit"
             )
-            last = result.matches[-1].line
+            # The first occurrence left out is on the line the search stopped
+            # at, which can be the line of the last returned match.
             notes.append(
-                f"More occurrences exist than {limit} allows. The search stopped "
-                f"at line {result.lines_scanned}; read on from line {last + 1} "
-                "with nc_webdav_read_file, or search for a more specific string."
+                f"More occurrences exist than {limit} allows. The next one is on "
+                f"line {result.lines_scanned}, after the last returned match; "
+                f"read on from line {result.lines_scanned} with "
+                "nc_webdav_read_file, or search for a more specific string."
             )
 
         return GrepFileResponse(
@@ -1143,8 +1147,14 @@ def configure_webdav_tools(mcp: MCPServer):
                     text=m.text,
                     text_column=m.text_column,
                     clipped=m.clipped,
-                    before=[GrepContextLine(**vars(c)) for c in m.before],
-                    after=[GrepContextLine(**vars(c)) for c in m.after],
+                    before=[
+                        GrepContextLine(line=c.line, text=c.text, clipped=c.clipped)
+                        for c in m.before
+                    ],
+                    after=[
+                        GrepContextLine(line=c.line, text=c.text, clipped=c.clipped)
+                        for c in m.after
+                    ],
                 )
                 for m in result.matches
             ],

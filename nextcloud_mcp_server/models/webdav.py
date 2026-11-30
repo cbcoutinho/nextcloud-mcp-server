@@ -287,7 +287,13 @@ class GrepFileResponse(BaseResponse):
         default_factory=list, description="Occurrences, in file order"
     )
     match_count: int = Field(description="Number of occurrences returned")
-    lines_scanned: int = Field(description="Number of lines searched")
+    lines_scanned: int = Field(
+        description=(
+            "Number of the last line the search reached. When stop_reason is "
+            "set, that line may have been searched only in part: occurrences "
+            "after the last returned match may remain on it."
+        )
+    )
     scan_complete: bool = Field(
         description=(
             "Every line of the file was searched. Only then does an empty "

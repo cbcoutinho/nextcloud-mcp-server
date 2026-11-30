@@ -129,6 +129,20 @@ async def test_match_limit_is_reported_as_truncated(grep, webdav):
     assert "max_matches=2" in result.notes[0]
 
 
+async def test_truncated_note_points_at_the_line_with_the_next_occurrence(grep, webdav):
+    # The occurrence left out is on the same line as the last returned one,
+    # so the note must not tell the caller to skip past that line.
+    webdav["body"] = b"none\nnone\na a a\nlast\n"
+
+    result = await grep(path="/f.txt", query="a", max_matches=1, ctx=_ctx())
+
+    assert [(m.line, m.column) for m in result.matches] == [(3, 1)]
+    assert result.truncated
+    assert result.lines_scanned == 3
+    assert "read on from line 3 " in result.notes[0]
+    assert "line 4" not in result.notes[0]
+
+
 async def test_time_limit_is_reported_as_incomplete(grep, webdav, mocker):
     webdav["body"] = b"a\n" * 10
     mocker.patch.object(webdav_module, "GREP_TIME_LIMIT_SECONDS", -1.0)

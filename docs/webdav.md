@@ -63,6 +63,12 @@ result = await nc_webdav_read_file(
 )
 # result.total_lines says how long the file is
 
+# Find an exact string in one text file, then read around a match
+result = await nc_webdav_grep_file("Config/app.ini", query="timeout=")
+result.matches  # each with a 1-based line and column, an excerpt and context
+result.scan_complete  # only then does an empty matches list mean "not in the file"
+result.truncated  # more occurrences than were returned; see result.notes
+
 # Create a new directory
 await nc_webdav_create_directory("NewProject/docs")
 

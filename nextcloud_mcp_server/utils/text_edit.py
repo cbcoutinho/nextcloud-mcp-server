@@ -479,6 +479,17 @@ def _occurrences(line: str, query: str) -> Iterator[int]:
         index = line.find(query, index + 1)
 
 
+def check_grep_query(query: str) -> None:
+    """Raise :class:`GrepQueryError` unless ``query`` is one nonempty line."""
+    if not query:
+        raise GrepQueryError("The query is empty.")
+    if "\n" in query or "\r" in query:
+        raise GrepQueryError(
+            "The query contains a line break, but the file is searched one "
+            "line at a time. Search for a single line of the text."
+        )
+
+
 def grep_lines(
     lines: Iterable[bytes],
     query: str,
@@ -510,19 +521,22 @@ def grep_lines(
 
     Bounded time: when ``time_limit`` seconds (by ``clock``) have passed, the
     search stops with ``scan_complete`` false. The matches found so far are
-    returned, but the rest of the file was not searched.
+    returned, but the rest of the file was not searched. A match may then
+    have fewer than ``context`` after-lines, as it may at the end of the file.
+
+    ``lines_scanned`` is the number of the last line the search reached. When
+    it stopped early, that line may have been searched only in part.
+
+    Lines are decoded one at a time, only as far as the search reads: a file
+    with invalid UTF-8 raises even when matches came before the bad line, but
+    lines after a ``match_limit`` or ``response_limit`` stop (and their
+    context) are never decoded, so they cannot make it fail.
 
     Raises:
         GrepQueryError: ``query`` is empty or contains a line break.
         NotUtf8Error: A line is not valid UTF-8. Lines are decoded strictly.
     """
-    if not query:
-        raise GrepQueryError("The query is empty.")
-    if "\n" in query or "\r" in query:
-        raise GrepQueryError(
-            "The query contains a line break, but lines are searched one at a "
-            "time. Search for a single line of the text."
-        )
+    check_grep_query(query)
     deadline = None if time_limit is None else clock() + time_limit
     context_chars = 2 * excerpt_radius
     after_cost = context * (context_chars + _GREP_LINE_OVERHEAD)
