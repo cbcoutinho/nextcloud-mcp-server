@@ -16,6 +16,7 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
+import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Literal
@@ -98,24 +99,12 @@ def split_lines(text: str) -> list[str]:
     the Unicode separators, which would invent line breaks a line-based tool
     such as ``diff`` or ``git`` does not see.
     """
-    lines: list[str] = []
-    start = 0
-    i = 0
-    n = len(text)
-    while i < n:
-        ch = text[i]
-        if ch == "\n":
-            lines.append(text[start : i + 1])
-            start = i + 1
-        elif ch == "\r":
-            end = i + 2 if i + 1 < n and text[i + 1] == "\n" else i + 1
-            lines.append(text[start:end])
-            start = end
-            i = end - 1
-        i += 1
-    if start < n:
-        lines.append(text[start:])
-    return lines
+    return _LINE.findall(text)
+
+
+# A line with its ending, or a last line without one. The second branch needs
+# at least one character, so no empty match is produced at the end.
+_LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
 
 
 def _render(line: str, show_trailing: bool) -> list[str]:

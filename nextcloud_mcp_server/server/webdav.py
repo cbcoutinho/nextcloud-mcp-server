@@ -567,6 +567,22 @@ def _as_text(raw: bytes, content_type: str, path: str) -> Optional[str]:
         return None
 
 
+def _text_and_facts(
+    raw: bytes, content_type: str, path: str
+) -> tuple[Optional[str], dict[str, Any]]:
+    """``raw`` as text (or None) plus its line facts for :class:`DiffRevision`."""
+    text = _as_text(raw, content_type, path)
+    if text is None:
+        return None, {}
+    shape = describe(text, split_lines(text))
+    return text, {
+        "line_count": shape.line_count,
+        "line_endings": shape.line_endings,
+        "final_newline": shape.final_newline,
+        "bom": shape.bom,
+    }
+
+
 def _diff_label(
     path: str, version_id: str, wanted: dict[str, tuple[dict[str, Any], bool]]
 ) -> str:
@@ -2227,25 +2243,23 @@ def configure_webdav_tools(mcp: MCPServer):
                 raw = await run_sync(target.read_bytes)
             downloaded[vid] = (raw, content_type, etag)
 
+        # Decoding and line-scanning up to 4 MiB per side is CPU work, so it
+        # runs in a worker thread like the diff itself.
         texts: dict[str, Optional[str]] = {}
-        for vid, (raw, content_type, _) in downloaded.items():
-            texts[vid] = _as_text(raw, content_type, path)
+        facts_by_id: dict[str, dict[str, Any]] = {}
+        for vid, (raw, content_type, etag) in downloaded.items():
+            texts[vid], text_facts = await run_sync(
+                _text_and_facts, raw, content_type, path
+            )
+            facts_by_id[vid] = {
+                "content_type": content_type,
+                "size": len(raw),
+                "etag": etag,
+                **text_facts,
+            }
 
         def side(vid: str) -> DiffRevision:
             match, is_current = wanted[vid]
-            facts: dict[str, Any] = {}
-            if vid in downloaded:
-                raw, content_type, etag = downloaded[vid]
-                facts = {"content_type": content_type, "size": len(raw), "etag": etag}
-                text = texts[vid]
-                if text is not None:
-                    shape = describe(text, split_lines(text))
-                    facts |= {
-                        "line_count": shape.line_count,
-                        "line_endings": shape.line_endings,
-                        "final_newline": shape.final_newline,
-                        "bom": shape.bom,
-                    }
             return DiffRevision(
                 version_id=vid,
                 is_current=is_current,
@@ -2253,7 +2267,7 @@ def configure_webdav_tools(mcp: MCPServer):
                 modified=match.get("modified"),
                 label=match.get("label") or None,
                 author=match.get("author") or None,
-                **facts,
+                **facts_by_id.get(vid, {}),
             )
 
         response = DiffVersionsResponse(
