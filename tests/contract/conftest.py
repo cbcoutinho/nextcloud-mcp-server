@@ -7,11 +7,15 @@ never accumulate stale interactions across runs (``write_file(overwrite=False)``
 merges into whatever is already on disk).
 """
 
+import os
 import shutil
 from pathlib import Path
 
-import pytest
-from pact import Pact
+# Disable Pact's anonymous usage tracking before pact is imported (Deck #1735).
+os.environ.setdefault("PACT_DO_NOT_TRACK", "true")
+
+import pytest  # noqa: E402
+from pact import Pact  # noqa: E402
 
 # Pact participant names. These MUST match the names used on the provider side
 # and in the broker, so keep them in sync with the provider repos' pact tests.
