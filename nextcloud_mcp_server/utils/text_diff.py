@@ -143,8 +143,16 @@ def _render(line: str, show_trailing: bool) -> list[str]:
 
 
 def _trailing_only(line: str, counterpart: str | None) -> bool:
-    """Whether ``line`` differs from ``counterpart`` only after its text."""
-    return counterpart is not None and line.rstrip() == counterpart.rstrip()
+    """Whether ``line`` differs from ``counterpart`` only after its text.
+
+    Identical lines do not count: with the junk heuristic, a replaced block
+    can hold an unchanged line (a ``}``) at the same position on both sides.
+    """
+    return (
+        counterpart is not None
+        and line != counterpart
+        and line.rstrip() == counterpart.rstrip()
+    )
 
 
 def _hunk_range(start: int, length: int) -> str:

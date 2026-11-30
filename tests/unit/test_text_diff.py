@@ -161,6 +161,13 @@ def test_trailing_annotation_pairs_lines_by_position():
     assert "[trailing" not in result.diff
 
 
+def test_identical_paired_lines_get_no_trailing_annotation():
+    """A replaced block can pair an unchanged line with itself (the junk
+    heuristic leaves '}' unmatched), which is not a trailing-only change."""
+    assert text_diff._render_run("-", ["}\n"], ["}\n"]) == ["-}"]
+    assert text_diff._render_run("-", ["} \n"], ["}\n"]) == ['-}  [trailing " \\n"]']
+
+
 def test_output_is_cut_at_a_line_boundary_but_counts_stay_exact():
     before = "".join(f"line {i}\n" for i in range(1_000))
     after = "".join(f"LINE {i}\n" for i in range(1_000))

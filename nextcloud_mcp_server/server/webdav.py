@@ -2165,9 +2165,10 @@ def configure_webdav_tools(mcp: MCPServer):
         ``result`` is decided on the complete bytes of both revisions: 'equal'
         means byte-identical, so whitespace, line endings, the final newline
         and a byte-order mark all count. The diff may be truncated to fit the
-        response (``truncated``), and is omitted for content that is not
-        UTF-8 text or whose changed region is too large to diff. ``result``
-        stays exact in both cases. Each version is downloaded only up to
+        response (``truncated``), in which case ``lines_added`` and
+        ``lines_removed`` still count the whole diff. The diff is omitted for
+        content that is not UTF-8 text or whose changed region is too large to
+        diff. ``result`` stays exact in all of these cases. Each version is downloaded only up to
         4 MiB. Past that the result is 'not_compared'.
 
         Args:

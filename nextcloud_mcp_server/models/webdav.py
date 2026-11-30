@@ -538,11 +538,18 @@ class DiffVersionsResponse(BaseResponse):
         None,
         description=(
             "For text that differs: true when the revisions differ only in "
-            "whitespace, line endings or the final newline"
+            "whitespace, line endings or the final newline. Whitespace is "
+            "Python's definition, so form feed and Unicode spaces count, "
+            "although only CR and LF break lines"
         ),
     )
-    lines_added: Optional[int] = Field(None, description="Lines added ('+')")
-    lines_removed: Optional[int] = Field(None, description="Lines removed ('-')")
+    lines_added: Optional[int] = Field(
+        None, description="Lines added ('+') over the whole diff, even if truncated"
+    )
+    lines_removed: Optional[int] = Field(
+        None,
+        description="Lines removed ('-') over the whole diff, even if truncated",
+    )
     context_lines: int = Field(description="Unchanged lines shown around a change")
 
 
