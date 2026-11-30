@@ -2168,8 +2168,8 @@ def configure_webdav_tools(mcp: MCPServer):
         response (``truncated``), in which case ``lines_added`` and
         ``lines_removed`` still count the whole diff. The diff is omitted for
         content that is not UTF-8 text or whose changed region is too large to
-        diff. ``result`` stays exact in all of these cases. Each version is downloaded only up to
-        4 MiB. Past that the result is 'not_compared'.
+        diff. ``result`` stays exact in all of these cases. Each version is
+        downloaded only up to 4 MiB. Past that the result is 'not_compared'.
 
         Args:
             path: Path to the file, relative to the user's files root.
@@ -2202,6 +2202,9 @@ def configure_webdav_tools(mcp: MCPServer):
         )
 
         settings = get_settings()
+        # Sequential on purpose: the second round-trip is the only cost, and
+        # peak memory stays at one spool file plus the bytes already held (at
+        # most 2 x DIFF_MAX_INPUT_BYTES, then their decoded text).
         downloaded: dict[str, tuple[bytes, str, Optional[str]]] = {}
         oversize: str | None = None
         for vid, (_, is_current) in wanted.items():

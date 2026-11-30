@@ -410,6 +410,23 @@ async def test_binary_content_differs_without_a_diff(diff_versions, fake_client)
     assert "not UTF-8 text" in result.reason
 
 
+async def test_unclassified_version_of_a_text_file_is_still_diffed(
+    diff_versions, fake_client
+):
+    """The versions endpoint may serve a historical revision as
+    application/octet-stream while the live file is text/markdown. The path's
+    extension then decides, so both sides are still diffed as text."""
+    fake_client.webdav.stream_version_to_file.side_effect = _writer(
+        b"a\n", "application/octet-stream", _OLD
+    )
+    fake_client.webdav.stream_to_file.side_effect = _writer(
+        b"b\n", "text/markdown", "live-etag"
+    )
+    result = await _diff(diff_versions)
+    assert result.result == "different"
+    assert "-a\n+b" in result.diff
+
+
 async def test_invalid_utf8_text_differs_without_a_diff(diff_versions, fake_client):
     _contents(fake_client, old=b"caf\xe9\n", current=b"cafe\n")
     result = await _diff(diff_versions)
