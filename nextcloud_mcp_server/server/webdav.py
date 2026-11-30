@@ -2308,6 +2308,14 @@ def configure_webdav_tools(mcp: MCPServer):
             )
         )
         notes = list(outcome.notes)
+        if not live_etag and any(m["is_current"] for m in matches):
+            # Without a live ETag the current read cannot be checked against
+            # the listed revision, so say so rather than imply it was.
+            notes.append(
+                "Nextcloud reported no ETag for the file, so it could not be "
+                "verified that the current revision did not change while it "
+                "was read."
+            )
         if outcome.undiffable is not None:
             notes.append(
                 "The versions differ, but "

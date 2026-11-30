@@ -390,6 +390,27 @@ async def test_diff_current_deleted_during_read_is_not_compared(
     assert result.to_version.etag is None
 
 
+async def test_diff_current_without_live_etag_is_noted(diff_versions, fake_client):
+    fake_client.webdav.get_file_info.return_value["etag"] = None
+    result = await diff_versions(
+        path="doc.md", from_version_id=_OLD, to_version_id=_CUR, ctx=_ctx()
+    )
+    assert result.result == "different"
+    assert result.to_version.etag is None
+    assert any("could not be verified" in n for n in result.notes)
+
+
+async def test_diff_historical_only_without_live_etag_has_no_note(
+    diff_versions, fake_client
+):
+    fake_client.webdav.get_file_info.return_value["etag"] = None
+    result = await diff_versions(
+        path="doc.md", from_version_id=_OLD, to_version_id=_OLD, ctx=_ctx()
+    )
+    assert result.result == "equal"
+    assert not any("could not be verified" in n for n in result.notes)
+
+
 async def test_diff_listed_size_over_limit_skips_the_download(
     diff_versions, fake_client
 ):
