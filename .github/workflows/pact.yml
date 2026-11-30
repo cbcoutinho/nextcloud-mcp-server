@@ -31,6 +31,9 @@ env:
   PACT_BROKER: ${{ secrets.PACT_BROKER }}
   PACT_USERNAME: ${{ secrets.PACT_USERNAME }}
   PACT_PASSWORD: ${{ secrets.PACT_PASSWORD }}
+  # Pact FFI/CLI phones home to Google Analytics after each run; that stalls
+  # ~30s per IP where egress is filtered. Off fleet-wide (Deck #1735).
+  PACT_DO_NOT_TRACK: "true"
 
 jobs:
   consumer:
