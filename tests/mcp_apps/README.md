@@ -10,8 +10,8 @@ ADR-043 (§9B).
 ```bash
 docker compose up --build -d mcp            # single-user stack, MCP on :8000
 cd tests/mcp_apps
-npm ci
-npx playwright install chromium
+npm ci --ignore-scripts
+npm run browsers
 npm test                                     # both hosts
 npm test -- --project=claude                 # one host
 ```
@@ -33,9 +33,12 @@ The indexed-PDF test tags its file `vector-index` and waits for indexing (up to
   API keys and no host accounts.
 - **Exact pins.** sunpeak, Playwright and TypeScript are pinned to exact
   versions, with a committed lockfile. To update: change the version in
-  `package.json`, run `npm install`, re-run the suite, and commit both files.
-  `allowScripts` must name the esbuild version sunpeak pulls in, or npm skips
-  its install script and the inspector can't start.
+  `package.json`, run `npm install --ignore-scripts`, re-run the suite, and
+  commit both files.
+- **No lifecycle scripts, no `npx`.** Install with `--ignore-scripts`
+  (esbuild's binary comes from its optional platform package, so its
+  postinstall isn't needed) and run tools through the npm scripts, which use
+  the locked versions in `node_modules`.
 - **Known gaps are expected failures.** A behaviour ADR-043 says should change
   is a `test.fail(...)` citing the section, so it flips to a failure ("expected
   to fail, but passed") once fixed. Then delete the `test.fail` line.

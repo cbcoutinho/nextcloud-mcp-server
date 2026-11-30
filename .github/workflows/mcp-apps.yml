@@ -54,11 +54,14 @@ jobs:
           TOKEN_ENCRYPTION_KEY: ${{ env.TOKEN_ENCRYPTION_KEY }}
 
       - name: Install test dependencies
-        run: npm ci --no-audit --no-fund
+        # No lifecycle scripts: esbuild's binary comes from its optional
+        # platform package, so its postinstall isn't needed.
+        run: npm ci --ignore-scripts --no-audit --no-fund
 
       - name: Install Chromium
         timeout-minutes: 10
-        run: npx playwright install chromium --with-deps
+        # The locked Playwright from node_modules, not npx.
+        run: npm run browsers -- --with-deps
 
       - name: Wait for the MCP server
         run: |
