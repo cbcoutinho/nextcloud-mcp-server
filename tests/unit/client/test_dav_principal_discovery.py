@@ -267,6 +267,58 @@ async def test_carddav_public_method_discovers_divergent_principal(mocker):
     )
 
 
+def _addressbook_response(href: str, displayname: str) -> str:
+    return f"""
+    <d:response>
+        <d:href>{href}</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:displayname>{displayname}</d:displayname>
+                <d:getctag>ctag-{displayname}</d:getctag>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>"""
+
+
+@pytest.mark.parametrize(
+    ("username", "home"),
+    [
+        ("alice", "/remote.php/dav/addressbooks/users/alice"),
+        ("alice", "/nextcloud/remote.php/dav/addressbooks/users/alice"),
+        ("alice", "https://cloud.example/remote.php/dav/addressbooks/users/alice"),
+        (
+            "alice@example.com",
+            "/remote.php/dav/addressbooks/users/alice%40example.com",
+        ),
+    ],
+    ids=["exact", "subdirectory", "absolute-url", "percent-encoded"],
+)
+async def test_carddav_lists_addressbook_named_after_user(mocker, username, home):
+    """GH #1998: only the home collection is skipped, not a same-named child."""
+    recent = "z-app-generated--contactsinteraction--recent"
+    body = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<d:multistatus xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/">'
+        + _addressbook_response(f"{home}/", "Home")
+        + _addressbook_response(f"{home}/alice/", "Alice")
+        + _addressbook_response(f"{home}/{recent}/", "Recent")
+        + "\n</d:multistatus>"
+    ).encode()
+    client = ContactsClient(mocker.AsyncMock(spec=httpx2.AsyncClient), username)
+    client._make_request = mocker.AsyncMock(
+        side_effect=[
+            _http_response(_principal_body(username)),
+            _http_response(body),
+        ]
+    )
+
+    addressbooks = await client.list_addressbooks()
+
+    assert [a["name"] for a in addressbooks] == ["alice", recent]
+    assert [a["display_name"] for a in addressbooks] == ["Alice", "Recent"]
+
+
 def _calendar_client_with_principal(
     mocker, principal_id: str, *, calendar_home_id: str | None = None
 ):
