@@ -14,6 +14,7 @@ only difference.
 from __future__ import annotations
 
 import difflib
+import hashlib
 import json
 from dataclasses import dataclass
 from typing import Literal
@@ -22,9 +23,13 @@ LineEndings = Literal["lf", "crlf", "cr", "mixed", "none"]
 
 # The differing middle of both texts (after the common prefix and suffix are
 # skipped) is diffed only while the product of its line counts stays under
-# this. SequenceMatcher is roughly quadratic in the worst case, so this is the
-# bound on computation time that a cap on output lines would not give.
-MAX_DIFF_CELLS = 25_000_000
+# this, about 1,400 x 1,400 changed lines. It is the bound on computation that
+# a cap on output lines would not give. SequenceMatcher without autojunk can
+# exceed quadratic time on highly repetitive lines, and a worker thread cannot
+# be cancelled, so the budget is kept small rather than tuned to the average
+# case. Typical edits are a few lines inside a large unchanged file, which the
+# prefix/suffix skip removes before this budget applies.
+MAX_DIFF_CELLS = 2_000_000
 # A single rendered line is cut after this many characters, so one minified
 # line cannot fill the response on its own.
 MAX_LINE_CHARS = 2_000
@@ -124,7 +129,10 @@ def _render(line: str, show_trailing: bool) -> list[str]:
     trailing = line[len(line.rstrip()) :]
     if len(body) > MAX_LINE_CHARS:
         cut = len(body) - MAX_LINE_CHARS
-        body = f"{body[:MAX_LINE_CHARS]}… [{cut} more characters]"
+        # The digest of the whole line tells apart two long lines that differ
+        # only after the cut, which would otherwise render identically.
+        digest = hashlib.sha256(line.encode("utf-8")).hexdigest()
+        body = f"{body[:MAX_LINE_CHARS]}… [{cut} more characters, sha256 {digest[:12]}]"
     if show_trailing:
         body = f"{body}  [trailing {json.dumps(trailing)}]"
     out = [body]
@@ -133,8 +141,9 @@ def _render(line: str, show_trailing: bool) -> list[str]:
     return out
 
 
-def _strip(line: str) -> str:
-    return line.rstrip()
+def _trailing_only(line: str, counterpart: str | None) -> bool:
+    """Whether ``line`` differs from ``counterpart`` only after its text."""
+    return counterpart is not None and line.rstrip() == counterpart.rstrip()
 
 
 def _hunk_range(start: int, length: int) -> str:
@@ -225,14 +234,14 @@ def diff_texts(
             olds, news = a[i1:i2], b[j1:j2]
             # When a line changed only in trailing whitespace or its ending,
             # the text alone would print two identical-looking lines; spell
-            # the trailing characters out instead.
-            stripped_new = {_strip(line) for line in news}
-            stripped_old = {_strip(line) for line in olds}
-            for line in olds:
-                show = _strip(line) in stripped_new
+            # the trailing characters out instead. Lines are paired by their
+            # position within the replaced block, which is how a reader
+            # compares the '-' and '+' runs.
+            for k, line in enumerate(olds):
+                show = _trailing_only(line, news[k] if k < len(news) else None)
                 hunk.extend(_prefixed("-", _render(line, show)))
-            for line in news:
-                show = _strip(line) in stripped_old
+            for k, line in enumerate(news):
+                show = _trailing_only(line, olds[k] if k < len(olds) else None)
                 hunk.extend(_prefixed("+", _render(line, show)))
         size = sum(len(line.encode("utf-8")) + 1 for line in hunk)
         if used + size > max_bytes:

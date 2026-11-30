@@ -425,6 +425,8 @@ async def test_oversize_version_is_not_compared(diff_versions, fake_client):
     assert result.diff is None
     assert _OLD in result.reason
     assert result.from_version.size is None
+    # The other side is not downloaded once the result is decided.
+    fake_client.webdav.stream_to_file.assert_not_called()
 
 
 async def test_diff_refuses_a_current_revision_that_changed(diff_versions, fake_client):

@@ -300,7 +300,9 @@ result = await nc_webdav_diff_versions(
   differ only in whitespace.
 - **Bounds.** Each version is downloaded only up to 4 MiB; past that the
   result is `not_compared`. The diff is cut at a line boundary after 64 KiB
-  (`truncated`), a single line is cut after 2,000 characters, and a changed
+  (`truncated`), a single line is cut after 2,000 characters (with a digest of
+  the whole line, so lines that differ only after the cut still look
+  different), and a changed
   region too large to diff cheaply is reported as `different` with no diff.
   `context_lines` (0–20, default 3) sets the unchanged lines around each
   change.

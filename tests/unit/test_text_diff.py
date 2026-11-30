@@ -132,17 +132,40 @@ def test_empty_side_has_no_endings():
 
 def test_long_line_is_cut():
     result = _diff("a\n", "b" * 10_000 + "\n")
-    assert "more characters]" in result.diff
+    assert "more characters, sha256 " in result.diff
     assert len(result.diff) < 3 * text_diff.MAX_LINE_CHARS
 
 
+def test_long_lines_differing_after_the_cut_render_differently():
+    prefix = "x" * (text_diff.MAX_LINE_CHARS + 10)
+    result = _diff(prefix + "old\n", prefix + "new\n")
+    removed = next(
+        line
+        for line in result.diff.split("\n")
+        if line[:1] == "-" and not line.startswith("---")
+    )
+    added = next(
+        line
+        for line in result.diff.split("\n")
+        if line[:1] == "+" and not line.startswith("+++")
+    )
+    assert removed[1:] != added[1:]
+
+
+def test_trailing_annotation_pairs_lines_by_position():
+    # "b" moved within the replaced block: it is not a trailing-only change of
+    # the line it is paired with, so it gets no annotation.
+    result = _diff("a\nb \n", "b\nc\n", context=0)
+    assert "[trailing" not in result.diff
+
+
 def test_output_is_cut_at_a_line_boundary_but_counts_stay_exact():
-    before = "".join(f"line {i}\n" for i in range(5_000))
-    after = "".join(f"LINE {i}\n" for i in range(5_000))
+    before = "".join(f"line {i}\n" for i in range(1_000))
+    after = "".join(f"LINE {i}\n" for i in range(1_000))
     result = _diff(before, after, max_bytes=2_000)
     assert result.truncated is True
     assert len(result.diff.encode()) <= 2_000
-    assert (result.lines_added, result.lines_removed) == (5_000, 5_000)
+    assert (result.lines_added, result.lines_removed) == (1_000, 1_000)
     assert all(
         line.startswith(("---", "+++", "@@", " ", "-", "+"))
         for line in result.diff.split("\n")
