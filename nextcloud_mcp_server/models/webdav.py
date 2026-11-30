@@ -246,7 +246,7 @@ class GrepFileResponse(BaseResponse):
     etag: str | None = Field(
         None, description="ETag of the content that was searched, when available"
     )
-    content_type: str = Field(description="MIME content type")
+    content_type: str = Field(description="MIME content type of the searched file")
     size: int = Field(description="File size in bytes")
     matches: list[GrepMatch] = Field(
         default_factory=list,

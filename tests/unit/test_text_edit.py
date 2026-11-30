@@ -635,6 +635,12 @@ def test_grep_ignores_line_endings_and_bom():
     assert "\r" not in found.content
 
 
+def test_grep_keeps_a_lone_trailing_cr_as_content():
+    """Only a full CRLF or LF is a line ending; a final lone CR is text."""
+    found = _grep(b"a\r", "a\r")
+    assert found.matches == [(1, [1])]
+
+
 def test_grep_merges_context_and_separates_groups():
     body = "".join(
         "hit\n" if i in (3, 5, 9) else f"l{i}\n" for i in range(1, 11)

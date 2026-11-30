@@ -421,6 +421,50 @@ def _columns(text: str, query: str, limit: int) -> tuple[list[int], int]:
     return columns, count
 
 
+def _strip_eol(raw: bytes) -> bytes:
+    """Drop one ``\\n`` or ``\\r\\n``. A lone ``\\r`` is content, so it stays."""
+    if raw.endswith(b"\r\n"):
+        return raw[:-2]
+    return raw.removesuffix(b"\n")
+
+
+def _clip(text: str, focus: int, limit: int) -> str:
+    """At most ``limit`` characters of ``text`` around index ``focus``, with
+    ``…`` where something was cut."""
+    start = max(0, min(focus - limit // 2, len(text) - limit))
+    end = start + limit
+    return ("…" if start else "") + text[start:end] + ("…" if end < len(text) else "")
+
+
+class _Excerpt:
+    """Numbered lines for :func:`grep_lines`, capped at ``max_bytes``."""
+
+    def __init__(self, max_bytes: int, max_line_chars: int) -> None:
+        self.max_bytes = max_bytes
+        self.max_line_chars = max_line_chars
+        self.out: list[str] = []
+        self.size = 0
+        self.last = 0
+        self.truncated = False
+        self.cut = False
+
+    def show(self, num: int, text: str, focus: int = 0) -> None:
+        if self.truncated:
+            return
+        if len(text) > self.max_line_chars:
+            text = _clip(text, focus, self.max_line_chars)
+            self.cut = True
+        gap = "--\n" if self.last and num > self.last + 1 else ""
+        entry = f"{gap}{num:>6}\t{text}\n"
+        size = len(entry.encode())
+        if self.size + size > self.max_bytes:
+            self.truncated = True
+            return
+        self.out.append(entry)
+        self.size += size
+        self.last = num
+
+
 def grep_lines(
     lines: Iterable[bytes],
     query: str,
@@ -449,76 +493,49 @@ def grep_lines(
             known to be complete, so it is not reported as one.
     """
     matches: list[tuple[int, list[int]]] = []
-    out: list[str] = []
-    out_bytes = 0
-    content_truncated = lines_cut = columns_cut = False
-    last_shown = 0
+    excerpt = _Excerpt(max_bytes, max_line_chars)
     before: deque[tuple[int, str]] = deque(maxlen=context)
     after_until = 0
     matching = occurrences = scanned = 0
+    columns_cut = False
     complete = True
 
-    def show(num: int, text: str, focus: int = 0) -> None:
-        nonlocal out_bytes, content_truncated, lines_cut, last_shown
-        if content_truncated:
-            return
-        if len(text) > max_line_chars:
-            start = max(0, min(focus - max_line_chars // 2, len(text) - max_line_chars))
-            end = start + max_line_chars
-            text = (
-                ("…" if start else "")
-                + text[start:end]
-                + ("…" if end < len(text) else "")
-            )
-            lines_cut = True
-        gap = "--\n" if last_shown and num > last_shown + 1 else ""
-        entry = f"{gap}{num:>6}\t{text}\n"
-        size = len(entry.encode())
-        if out_bytes + size > max_bytes:
-            content_truncated = True
-            return
-        out.append(entry)
-        out_bytes += size
-        last_shown = num
-
     for num, raw in enumerate(lines, start=1):
+        # Checked every 1024 lines only: the download ceiling bounds what a few
+        # huge lines between checks can cost.
         if deadline is not None and num % 1024 == 0 and time.monotonic() > deadline:
             complete = False
             break
         scanned = num
         # utf-8-sig on line 1 drops a byte-order mark, so columns count from
         # the first real character.
-        text = (
-            raw.removesuffix(b"\n")
-            .removesuffix(b"\r")
-            .decode("utf-8-sig" if num == 1 else "utf-8")
-        )
+        text = _strip_eol(raw).decode("utf-8-sig" if num == 1 else "utf-8")
         columns, count = _columns(text, query, max_columns)
-        if columns:
+        if count:
             matching += 1
             occurrences += count
             columns_cut = columns_cut or count > len(columns)
-            if len(matches) < max_matches:
-                matches.append((num, columns))
-                for line in before:
-                    show(*line)
-                before.clear()
-                show(num, text, columns[0] - 1)
-                after_until = num + context
-                continue
-        if num <= after_until:
-            show(num, text)
+        if count and len(matches) < max_matches:
+            matches.append((num, columns))
+            for line in before:
+                excerpt.show(*line)
+            before.clear()
+            excerpt.show(num, text, columns[0] - 1)
+            after_until = num + context
+        elif num <= after_until:
+            # A match past max_matches can show up here as context only.
+            excerpt.show(num, text)
         else:
             before.append((num, text))
 
     return GrepResult(
         matches=matches,
-        content="".join(out),
+        content="".join(excerpt.out),
         matching_lines=matching,
         occurrences=occurrences,
         lines_scanned=scanned,
         complete=complete,
-        content_truncated=content_truncated,
-        lines_cut=lines_cut,
+        content_truncated=excerpt.truncated,
+        lines_cut=excerpt.cut,
         columns_cut=columns_cut,
     )
