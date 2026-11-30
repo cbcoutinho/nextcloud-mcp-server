@@ -102,6 +102,11 @@ _TODO_DONE_STATUSES = frozenset({"COMPLETED", "CANCELLED"})
 _EVENT_REMINDER_DESCRIPTION = "Event reminder"
 _TODO_REMINDER_DESCRIPTION = "Todo reminder"
 
+_TODO_RRULE_NEEDS_DTSTART = (
+    "a recurring todo needs dtstart: RFC 5545 anchors the recurrence rule to "
+    "DTSTART, so pass dtstart (e.g. the same value as due) with recurrence_rule"
+)
+
 # The VALARM actions Nextcloud actually schedules (ReminderService::REMINDER_TYPES).
 # RFC 5545 permits other IANA/X- tokens, which it stores but silently ignores.
 _VALARM_ACTIONS = frozenset({"DISPLAY", "EMAIL", "AUDIO"})
@@ -293,6 +298,83 @@ def _until_anchor(dtstart: Any, start_str: str | None) -> Any:
         if caller.tzinfo is not None:
             return caller
     return dtstart
+
+
+def _drop_recurrence(component: Any, data: dict[str, Any]) -> None:
+    """Remove the series for ``recurring=False``, saying what else it discards."""
+    if data.get("recurrence_end_date"):
+        logger.warning(
+            "recurring=False was passed in the same update that "
+            "set recurrence_end_date, so the series is removed "
+            "and the end date has nothing to bound"
+        )
+    if data.get("recurrence_rule"):
+        logger.warning(
+            "recurring=False was passed in the same update that "
+            "set recurrence_rule, so the series is removed and "
+            "the new rule is discarded"
+        )
+    if "RRULE" in component:
+        del component["RRULE"]
+
+
+def _apply_recurrence_update(
+    component: Any, data: dict[str, Any], start_str: str | None, kind: str
+) -> None:
+    """Apply the recurrence fields of a partial update to a VEVENT or VTODO.
+
+    ``recurring=False`` clears the series, which previously required passing
+    recurrence_rule="" instead — the flag itself did nothing. An end date may be
+    applied to a rule supplied now or to the one already stored.
+
+    Call this *after* the new DTSTART has been written: UNTIL's value type
+    follows DTSTART, and reading the replaced value would emit exactly the
+    mismatched RRULE that makes clients discard the recurrence set. ``start_str``
+    is DTSTART as the caller wrote it, for anchoring a date-only UNTIL, and
+    ``kind`` names the component in log messages.
+    """
+    if data.get("recurring") is False:
+        _drop_recurrence(component, data)
+        return
+
+    if "recurrence_rule" not in data and "recurrence_end_date" not in data:
+        return
+
+    caller_supplied_rule = "recurrence_rule" in data
+    rrule_str = (
+        data["recurrence_rule"]
+        if caller_supplied_rule
+        else _rrule_to_string(component.get("rrule"))
+    )
+    if rrule_str:
+        end_date = data.get("recurrence_end_date", "")
+        if end_date:
+            dtstart = component.get("dtstart")
+            rrule_str = _rrule_with_until(
+                rrule_str,
+                end_date,
+                _until_anchor(dtstart.dt if dtstart else None, start_str),
+                replace=not caller_supplied_rule,
+            )
+        component["RRULE"] = vRecur.from_ical(rrule_str)
+    elif "RRULE" in component:
+        if data.get("recurrence_end_date"):
+            logger.warning(
+                "recurrence_rule was cleared in the same update "
+                "that set recurrence_end_date, so the series is "
+                "removed and the end date has nothing to bound"
+            )
+        del component["RRULE"]
+    elif data.get("recurrence_end_date"):
+        # No stored rule and none supplied: there is nothing for the end date
+        # to bound, and inventing a series from an end date alone would be a
+        # guess.
+        logger.warning(
+            "recurrence_end_date was given but the %s has no "
+            "recurrence rule, so it has no effect; pass "
+            "recurrence_rule as well to make it recur",
+            kind,
+        )
 
 
 def _occurrence_is_done(component: Any) -> bool:
@@ -2557,73 +2639,13 @@ class CalendarClient:
                 # Handle dates
                 used_timezones = self._apply_date_updates(component, event_data)
 
-                # Handle recurrence. ``recurring=False`` clears the series, which
-                # previously required passing recurrence_rule="" instead — the
-                # flag itself did nothing. An end date may be applied to a rule
-                # supplied now or to the one already stored.
-                #
-                # This must run *after* _apply_date_updates: UNTIL's value type
-                # follows DTSTART, so an update that flips all_day and sets
-                # recurrence_end_date in one call has to see the DTSTART being
-                # written, not the one being replaced. Reading the stored value
-                # here would emit exactly the mismatched RRULE that makes clients
-                # discard the recurrence set.
-                if event_data.get("recurring") is False:
-                    if event_data.get("recurrence_end_date"):
-                        logger.warning(
-                            "recurring=False was passed in the same update that "
-                            "set recurrence_end_date, so the series is removed "
-                            "and the end date has nothing to bound"
-                        )
-                    if event_data.get("recurrence_rule"):
-                        logger.warning(
-                            "recurring=False was passed in the same update that "
-                            "set recurrence_rule, so the series is removed and "
-                            "the new rule is discarded"
-                        )
-                    if "RRULE" in component:
-                        del component["RRULE"]
-                elif (
-                    "recurrence_rule" in event_data
-                    or "recurrence_end_date" in event_data
-                ):
-                    caller_supplied_rule = "recurrence_rule" in event_data
-                    rrule_str = (
-                        event_data["recurrence_rule"]
-                        if caller_supplied_rule
-                        else _rrule_to_string(component.get("rrule"))
-                    )
-                    if rrule_str:
-                        end_date = event_data.get("recurrence_end_date", "")
-                        if end_date:
-                            dtstart = component.get("dtstart")
-                            rrule_str = _rrule_with_until(
-                                rrule_str,
-                                end_date,
-                                _until_anchor(
-                                    dtstart.dt if dtstart else None,
-                                    event_data.get("start_datetime"),
-                                ),
-                                replace=not caller_supplied_rule,
-                            )
-                        component["RRULE"] = vRecur.from_ical(rrule_str)
-                    elif "RRULE" in component:
-                        if event_data.get("recurrence_end_date"):
-                            logger.warning(
-                                "recurrence_rule was cleared in the same update "
-                                "that set recurrence_end_date, so the series is "
-                                "removed and the end date has nothing to bound"
-                            )
-                        del component["RRULE"]
-                    elif event_data.get("recurrence_end_date"):
-                        # No stored rule and none supplied: there is nothing for
-                        # the end date to bound, and inventing a series from an
-                        # end date alone would be a guess.
-                        logger.warning(
-                            "recurrence_end_date was given for an event with no "
-                            "recurrence rule, so it has no effect; pass "
-                            "recurrence_rule as well to make the event recur"
-                        )
+                # Handle recurrence. This must run *after* _apply_date_updates:
+                # UNTIL's value type follows DTSTART, so an update that flips
+                # all_day and sets recurrence_end_date in one call has to see
+                # the DTSTART being written, not the one being replaced.
+                _apply_recurrence_update(
+                    component, event_data, event_data.get("start_datetime"), "event"
+                )
 
                 # Update timestamps
                 now = dt.datetime.now(dt.UTC)
@@ -2728,11 +2750,27 @@ class CalendarClient:
         if due:
             todo.add("due", vDDDTypes(self._parse_todo_date(due, date_only=date_only)))
 
-        if dtstart:
-            todo.add(
-                "dtstart",
-                vDDDTypes(self._parse_todo_date(dtstart, date_only=date_only)),
-            )
+        dtstart_value = (
+            self._parse_todo_date(dtstart, date_only=date_only) if dtstart else None
+        )
+        if dtstart_value is not None:
+            todo.add("dtstart", vDDDTypes(dtstart_value))
+
+        # Recurrence. RFC 5545 §3.8.2.4 requires DTSTART on any component with
+        # an RRULE, and the read side anchors the expansion there; a rule
+        # without one would be stored but never resolve to an occurrence.
+        recurrence_rule = todo_data.get("recurrence_rule", "")
+        if recurrence_rule:
+            if dtstart_value is None:
+                raise ValueError(_TODO_RRULE_NEEDS_DTSTART)
+            recurrence_end_date = todo_data.get("recurrence_end_date", "")
+            if recurrence_end_date:
+                recurrence_rule = _rrule_with_until(
+                    recurrence_rule,
+                    recurrence_end_date,
+                    _until_anchor(dtstart_value, dtstart),
+                )
+            todo.add("rrule", vRecur.from_ical(recurrence_rule))
 
         # Completed timestamp
         completed = todo_data.get("completed", "")
@@ -2988,6 +3026,17 @@ class CalendarClient:
                     parsed = self._parse_todo_date(value, date_only=date_only)
                     component[prop.upper()] = vDDDTypes(parsed)
                     logger.debug("Set %s to %s", prop.upper(), parsed)
+
+                # Recurrence, after the dates so UNTIL follows the new DTSTART.
+                _apply_recurrence_update(
+                    component, todo_data, todo_data.get("dtstart"), "todo"
+                )
+                if (
+                    todo_data.get("recurrence_rule")
+                    and "RRULE" in component
+                    and "DTSTART" not in component
+                ):
+                    raise ValueError(_TODO_RRULE_NEEDS_DTSTART)
 
                 # Handle completed date
                 if "completed" in todo_data:
