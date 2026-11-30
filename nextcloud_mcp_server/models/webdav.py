@@ -436,6 +436,104 @@ class ReadVersionResponse(ReadFileResponse):
     )
 
 
+class DiffRevision(BaseModel):
+    """One side of a version comparison."""
+
+    version_id: str = Field(
+        description="Version id, as nc_webdav_list_versions lists it"
+    )
+    is_current: bool = Field(
+        description="True when this side is the file's current content"
+    )
+    etag: Optional[str] = Field(
+        None,
+        description=(
+            "The live file's ETag, set only when is_current is true. It is the "
+            "value to pass as nc_webdav_write_file's if_match"
+        ),
+    )
+    revision_etag: Optional[str] = Field(
+        None,
+        description=(
+            "ETag of this revision (its revision id). Never a write precondition"
+        ),
+    )
+    modified: Optional[str] = Field(None, description="Last-modified of this version")
+    label: Optional[str] = Field(None, description="Version label, when set")
+    author: Optional[str] = Field(
+        None, description="User id of whoever created this revision, when recorded"
+    )
+    content_type: Optional[str] = Field(None, description="MIME type as served")
+    size: Optional[int] = Field(
+        None, description="Size in bytes, when the content was downloaded"
+    )
+    line_count: Optional[int] = Field(
+        None, description="Number of lines, when the content was decoded as text"
+    )
+    line_endings: Optional[Literal["lf", "crlf", "cr", "mixed", "none"]] = Field(
+        None,
+        description=(
+            "Line endings used, when decoded as text. 'none' means a single "
+            "line without an ending, or an empty file"
+        ),
+    )
+    final_newline: Optional[bool] = Field(
+        None, description="Whether the text ends with a line ending"
+    )
+    bom: Optional[bool] = Field(
+        None, description="Whether the text starts with a UTF-8 byte-order mark"
+    )
+
+
+class DiffVersionsResponse(BaseResponse):
+    """A line diff between two revisions of one file."""
+
+    path: str = Field(description="Path of the file compared")
+    file_id: str = Field(description="Nextcloud file id")
+    from_version: DiffRevision = Field(description="The 'before' side (lines '-')")
+    to_version: DiffRevision = Field(description="The 'after' side (lines '+')")
+    result: Literal["equal", "different", "not_compared"] = Field(
+        description=(
+            "'equal' and 'different' are decided on the complete bytes of both "
+            "revisions, never on the displayed diff. 'not_compared' means at "
+            "least one side could not be downloaded in full; see reason"
+        )
+    )
+    reason: Optional[str] = Field(
+        None,
+        description=(
+            "Why the result is 'not_compared', or why no diff is shown for "
+            "'different' revisions (not text, or too large to diff)"
+        ),
+    )
+    diff: Optional[str] = Field(
+        None,
+        description=(
+            "Unified diff from from_version to to_version. Line endings count: a "
+            "line whose only change is trailing whitespace or its ending shows "
+            'them escaped, as [trailing "\\r\\n"], and a last line without an '
+            "ending is followed by '\\ No newline at end of file'. None when "
+            "the revisions are equal or no diff could be made"
+        ),
+    )
+    truncated: bool = Field(
+        False,
+        description=(
+            "True when the diff was cut to fit the response. The result is still exact"
+        ),
+    )
+    whitespace_only: Optional[bool] = Field(
+        None,
+        description=(
+            "For text that differs: true when the revisions differ only in "
+            "whitespace, line endings or the final newline"
+        ),
+    )
+    lines_added: Optional[int] = Field(None, description="Lines added ('+')")
+    lines_removed: Optional[int] = Field(None, description="Lines removed ('-')")
+    context_lines: int = Field(description="Unchanged lines shown around a change")
+
+
 class RestoreVersionResponse(BaseResponse):
     """Outcome of rolling a file back to an earlier version."""
 

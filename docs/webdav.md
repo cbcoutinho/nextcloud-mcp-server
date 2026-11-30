@@ -15,6 +15,11 @@
 | `nc_webdav_copy_resource` | Copy files and directories |
 | `nc_webdav_list_comments` | Read the comments on a file |
 | `nc_webdav_create_comment` | Comment on a file, mentioning people to notify them |
+| `nc_webdav_list_versions` | List a file's stored versions and its current revision |
+| `nc_webdav_read_version` | Read one version of a file without restoring it |
+| `nc_webdav_diff_versions` | Show what changed between two versions of a text file, as a unified diff |
+| `nc_webdav_restore_version` | Roll a file back to an earlier version |
+| `nc_webdav_set_version_label` | Name a version as a checkpoint |
 
 ### WebDAV File System Access
 
@@ -264,6 +269,48 @@ be stripped again before quoting the text in an edit. A response is capped at
 minified JSON file, say) is returned cut off at a character boundary, with
 `line_end` naming that line and `parse_notes` saying that the rest of it is
 not available. Text inside the returned part can still be edited.
+
+### Comparing File Versions
+
+`nc_webdav_diff_versions` compares two entries from `nc_webdav_list_versions`
+(stored versions or the current revision, in either order) and returns a
+unified diff, so an agent can see what someone else changed without reading
+both versions in full. It never restores or modifies anything.
+
+```python
+versions = await nc_webdav_list_versions(path="Specs/Requirement.md")
+old, current = versions.versions[-1], versions.versions[0]
+result = await nc_webdav_diff_versions(
+    path="Specs/Requirement.md",
+    from_version_id=old.version_id,
+    to_version_id=current.version_id,
+)
+# result.result is "equal", "different" or "not_compared"
+```
+
+- **`result` is exact.** It is decided on the complete bytes of both versions,
+  never on the displayed diff. `equal` means byte-identical, so whitespace,
+  line endings, the final newline and a byte-order mark all count.
+- **Line endings are part of a line.** When a line's only change is trailing
+  whitespace or its ending, both sides show it escaped, e.g.
+  `-x  [trailing "\n"]` / `+x  [trailing "\r\n"]`. A last line without an
+  ending is followed by `\ No newline at end of file`, as in GNU diff. Each side
+  also reports `line_endings` (`lf`, `crlf`, `cr`, `mixed`, `none`),
+  `final_newline` and `bom`, and `whitespace_only` says whether the versions
+  differ only in whitespace.
+- **Bounds.** Each version is downloaded only up to 4 MiB; past that the
+  result is `not_compared`. The diff is cut at a line boundary after 64 KiB
+  (`truncated`), a single line is cut after 2,000 characters, and a changed
+  region too large to diff cheaply is reported as `different` with no diff.
+  `context_lines` (0–20, default 3) sets the unchanged lines around each
+  change.
+- **Text only.** Versions that are not UTF-8 text (by the same allow-list as
+  `nc_webdav_edit_file`) are still compared byte for byte, but no diff is
+  shown.
+- **Refusals.** An unknown version id, a version whose stored content has
+  expired, a current revision that changed during the comparison, and an
+  excluded-tag path are refused with an error. The current content is never
+  substituted for a missing version.
 
 ### Write Size Limit
 
