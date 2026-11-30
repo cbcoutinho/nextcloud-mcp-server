@@ -300,6 +300,24 @@ def _until_anchor(dtstart: Any, start_str: str | None) -> Any:
     return dtstart
 
 
+def _drop_recurrence(component: Any, data: dict[str, Any]) -> None:
+    """Remove the series for ``recurring=False``, saying what else it discards."""
+    if data.get("recurrence_end_date"):
+        logger.warning(
+            "recurring=False was passed in the same update that "
+            "set recurrence_end_date, so the series is removed "
+            "and the end date has nothing to bound"
+        )
+    if data.get("recurrence_rule"):
+        logger.warning(
+            "recurring=False was passed in the same update that "
+            "set recurrence_rule, so the series is removed and "
+            "the new rule is discarded"
+        )
+    if "RRULE" in component:
+        del component["RRULE"]
+
+
 def _apply_recurrence_update(
     component: Any, data: dict[str, Any], start_str: str | None, kind: str
 ) -> None:
@@ -316,20 +334,7 @@ def _apply_recurrence_update(
     ``kind`` names the component in log messages.
     """
     if data.get("recurring") is False:
-        if data.get("recurrence_end_date"):
-            logger.warning(
-                "recurring=False was passed in the same update that "
-                "set recurrence_end_date, so the series is removed "
-                "and the end date has nothing to bound"
-            )
-        if data.get("recurrence_rule"):
-            logger.warning(
-                "recurring=False was passed in the same update that "
-                "set recurrence_rule, so the series is removed and "
-                "the new rule is discarded"
-            )
-        if "RRULE" in component:
-            del component["RRULE"]
+        _drop_recurrence(component, data)
         return
 
     if "recurrence_rule" not in data and "recurrence_end_date" not in data:

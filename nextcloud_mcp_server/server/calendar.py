@@ -1251,8 +1251,8 @@ def configure_calendar_tools(mcp: MCPServer):
             reminders: Ordered list of alarms. See ``nc_calendar_create_event``
                 for the shape.
             recurrence_rule: RFC5545 RRULE making the todo recur (e.g.,
-                "FREQ=MONTHLY;BYMONTHDAY=1"). Requires ``dtstart``, which
-                anchors the series; pass the same value as ``due`` if unsure.
+                "FREQ=MONTHLY"). Requires ``dtstart``, which anchors the
+                series. Pass the same value as ``due`` if unsure.
             recurrence_end_date: Date (or ISO datetime) the series stops
                 recurring, written as the rule's ``UNTIL``. Inclusive. Leave
                 empty when ``recurrence_rule`` already carries ``UNTIL`` or
@@ -1343,8 +1343,9 @@ def configure_calendar_tools(mcp: MCPServer):
             recurrence_rule: New RFC5545 RRULE, replacing the stored one.
                 ``""`` removes the series. The todo needs a ``dtstart``.
             recurrence_end_date: Date the series stops recurring. Alone it
-                re-bounds the *stored* rule, replacing any ``UNTIL``/``COUNT``;
-                with a ``recurrence_rule`` that already bounds itself it raises.
+                re-bounds the *stored* rule, replacing any ``UNTIL``/``COUNT``.
+                Combined with a ``recurrence_rule`` that already bounds itself
+                it raises.
             etag: The ETag you read this todo with (from nc_calendar_list_todos
                 or a previous update). The write is refused if the todo changed
                 since, so your read-modify-write cycle cannot silently discard
