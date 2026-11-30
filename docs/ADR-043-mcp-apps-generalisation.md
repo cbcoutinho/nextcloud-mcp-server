@@ -169,13 +169,35 @@ claim cites code, a PR or public documentation.
 - `tools/call` for the tools bound to its own URI;
 - `ui/notifications/size-changed`.
 
-**Tier 2, optional.** A view feature-detects each of these (from `hostContext`
-or a rejected request) and hides the matching UI when it is missing:
+`tools/call` from a view is itself gated: the spec requires the host to
+advertise `hostCapabilities.serverTools` in the `ui/initialize` result. A view
+checks it. Without it, the view shows the launch result's text and deep link
+(§6) instead of a broken UI. Today's viewer assumes `tools/call` works and
+doesn't check, which is a spec violation to fix.
+
+**Tier 2, optional.** A view feature-detects each of these (from
+`hostCapabilities`, `hostContext` or a rejected request) and hides the
+matching UI when it is missing:
 
 - `ui/message`;
 - `ui/update-model-context`;
 - `ui/request-display-mode`;
-- `host-context-changed` theming.
+- `host-context-changed` theming;
+- `ui/open-link` (`openLinks`), for the deep link to the original (§6);
+- `resources/read` (`serverResources`), for the resource-based reads in §5.
+  The spec lets a host advertise this and still block or gate individual
+  reads (sandbox rule 8), so a rejected read falls back to Tier 1 paging too;
+- `ui/download-file` (`downloadFile`, draft spec only), for saving the
+  original to the user's machine.
+
+**The launch result says what the user may do.** A view can't list the tools
+the host will let it call, and a host may silently drop tools the user's token
+doesn't cover (Astrolabe's `ViewTools` drops `apply_changes` without
+`files.write`). So the launch tool's `structuredContent` carries a `can`
+object, for example `can: {save: false}`. The server computes it with the same
+scope check `require_scopes` applies, so the two can't drift. The view hides
+controls whose action is false, instead of offering a save that fails. This
+is portable: it needs nothing from the host.
 
 **Self-contained.** A view makes **no network requests**. Every script, style,
 font and wasm module is inlined at serve time, and data arrives only through
@@ -274,6 +296,30 @@ server promises to keep. The server side of that promise is `effect` (§2).
     silently re-applies them to a different version. `preview_changes` and
     `apply_changes` already take the etag, so the server rejects stale
     changes too.
+- **Text content is paged the same way.** Non-PDF files get a text mode in
+  the same view, fed by a paged app tool such as
+  `read_document_text(file_id, offset, window)`, guarded by the etag like the
+  byte reads. Plain text and markdown come first; CSV tables and other formats
+  follow as separate work. Images render from the paged byte reads as a blob
+  URL, so the view stays self-contained.
+- **Passage lists are paged.** `open_document` returns the first page of
+  indexed passages with a cursor, instead of a fixed cap (today
+  `MAX_CHUNKS = 1000`, which silently loses later passages). The first page
+  always includes the focus passage, wherever it sits in the document.
+- **Focus can be given by offset.** Besides `chunk_index`, the launch tool
+  accepts `chunk_start` / `chunk_end` and resolves them on the server. Links
+  already in assistant histories and unified-search results carry only
+  offsets, and they outlive any Astrolabe release.
+- **Resource reads are an optional fast path, not the base.** A per-user,
+  short-lived file resource read through `resources/read` could serve both a
+  view (Tier 2, `serverResources`) and a model host that stores the file in
+  its sandbox (GH #2005). It doesn't replace paged `tools/call` reads:
+  - not every host proxies `resources/read` from a view;
+  - a blob comes back as one base64 response, with no range or paging in the
+    spec, so large files still need the paged tool.
+  - If adopted, the resource URI is never the authorization: the server
+    re-checks scopes and file access on every read, and binds the resource to
+    the user and the etag.
 - **Size budget for a view.** A view's `resources/read` stays under **3 MB**
   (today ~2 MB). It is measured on the **serialized `resources/read` JSON
   response**, the wire payload including escaping, not the raw HTML. This
@@ -292,7 +338,9 @@ Every launch tool returns:
 
 - **Text** that answers the user's question on its own;
 - an ADR-035 **deep link** to the same object in Nextcloud/Astrolabe;
-- **`structuredContent`** for the view.
+- **`structuredContent`** for the view, including the same deep link as a
+  `deep_link` field. The view offers it through `ui/open-link` when the host
+  advertises `openLinks`.
 
 `client_supports_apps(ctx)` (python-sdk 2.x, `mcp/server/apps.py`) may be used
 to trim the text when a view will render, but never to drop the deep link.
@@ -315,6 +363,19 @@ to trim the text when a view will render, but never to drop the deep link.
   - a `read_document_bytes` whose `inputSchema` has no `offset` → the view
     falls back to a single unpaged read;
   - an unknown tool → the existing 404/refusal path.
+- **Show a view entry point only when the server lists it.** Whether to show
+  "Open in App" comes from the cached `tools/list` (a launch tool with
+  `_meta.ui.resourceUri` is present), not from a new `/api/v1/status` field. A
+  status flag would be a second source of truth for the same fact. If the
+  listing fails or the tool is absent, hide the entry point. Today it shows
+  unconditionally, and an older server answers with a 502.
+- **Advertise only what is wired up.**
+  - `message` goes in `hostCapabilities` only when the agent is available.
+  - `serverResources` goes in only once a resource-read proxy exists. That
+    proxy needs the same guards as `callTool`: it accepts only resource URIs
+    the open view's server declares, and for a per-user file resource it
+    checks the URI belongs to the file the view was opened for. Without that
+    allowlist, a view could read any resource on the server.
 - **Document `ui/message`.** The Assistant answers it with a separate agent.
   The ADR records this as an Astrolabe choice, not part of the contract. Views
   must not assume the message lands in the user's chat.
@@ -401,9 +462,34 @@ Moving Astrolabe to protocol 2026-07-28 would remove the need for the
 stateless workaround. That protocol drops sessions and the handshake, so every
 request stands alone, and it adds an `Mcp-Method` header to match on.
 
-**B. View ↔ host postMessage: e2e, not Pact.** Two pieces, both tied to the
-apps spec version, so a spec bump fails both sides:
+**B. View ↔ host postMessage: e2e, not Pact.** Three pieces, all tied to the
+apps spec version, so a spec bump fails every side:
 
+- **Baseline first, with sunpeak.** Before any of the breaking changes here,
+  record what today's viewer does, so later changes are judged against a
+  baseline rather than memory. [sunpeak](https://github.com/Alignbase/sunpeak)
+  (MIT) fits this:
+  - `sunpeak test` (Playwright fixtures) connects to the running MCP server
+    over `/mcp`, so it works with a Python server. Auth is a `-H
+    "Authorization: Bearer …"` header.
+  - Its simulated Claude and ChatGPT hosts advertise the capabilities those
+    hosts report (sunpeak says it checked them against production Claude on
+    2026-05-13). That gives the Tier 2 feature-detection paths a test without
+    real accounts.
+  - Simulation fixtures (JSON tool inputs and results) pin view states, such as
+    a scanned page, staged redactions, or a stale etag.
+  - It replaced MCPJam, which we removed because it didn't run locally and
+    sent analytics to the cloud. sunpeak's source (0.20.102, read on
+    2026-12-01) has no analytics client. Its only outbound requests are an npm
+    version check in `sunpeak upgrade`, Anthropic-hosted fonts in the simulated
+    Claude host, and model APIs for evals, which we don't use. CI runs it with
+    outbound network blocked, to keep that true across upgrades, and pins an
+    exact version.
+- **What sunpeak doesn't cover: a strict, Tier 1-only host.** Its iframe CSP
+  allows `'unsafe-inline' 'unsafe-eval' blob:` and the declared
+  `resourceDomains`, so it would not have caught the claude.ai block that
+  PR #1913 worked around. Its hosts also advertise the full capability set, so
+  they never exercise Tier 1 alone. That stays our own small harness, below.
 - **MCP server side**: a fake-host harness (an iframe with
   `sandbox="allow-scripts"` and claude.ai's restrictive CSP) loads each view in
   Playwright under Chromium and Firefox, answers Tier 1 only, and asserts the
@@ -419,9 +505,17 @@ Nextcloud (ADR-029, *Upstream Nextcloud apps*).
 
 ### 10. Exit criteria for the validation phase (Proposed → Accepted)
 
-- [ ] A second view built on `app_tool` / `register_view`. Candidates: SAR
-      case review, search-results map (PCA coordinates already exist), Deck
-      board.
+- [ ] A second view built on `app_tool` / `register_view`. Candidates:
+      - **Record view (preferred):** text with chunk context for indexed items
+        that aren't files (notes, Deck cards, calendar, mail, news). Today
+        Astrolabe's chunk viewer is the only viewer these have. Widening
+        `open_document` to `(doc_type, doc_id)` was rejected as the premature
+        generalisation §8 warns about. Until this view exists, Astrolabe keeps
+        a minimal fallback for those types, so its chunk viewer can be removed
+        for files first.
+      - SAR case review.
+      - Search-results map (PCA coordinates already exist).
+      - Deck board.
   - It may be read-only or copy-only.
   - §4's fail-closed path is exercised regardless, by a unit test: an
     `effect="in_place"` tool is refused without elicitation, and runs after an
@@ -445,12 +539,18 @@ Listed so the gap between Proposed and Accepted is visible, not silent:
 
 | Work | Board | Covers |
 |---|---|---|
+| sunpeak baseline of today's viewer (pinned version, outbound network blocked, fixtures for the main states) | 11 | §9B |
 | Pact: Astrolabe ⇄ MCP JSON-RPC surface (consumer + provider, test-only stateless app factory) | 11 | §9A |
 | View harness: sandboxed Playwright host, Tier 1 only, scanned-page case, size-budget test | 11 | §9B, §5 |
 | `app_tool` / `register_view` + `effect` + `nextcloud-mcp/version` | 12 | §2, §4 |
 | Paged, etag-guarded `read_document_bytes` / `preview_changes` (breaking) | 12 | §5 |
 | Viewer without the index (no chunk geometry) | 12 | §2, problem 3 |
-| Astrolabe general host (per-URI, schema validation, version cache, degradation) | 12 | §7 |
+| Viewer text mode (`read_document_text`) and image rendering; CSV later | 12 | §5 |
+| Paged passage list, focus by offset | 12 | §5 |
+| `can` in launch results; view checks `serverTools`; `deep_link` in `structuredContent` | 12 | §3, §6 |
+| Record view for non-file items (second-view candidate) | 12 | §10 |
+| Astrolabe general host (per-URI, schema validation, version cache, degradation, entry point from `tools/list`, `serverResources` proxy with allowlist) | 12 | §7 |
+| Resource-based file reads for views and model sandboxes (GH #2005), after host support is measured | 12 | §5 |
 | Re-test claude.ai `resourceDomains` with a minimal view | 12 | Open question 4 |
 
 ## Alternatives considered
@@ -466,6 +566,13 @@ Listed so the gap between Proposed and Accepted is visible, not silent:
 - **Pact message contracts for postMessage.** Possible, but the counterpart is a
   spec-defined protocol rather than a service we version, and a browser harness
   tests what actually breaks (CSP, sandbox, rendering). Rejected in favour of §9B.
+- **Resource reads as the only byte transport** (GH #2005). Attractive: one
+  mechanism for views and model sandboxes, no base64 in tool results. Not
+  adopted as the base, because `resources/read` from a view is a host option
+  (`serverResources`) and blobs have no paging. Kept as a Tier 2 fast path
+  (§5).
+- **MCPJam as the view test host.** Removed earlier: it didn't run locally and
+  sent analytics to the cloud. sunpeak replaces it (§9B).
 - **Expose app tools to the model** (for example, a headless save). Out of scope
   here. The headless redaction design is card #1578, and its fail-closed rule
   matches §4.
@@ -506,3 +613,8 @@ Listed so the gap between Proposed and Accepted is visible, not silent:
 5. For views shown inline in the Assistant chat, should a newer `open_document`
    result update the existing widget in place (note 465798, 2026-11-24)? That is
    a host feature outside the spec, and it may belong in §7.
+6. Which hosts advertise `serverResources` and `downloadFile`, and do they
+   actually forward a view's `resources/read`? sunpeak records claude.ai
+   advertising both (2026-05-13), but advertising isn't forwarding. This decides
+   whether the §5 resource fast path and GH #2005 are worth building. Measure it
+   with the host caps in §10.
