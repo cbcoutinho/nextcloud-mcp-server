@@ -29,8 +29,9 @@ LineEndings = Literal["lf", "crlf", "cr", "mixed", "none"]
 # a cap on output lines would not give. The matcher runs with autojunk on (see
 # _middle_opcodes) because, with it off, repetitive lines took tens of seconds
 # inside this budget. A worker thread cannot be cancelled, so the budget stays
-# small rather than tuned to the average case. Typical edits are a few lines inside a large unchanged file, which the
-# prefix/suffix skip removes before this budget applies.
+# small rather than tuned to the average case. Typical edits are a few lines
+# inside a large unchanged file, which the prefix/suffix skip removes before
+# this budget applies.
 MAX_DIFF_CELLS = 2_000_000
 # And while neither side of that region is longer than this many lines.
 MAX_DIFF_SIDE_LINES = 50_000
@@ -103,12 +104,16 @@ def split_lines(text: str) -> list[str]:
     the Unicode separators, which would invent line breaks a line-based tool
     such as ``diff`` or ``git`` does not see.
     """
-    return _LINE.findall(text)
+    lines = _LINE.findall(text)
+    # The pattern can match empty only at the very end of the text.
+    if lines and not lines[-1]:
+        lines.pop()
+    return lines
 
 
-# A line with its ending, or a last line without one. The second branch needs
-# at least one character, so no empty match is produced at the end.
-_LINE = re.compile(r"[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+")
+# A line's text (possessive, so it never backtracks) and then its ending, or
+# the end of the text for a last line without one.
+_LINE = re.compile(r"[^\r\n]*+(?:\r\n|\r|\n|\Z)")
 
 
 def _render(line: str, show_trailing: bool) -> list[str]:
@@ -235,7 +240,11 @@ def _grouped_opcodes(
 
 def _group(codes: list[Opcode], n: int) -> list[list[Opcode]]:
     """Split opcodes into hunks with ``n`` lines of context, the same way
-    ``difflib.SequenceMatcher.get_grouped_opcodes`` does."""
+    ``difflib.SequenceMatcher.get_grouped_opcodes`` does.
+
+    Trims the first and last entries of ``codes`` in place; callers pass a
+    list built for this call.
+    """
     if not codes:
         return []
     if codes[0][0] == "equal":
@@ -286,7 +295,11 @@ def _render_run(sign: str, lines: list[str], counterparts: list[str]) -> Iterato
     """
     for k, line in enumerate(lines):
         counterpart = counterparts[k] if k < len(counterparts) else None
-        yield from _prefixed(sign, _render(line, _trailing_only(line, counterpart)))
+        # One item per source line, so the output cap never separates a line
+        # from its "\ No newline at end of file" marker.
+        yield "\n".join(
+            _prefixed(sign, _render(line, _trailing_only(line, counterpart)))
+        )
 
 
 def _count_changes(groups: list[list[Opcode]]) -> tuple[int, int]:
