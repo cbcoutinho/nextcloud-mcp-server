@@ -13,6 +13,11 @@ from .base import BaseResponse, StatusResponse
 ParseStatus = Literal["parsed", "failed", "skipped", "not_applicable"]
 ContentFormat = Literal["text", "markdown", "base64"]
 
+# Field descriptions shared by the version models.
+_VERSION_MODIFIED = "Last-modified of this version"
+_VERSION_LABEL = "Version label, when set"
+_FILE_ID = "Nextcloud file id"
+
 
 class FileInfo(BaseModel):
     """Model for file/directory information."""
@@ -367,7 +372,7 @@ class FileVersion(BaseModel):
 
     version_id: str = Field(description="Version id, needed to read or restore it")
     size: Optional[int] = Field(None, description="Size in bytes")
-    modified: Optional[str] = Field(None, description="Last-modified of this version")
+    modified: Optional[str] = Field(None, description=_VERSION_MODIFIED)
     content_type: Optional[str] = Field(None, description="MIME type of this version")
     revision_etag: Optional[str] = Field(
         None,
@@ -376,7 +381,7 @@ class FileVersion(BaseModel):
             "never pass it as nc_webdav_write_file's if_match"
         ),
     )
-    label: Optional[str] = Field(None, description="Version label, when set")
+    label: Optional[str] = Field(None, description=_VERSION_LABEL)
     author: Optional[str] = Field(
         None,
         description=(
@@ -397,7 +402,7 @@ class ListVersionsResponse(BaseResponse):
     """Versions of a file, including the current revision."""
 
     path: str = Field(description="Path the versions belong to")
-    file_id: str = Field(description="Nextcloud file id")
+    file_id: str = Field(description=_FILE_ID)
     current_etag: Optional[str] = Field(
         None,
         description=(
@@ -426,18 +431,23 @@ class ReadVersionResponse(ReadFileResponse):
             "which is then read from the file itself"
         )
     )
-    modified: Optional[str] = Field(None, description="Last-modified of this version")
+    modified: Optional[str] = Field(None, description=_VERSION_MODIFIED)
     revision_etag: Optional[str] = Field(
         None, description="ETag of this revision (its revision id)"
     )
-    label: Optional[str] = Field(None, description="Version label, when set")
+    label: Optional[str] = Field(None, description=_VERSION_LABEL)
     author: Optional[str] = Field(
         None, description="User id of whoever created this revision, when recorded"
     )
 
 
 class DiffRevision(BaseModel):
-    """One side of a version comparison."""
+    """One side of a version comparison.
+
+    The content facts (``size``, ``content_type``, ``line_*``, ``bom``) are
+    None for a side that was not downloaded, which happens when the other side
+    was over the size limit and the result is 'not_compared'.
+    """
 
     version_id: str = Field(
         description="Version id, as nc_webdav_list_versions lists it"
@@ -458,8 +468,8 @@ class DiffRevision(BaseModel):
             "ETag of this revision (its revision id). Never a write precondition"
         ),
     )
-    modified: Optional[str] = Field(None, description="Last-modified of this version")
-    label: Optional[str] = Field(None, description="Version label, when set")
+    modified: Optional[str] = Field(None, description=_VERSION_MODIFIED)
+    label: Optional[str] = Field(None, description=_VERSION_LABEL)
     author: Optional[str] = Field(
         None, description="User id of whoever created this revision, when recorded"
     )
@@ -489,7 +499,7 @@ class DiffVersionsResponse(BaseResponse):
     """A line diff between two revisions of one file."""
 
     path: str = Field(description="Path of the file compared")
-    file_id: str = Field(description="Nextcloud file id")
+    file_id: str = Field(description=_FILE_ID)
     from_version: DiffRevision = Field(description="The 'before' side (lines '-')")
     to_version: DiffRevision = Field(description="The 'after' side (lines '+')")
     result: Literal["equal", "different", "not_compared"] = Field(
@@ -519,7 +529,9 @@ class DiffVersionsResponse(BaseResponse):
     truncated: bool = Field(
         False,
         description=(
-            "True when the diff was cut to fit the response. The result is still exact"
+            "True when the diff was cut to fit the response. The last hunk "
+            "shown may then be incomplete, so its @@ header can count more "
+            "lines than follow. The result and the line counts stay exact"
         ),
     )
     whitespace_only: Optional[bool] = Field(
@@ -575,7 +587,7 @@ class FileTagsResponse(BaseResponse):
     """Tags assigned to one file."""
 
     path: str = Field(description="Path the tags belong to")
-    file_id: str = Field(description="Nextcloud file id")
+    file_id: str = Field(description=_FILE_ID)
     tags: List[SystemTag] = Field(default_factory=list, description="Assigned tags")
 
 

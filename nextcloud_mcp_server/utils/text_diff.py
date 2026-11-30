@@ -16,7 +16,7 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 LineEndings = Literal["lf", "crlf", "cr", "mixed", "none"]
@@ -126,7 +126,6 @@ def _render(line: str, show_trailing: bool) -> list[str]:
     """
     ending = _ending(line)
     body = line[: len(line) - len(ending)]
-    trailing = line[len(line.rstrip()) :]
     if len(body) > MAX_LINE_CHARS:
         cut = len(body) - MAX_LINE_CHARS
         # The digest of the whole line tells apart two long lines that differ
@@ -134,6 +133,7 @@ def _render(line: str, show_trailing: bool) -> list[str]:
         digest = hashlib.sha256(line.encode("utf-8")).hexdigest()
         body = f"{body[:MAX_LINE_CHARS]}… [{cut} more characters, sha256 {digest[:12]}]"
     if show_trailing:
+        trailing = line[len(line.rstrip()) :]
         body = f"{body}  [trailing {json.dumps(trailing)}]"
     out = [body]
     if not ending:
@@ -161,6 +161,134 @@ def _whitespace_only(a: str, b: str) -> bool:
     return "".join(a.split()) == "".join(b.split())
 
 
+def _common_affixes(a: list[str], b: list[str]) -> tuple[int, int]:
+    """Line counts of the common prefix and common suffix of ``a`` and ``b``."""
+    prefix = 0
+    limit = min(len(a), len(b))
+    while prefix < limit and a[prefix] == b[prefix]:
+        prefix += 1
+    suffix = 0
+    while suffix < limit - prefix and a[len(a) - 1 - suffix] == b[len(b) - 1 - suffix]:
+        suffix += 1
+    return prefix, suffix
+
+
+_SWAPPED_TAG = {"insert": "delete", "delete": "insert"}
+Opcode = tuple[str, int, int, int, int]
+
+
+def _middle_opcodes(a: list[str], b: list[str]) -> list[Opcode]:
+    """Opcodes for two changed regions, with the junk heuristic on the longer.
+
+    autojunk ignores lines that make up over 1% of the second sequence (blank
+    lines, ``}``) as match anchors once it has 200 lines or more. Without it,
+    highly repetitive input took tens of seconds within the cell budget, and a
+    worker thread cannot be cancelled. The price is a less minimal diff for a
+    changed region of 200+ lines, where such lines may show as removed and
+    re-added rather than unchanged. The heuristic only looks at the second
+    sequence, so the longer side goes second and the opcodes are mirrored back.
+    """
+    if len(b) >= len(a):
+        return list(difflib.SequenceMatcher(None, a, b).get_opcodes())
+    return [
+        (_SWAPPED_TAG.get(tag, tag), j1, j2, i1, i2)
+        for tag, i1, i2, j1, j2 in difflib.SequenceMatcher(None, b, a).get_opcodes()
+    ]
+
+
+def _grouped_opcodes(
+    a: list[str], b: list[str], prefix: int, suffix: int, context: int
+) -> list[list[Opcode]]:
+    """Hunks as ``SequenceMatcher.get_grouped_opcodes`` would build them, but
+    with only the changed region given to the matcher.
+
+    Matching only the region between the common ``prefix`` and ``suffix``
+    keeps the junk heuristic (see :func:`_middle_opcodes`) away from a small
+    edit in a large file.
+    """
+    end_a, end_b = len(a) - suffix, len(b) - suffix
+    codes: list[Opcode] = []
+    if prefix:
+        codes.append(("equal", 0, prefix, 0, prefix))
+    codes.extend(
+        (tag, i1 + prefix, i2 + prefix, j1 + prefix, j2 + prefix)
+        for tag, i1, i2, j1, j2 in _middle_opcodes(a[prefix:end_a], b[prefix:end_b])
+        if i1 != i2 or j1 != j2
+    )
+    if suffix:
+        codes.append(("equal", end_a, len(a), end_b, len(b)))
+    return _group(codes, context)
+
+
+def _group(codes: list[Opcode], n: int) -> list[list[Opcode]]:
+    """Split opcodes into hunks with ``n`` lines of context, the same way
+    ``difflib.SequenceMatcher.get_grouped_opcodes`` does."""
+    if not codes:
+        return []
+    if codes[0][0] == "equal":
+        _, i1, i2, j1, j2 = codes[0]
+        codes[0] = ("equal", max(i1, i2 - n), i2, max(j1, j2 - n), j2)
+    if codes[-1][0] == "equal":
+        _, i1, i2, j1, j2 = codes[-1]
+        codes[-1] = ("equal", i1, min(i2, i1 + n), j1, min(j2, j1 + n))
+    groups: list[list[Opcode]] = []
+    group: list[Opcode] = []
+    for tag, i1, i2, j1, j2 in codes:
+        # An unchanged run longer than two contexts ends one hunk and starts
+        # the next.
+        if tag == "equal" and i2 - i1 > 2 * n:
+            group.append((tag, i1, min(i2, i1 + n), j1, min(j2, j1 + n)))
+            groups.append(group)
+            group = []
+            i1, j1 = max(i1, i2 - n), max(j1, j2 - n)
+        group.append((tag, i1, i2, j1, j2))
+    if group and not (len(group) == 1 and group[0][0] == "equal"):
+        groups.append(group)
+    return groups
+
+
+def _render_hunk(a: list[str], b: list[str], group: list[Opcode]) -> list[str]:
+    first, last = group[0], group[-1]
+    hunk = [
+        f"@@ -{_hunk_range(first[1], last[2] - first[1])} "
+        f"+{_hunk_range(first[3], last[4] - first[3])} @@"
+    ]
+    for tag, i1, i2, j1, j2 in group:
+        if tag == "equal":
+            for line in a[i1:i2]:
+                hunk.extend(_prefixed(" ", _render(line, show_trailing=False)))
+            continue
+        olds, news = a[i1:i2], b[j1:j2]
+        # When a line changed only in trailing whitespace or its ending, the
+        # text alone would print two identical-looking lines; spell the
+        # trailing characters out instead. Lines are paired by their position
+        # within the replaced block, which is how a reader compares the '-'
+        # and '+' runs.
+        for k, line in enumerate(olds):
+            show = _trailing_only(line, news[k] if k < len(news) else None)
+            hunk.extend(_prefixed("-", _render(line, show)))
+        for k, line in enumerate(news):
+            show = _trailing_only(line, olds[k] if k < len(olds) else None)
+            hunk.extend(_prefixed("+", _render(line, show)))
+    return hunk
+
+
+def _count_changes(groups: list[list[Opcode]]) -> tuple[int, int]:
+    """``(added, removed)`` line counts over every hunk."""
+    added = removed = 0
+    for group in groups:
+        for tag, i1, i2, j1, j2 in group:
+            if tag in ("replace", "delete"):
+                removed += i2 - i1
+            if tag in ("replace", "insert"):
+                added += j2 - j1
+    return added, removed
+
+
+def _cost(line: str) -> int:
+    return len(line.encode("utf-8")) + 1
+
+
 def diff_texts(
     before: str,
     after: str,
@@ -174,98 +302,50 @@ def diff_texts(
 
     The caller decides equality on the raw bytes; this is only called for
     texts that differ. Output is cut at a line boundary once it would exceed
-    ``max_bytes`` (UTF-8), and ``truncated`` is set.
+    ``max_bytes`` (UTF-8), and ``truncated`` is set. The last hunk shown may
+    then be incomplete, so its ``@@`` header can count more lines than follow.
     """
     a = split_lines(before)
     b = split_lines(after)
-    from_side = describe(before, a)
-    to_side = describe(after, b)
-    whitespace_only = _whitespace_only(before, after)
+    result = DiffResult(
+        diff=None,
+        truncated=False,
+        diff_skipped=True,
+        whitespace_only=_whitespace_only(before, after),
+        lines_added=None,
+        lines_removed=None,
+        from_side=describe(before, a),
+        to_side=describe(after, b),
+    )
 
     # Skipping the common prefix and suffix is linear and leaves the matcher
     # only the region that changed, which is usually small.
-    prefix = 0
-    limit = min(len(a), len(b))
-    while prefix < limit and a[prefix] == b[prefix]:
-        prefix += 1
-    suffix = 0
-    while suffix < limit - prefix and a[len(a) - 1 - suffix] == b[len(b) - 1 - suffix]:
-        suffix += 1
-    mid_a = len(a) - prefix - suffix
-    mid_b = len(b) - prefix - suffix
-    if mid_a * mid_b > MAX_DIFF_CELLS:
-        return DiffResult(
-            diff=None,
-            truncated=False,
-            diff_skipped=True,
-            whitespace_only=whitespace_only,
-            lines_added=None,
-            lines_removed=None,
-            from_side=from_side,
-            to_side=to_side,
-        )
+    prefix, suffix = _common_affixes(a, b)
+    if (len(a) - prefix - suffix) * (len(b) - prefix - suffix) > MAX_DIFF_CELLS:
+        return result
 
-    # autojunk=False: the heuristic treats frequent lines (blank lines, "}")
-    # as junk in files over 200 lines, which produces needlessly large hunks.
-    matcher = difflib.SequenceMatcher(None, a, b, autojunk=False)
+    groups = _grouped_opcodes(a, b, prefix, suffix, context)
+    added, removed = _count_changes(groups)
     out: list[str] = [f"--- {from_label}", f"+++ {to_label}"]
-    used = sum(len(line.encode("utf-8")) + 1 for line in out)
+    used = sum(_cost(line) for line in out)
     truncated = False
-    added = removed = 0
-
-    for group in matcher.get_grouped_opcodes(context):
-        for tag, i1, i2, j1, j2 in group:
-            if tag in ("replace", "delete"):
-                removed += i2 - i1
-            if tag in ("replace", "insert"):
-                added += j2 - j1
+    for group in groups:
+        for line in _render_hunk(a, b, group):
+            if used + _cost(line) > max_bytes:
+                truncated = True
+                break
+            out.append(line)
+            used += _cost(line)
         if truncated:
-            continue
-        first, last = group[0], group[-1]
-        hunk = [
-            f"@@ -{_hunk_range(first[1], last[2] - first[1])} "
-            f"+{_hunk_range(first[3], last[4] - first[3])} @@"
-        ]
-        for tag, i1, i2, j1, j2 in group:
-            if tag == "equal":
-                for line in a[i1:i2]:
-                    hunk.extend(_prefixed(" ", _render(line, show_trailing=False)))
-                continue
-            olds, news = a[i1:i2], b[j1:j2]
-            # When a line changed only in trailing whitespace or its ending,
-            # the text alone would print two identical-looking lines; spell
-            # the trailing characters out instead. Lines are paired by their
-            # position within the replaced block, which is how a reader
-            # compares the '-' and '+' runs.
-            for k, line in enumerate(olds):
-                show = _trailing_only(line, news[k] if k < len(news) else None)
-                hunk.extend(_prefixed("-", _render(line, show)))
-            for k, line in enumerate(news):
-                show = _trailing_only(line, olds[k] if k < len(olds) else None)
-                hunk.extend(_prefixed("+", _render(line, show)))
-        size = sum(len(line.encode("utf-8")) + 1 for line in hunk)
-        if used + size > max_bytes:
-            # Keep whole lines of this hunk while they fit, then stop.
-            for line in hunk:
-                cost = len(line.encode("utf-8")) + 1
-                if used + cost > max_bytes:
-                    break
-                out.append(line)
-                used += cost
-            truncated = True
-            continue
-        out.extend(hunk)
-        used += size
+            break
 
-    return DiffResult(
+    return replace(
+        result,
         diff="\n".join(out),
         truncated=truncated,
         diff_skipped=False,
-        whitespace_only=whitespace_only,
         lines_added=added,
         lines_removed=removed,
-        from_side=from_side,
-        to_side=to_side,
     )
 
 

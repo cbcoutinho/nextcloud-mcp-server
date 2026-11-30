@@ -2202,7 +2202,7 @@ def configure_webdav_tools(mcp: MCPServer):
 
         settings = get_settings()
         downloaded: dict[str, tuple[bytes, str, Optional[str]]] = {}
-        oversize: list[str] = []
+        oversize: str | None = None
         for vid, (_, is_current) in wanted.items():
             with spool_target(settings.document_spool_dir) as target:
                 try:
@@ -2218,7 +2218,7 @@ def configure_webdav_tools(mcp: MCPServer):
                 except OversizeDownload:
                     # One side over the limit already decides the result
                     # ("not_compared"), so the other is not downloaded.
-                    oversize.append(vid)
+                    oversize = vid
                     break
                 raw = await run_sync(target.read_bytes)
             downloaded[vid] = (raw, content_type, etag)
@@ -2260,12 +2260,12 @@ def configure_webdav_tools(mcp: MCPServer):
             result="not_compared",
             context_lines=context_lines,
         )
-        if oversize:
+        if oversize is not None:
             response.reason = (
-                f"Version(s) {', '.join(map(repr, oversize))} exceed the "
-                f"{DIFF_MAX_INPUT_BYTES} byte limit for a comparison, so "
-                "nothing was compared. Read parts of each with "
-                "nc_webdav_read_version and line_start/line_end instead."
+                f"Version {oversize!r} exceeds the {DIFF_MAX_INPUT_BYTES} byte "
+                "limit for a comparison, so nothing was compared. Read parts "
+                "of each version with nc_webdav_read_version and "
+                "line_start/line_end instead."
             )
             return response
 

@@ -1,5 +1,7 @@
 """Unit tests for the exact, line-ending-preserving version diff (GH #1985)."""
 
+import time
+
 import pytest
 from hypothesis import assume, example, given
 from hypothesis import strategies as st
@@ -188,3 +190,29 @@ def test_common_prefix_and_suffix_do_not_count_against_the_budget(monkeypatch):
     result = _diff(same + "old\n" + same, same + "new\n" + same)
     assert result.diff_skipped is False
     assert (result.lines_added, result.lines_removed) == (1, 1)
+
+
+@pytest.mark.parametrize(
+    ("n_before", "n_after"), [(1_400, 1_400), (10_000, 199), (199, 10_000)]
+)
+def test_repetitive_input_within_budget_stays_fast(n_before, n_after):
+    """Highly repetitive lines ('}' on every other line) took 16-30 s without
+    the junk heuristic, inside a worker thread that cannot be cancelled."""
+
+    def text(n: int, tag: str) -> str:
+        return "".join("}\n" if i % 2 else f"{tag}{i}\n" for i in range(n))
+
+    start = time.perf_counter()
+    result = _diff(text(n_before, "x"), text(n_after, "y"))
+    assert time.perf_counter() - start < 5
+    assert result.diff_skipped is False
+
+
+def test_small_edit_in_a_large_repetitive_file_stays_minimal():
+    """The junk heuristic sees only the changed region, so blank lines around a
+    one-line edit in a long file still anchor the hunk."""
+    before = "".join(f"l{i}\n" if i % 4 else "\n" for i in range(5_000))
+    after = before.replace("l2001\n", "L2001\n")
+    result = _diff(before, after)
+    assert (result.lines_added, result.lines_removed) == (1, 1)
+    assert "@@ -1999,7 +1999,7 @@" in result.diff
