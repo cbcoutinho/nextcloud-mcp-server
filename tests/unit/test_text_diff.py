@@ -163,8 +163,10 @@ def test_trailing_annotation_pairs_lines_by_position():
 
 def test_long_trailing_whitespace_annotation_is_capped():
     result = _diff("x\n", "x" + " " * 1_000_000 + "\n")
-    assert '+x  [trailing "' in result.diff
-    assert "more]" in result.diff
+    added = next(line for line in result.diff.split("\n") if line.startswith("+x"))
+    # The body is cut first, then the annotation shows 40 escaped characters.
+    assert '[trailing "' + " " * text_diff.MAX_TRAILING_CHARS + '" + ' in added
+    assert added.endswith(" more]")
     assert result.truncated is False
     # The body is cut at MAX_LINE_CHARS and the trailing run at 40 characters.
     assert len(result.diff) < 2 * text_diff.MAX_LINE_CHARS
@@ -174,7 +176,8 @@ def test_identical_paired_lines_get_no_trailing_annotation():
     """A replaced block can pair an unchanged line with itself (the junk
     heuristic leaves '}' unmatched), which is not a trailing-only change."""
     assert text_diff._render_run("-", ["}\n"], ["}\n"]) == ["-}"]
-    assert text_diff._render_run("-", ["} \n"], ["}\n"]) == ['-}  [trailing " \\n"]']
+    # The body keeps its own trailing space before the annotation.
+    assert text_diff._render_run("-", ["} \n"], ["}\n"]) == ['-}   [trailing " \\n"]']
 
 
 def test_output_is_cut_at_a_line_boundary_but_counts_stay_exact():
