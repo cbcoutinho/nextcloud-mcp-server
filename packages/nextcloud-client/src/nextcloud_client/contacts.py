@@ -7,6 +7,7 @@ import traceback
 import xml.etree.ElementTree as ET
 from datetime import date
 from typing import Any
+from urllib.parse import unquote
 
 from pythonvCard4.vcard import Contact, escape_text, fold_line, unfold_lines
 
@@ -736,12 +737,14 @@ class ContactsClient(BaseNextcloudClient):
             if not href_text.endswith("/"):
                 continue  # Skip non-addressbook resources
 
-            # Extract addressbook name from href
+            # Skip the home collection by its full path, not its last segment:
+            # an address book may be named after the user (GH #1998). endswith
+            # tolerates a subdirectory install or an absolute-URL href.
+            if unquote(href_text).rstrip("/").endswith(carddav_path):
+                continue
+
             addressbook_name = href_text.rstrip("/").split("/")[-1]
-            if (
-                not addressbook_name
-                or addressbook_name == self._principal_or_username()
-            ):
+            if not addressbook_name:
                 continue
 
             # Get properties

@@ -1,6 +1,7 @@
 """Unit coverage for DAV current-user-principal path discovery."""
 
 from types import SimpleNamespace
+from urllib.parse import quote
 
 import httpx2
 import pytest
@@ -265,6 +266,56 @@ async def test_carddav_public_method_discovers_divergent_principal(mocker):
         "PROPFIND",
         "/remote.php/dav/addressbooks/users/alice_1234",
     )
+
+
+@pytest.mark.parametrize(
+    ("principal_id", "href_prefix"),
+    [
+        ("alice", ""),
+        ("alice@example.org", ""),  # href arrives percent-encoded
+        ("alice", "/nextcloud"),  # subdirectory install
+    ],
+)
+async def test_list_addressbooks_keeps_book_named_after_user(
+    mocker, principal_id, href_prefix
+):
+    """GH #1998: only the home collection is skipped, not a child named like it."""
+    home = f"{href_prefix}/remote.php/dav/addressbooks/users/{quote(principal_id)}"
+    body = f"""<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+    <d:response>
+        <d:href>{home}/</d:href>
+        <d:propstat><d:prop/><d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>{home}/{quote(principal_id)}/</d:href>
+        <d:propstat>
+            <d:prop><d:displayname>Main</d:displayname></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+    <d:response>
+        <d:href>{home}/z-app-generated--contactsinteraction--recent/</d:href>
+        <d:propstat>
+            <d:prop><d:displayname>Recently contacted</d:displayname></d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>
+</d:multistatus>""".encode()
+    client = ContactsClient(mocker.AsyncMock(spec=httpx2.AsyncClient), principal_id)
+    client._make_request = mocker.AsyncMock(
+        side_effect=[
+            _http_response(_principal_body(principal_id)),
+            _http_response(body),
+        ]
+    )
+
+    addressbooks = await client.list_addressbooks()
+
+    assert [book["display_name"] for book in addressbooks] == [
+        "Main",
+        "Recently contacted",
+    ]
 
 
 def _calendar_client_with_principal(
