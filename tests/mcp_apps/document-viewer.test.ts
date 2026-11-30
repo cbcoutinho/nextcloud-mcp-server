@@ -1,0 +1,53 @@
+import { test, expect } from 'sunpeak/test';
+import { fileId, indexed, offline } from './helpers';
+
+const PDF = 'Reasons to use Nextcloud.pdf'; // ~1 MB, ships with every Nextcloud install
+const BIG_PDF = 'Nextcloud Manual.pdf'; // ~27 MB, above the viewer's 25 MB MAX_BYTES
+const TEXT = 'Readme.md';
+const IMAGE = 'Nextcloud.png';
+
+test.describe.configure({ timeout: 240_000 });
+
+test('an indexed PDF renders pages and stays offline', async ({ mcp, inspector }) => {
+  const unexpected = await offline(inspector.page);
+  const id = await indexed(mcp, PDF);
+  const result = await inspector.renderTool('open_document', { file_id: id });
+  expect(result).not.toBeError();
+  const app = result.app();
+  await expect(app.locator('#title')).toHaveText(PDF);
+  await expect(app.locator('canvas').first()).toBeVisible({ timeout: 30_000 });
+  expect(unexpected).toEqual([]);
+});
+
+test('a non-PDF file shows the no-page-preview state', async ({ mcp, inspector }) => {
+  await offline(inspector.page);
+  const id = await fileId(mcp, TEXT);
+  const app = (await inspector.renderTool('open_document', { file_id: id })).app();
+  await expect(app.getByText(/no page preview/i)).toBeVisible({ timeout: 30_000 });
+});
+
+test('an image shows the no-page-preview state (ADR-043 §5: render images later)', async ({ mcp, inspector }) => {
+  await offline(inspector.page);
+  const id = await fileId(mcp, IMAGE);
+  const app = (await inspector.renderTool('open_document', { file_id: id })).app();
+  await expect(app.getByText(/no page preview/i)).toBeVisible({ timeout: 30_000 });
+});
+
+test('apply_changes refuses a stale etag', async ({ mcp }) => {
+  const id = await fileId(mcp, PDF);
+  const r = await mcp.callTool('apply_changes', {
+    file_id: id,
+    etag: '"stale-etag"',
+    changes: [{ kind: 'redact', page: 1, bbox: [0, 0, 10, 10] }],
+  });
+  expect(r.isError).toBe(true);
+  expect(r.content?.[0]?.text ?? '').toMatch(/conflict: file changed/i);
+});
+
+test('a PDF above 25 MB renders (ADR-043 §5: paged reads)', async ({ mcp, inspector }) => {
+  test.fail(true, 'read_document_bytes returns the whole file and refuses > MAX_BYTES; paging fixes it (§5)');
+  await offline(inspector.page);
+  const id = await fileId(mcp, BIG_PDF);
+  const app = (await inspector.renderTool('open_document', { file_id: id })).app();
+  await expect(app.locator('canvas').first()).toBeVisible({ timeout: 30_000 });
+});

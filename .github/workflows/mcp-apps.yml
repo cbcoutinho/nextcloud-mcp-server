@@ -1,0 +1,89 @@
+name: MCP App view tests
+
+# Browser tests of the MCP App views in sunpeak's simulated Claude and ChatGPT
+# hosts (ADR-043 §9B). See tests/mcp_apps/README.md.
+
+on:
+  pull_request:
+    branches:
+      - master
+    paths:
+      - "tests/mcp_apps/**"
+      - "nextcloud_mcp_server/server/document_viewer*"
+      - "nextcloud_mcp_server/server/vendor/**"
+      - ".github/workflows/mcp-apps.yml"
+  push:
+    branches:
+      - master
+    paths:
+      - "tests/mcp_apps/**"
+      - "nextcloud_mcp_server/server/document_viewer*"
+      - "nextcloud_mcp_server/server/vendor/**"
+      - ".github/workflows/mcp-apps.yml"
+
+concurrency:
+  group: mcp-apps-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  views:
+    name: MCP App views (sunpeak)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: tests/mcp_apps
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Generate ephemeral TOKEN_ENCRYPTION_KEY
+        run: |
+          KEY=$(openssl rand -base64 32 | tr '+/' '-_')
+          echo "TOKEN_ENCRYPTION_KEY=${KEY}" >> "$GITHUB_ENV"
+
+      - name: Start single-user stack
+        uses: hoverkraft-tech/compose-action@b659c744ee9bed25aea2307c017ad849bd104433 # v3.2.0
+        with:
+          compose-file: "./docker-compose.yml"
+          compose-flags: "--profile single-user"
+          up-flags: "--build"
+        env:
+          TOKEN_ENCRYPTION_KEY: ${{ env.TOKEN_ENCRYPTION_KEY }}
+
+      - name: Install test dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Install Chromium
+        timeout-minutes: 10
+        run: npx playwright install chromium --with-deps
+
+      - name: Wait for the MCP server
+        run: |
+          for i in $(seq 1 60); do
+            code=$(curl -o /dev/null -s -w "%{http_code}" http://localhost:8000/api/v1/status || true)
+            [ "$code" = "200" ] && echo "ready" && exit 0
+            sleep 5
+          done
+          docker compose --profile single-user logs mcp
+          exit 1
+
+      - name: Run view tests
+        run: npm test -- --reporter=line
+
+      - name: Upload Playwright report
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: mcp-apps-playwright
+          path: |
+            tests/mcp_apps/test-results/
+            tests/mcp_apps/playwright-report/
+          retention-days: 7
+
+      - name: MCP server logs
+        if: failure()
+        working-directory: .
+        run: docker compose --profile single-user logs mcp
