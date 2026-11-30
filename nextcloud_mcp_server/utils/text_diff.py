@@ -26,10 +26,10 @@ LineEndings = Literal["lf", "crlf", "cr", "mixed", "none"]
 # The differing middle of both texts (after the common prefix and suffix are
 # skipped) is diffed only while the product of its line counts stays under
 # this, about 1,400 x 1,400 changed lines. It is the bound on computation that
-# a cap on output lines would not give. SequenceMatcher without autojunk can
-# exceed quadratic time on highly repetitive lines, and a worker thread cannot
-# be cancelled, so the budget is kept small rather than tuned to the average
-# case. Typical edits are a few lines inside a large unchanged file, which the
+# a cap on output lines would not give. The matcher runs with autojunk on (see
+# _middle_opcodes) because, with it off, repetitive lines took tens of seconds
+# inside this budget. A worker thread cannot be cancelled, so the budget stays
+# small rather than tuned to the average case. Typical edits are a few lines inside a large unchanged file, which the
 # prefix/suffix skip removes before this budget applies.
 MAX_DIFF_CELLS = 2_000_000
 # A single rendered line is cut after this many characters, so one minified
