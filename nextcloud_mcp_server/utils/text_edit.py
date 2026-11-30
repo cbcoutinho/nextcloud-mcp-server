@@ -393,7 +393,8 @@ class GrepResult:
     ``matching_lines`` and ``occurrences`` count every match in the lines that
     were scanned. ``complete`` is false when the deadline stopped the scan
     before the end of the file. ``content_truncated`` means ``content`` hit
-    ``max_bytes``; ``lines_cut`` that at least one shown line was shortened.
+    ``max_bytes``; ``lines_cut`` that at least one shown line was shortened;
+    ``columns_cut`` that at least one line had more than ``max_columns``.
     """
 
     matches: list[tuple[int, list[int]]]
@@ -404,15 +405,20 @@ class GrepResult:
     complete: bool
     content_truncated: bool
     lines_cut: bool
+    columns_cut: bool
 
 
-def _columns(text: str, query: str) -> list[int]:
+def _columns(text: str, query: str, limit: int) -> tuple[list[int], int]:
+    """The first ``limit`` 1-based start columns of ``query``, and the count of all."""
     columns = []
+    count = 0
     i = text.find(query)
     while i != -1:
-        columns.append(i + 1)
+        count += 1
+        if count <= limit:
+            columns.append(i + 1)
         i = text.find(query, i + 1)
-    return columns
+    return columns, count
 
 
 def grep_lines(
@@ -423,6 +429,7 @@ def grep_lines(
     max_matches: int,
     max_bytes: int,
     max_line_chars: int,
+    max_columns: int,
     deadline: float | None = None,
 ) -> GrepResult:
     """Find ``query`` literally (case, whitespace and punctuation kept) in the
@@ -433,7 +440,8 @@ def grep_lines(
     ``content`` shows the matching lines with ``context`` lines around them,
     numbered the way ``line_window(numbered=True)`` numbers them, with ``--``
     between groups that are not adjacent. A shown line longer than
-    ``max_line_chars`` is cut to a window around its first occurrence.
+    ``max_line_chars`` is cut to a window around its first occurrence. At most
+    ``max_columns`` columns are kept per line; ``occurrences`` still counts all.
     ``deadline`` is a :func:`time.monotonic` value checked every 1024 lines.
 
     Raises:
@@ -443,7 +451,7 @@ def grep_lines(
     matches: list[tuple[int, list[int]]] = []
     out: list[str] = []
     out_bytes = 0
-    content_truncated = lines_cut = False
+    content_truncated = lines_cut = columns_cut = False
     last_shown = 0
     before: deque[tuple[int, str]] = deque(maxlen=context)
     after_until = 0
@@ -485,10 +493,11 @@ def grep_lines(
             .removesuffix(b"\r")
             .decode("utf-8-sig" if num == 1 else "utf-8")
         )
-        columns = _columns(text, query)
+        columns, count = _columns(text, query, max_columns)
         if columns:
             matching += 1
-            occurrences += len(columns)
+            occurrences += count
+            columns_cut = columns_cut or count > len(columns)
             if len(matches) < max_matches:
                 matches.append((num, columns))
                 for line in before:
@@ -511,4 +520,5 @@ def grep_lines(
         complete=complete,
         content_truncated=content_truncated,
         lines_cut=lines_cut,
+        columns_cut=columns_cut,
     )

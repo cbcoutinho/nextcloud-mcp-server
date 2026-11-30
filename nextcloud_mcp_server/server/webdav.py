@@ -129,6 +129,7 @@ GREP_MAX_CONTEXT = 10
 GREP_MAX_MATCHES = 500
 GREP_MAX_CONTENT_BYTES = 64 * 1024
 GREP_MAX_LINE_CHARS = 500
+GREP_MAX_COLUMNS = 100
 GREP_TIME_BUDGET_SECONDS = 10
 
 
@@ -1048,6 +1049,7 @@ def configure_webdav_tools(mcp: MCPServer):
                             max_matches=max_matches,
                             max_bytes=GREP_MAX_CONTENT_BYTES,
                             max_line_chars=GREP_MAX_LINE_CHARS,
+                            max_columns=GREP_MAX_COLUMNS,
                             deadline=deadline,
                         )
 
@@ -1071,8 +1073,9 @@ def configure_webdav_tools(mcp: MCPServer):
         notes = []
         if not found.complete:
             notes.append(
-                f"The search stopped after {GREP_TIME_BUDGET_SECONDS}s at line "
-                f"{found.lines_scanned}; lines after it were not searched."
+                f"The search stopped after {GREP_TIME_BUDGET_SECONDS}s, having "
+                f"searched {found.lines_scanned} lines; the rest of the file was "
+                f"not searched."
             )
         if found.matching_lines > len(found.matches):
             notes.append(
@@ -1089,6 +1092,11 @@ def configure_webdav_tools(mcp: MCPServer):
                 f"Lines longer than {GREP_MAX_LINE_CHARS} characters are shown cut "
                 f"around the match ('…' marks the cut)."
             )
+        if found.columns_cut:
+            notes.append(
+                f"A line lists at most {GREP_MAX_COLUMNS} columns; occurrences "
+                f"counts all of them."
+            )
         return GrepFileResponse(
             path=path,
             query=query,
@@ -1102,7 +1110,8 @@ def configure_webdav_tools(mcp: MCPServer):
             scan_complete=found.complete,
             truncated=found.matching_lines > len(found.matches)
             or found.content_truncated
-            or found.lines_cut,
+            or found.lines_cut
+            or found.columns_cut,
             content=found.content,
             notes=notes,
         )

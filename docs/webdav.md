@@ -286,6 +286,7 @@ index, so it works on files that are not indexed yet.
   is an error, never an empty result.
 - **Bounded.** `context_lines` is at most 10, `content` is capped at 64 KB, and
   a shown line longer than 500 characters is cut to a window around the match.
+  A line lists at most 100 columns; `occurrences` still counts all of them.
 - **Read-only.** It needs `files.read` and honours `EXCLUDED_TAGS` like
   `nc_webdav_read_file`. The whole file is still downloaded; only the
   response is small.

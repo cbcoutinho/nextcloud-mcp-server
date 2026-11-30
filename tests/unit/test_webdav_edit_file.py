@@ -616,6 +616,18 @@ async def test_grep_oversize_file_is_refused(tools, webdav, mocker):
         await tools["nc_webdav_grep_file"].fn(path="/f.md", query="a", ctx=_ctx())
 
 
+async def test_grep_caps_columns_and_flags_truncation(tools, webdav):
+    webdav["body"] = b"," * 1000
+
+    result = await tools["nc_webdav_grep_file"].fn(path="/f.md", query=",", ctx=_ctx())
+
+    (match,) = result.matches
+    assert len(match.columns) == 100
+    assert result.occurrences == 1000
+    assert result.truncated
+    assert any("at most 100 columns" in n for n in result.notes)
+
+
 def test_grep_tool_registration(tools):
     tool = tools["nc_webdav_grep_file"]
     assert tool.annotations.read_only_hint is True

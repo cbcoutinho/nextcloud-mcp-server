@@ -603,6 +603,7 @@ def _grep(body: bytes, query: str, **kw):
         "max_matches": 100,
         "max_bytes": 1 << 20,
         "max_line_chars": 1000,
+        "max_columns": 1000,
         **kw,
     }
     return grep_lines(io.BytesIO(body), query, **kw)
@@ -667,6 +668,14 @@ def test_grep_cuts_long_lines_around_the_match():
     assert found.lines_cut
     assert "NEEDLE" in found.content
     assert found.matches == [(1, [5001])]
+
+
+def test_grep_caps_columns_per_line_but_counts_all():
+    """A minified one-line file full of the query must not list every column."""
+    found = _grep(b"," * 100_000, ",", max_columns=3)
+    assert found.matches == [(1, [1, 2, 3])]
+    assert found.occurrences == 100_000
+    assert found.columns_cut
 
 
 def test_grep_stops_at_the_deadline_and_says_so():
