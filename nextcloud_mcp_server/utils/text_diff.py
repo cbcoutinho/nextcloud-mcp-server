@@ -16,7 +16,8 @@ from __future__ import annotations
 import difflib
 import hashlib
 import json
-from dataclasses import dataclass, replace
+from collections.abc import Iterator
+from dataclasses import dataclass
 from typing import Literal
 
 LineEndings = Literal["lf", "crlf", "cr", "mixed", "none"]
@@ -180,8 +181,9 @@ Opcode = tuple[str, int, int, int, int]
 def _middle_opcodes(a: list[str], b: list[str]) -> list[Opcode]:
     """Opcodes for two changed regions, with the junk heuristic on the longer.
 
-    autojunk ignores lines that make up over 1% of the second sequence (blank
-    lines, ``}``) as match anchors once it has 200 lines or more. Without it,
+    ``autojunk`` is deliberately left on (difflib's default). It ignores lines
+    that make up over 1% of the second sequence (blank lines, ``}``) as match
+    anchors once that sequence has 200 lines or more. With ``autojunk=False``,
     highly repetitive input took tens of seconds within the cell budget, and a
     worker thread cannot be cancelled. The price is a less minimal diff for a
     changed region of 200+ lines, where such lines may show as removed and
@@ -255,22 +257,26 @@ def _render_hunk(a: list[str], b: list[str], group: list[Opcode]) -> list[str]:
     ]
     for tag, i1, i2, j1, j2 in group:
         if tag == "equal":
-            for line in a[i1:i2]:
-                hunk.extend(_prefixed(" ", _render(line, show_trailing=False)))
+            hunk.extend(_render_run(" ", a[i1:i2], []))
             continue
-        olds, news = a[i1:i2], b[j1:j2]
-        # When a line changed only in trailing whitespace or its ending, the
-        # text alone would print two identical-looking lines; spell the
-        # trailing characters out instead. Lines are paired by their position
-        # within the replaced block, which is how a reader compares the '-'
-        # and '+' runs.
-        for k, line in enumerate(olds):
-            show = _trailing_only(line, news[k] if k < len(news) else None)
-            hunk.extend(_prefixed("-", _render(line, show)))
-        for k, line in enumerate(news):
-            show = _trailing_only(line, olds[k] if k < len(olds) else None)
-            hunk.extend(_prefixed("+", _render(line, show)))
+        hunk.extend(_render_run("-", a[i1:i2], b[j1:j2]))
+        hunk.extend(_render_run("+", b[j1:j2], a[i1:i2]))
     return hunk
+
+
+def _render_run(sign: str, lines: list[str], counterparts: list[str]) -> list[str]:
+    """Render a run of ``lines`` prefixed with ``sign``.
+
+    When a line changed only in trailing whitespace or its ending, the text
+    alone would print two identical-looking lines, so the trailing characters
+    are spelled out. A line is paired with the counterpart at the same position
+    in the replaced block, which is how a reader compares '-' and '+' runs.
+    """
+    out: list[str] = []
+    for k, line in enumerate(lines):
+        counterpart = counterparts[k] if k < len(counterparts) else None
+        out.extend(_prefixed(sign, _render(line, _trailing_only(line, counterpart))))
+    return out
 
 
 def _count_changes(groups: list[list[Opcode]]) -> tuple[int, int]:
@@ -307,46 +313,56 @@ def diff_texts(
     """
     a = split_lines(before)
     b = split_lines(after)
-    result = DiffResult(
-        diff=None,
-        truncated=False,
-        diff_skipped=True,
-        whitespace_only=_whitespace_only(before, after),
-        lines_added=None,
-        lines_removed=None,
-        from_side=describe(before, a),
-        to_side=describe(after, b),
-    )
+    common = {
+        "whitespace_only": _whitespace_only(before, after),
+        "from_side": describe(before, a),
+        "to_side": describe(after, b),
+    }
 
     # Skipping the common prefix and suffix is linear and leaves the matcher
     # only the region that changed, which is usually small.
     prefix, suffix = _common_affixes(a, b)
     if (len(a) - prefix - suffix) * (len(b) - prefix - suffix) > MAX_DIFF_CELLS:
-        return result
+        return DiffResult(
+            diff=None,
+            truncated=False,
+            diff_skipped=True,
+            lines_added=None,
+            lines_removed=None,
+            **common,
+        )
 
     groups = _grouped_opcodes(a, b, prefix, suffix, context)
     added, removed = _count_changes(groups)
-    out: list[str] = [f"--- {from_label}", f"+++ {to_label}"]
-    used = sum(_cost(line) for line in out)
-    truncated = False
-    for group in groups:
-        for line in _render_hunk(a, b, group):
-            if used + _cost(line) > max_bytes:
-                truncated = True
-                break
-            out.append(line)
-            used += _cost(line)
-        if truncated:
-            break
-
-    return replace(
-        result,
+    header = [f"--- {from_label}", f"+++ {to_label}"]
+    body = (line for group in groups for line in _render_hunk(a, b, group))
+    out, truncated = _take_within(header, body, max_bytes)
+    return DiffResult(
         diff="\n".join(out),
         truncated=truncated,
         diff_skipped=False,
         lines_added=added,
         lines_removed=removed,
+        **common,
     )
+
+
+def _take_within(
+    head: list[str], rest: Iterator[str], max_bytes: int
+) -> tuple[list[str], bool]:
+    """``head`` plus lines of ``rest`` while the total fits in ``max_bytes``.
+
+    Returns the lines and whether ``rest`` was cut short. Lines are rendered
+    lazily, so nothing past the cut is ever built.
+    """
+    out = list(head)
+    used = sum(_cost(line) for line in out)
+    for line in rest:
+        if used + _cost(line) > max_bytes:
+            return out, True
+        out.append(line)
+        used += _cost(line)
+    return out, False
 
 
 def _prefixed(sign: str, rendered: list[str]) -> list[str]:

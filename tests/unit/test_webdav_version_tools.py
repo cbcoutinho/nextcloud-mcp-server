@@ -448,6 +448,20 @@ async def test_diff_never_substitutes_current_for_expired_version(
         await _diff(diff_versions)
 
 
+async def test_diff_expired_to_side_is_refused_after_current_from_side(
+    diff_versions, fake_client
+):
+    """The 404 is not swallowed when the expired version is the 'to' side,
+    downloaded after the current revision."""
+    request = httpx2.Request("GET", "https://nc/x")
+    fake_client.webdav.stream_version_to_file.side_effect = httpx2.HTTPStatusError(
+        "404", request=request, response=httpx2.Response(404, request=request)
+    )
+    with pytest.raises(ToolError, match="no stored content"):
+        await _diff(diff_versions, _CUR, _OLD)
+    fake_client.webdav.stream_to_file.assert_awaited_once()
+
+
 async def test_diff_unknown_version_is_refused_before_any_download(
     diff_versions, fake_client
 ):
