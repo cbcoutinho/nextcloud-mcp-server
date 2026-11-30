@@ -229,6 +229,91 @@ class EditFileResponse(BaseResponse):
     )
 
 
+class GrepContextLine(BaseModel):
+    """A line around a match, cut off after a bounded number of characters."""
+
+    line: int = Field(description="1-based line number")
+    text: str = Field(description="The line, without its line ending")
+    clipped: bool = Field(
+        False, description="The line is longer and only its start is shown"
+    )
+
+
+class GrepFileMatch(BaseModel):
+    """One occurrence of the query in the file."""
+
+    line: int = Field(description="1-based line number of the occurrence")
+    column: int = Field(
+        description=(
+            "1-based character column where the occurrence starts. Several "
+            "occurrences on one line are separate matches with their own column."
+        )
+    )
+    text: str = Field(
+        description=(
+            "The line around the occurrence, without its line ending. Starts at "
+            "column text_column, so the occurrence begins at index "
+            "column - text_column of this string."
+        )
+    )
+    text_column: int = Field(
+        description="1-based column of the first character of text"
+    )
+    clipped: bool = Field(
+        description="The line is longer than text; the rest of it is left out"
+    )
+    before: list[GrepContextLine] = Field(
+        default_factory=list, description="Lines just before the match"
+    )
+    after: list[GrepContextLine] = Field(
+        default_factory=list, description="Lines just after the match"
+    )
+
+
+class GrepFileResponse(BaseResponse):
+    """Response model for a literal search within one text file."""
+
+    path: str = Field(description="File that was searched")
+    query: str = Field(description="The literal string searched for")
+    etag: str | None = Field(
+        None,
+        description=(
+            "ETag of the content that was searched. None if the server did not "
+            "return one."
+        ),
+    )
+    size: int = Field(description="Size of the file in bytes")
+    matches: list[GrepFileMatch] = Field(
+        default_factory=list, description="Occurrences, in file order"
+    )
+    match_count: int = Field(description="Number of occurrences returned")
+    lines_scanned: int = Field(description="Number of lines searched")
+    scan_complete: bool = Field(
+        description=(
+            "Every line of the file was searched. Only then does an empty "
+            "matches list mean the query does not occur in the file."
+        )
+    )
+    truncated: bool = Field(
+        description=(
+            "More occurrences were found than are returned (see stop_reason). "
+            "The file has at least one more occurrence after the last match."
+        )
+    )
+    stop_reason: Literal["match_limit", "response_limit", "time_limit"] | None = Field(
+        None,
+        description=(
+            "Why the search stopped before the end of the file: the match "
+            "limit, the response size limit, or the time limit. None when "
+            "scan_complete is true."
+        ),
+    )
+    notes: list[str] = Field(
+        default_factory=list,
+        description="What was left out and how to continue, if anything",
+    )
+
+
 class CreateDirectoryResponse(StatusResponse):
     """Response model for directory creation."""
 

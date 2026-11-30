@@ -205,6 +205,10 @@ async def test_read_file_raises_when_path_excluded(
         ("nc_webdav_read_file", "stream_to_file", "./Private/x.txt", {}),
         ("nc_webdav_read_file", "stream_to_file", "Public//secret.txt", {}),
         ("nc_webdav_read_file", "stream_to_file", "\\Private\\x.txt", {}),
+        ("nc_webdav_grep_file", "stream_to_file", "/Secret.txt", {"query": "x"}),
+        ("nc_webdav_grep_file", "stream_to_file", "./Private/x.txt", {"query": "x"}),
+        ("nc_webdav_grep_file", "stream_to_file", "Public//secret.txt", {"query": "x"}),
+        ("nc_webdav_grep_file", "stream_to_file", "\\Private\\x.txt", {"query": "x"}),
         ("nc_webdav_list_directory", "list_directory", "./Private", {}),
         ("nc_webdav_write_file", "write_file", "./Private/w.txt", {"content": "x"}),
         ("nc_webdav_delete_resource", "delete_resource", "./Private/del.txt", {}),
@@ -224,7 +228,7 @@ async def test_non_canonical_path_spelling_is_still_refused(
     path resolves to the same file, so the guard must refuse it before any
     request reaches Nextcloud."""
     patch_get_client(fake_client)
-    patch_excluded({"Private", "Public/secret.txt"})
+    patch_excluded({"Private", "Public/secret.txt", "Secret.txt"})
 
     fn = webdav_tools[tool].fn
     with pytest.raises(ToolError, match="excluded tag"):

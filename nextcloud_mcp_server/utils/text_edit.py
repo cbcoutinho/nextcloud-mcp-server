@@ -4,7 +4,8 @@ Pure functions, no I/O. ``nc_webdav_edit_file`` downloads a file, checks with
 :func:`is_editable_text` that it is plain text, runs :func:`apply_edits` on it
 and writes the result back, so a caller sends only the passage it changes
 instead of the whole file. ``nc_webdav_read_file`` uses :func:`line_window` to
-return part of a text file.
+return part of a text file, and ``nc_webdav_grep_file`` uses :func:`grep_lines`
+to find a literal string in one.
 
 The edit semantics follow the ``str_replace`` convention models are trained on:
 ``old_string`` must match exactly and occur once, unless ``replace_all`` says
@@ -15,8 +16,10 @@ correct even after earlier edits have shifted the lines.
 import difflib
 import posixpath
 import re
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+import time
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from dataclasses import dataclass, field
+from typing import Literal
 
 #: How many occurrence line numbers an "ambiguous match" error lists.
 _MAX_REPORTED_LINES = 10
@@ -378,4 +381,219 @@ def line_window(
         total=total,
         truncated=truncated,
         last_line_cut=cut,
+    )
+
+
+# ── Literal search (nc_webdav_grep_file) ────────────────────────────────────
+
+#: Why :func:`grep_lines` stopped before the end of the file, if it did.
+#: ``match_limit`` and ``response_limit`` mean another occurrence was found but
+#: not returned; ``time_limit`` means part of the file was never searched.
+GrepStop = Literal["match_limit", "response_limit", "time_limit"]
+
+#: Rough JSON overhead of one returned line object (keys, numbers, braces).
+_GREP_LINE_OVERHEAD = 64
+
+_BOM = chr(0xFEFF)  # UTF-8 byte-order mark, as decoded
+
+
+class GrepQueryError(ValueError):
+    """A query :func:`grep_lines` cannot search for. Written for the caller."""
+
+
+class NotUtf8Error(ValueError):
+    """A line of the file is not valid UTF-8. ``line`` is its 1-based number."""
+
+    def __init__(self, line: int) -> None:
+        super().__init__(f"line {line} is not valid UTF-8")
+        self.line = line
+
+
+@dataclass(frozen=True)
+class GrepLine:
+    """A context line, or the start of one when ``clipped``."""
+
+    line: int
+    text: str
+    clipped: bool = False
+
+
+@dataclass
+class GrepMatch:
+    """One occurrence of the query. ``column`` is 1-based, in characters.
+
+    ``text`` is the part of the line around the occurrence, starting at column
+    ``text_column``; ``clipped`` says the line is longer than ``text``.
+    """
+
+    line: int
+    column: int
+    text: str
+    text_column: int
+    clipped: bool
+    before: list[GrepLine] = field(default_factory=list)
+    after: list[GrepLine] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class GrepResult:
+    """What :func:`grep_lines` found, and whether that is the whole answer.
+
+    ``scan_complete`` is true only when every line of the file was searched.
+    ``truncated`` is true when at least one occurrence was found but left out.
+    """
+
+    matches: list[GrepMatch]
+    lines_scanned: int
+    scan_complete: bool
+    truncated: bool
+    stop_reason: GrepStop | None
+
+
+def _strip_eol(raw: bytes) -> bytes:
+    """Drop a trailing LF, and the CR of a CRLF pair."""
+    if raw.endswith(b"\n"):
+        raw = raw[:-1]
+        if raw.endswith(b"\r"):
+            raw = raw[:-1]
+    return raw
+
+
+def _json_cost(text: str) -> int:
+    """Approximate bytes ``text`` takes in a JSON response, escapes included."""
+    escapes = sum(1 for c in text if c < " " or c in '"\\')
+    return len(text.encode("utf-8")) + 5 * escapes
+
+
+def _context_line(number: int, text: str, max_chars: int) -> GrepLine:
+    if len(text) <= max_chars:
+        return GrepLine(line=number, text=text)
+    return GrepLine(line=number, text=text[:max_chars], clipped=True)
+
+
+def _occurrences(line: str, query: str) -> Iterator[int]:
+    """0-based start of every occurrence of ``query`` in ``line``, overlapping."""
+    index = line.find(query)
+    while index != -1:
+        yield index
+        index = line.find(query, index + 1)
+
+
+def grep_lines(
+    lines: Iterable[bytes],
+    query: str,
+    *,
+    context: int = 2,
+    max_matches: int = 50,
+    max_bytes: int = 64 * 1024,
+    excerpt_radius: int = 100,
+    time_limit: float | None = None,
+    clock: Callable[[], float] = time.monotonic,
+) -> GrepResult:
+    """Find every occurrence of the literal ``query`` in a UTF-8 text file.
+
+    Takes the file as an iterable of byte lines (an open binary file works), so
+    only the current line and the context window are held in memory. Matching
+    is exact and case-sensitive: no regex, no wildcards, no normalisation.
+    Overlapping occurrences are all reported (``aa`` in ``aaa`` twice), each
+    with its own column. Line endings (LF or CRLF) and a UTF-8 byte-order mark
+    at the start of the file are not part of any line, so they never shift a
+    column or appear in the output. A query cannot span lines.
+
+    Bounded output: each match carries at most ``excerpt_radius`` characters on
+    either side of the occurrence, and each of the ``context`` lines before and
+    after it at most ``2 * excerpt_radius`` characters, so one long line
+    (minified JSON) does not blow up the result. At most ``max_matches``
+    occurrences, and about ``max_bytes`` of text, are returned. When one more
+    is found the search stops, with ``truncated`` set. The first match is
+    always returned.
+
+    Bounded time: when ``time_limit`` seconds (by ``clock``) have passed, the
+    search stops with ``scan_complete`` false. The matches found so far are
+    returned, but the rest of the file was not searched.
+
+    Raises:
+        GrepQueryError: ``query`` is empty or contains a line break.
+        NotUtf8Error: A line is not valid UTF-8. Lines are decoded strictly.
+    """
+    if not query:
+        raise GrepQueryError("The query is empty.")
+    if "\n" in query or "\r" in query:
+        raise GrepQueryError(
+            "The query contains a line break, but lines are searched one at a "
+            "time. Search for a single line of the text."
+        )
+    deadline = None if time_limit is None else clock() + time_limit
+    context_chars = 2 * excerpt_radius
+    after_cost = context * (context_chars + _GREP_LINE_OVERHEAD)
+
+    matches: list[GrepMatch] = []
+    pending: list[GrepMatch] = []  # still collecting their after-context
+    before: list[GrepLine] = []
+    used = 0
+    stop: GrepStop | None = None
+    scanned = 0
+
+    for number, raw in enumerate(lines, start=1):
+        if stop is not None and not pending:
+            break
+        if deadline is not None and clock() > deadline:
+            stop = stop or "time_limit"
+            break
+        try:
+            text = _strip_eol(raw).decode("utf-8")
+        except UnicodeDecodeError as e:
+            raise NotUtf8Error(number) from e
+        if number == 1 and text.startswith(_BOM):
+            text = text[1:]
+        shown = _context_line(number, text, context_chars)
+
+        for match in pending:
+            match.after.append(shown)
+        pending = [m for m in pending if len(m.after) < context]
+
+        if stop is None:
+            scanned = number
+            for index in _occurrences(text, query):
+                if deadline is not None and clock() > deadline:
+                    stop = "time_limit"
+                    break
+                if len(matches) >= max_matches:
+                    stop = "match_limit"
+                    break
+                start = max(0, index - excerpt_radius)
+                end = min(len(text), index + len(query) + excerpt_radius)
+                excerpt = text[start:end]
+                cost = (
+                    _GREP_LINE_OVERHEAD
+                    + _json_cost(excerpt)
+                    + sum(_GREP_LINE_OVERHEAD + _json_cost(b.text) for b in before)
+                    + after_cost
+                )
+                if matches and used + cost > max_bytes:
+                    stop = "response_limit"
+                    break
+                used += cost
+                match = GrepMatch(
+                    line=number,
+                    column=index + 1,
+                    text=excerpt,
+                    text_column=start + 1,
+                    clipped=start > 0 or end < len(text),
+                    before=list(before),
+                )
+                matches.append(match)
+                if context:
+                    pending.append(match)
+
+        if context:
+            before.append(shown)
+            del before[:-context]
+
+    return GrepResult(
+        matches=matches,
+        lines_scanned=scanned,
+        scan_complete=stop is None,
+        truncated=stop in ("match_limit", "response_limit"),
+        stop_reason=stop,
     )
