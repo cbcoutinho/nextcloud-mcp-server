@@ -281,9 +281,21 @@ def _addressbook_response(href: str, displayname: str) -> str:
     </d:response>"""
 
 
-async def test_carddav_lists_addressbook_named_after_user(mocker):
+@pytest.mark.parametrize(
+    ("username", "home"),
+    [
+        ("alice", "/remote.php/dav/addressbooks/users/alice"),
+        ("alice", "/nextcloud/remote.php/dav/addressbooks/users/alice"),
+        ("alice", "https://cloud.example/remote.php/dav/addressbooks/users/alice"),
+        (
+            "alice@example.com",
+            "/remote.php/dav/addressbooks/users/alice%40example.com",
+        ),
+    ],
+    ids=["exact", "subdirectory", "absolute-url", "percent-encoded"],
+)
+async def test_carddav_lists_addressbook_named_after_user(mocker, username, home):
     """GH #1998: only the home collection is skipped, not a same-named child."""
-    home = "/remote.php/dav/addressbooks/users/alice"
     recent = "z-app-generated--contactsinteraction--recent"
     body = (
         '<?xml version="1.0" encoding="utf-8"?>\n'
@@ -293,10 +305,10 @@ async def test_carddav_lists_addressbook_named_after_user(mocker):
         + _addressbook_response(f"{home}/{recent}/", "Recent")
         + "\n</d:multistatus>"
     ).encode()
-    client = ContactsClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "alice")
+    client = ContactsClient(mocker.AsyncMock(spec=httpx2.AsyncClient), username)
     client._make_request = mocker.AsyncMock(
         side_effect=[
-            _http_response(_principal_body("alice")),
+            _http_response(_principal_body(username)),
             _http_response(body),
         ]
     )
