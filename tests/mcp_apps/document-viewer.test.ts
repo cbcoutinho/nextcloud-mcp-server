@@ -49,9 +49,12 @@ test('apply_changes refuses a stale etag', async ({ mcp }) => {
   expect(r.content?.[0]?.text ?? '').toMatch(/conflict: file changed/i);
 });
 
-test('a PDF above 25 MB renders (ADR-043 §5: paged reads)', async ({ mcp, inspector }) => {
-  test.fail(true, 'read_document_bytes returns the whole file and refuses > MAX_BYTES; paging fixes it (§5)');
+// Known gap, pinned as today's exact behaviour rather than test.fail, so an
+// unrelated failure can't pass for it. When paged reads land (ADR-043 §5) this
+// breaks: replace it with "a PDF above 25 MB renders pages".
+test('a PDF above 25 MB is refused with the size cap (ADR-043 §5: paged reads)', async ({ mcp, inspector }) => {
   const id = await fileId(mcp, BIG_PDF);
   const app = (await inspector.renderTool('open_document', { file_id: id })).app();
-  await expect(app.locator('canvas').first()).toBeVisible({ timeout: 30_000 });
+  await expect(app.getByText(/the cap is 26214400/)).toBeVisible({ timeout: 30_000 });
+  await expect(app.locator('canvas')).toHaveCount(0);
 });

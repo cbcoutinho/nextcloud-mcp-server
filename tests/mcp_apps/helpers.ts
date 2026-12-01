@@ -13,6 +13,7 @@ export async function fileId(mcp: Mcp, name: string): Promise<number> {
   const r = await mcp.callTool('nc_webdav_list_directory', { path: '' });
   const f = r.structuredContent?.files?.find((x: any) => x.name === name);
   expect(f, `${name} not in the admin's files (fresh Nextcloud install expected)`).toBeTruthy();
+  expect(typeof f.file_id, `${name} listed without a numeric file_id`).toBe('number');
   return f.file_id;
 }
 

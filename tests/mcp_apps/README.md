@@ -41,9 +41,11 @@ wait again locally, untag the file or recreate the stack.
   (esbuild's binary comes from its optional platform package, so its
   postinstall isn't needed) and run tools through the npm scripts, which use
   the locked versions in `node_modules`.
-- **Known gaps are expected failures.** A behaviour ADR-043 says should change
-  is a `test.fail(...)` citing the section, so it flips to a failure ("expected
-  to fail, but passed") once fixed. Then delete the `test.fail` line.
+- **Known gaps pin today's exact behaviour.** A behaviour ADR-043 says should
+  change is asserted as it is now (for example the size-cap message), with the
+  ADR section in the test name. When the change lands the test breaks and is
+  replaced by the target behaviour. This is stricter than `test.fail`, which
+  also passes on an unrelated failure.
 - Run `npm test`, not `npx sunpeak test`. The latter hard-codes
   `pnpm exec playwright test` and exits 1 silently without pnpm.
 
