@@ -36,7 +36,9 @@ test('open_document focuses a chunk given by its offsets', async ({ mcp, inspect
     expect(r.isError).toBeFalsy();
     return r.structuredContent as { focus_chunk: number | null; chunks: Chunk[] };
   };
-  const target = (await open({})).chunks.filter((c) => c.bboxes.length).at(-1)!;
+  const outlined = (await open({})).chunks.filter((c) => c.bboxes.length);
+  expect(outlined.length, 'the indexed PDF has chunks with outlines').toBeGreaterThan(0);
+  const target = outlined.at(-1)!;
   const { start, end } = target;
   expect((await open({ chunk_start: start, chunk_end: end })).focus_chunk).toBe(target.index);
   expect((await open({ chunk_start: start, chunk_end: end + 1 })).focus_chunk).toBeNull();

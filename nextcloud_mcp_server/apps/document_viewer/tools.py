@@ -214,7 +214,8 @@ async def open_document(
     ``chunk_index`` marks the chunk to focus. Or pass ``chunk_start`` and
     ``chunk_end``, a chunk's character offsets as search results and citation
     links carry them; the server resolves them to the chunk. ``focus_chunk`` in
-    the result is the focused chunk, or null when nothing matches.
+    the result is the focused chunk, or null when nothing matches. With both,
+    ``chunk_index`` wins.
     ``redact_text``: exact strings to propose for redaction (e.g. an ID number).
     Every occurrence is staged in the viewer for the user to review and accept.
     Matching is exact and case-insensitive, so prefer full distinctive phrases
