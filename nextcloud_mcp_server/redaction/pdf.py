@@ -38,6 +38,12 @@ REDACT_LINE_ART_IF_TOUCHED = 2
 REDACT_TEXT_REMOVE = 0
 # pymupdf.TEXT_ALIGN_CENTER, likewise.
 _ALIGN_CENTER = 1
+# A label starts at this size and shrinks in steps until it fits its box; below
+# the minimum the box stays unlabelled rather than printing illegible text.
+LABEL_FONT_SIZE = 11.0
+MIN_LABEL_FONT_SIZE = 4.0
+_LABEL_FONT_STEP = 0.5
+_WHITE = (1, 1, 1)
 
 
 class RedactTerm(BaseModel):
@@ -218,9 +224,12 @@ def redact(pdf: bytes, regions: Sequence[Region]) -> bytes:
 
     Text under a box is removed, not covered; scan pixels under it are blanked
     and line art it touches goes too. A :class:`LabelledRegion` with a label
-    prints it, white on the black box. Metadata, XMP and embedded files are
+    prints it, white on the black box, shrinking it to fit down to
+    :data:`MIN_LABEL_FONT_SIZE`; a label that cannot fit even then is left
+    off, and the box is applied all the same. Metadata, XMP and embedded files are
     stripped. Raises ValueError for a region off the document.
     """
+    labels: list[tuple[int, pymupdf.Rect, str]] = []
     with pymupdf_serialized(), open_pdf(pdf) as doc:
         for r in regions:
             if not 1 <= r.page <= doc.page_count:
@@ -232,17 +241,10 @@ def redact(pdf: bytes, regions: Sequence[Region]) -> bytes:
             # page; redaction annotations take unrotated page coordinates.
             shown = pymupdf.Rect(x0 * w, y0 * h, x1 * w, y1 * h)
             rect = shown * page.derotation_matrix
+            page.add_redact_annot(rect, fill=(0, 0, 0))
             label = getattr(r, "label", None)
             if label:
-                page.add_redact_annot(
-                    rect,
-                    text=label,
-                    fill=(0, 0, 0),
-                    text_color=(1, 1, 1),
-                    align=_ALIGN_CENTER,
-                )
-            else:
-                page.add_redact_annot(rect, fill=(0, 0, 0))
+                labels.append((r.page - 1, rect, label))
         for page in doc:
             # Scans are one page-sized image, so blank only the pixels under a
             # box (removing the image would drop the whole page). Line art the
@@ -252,9 +254,45 @@ def redact(pdf: bytes, regions: Sequence[Region]) -> bytes:
                 graphics=REDACT_LINE_ART_IF_TOUCHED,
                 text=REDACT_TEXT_REMOVE,
             )
+        # Labels go on after the redactions, so removing text cannot take them.
+        for number, rect, label in labels:
+            _draw_label(doc[number], rect, label)
         # Metadata, XMP and attachments can repeat what was redacted; drop them.
         doc.set_metadata({})
         doc.del_xml_metadata()
         for name in doc.embfile_names():
             doc.embfile_del(name)
         return doc.tobytes(garbage=3, deflate=True)
+
+
+def _draw_label(page: pymupdf.Page, rect: pymupdf.Rect, label: str) -> bool:
+    """Print ``label`` centred in ``rect`` at the largest size that fits.
+
+    PyMuPDF's own redaction label silently draws nothing when its text does
+    not fit, which leaves narrow hits (a short surname in small type) as blank
+    boxes, so the label is drawn here. Returns whether it was printed.
+    """
+    size = LABEL_FONT_SIZE
+    while size >= MIN_LABEL_FONT_SIZE:
+        if pymupdf.get_text_length(label, fontsize=size) > rect.width:
+            # One line only: a label wrapped mid-word reads as two fragments.
+            size -= _LABEL_FONT_STEP
+            continue
+        shape = page.new_shape()
+        spare = shape.insert_textbox(
+            rect, label, fontsize=size, color=_WHITE, align=_ALIGN_CENTER
+        )
+        if spare >= 0:
+            # Fits: redraw it centred vertically in the spare height.
+            shape = page.new_shape()
+            shape.insert_textbox(
+                rect + (0, spare / 2, 0, spare / 2),
+                label,
+                fontsize=size,
+                color=_WHITE,
+                align=_ALIGN_CENTER,
+            )
+            shape.commit()
+            return True
+        size -= _LABEL_FONT_STEP
+    return False

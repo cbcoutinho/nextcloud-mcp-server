@@ -177,6 +177,33 @@ def test_a_labelled_box_lands_on_a_rotated_page():
     assert "Jane Doe" not in _text(out) and "[P1]" in _text(out)
 
 
+def _small_print_pdf() -> bytes:
+    with pymupdf.open() as doc:
+        doc.new_page().insert_text((72, 100), "Seen by Doe today", fontsize=7)
+        return doc.tobytes()
+
+
+def test_a_label_shrinks_to_fit_a_small_box():
+    """At 11pt "[PERSON_3]" overflows a 7pt surname; it prints smaller instead."""
+    src = _small_print_pdf()
+    (hit,) = find_text(src, ["Doe"])
+    out = redact(src, [LabelledRegion(page=1, bbox=hit["bbox"], label="[P_3]")])
+    assert "Doe" not in _text(out)
+    assert "[P_3]" in _text(out)
+
+
+def test_a_label_too_long_for_its_box_is_left_off_and_the_box_applied():
+    src = _small_print_pdf()
+    (hit,) = find_text(src, ["Doe"])
+    out = redact(
+        src, [LabelledRegion(page=1, bbox=hit["bbox"], label="[PERSON_12345]")]
+    )
+    text = _text(out)
+    assert "Doe" not in text
+    assert "[" not in text and "PERSON" not in text  # no partial label either
+    assert "Seen by" in text
+
+
 def test_stage_reports_every_term_it_could_not_stage():
     items = [
         RedactTerm(text="Jane Doe", group="Person A"),
