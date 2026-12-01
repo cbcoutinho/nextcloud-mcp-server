@@ -1,7 +1,7 @@
 """Unit tests for WebDAV client."""
 
 import xml.etree.ElementTree as ET
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import quote, unquote
 from xml.sax.saxutils import escape as xml_escape
 
@@ -13,6 +13,7 @@ from hypothesis import strategies as st
 from nextcloud_client.http import nextcloud_httpx_client
 from nextcloud_client.webdav import (
     WebDAVClient,
+    _range_total,
     like_predicate,
     normalize_etag,
 )
@@ -1827,3 +1828,26 @@ async def test_read_file_range_reports_an_unknown_total_as_none(mocker):
     mock_http_client.request = AsyncMock(return_value=response)
 
     assert await client.read_file_range("doc.pdf", 0, 2) == (b"ab", None, None)
+
+
+@pytest.mark.unit
+@given(st.text())
+def test_range_total_never_raises_on_any_content_range(header):
+    response = Mock(headers={"content-range": header})
+    total = _range_total(response)
+    assert total is None or (isinstance(total, int) and total >= 0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("header", "total"),
+    [
+        ("bytes 0-1/10", 10),
+        ("bytes */0", 0),
+        ("bytes */*", None),
+        ("bytes 0-1/²", None),
+        ("", None),
+    ],
+)
+def test_range_total_reads_only_an_ascii_total(header, total):
+    assert _range_total(Mock(headers={"content-range": header})) == total

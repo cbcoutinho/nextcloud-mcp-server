@@ -539,6 +539,7 @@ async function readPdfBytes() {
     offset += sc.length; size = sc.size;
     setStatus("Loading… " + Math.round((100 * offset) / size) + "%");
   }
+  if (offset < size) throw new Error("Short read: got " + offset + " of " + size + " bytes. Reopen the file.");
   const out = new Uint8Array(offset);
   let at = 0;
   for (const part of parts) { out.set(part, at); at += part.length; }

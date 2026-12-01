@@ -588,12 +588,16 @@ async def read_document_bytes(
     data, size, current = await client.webdav.read_file_range(
         row["path"], offset, length
     )
-    # A 416 carries no etag, so only a page that came with one is checked.
+    # Unlike _save, a missing etag is not a conflict here: a read changes
+    # nothing, and a 416 (offset at or past the end) carries no etag.
     if etag is not None and current is not None and normalize_etag(etag) != current:
         return _conflict(current)
     if size is None:  # no Content-Range: fall back to the listed size
         size = listed if listed is not None else offset + len(data)
     if offset and offset >= size:
+        # The listed size passed the check above, so the file shrank mid-read.
+        if etag is not None:
+            return _conflict(current)
         raise ValueError(f"offset {offset} is past the end ({size} bytes)")
     mime_type = "application/pdf"
     return _result(

@@ -956,6 +956,18 @@ async def test_read_document_bytes_refuses_an_offset_past_the_end(stub, mocker):
     stub.webdav.read_file_range.assert_not_called()
 
 
+async def test_a_file_that_shrinks_mid_read_is_a_conflict(stub, mocker):
+    """The listed size allowed the offset, but the read says it is past the end."""
+    stub.webdav.find_files_by_ids.return_value = [
+        {"path": "/Docs/report.pdf", "content_type": "application/pdf", "size": 10}
+    ]
+    stub.webdav.read_file_range = mocker.AsyncMock(return_value=(b"", 4, None))
+    res = await dv.read_document_bytes(
+        ctx=mocker.MagicMock(), file_id=7, offset=6, etag='"e1"'
+    )
+    assert res.is_error and res.structured_content["conflict"] is True
+
+
 async def test_read_document_bytes_falls_back_to_the_listed_size(stub, mocker):
     """No Content-Range: the size must not shrink to this page, or the view stops."""
     stub.webdav.find_files_by_ids.return_value = [

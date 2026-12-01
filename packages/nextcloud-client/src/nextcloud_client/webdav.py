@@ -2,6 +2,7 @@
 
 import logging
 import mimetypes
+import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -66,10 +67,16 @@ class VersionLabelRejected(Exception):
     """The server answered a version-label PROPPATCH but refused the update."""
 
 
+_RANGE_TOTAL = re.compile(r"[0-9]+")
+
+
 def _range_total(response: Response) -> int | None:
-    """The total size from ``Content-Range: bytes <range>/<total>``, if given."""
-    total = response.headers.get("content-range", "").rpartition("/")[2]
-    return int(total) if total.isdigit() else None
+    """The total size from ``Content-Range: bytes <range>/<total>``, if given.
+
+    ASCII digits only: ``str.isdigit`` accepts "²", which ``int`` rejects.
+    """
+    total = response.headers.get("content-range", "").rpartition("/")[2].strip()
+    return int(total) if _RANGE_TOTAL.fullmatch(total) else None
 
 
 def _read_complete_body(response: Response, label: str) -> bytes:
