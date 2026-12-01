@@ -221,7 +221,7 @@ still work.
 | Key | On | Meaning |
 |---|---|---|
 | `nextcloud-mcp/scopes` | each app/launch tool; the view (union) | Scopes a proxy should request for that call (exists today) |
-| `nextcloud-mcp/version` | the view **and** every tool bound to it | Hash of the HTML **as served**, after inlining, so a vendored-asset bump changes it. *New* |
+| `nextcloud-mcp/version` | the view **and** every tool bound to it | Hash of the HTML **as served**, after inlining, so a vendored-asset bump changes it. On a tool it is the version of the **bound view**, not of the tool's own schema or description. *New* |
 | `nextcloud-mcp/effect` | each app/launch tool | `read`, `copy` or `in_place` (§2). Informational for hosts. *New* |
 
 **How a host checks freshness without the payload.**

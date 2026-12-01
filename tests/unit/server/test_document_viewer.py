@@ -619,6 +619,16 @@ def test_the_viewer_is_left_out_without_vector_sync():
     assert not build_apps(SimpleNamespace(vector_sync_enabled=False)).resources()  # ty: ignore[invalid-argument-type]
 
 
+def test_the_server_registers_the_viewer_with_vector_sync():
+    """_app_extensions imports the view module before build_apps reads the registry."""
+    from nextcloud_mcp_server.app import _app_extensions
+
+    settings = SimpleNamespace(vector_sync_enabled=True)
+    (apps,) = _app_extensions(settings)  # ty: ignore[invalid-argument-type]
+    assert "open_document" in {b.fn.__name__ for b in apps.tools()}
+    assert _app_extensions(SimpleNamespace(vector_sync_enabled=False)) == []  # ty: ignore[invalid-argument-type]
+
+
 def test_the_viewer_tools_are_app_only():
     tools = {b.fn.__name__: b for b in _viewer_apps().tools()}
     for name in (

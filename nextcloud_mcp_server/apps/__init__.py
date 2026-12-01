@@ -142,10 +142,14 @@ def _require_elicitation(fn: Callable[..., Any]) -> Callable[..., Any]:
     ctx_param = find_context_parameter(fn)
     if ctx_param is None:
         raise TypeError(f"in_place tool {name!r} needs a Context parameter")
+    if not inspect.iscoroutinefunction(fn):
+        raise TypeError(f"in_place tool {name!r} must be async")
     signature = inspect.signature(fn)
 
     @wraps(fn)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        # A missing argument leaves its name out of `bound`; for the context or
+        # a confirmation that reads as "not asked", so the call is refused.
         bound = signature.bind_partial(*args, **kwargs).arguments
         ctx = bound.get(ctx_param)
         caps = getattr(ctx, "client_capabilities", None)

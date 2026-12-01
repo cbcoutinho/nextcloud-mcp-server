@@ -189,6 +189,17 @@ async def test_an_in_place_tool_runs_after_an_accepted_elicitation():
     )
 
 
+def test_an_in_place_tool_must_be_async():
+    with pytest.raises(TypeError, match="must be async"):
+
+        @app_tool(URI, "files.write", effect="in_place")
+        def edit(
+            ctx: Context,
+            confirmation: Annotated[ElicitationResult[Confirm], Resolve(_ask)],
+        ) -> str:
+            return ""
+
+
 def test_app_tool_rejects_a_caller_supplied_meta():
     with pytest.raises(ValueError, match="owns the tool's _meta"):
         app_tool(URI, effect="read", meta={"x": 1})
