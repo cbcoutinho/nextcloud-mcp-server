@@ -286,7 +286,7 @@ async def open_document(
     if chunks and (page_start or next_cursor is not None):
         lines.append(
             f"Listed: chunks c{chunks[0]['index']} to c{chunks[-1]['index']} only. "
-            "Pass chunk_index to list the chunks around another index."
+            "Pass chunk_index to list the page holding another chunk."
         )
     if staging:
         lines += _staging_lines(staging)

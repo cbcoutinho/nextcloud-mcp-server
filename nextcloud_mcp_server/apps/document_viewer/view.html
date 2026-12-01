@@ -512,7 +512,8 @@ async function loadOtherChunkPages() {
       const r = (await callTool("read_document_chunks", { file_id: doc.file_id, cursor })).structuredContent;
       if (doc !== opened) return;   // another document was opened meanwhile
       for (const c of r.chunks) if (!byIndex.has(c.index)) byIndex.set(c.index, c);
-      cursor = r.next_cursor;
+      // A server that stops advancing would loop forever; stop on it instead.
+      cursor = r.next_cursor != null && r.next_cursor > cursor ? r.next_cursor : null;
     }
   } catch (e) {
     if (doc === opened) toast("Only some passages loaded: " + e.message);
