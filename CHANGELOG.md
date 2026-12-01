@@ -5,6 +5,27 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.230.0 (2026-12-01)
+
+### Feat
+
+- **viewer**: open documents without the vector index (ADR-043 §2)
+- **viewer**: can.save, serverTools check and deep link (ADR-043 §3, §6)
+- **apps**: app_tool / register_view with effect and view version (ADR-043 §2, §4)
+
+### Fix
+
+- **viewer**: page count from pdf.js for unindexed files; stricter own-module check (round-1 review)
+- **viewer**: link works in the fallback; readable can.save and launch text (round-1 review)
+- **apps**: review round 3 on app_tool (async-only in_place, server wiring test)
+- **apps**: review round 2 on app_tool (scope check first, owned _meta, utf-8 hash)
+- **apps**: review round 1 on app_tool (destructive_hint, hint conflicts, test isolation)
+
+### Refactor
+
+- **viewer**: split launch text and fallback out of their callers (Sonar S3776, round-2 review)
+- **apps**: move the document viewer into apps/document_viewer (ADR-043 §2)
+
 ## v0.229.1 (2026-11-30)
 
 ### Fix
