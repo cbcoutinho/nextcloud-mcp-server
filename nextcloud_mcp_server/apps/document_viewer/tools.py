@@ -29,12 +29,14 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from qdrant_client.models import FieldCondition, Filter, MatchValue
 
 from nextcloud_mcp_server.apps import app_tool, register_view
+from nextcloud_mcp_server.auth.scope_authorization import check_scopes
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.context import get_client
 from nextcloud_mcp_server.document_processors._native_locks import (
     pymupdf_serialized,
 )
 from nextcloud_mcp_server.features import redaction_available
+from nextcloud_mcp_server.links import browser_base, file_url
 from nextcloud_mcp_server.providers.ner import NerError
 from nextcloud_mcp_server.redaction import (
     ADDRESS,
@@ -57,6 +59,8 @@ logger = logging.getLogger(__name__)
 _VIEWER_FILE = Path(__file__).with_name("view.html")
 _VENDOR_DIR = Path(__file__).with_name("vendor") / "pdfjs"
 MAX_BYTES = 25 * 1024 * 1024
+# apply_changes' scopes; open_document reports can.save from the same tuple.
+SAVE_SCOPES = ("files.read", "files.write")
 MAX_CHUNKS = 1000  # shortcut: one scroll page; paginate if docs exceed this
 # A term matching more than this is almost certainly a fragment ("D", "mother").
 MAX_TERM_REGIONS = 100
@@ -233,6 +237,7 @@ async def open_document(
     first, chunks = await _indexed_chunks(file_id)
     path = row["path"]
     title = first.get("title") or PurePosixPath(path).name
+    can_save, _missing = check_scopes(ctx, *SAVE_SCOPES)
     structured = {
         "file_id": file_id,
         "path": path,
@@ -246,13 +251,13 @@ async def open_document(
         "review": review.model_dump(exclude_none=True) if review else None,
         # The viewer offers "Find personal data" only when the server can detect.
         "detect_available": redaction_available(get_settings()),
+        # What the user may do (ADR-043 §3): the view hides controls whose
+        # action is false. Same check as require_scopes on apply_changes.
+        "can": {"save": can_save},
+        # ADR-035 link to the file in Nextcloud; None without a browser base URL.
+        "deep_link": file_url(browser_base(), file_id),
     }
-    lines = [
-        f"{title}",
-        f"Path: {path}",
-        f"Pages: {structured['page_count'] or 'unknown'}",
-        f"{len(chunks)} indexed chunks" + ("" if chunks else " (file not indexed yet)"),
-    ]
+    lines = _summary_lines(structured)
     if len(chunks) >= MAX_CHUNKS:
         lines.append(f"Only the first {MAX_CHUNKS} chunks are listed.")
     if staging:
@@ -319,6 +324,19 @@ def _stage(
         if r["term"] not in too_broad
     ]
     return _Staging(texts, terms, regions, hits, too_broad)
+
+
+def _summary_lines(sc: dict[str, Any]) -> list[str]:
+    """The launch text's head: what the file is, where it lives, what's indexed."""
+    lines = [sc["title"], f"Path: {sc['path']}"]
+    if sc["deep_link"]:
+        lines.append(f"Open in Nextcloud: {sc['deep_link']}")
+    n = len(sc["chunks"])
+    lines += [
+        f"Pages: {sc['page_count'] or 'unknown'}",
+        f"{n} indexed chunks" + ("" if n else " (file not indexed yet)"),
+    ]
+    return lines
 
 
 def _staging_lines(st: _Staging) -> list[str]:
@@ -812,8 +830,7 @@ async def _save(
 
 @app_tool(
     VIEWER_URI,
-    "files.read",
-    "files.write",
+    *SAVE_SCOPES,
     visibility=["app"],
     title="Save a Changed Copy",
     effect="copy",  # create-only: see _copy_candidates and _write_copy

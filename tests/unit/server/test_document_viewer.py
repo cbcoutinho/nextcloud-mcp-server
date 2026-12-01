@@ -534,6 +534,50 @@ async def test_open_document_says_whether_detection_is_available(
     assert res.structured_content["detect_available"] is available
 
 
+@pytest.mark.parametrize(
+    ("scopes", "can_save"),
+    [({"files.read", "files.write"}, True), ({"files.read"}, False)],
+)
+async def test_open_document_says_whether_the_user_can_save(
+    stub, mocker, scopes, can_save
+):
+    """can.save mirrors apply_changes' scope gate, so the view hides a save that would fail."""
+    auth = "nextcloud_mcp_server.auth.scope_authorization"
+    mocker.patch(
+        f"{auth}.get_settings",
+        return_value=mocker.MagicMock(
+            enable_login_flow=False, oidc_resource_server_id=None
+        ),
+    )
+    # The verified token both gates open_document (files.read) and feeds can.save.
+    mocker.patch(
+        f"{auth}.get_access_token", return_value=SimpleNamespace(scopes=scopes)
+    )
+    res = await dv.open_document(ctx=mocker.MagicMock(), file_id=7)
+    assert res.structured_content["can"] == {"save": can_save}
+
+
+async def test_open_document_links_to_the_file_in_nextcloud(stub, mocker):
+    mocker.patch.object(dv, "browser_base", return_value="https://cloud.example")
+    res = await dv.open_document(ctx=mocker.MagicMock(), file_id=7)
+    link = "https://cloud.example/index.php/f/7"
+    assert res.structured_content["deep_link"] == link
+    assert f"Open in Nextcloud: {link}" in res.content[0].text
+
+
+async def test_open_document_omits_the_link_without_a_browser_base(stub, mocker):
+    mocker.patch.object(dv, "browser_base", return_value=None)
+    res = await dv.open_document(ctx=mocker.MagicMock(), file_id=7)
+    assert res.structured_content["deep_link"] is None
+    assert "Open in Nextcloud" not in res.content[0].text
+
+
+def test_can_save_uses_apply_changes_own_scopes():
+    from nextcloud_mcp_server.auth import get_required_scopes
+
+    assert get_required_scopes(dv.apply_changes) == list(dv.SAVE_SCOPES)
+
+
 # --- preview_changes / apply_changes -------------------------------------------
 
 

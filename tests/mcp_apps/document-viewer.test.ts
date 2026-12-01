@@ -32,6 +32,19 @@ test('a non-PDF file shows the no-page-preview state', async ({ mcp, inspector }
   await expect(app.getByText(/no page preview/i)).toBeVisible({ timeout: 30_000 });
 });
 
+// ADR-043 §3, §6: the launch result says what the user may do and links to the
+// original; a host advertising openLinks gets the link button.
+test('the launch result carries can.save and a deep link the view offers', async ({ mcp, inspector }) => {
+  const id = await fileId(mcp, TEXT);
+  const r = await mcp.callTool('open_document', { file_id: id });
+  expect(r.isError).toBeFalsy();
+  const sc = r.structuredContent as { can?: unknown; deep_link?: string } | undefined;
+  expect(sc?.can).toEqual({ save: true }); // single-user: Nextcloud enforces ACLs
+  expect(sc?.deep_link).toMatch(new RegExp(`/index\\.php/f/${id}$`));
+  const app = (await inspector.renderTool('open_document', { file_id: id })).app();
+  await expect(app.locator('#openLink')).toBeVisible({ timeout: 30_000 });
+});
+
 test('an image shows the no-page-preview state (ADR-043 §5: render images later)', async ({ mcp, inspector }) => {
   const id = await fileId(mcp, IMAGE);
   const app = (await inspector.renderTool('open_document', { file_id: id })).app();
