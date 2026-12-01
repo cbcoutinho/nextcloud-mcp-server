@@ -321,6 +321,57 @@ def test_review_refuses_anything_outside_the_schema(review):
 # --- open_document -------------------------------------------------------------
 
 
+def _chunk(i: int, start: int | None = None, end: int | None = None) -> dict:
+    return {
+        "chunk_index": i,
+        "chunk_start_offset": start,
+        "chunk_end_offset": end,
+        "page_number": 1,
+        "page_count": 1,
+        "excerpt": f"Chunk {i}" if i else "Name: Jane Doe",
+        "chunk_bbox": [],
+    }
+
+
+class _FakeQdrant:
+    """Scroll over payloads, honouring the chunk conditions the viewer filters on.
+
+    The file, placeholder and image conditions are not modelled: every payload
+    belongs to the one file under test.
+    """
+
+    KEYS = {"chunk_index", "chunk_start_offset", "chunk_end_offset"}
+
+    def __init__(self, payloads: list[dict]):
+        self.payloads = payloads
+
+    def _keeps(self, payload: dict, condition) -> bool:
+        if getattr(condition, "key", None) not in self.KEYS:
+            return True
+        value = payload.get(condition.key)
+        if condition.match is not None:
+            return value == condition.match.value
+        r = condition.range
+        return (
+            value is not None
+            and value >= (r.gte or 0)
+            and (r.lt is None or value < r.lt)
+        )
+
+    async def scroll(self, *, scroll_filter, limit, offset=None, **_):
+        hits = [
+            pl
+            for pl in self.payloads
+            if all(self._keeps(pl, c) for c in scroll_filter.must)
+        ]
+        start = offset or 0
+        page = hits[start : start + limit]
+        more = start + limit < len(hits)
+        return [SimpleNamespace(payload=pl) for pl in page], (
+            start + limit if more else None
+        )
+
+
 @pytest.fixture
 def stub(mocker):
     client = mocker.MagicMock()
@@ -332,20 +383,10 @@ def stub(mocker):
     )
     client.webdav.get_file_info = mocker.AsyncMock(return_value={"etag": '"e1"'})
     mocker.patch.object(dv, "get_client", mocker.AsyncMock(return_value=client))
-    point = mocker.MagicMock(
-        payload={
-            "chunk_index": 0,
-            "chunk_start_offset": 0,
-            "chunk_end_offset": 14,
-            "page_number": 1,
-            "page_count": 1,
-            "excerpt": "Name: Jane Doe",
-            "chunk_bbox": [],
-        }
-    )
-    qdrant = mocker.MagicMock()
-    qdrant.scroll = mocker.AsyncMock(return_value=([point, point], None))
+    # Chunk 0 twice: a shared file carries one point per owner for each chunk.
+    qdrant = _FakeQdrant([_chunk(0, 0, 14), _chunk(0, 0, 14)])
     mocker.patch.object(dv, "get_qdrant_client", mocker.AsyncMock(return_value=qdrant))
+    client.qdrant = qdrant  # tests add chunks through stub.qdrant.payloads
     mocker.patch.object(dv, "get_settings", return_value=mocker.MagicMock())
     mocker.patch(
         "nextcloud_mcp_server.auth.scope_authorization.get_settings",
@@ -410,10 +451,58 @@ async def test_open_document_refuses_to_stage_redactions_in_a_non_pdf(stub, mock
     stub.webdav.read_file.assert_not_called()
 
 
-async def test_open_document_says_when_the_chunk_list_is_truncated(stub, mocker):
-    mocker.patch.object(dv, "MAX_CHUNKS", 1)
+async def test_open_document_lists_the_first_page_and_says_how_to_reach_the_rest(
+    stub, mocker
+):
+    mocker.patch.object(dv, "PAGE_CHUNKS", 1)
+    stub.qdrant.payloads.append(_chunk(1, 14, 30))
     res = await dv.open_document(ctx=mocker.MagicMock(), file_id=7)
-    assert "Only the first 1 chunks are listed." in res.content[0].text
+    s = res.structured_content
+    assert [c["index"] for c in s["chunks"]] == [0]  # duplicates span two scrolls
+    assert s["chunk_page"] == {"start": 0, "next": 1}
+    assert "Listed: chunks c0 to c0 only." in res.content[0].text
+
+
+async def test_open_document_puts_the_focus_chunk_on_the_first_page(stub, mocker):
+    mocker.patch.object(dv, "PAGE_CHUNKS", 2)
+    stub.qdrant.payloads += [_chunk(i, 14 * i, 14 * i + 14) for i in range(1, 5)]
+    res = await dv.open_document(
+        ctx=mocker.MagicMock(), file_id=7, chunk_start=42, chunk_end=56
+    )
+    s = res.structured_content
+    assert s["focus_chunk"] == 3
+    assert [c["index"] for c in s["chunks"]] == [2, 3]
+    assert s["chunk_page"] == {"start": 2, "next": 4}
+
+
+async def test_a_stale_index_past_the_end_lists_from_the_start(stub, mocker):
+    mocker.patch.object(dv, "PAGE_CHUNKS", 2)
+    stub.qdrant.payloads[:] = [{**_chunk(i), "title": "Report"} for i in range(3)]
+    res = await dv.open_document(ctx=mocker.MagicMock(), file_id=7, chunk_index=9)
+    s = res.structured_content
+    assert s["focus_chunk"] is None
+    assert (s["title"], s["page_count"]) == ("Report", 1)
+    assert s["chunk_page"] == {"start": 0, "next": 2}
+
+
+async def test_the_hint_names_only_chunks_that_exist(stub, mocker):
+    mocker.patch.object(dv, "PAGE_CHUNKS", 2)
+    stub.qdrant.payloads[:] = [_chunk(i) for i in range(3)]
+    res = await dv.open_document(ctx=mocker.MagicMock(), file_id=7, chunk_index=2)
+    assert "Listed: chunks c2 to c2 only." in res.content[0].text
+
+
+async def test_read_document_chunks_pages_through_the_rest(stub, mocker):
+    mocker.patch.object(dv, "PAGE_CHUNKS", 2)
+    stub.qdrant.payloads += [_chunk(i) for i in range(1, 5)]
+    pages, cursor = [], 0
+    while cursor is not None:
+        res = await dv.read_document_chunks(
+            ctx=mocker.MagicMock(), file_id=7, cursor=cursor
+        )
+        pages.append([c["index"] for c in res.structured_content["chunks"]])
+        cursor = res.structured_content["next_cursor"]
+    assert pages == [[0, 1], [2, 3], [4]]
 
 
 @pytest.mark.parametrize(
@@ -432,9 +521,14 @@ async def test_open_document_resolves_the_focus_chunk(stub, mocker, args, focus)
     assert res.structured_content["focus_chunk"] == focus
 
 
-def test_a_chunk_indexed_without_offsets_never_matches_an_offset_link():
-    chunks = [{"index": 0, "start": None, "end": None}]
-    assert dv._focus_chunk(chunks, None, 0, 0) is None
+async def test_a_chunk_indexed_without_offsets_never_matches_an_offset_link(
+    stub, mocker
+):
+    stub.qdrant.payloads[:] = [_chunk(0)]
+    res = await dv.open_document(
+        ctx=mocker.MagicMock(), file_id=7, chunk_start=0, chunk_end=0
+    )
+    assert res.structured_content["focus_chunk"] is None
 
 
 async def test_open_document_needs_both_offsets(stub, mocker):
@@ -662,7 +756,7 @@ def test_every_viewer_tool_publishes_the_scopes_it_enforces():
     from nextcloud_mcp_server.auth import get_required_scopes
 
     bindings = _viewer_apps().tools()
-    assert len(bindings) == 5
+    assert len(bindings) == 6
     for b in bindings:
         published = b.meta[SCOPES_META_KEY]
         assert published == get_required_scopes(b.fn) and published, b.fn.__name__

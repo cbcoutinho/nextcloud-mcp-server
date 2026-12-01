@@ -46,6 +46,20 @@ test('open_document focuses a chunk given by its offsets', async ({ mcp, inspect
   await expect(app.locator(`rect.chunk.focus[data-chunk="${target.index}"]`).first()).toBeAttached({ timeout: 30_000 });
 });
 
+// ADR-043 §5: the passage list is paged. The bundled PDF fits one page, so the
+// page tool must return the same chunks with no next cursor.
+test('read_document_chunks pages the same chunks open_document lists', async ({ mcp }) => {
+  const id = await indexed(mcp, PDF);
+  const open = await mcp.callTool('open_document', { file_id: id });
+  const sc = open.structuredContent as { chunks: { index: number }[]; chunk_page: unknown };
+  expect(sc.chunk_page).toEqual({ start: 0, next: null });
+  const page = await mcp.callTool('read_document_chunks', { file_id: id, cursor: 0 });
+  expect(page.isError).toBeFalsy();
+  const pc = page.structuredContent as { chunks: { index: number }[]; next_cursor: number | null };
+  expect(pc.chunks.map((c) => c.index)).toEqual(sc.chunks.map((c) => c.index));
+  expect(pc.next_cursor).toBeNull();
+});
+
 // ADR-043 §2: indexing is opt-in by tag, so an untagged copy has no chunks.
 // The viewer still renders its pages; it just has no passage UI.
 test('an unindexed PDF renders pages without passages', async ({ mcp, inspector }) => {
