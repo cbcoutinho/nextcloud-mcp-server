@@ -31,6 +31,7 @@
 
   Tools it calls (via the host's tools/call proxy):
     read_document_bytes(file_id)                         app-only, PDF bytes for pdf.js
+    read_document_chunks(file_id, cursor)                app-only, the passage pages open_document left out
     detect_personal_data(file_id)                        app-only, NER + pattern proposals, writes nothing
     preview_changes(file_id, changes[])                  app-only, changed bytes, writes nothing
     apply_changes(file_id, changes[], etag, name?)       app-only, writes a NEW copy
@@ -495,6 +496,31 @@ async function onToolResult(result) {
   refresh();
   if (staged.length) { const r = document.querySelector("rect.change"); if (r) scrollPagesTo(r); }
   else if (doc.focus_chunk != null) scrollToChunk(doc.focus_chunk);
+  await loadOtherChunkPages();
+}
+
+// open_document sends the page of passages holding the focus (ADR-043 §5).
+// Fetch the rest from cursor 0, skipping that page, and redraw once at the end.
+async function loadOtherChunkPages() {
+  const opened = doc, page = doc.chunk_page;
+  if (!page || (page.start === 0 && page.next == null)) return;
+  const byIndex = new Map(doc.chunks.map((c) => [c.index, c]));
+  let cursor = 0;
+  try {
+    while (cursor != null) {
+      if (cursor === page.start) { cursor = page.next; continue; }
+      const r = (await callTool("read_document_chunks", { file_id: doc.file_id, cursor })).structuredContent;
+      if (doc !== opened) return;   // another document was opened meanwhile
+      for (const c of r.chunks) if (!byIndex.has(c.index)) byIndex.set(c.index, c);
+      cursor = r.next_cursor;
+    }
+  } catch (e) {
+    toast("Only some passages loaded: " + e.message);
+  }
+  if (doc !== opened) return;
+  doc.chunks = [...byIndex.values()].sort((a, b) => a.index - b.index);
+  document.querySelectorAll(".page").forEach((card) => buildOverlay(card, +card.dataset.page));
+  renderList(); renderInfo(); refresh();
 }
 
 // ---- pages ------------------------------------------------------------------

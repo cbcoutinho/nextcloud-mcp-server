@@ -26,7 +26,7 @@ from mcp.server.mcpserver.resolve import Elicit, Resolve
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from nextcloud_client.webdav import normalize_etag
 from pydantic import BaseModel, ConfigDict, Field, field_validator
-from qdrant_client.models import FieldCondition, Filter, MatchValue
+from qdrant_client.models import FieldCondition, Filter, MatchValue, Range
 
 from nextcloud_mcp_server.apps import app_tool, register_view
 from nextcloud_mcp_server.auth.scope_authorization import check_scopes
@@ -63,7 +63,8 @@ MAX_BYTES = 25 * 1024 * 1024
 SAVE_SCOPES = ("files.read", "files.write")
 # Astrolabe validates chunk_index against the same bound.
 MAX_CHUNK_INDEX = 1_000_000
-MAX_CHUNKS = 1000  # shortcut: one scroll page; paginate if docs exceed this
+# Chunks per page of the passage list; the view fetches the rest (ADR-043 §5).
+PAGE_CHUNKS = 1000
 # A term matching more than this is almost certainly a fragment ("D", "mother").
 MAX_TERM_REGIONS = 100
 WARN_TERM_REGIONS = 25
@@ -243,10 +244,16 @@ async def open_document(
         if not info:
             logger.warning("No file info for %s; opening without an etag", row["path"])
         etag = normalize_etag((info or {}).get("etag"))
-    first, chunks = await _indexed_chunks(file_id)
+    focus = chunk_index
+    if focus is None and chunk_start is not None and chunk_end is not None:
+        focus = await _chunk_at(file_id, chunk_start, chunk_end)
+    # The page holding the focus chunk comes first, wherever it sits.
+    page_start = focus // PAGE_CHUNKS * PAGE_CHUNKS if focus is not None else 0
+    first, chunks, next_cursor = await _chunk_page(file_id, page_start)
+    if not any(c["index"] == focus for c in chunks):
+        focus = None
     path = row["path"]
     title = first.get("title") or PurePosixPath(path).name
-    focus = _focus_chunk(chunks, chunk_index, chunk_start, chunk_end)
     can_save, _missing = check_scopes(ctx, *SAVE_SCOPES)
     structured = {
         "file_id": file_id,
@@ -256,6 +263,9 @@ async def open_document(
         "page_count": first.get("page_count"),
         "focus_chunk": focus,
         "chunks": chunks,
+        # This page of chunks starts at chunk_page.start. The view fetches the
+        # others with read_document_chunks, from cursor 0 until next is null.
+        "chunk_page": {"start": page_start, "next": next_cursor},
         "etag": etag,
         "staged_regions": staging.regions if staging else [],
         "review": review.model_dump(exclude_none=True) if review else None,
@@ -268,8 +278,11 @@ async def open_document(
         "deep_link": file_url(browser_base(), file_id),
     }
     lines = _summary_lines(structured)
-    if len(chunks) >= MAX_CHUNKS:
-        lines.append(f"Only the first {MAX_CHUNKS} chunks are listed.")
+    if page_start or next_cursor is not None:
+        lines.append(
+            f"Listed: chunks c{page_start} to c{page_start + PAGE_CHUNKS - 1} only. "
+            "Pass chunk_index to list the chunks around another index."
+        )
     if staging:
         lines += _staging_lines(staging)
     lines += [
@@ -277,32 +290,6 @@ async def open_document(
         for c in chunks
     ]
     return _result("\n".join(lines), structured)
-
-
-def _focus_chunk(
-    chunks: list[dict[str, Any]],
-    chunk_index: int | None,
-    chunk_start: int | None,
-    chunk_end: int | None,
-) -> int | None:
-    """The chunk to focus, or None when the index or offsets match no chunk.
-
-    Offsets must match a chunk exactly: after a re-index with different
-    chunking, a near match would focus the wrong passage, and None lets the
-    view say the link is stale (ADR-043 §5).
-    """
-    if chunk_index is not None:
-        return chunk_index if any(c["index"] == chunk_index for c in chunks) else None
-    if chunk_start is None:
-        return None
-    return next(
-        (
-            c["index"]
-            for c in chunks
-            if (c["start"], c["end"]) == (chunk_start, chunk_end)
-        ),
-        None,
-    )
 
 
 def _is_pdf(row: dict[str, Any]) -> bool:
@@ -418,44 +405,101 @@ def _staging_lines(st: _Staging) -> list[str]:
     return lines
 
 
-async def _indexed_chunks(file_id: int) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """The first chunk's payload and every chunk's geometry, by chunk index.
+_CHUNK_FIELDS = [
+    "chunk_index",
+    "chunk_start_offset",
+    "chunk_end_offset",
+    "page_number",
+    "page_end",
+    "page_count",
+    "chunk_bbox",
+    "excerpt",
+    "title",
+]
 
-    Without vector sync there is no index: no chunks, and the view renders the
-    file without passage outlines (ADR-043 §2, problem 3).
+
+def _file_points(file_id: int, *conditions: FieldCondition) -> Filter:
+    """The text points of one indexed file, narrowed by ``conditions``."""
+    return Filter(
+        must=[
+            get_placeholder_filter(),
+            exclude_image_points(),
+            FieldCondition(key="doc_type", match=MatchValue(value="file")),
+            FieldCondition(key="doc_id", match=MatchValue(value=str(file_id))),
+            *conditions,
+        ]
+    )
+
+
+async def _chunk_at(file_id: int, start: int, end: int) -> int | None:
+    """The index of the chunk with exactly these offsets, or None.
+
+    Only an exact match counts: after a re-index with different chunking a near
+    match would focus the wrong passage, and None lets the view say the link is
+    stale (ADR-043 §5). Points indexed without offsets never match.
     """
     if not get_settings().vector_sync_enabled:
-        return {}, []
+        return None
     points, _ = await (await get_qdrant_client()).scroll(
         collection_name=get_settings().get_collection_name(),
-        scroll_filter=Filter(
-            must=[
-                get_placeholder_filter(),
-                exclude_image_points(),
-                FieldCondition(key="doc_type", match=MatchValue(value="file")),
-                FieldCondition(key="doc_id", match=MatchValue(value=str(file_id))),
-            ]
+        scroll_filter=_file_points(
+            file_id,
+            FieldCondition(key="chunk_start_offset", match=MatchValue(value=start)),
+            FieldCondition(key="chunk_end_offset", match=MatchValue(value=end)),
         ),
-        limit=MAX_CHUNKS,
+        limit=1,
         with_vectors=False,
-        with_payload=[
-            "chunk_index",
-            "chunk_start_offset",
-            "chunk_end_offset",
-            "page_number",
-            "page_end",
-            "page_count",
-            "chunk_bbox",
-            "excerpt",
-            "title",
-        ],
+        with_payload=["chunk_index"],
+    )
+    return (points[0].payload or {}).get("chunk_index") if points else None
+
+
+async def _chunk_page(
+    file_id: int, start: int
+) -> tuple[dict[str, Any], list[dict[str, Any]], int | None]:
+    """One page of a file's chunks: index ``start`` to ``start + PAGE_CHUNKS``.
+
+    Returns the first chunk's payload, the page's chunks in index order, and
+    the next page's cursor, or None after the last page. Without vector sync
+    there is no index: no chunks, and the view renders the file without
+    passage outlines (ADR-043 §2, problem 3).
+    """
+    if not get_settings().vector_sync_enabled:
+        return {}, [], None
+    qdrant = await get_qdrant_client()
+    collection = get_settings().get_collection_name()
+    end = start + PAGE_CHUNKS
+    in_page = _file_points(
+        file_id, FieldCondition(key="chunk_index", range=Range(gte=start, lt=end))
     )
     # Access was proven by _resolve; a deduplicated shared file can carry one
     # point per owner for the same chunk, so keep the first per chunk_index.
+    # Those duplicates can overflow one scroll call, hence the loop.
     by_index: dict[int, dict[str, Any]] = {}
-    for p in points:
-        payload = p.payload or {}
-        by_index.setdefault(payload.get("chunk_index", -1), payload)
+    offset = None
+    while True:
+        points, offset = await qdrant.scroll(
+            collection_name=collection,
+            scroll_filter=in_page,
+            limit=PAGE_CHUNKS,
+            offset=offset,
+            with_vectors=False,
+            with_payload=_CHUNK_FIELDS,
+        )
+        for p in points:
+            payload = p.payload or {}
+            by_index.setdefault(payload.get("chunk_index", -1), payload)
+        if offset is None:
+            break
+    later, _ = await qdrant.scroll(
+        collection_name=collection,
+        scroll_filter=_file_points(
+            file_id, FieldCondition(key="chunk_index", range=Range(gte=end))
+        ),
+        limit=1,
+        with_vectors=False,
+        with_payload=False,
+    )
     chunks = [
         {
             "index": i,
@@ -468,7 +512,31 @@ async def _indexed_chunks(file_id: int) -> tuple[dict[str, Any], list[dict[str, 
         }
         for i, pl in sorted(by_index.items())
     ]
-    return next(iter(by_index.values()), {}), chunks
+    return next(iter(by_index.values()), {}), chunks, end if later else None
+
+
+@app_tool(
+    VIEWER_URI,
+    "files.read",
+    visibility=["app"],
+    title="Read Document Chunks",
+    effect="read",
+)
+async def read_document_chunks(
+    ctx: Context,
+    file_id: int,
+    cursor: Annotated[int, Field(ge=0, le=MAX_CHUNK_INDEX)] = 0,
+) -> CallToolResult:
+    """Return one page of a file's indexed chunks, from chunk index ``cursor``.
+
+    ``next_cursor`` is the cursor of the following page, or null after the last.
+    """
+    await _resolve(ctx, file_id)
+    _first, chunks, next_cursor = await _chunk_page(file_id, cursor)
+    return _result(
+        f"{len(chunks)} chunks from c{cursor}",
+        {"chunks": chunks, "next_cursor": next_cursor},
+    )
 
 
 @app_tool(
