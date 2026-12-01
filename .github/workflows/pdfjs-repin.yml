@@ -23,7 +23,7 @@ on:
   pull_request:
     branches: [master]
     paths:
-      - nextcloud_mcp_server/server/document_viewer.html
+      - nextcloud_mcp_server/apps/document_viewer/view.html
 
 permissions:
   contents: write
@@ -75,7 +75,7 @@ jobs:
           HEAD_REF: ${{ github.head_ref }}
           REPO: ${{ github.repository }}
         run: |
-          git add nextcloud_mcp_server/server/document_viewer.html nextcloud_mcp_server/server/vendor/pdfjs
+          git add nextcloud_mcp_server/apps/document_viewer/view.html nextcloud_mcp_server/apps/document_viewer/vendor/pdfjs
           if git diff --cached --quiet; then
             echo "Pins and vendored files already match cdnjs; nothing to commit."
             exit 0

@@ -54,7 +54,7 @@ from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
 
 logger = logging.getLogger(__name__)
 
-_VIEWER_FILE = Path(__file__).with_name("document_viewer.html")
+_VIEWER_FILE = Path(__file__).with_name("view.html")
 _VENDOR_DIR = Path(__file__).with_name("vendor") / "pdfjs"
 MAX_BYTES = 25 * 1024 * 1024
 MAX_CHUNKS = 1000  # shortcut: one scroll page; paginate if docs exceed this

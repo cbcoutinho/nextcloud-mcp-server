@@ -6,9 +6,9 @@
 
 !nextcloud_mcp_server/**/*.py
 !nextcloud_mcp_server/**/*.html
-!nextcloud_mcp_server/server/vendor/pdfjs/*.mjs
-!nextcloud_mcp_server/server/vendor/pdfjs/*.wasm
-!nextcloud_mcp_server/server/vendor/pdfjs/LICENSE_*
+!nextcloud_mcp_server/apps/document_viewer/vendor/pdfjs/*.mjs
+!nextcloud_mcp_server/apps/document_viewer/vendor/pdfjs/*.wasm
+!nextcloud_mcp_server/apps/document_viewer/vendor/pdfjs/LICENSE_*
 !nextcloud_mcp_server/auth/static/*
 
 !packages/nextcloud-client/pyproject.toml

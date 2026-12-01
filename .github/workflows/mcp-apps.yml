@@ -9,16 +9,14 @@ on:
       - master
     paths:
       - "tests/mcp_apps/**"
-      - "nextcloud_mcp_server/server/document_viewer*"
-      - "nextcloud_mcp_server/server/vendor/**"
+      - "nextcloud_mcp_server/apps/**"
       - ".github/workflows/mcp-apps.yml"
   push:
     branches:
       - master
     paths:
       - "tests/mcp_apps/**"
-      - "nextcloud_mcp_server/server/document_viewer*"
-      - "nextcloud_mcp_server/server/vendor/**"
+      - "nextcloud_mcp_server/apps/**"
       - ".github/workflows/mcp-apps.yml"
 
 concurrency:

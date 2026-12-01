@@ -29,7 +29,7 @@ from nextcloud_mcp_server.apps import (
     VERSION_META_KEY,
     build_apps,
 )
-from nextcloud_mcp_server.server import document_viewer as dv
+from nextcloud_mcp_server.apps.document_viewer import tools as dv
 
 pytestmark = pytest.mark.unit
 
