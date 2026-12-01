@@ -19,6 +19,7 @@ from icalendar import Alarm, Calendar, Timezone, vCalAddress, vDDDTypes, vRecur,
 from icalendar import Event as ICalEvent
 from icalendar import Todo as ICalTodo
 from lxml import etree  # type: ignore[import-untyped]  # ty: ignore[unresolved-import]
+from niquests.cookies import extract_cookies_to_jar, get_cookie_header
 
 from ..config import get_nextcloud_ssl_verify
 from .availability import (
@@ -301,6 +302,59 @@ def _as_utc_datetime(value: dt.date) -> dt.datetime:
     return dt.datetime(value.year, value.month, value.day, tzinfo=dt.UTC)
 
 
+class _SessionCookieDAVClient(AsyncDAVClient):
+    """``AsyncDAVClient`` that keeps Nextcloud's session in a shared jar.
+
+    caldav runs its own HTTP stack (niquests), so the httpx transport that
+    replays a bearer token's Nextcloud session (``session_cookies.py``) never
+    sees CalDAV traffic, and every CalDAV request arrived without a session
+    cookie: a full Nextcloud login each time. This client sends the jar's
+    cookies on every request and stores what Nextcloud sets, through niquests'
+    ``pre_request`` and ``response`` hooks.
+
+    The session's own cookie handling cannot do it: niquests merges cookies
+    into a fresh default-policy jar for every request, and that policy never
+    returns a ``Secure`` cookie over ``http://``, which is how in-cluster
+    callers reach a Nextcloud that marks its cookies Secure. The shared jar is
+    built to return them (``new_session_cookies``).
+
+    The hooks are installed in ``_create_session`` because caldav recreates the
+    session on its HTTP/2 fallback.
+    """
+
+    def __init__(self, *args: Any, session_cookies: httpx.Cookies, **kwargs: Any):
+        # Set before super().__init__(), which calls _create_session().
+        self._session_cookies = session_cookies
+        super().__init__(*args, **kwargs)
+
+    def _create_session(self) -> None:
+        super()._create_session()
+        hooks = getattr(self.session, "hooks", None)
+        if hooks is None:
+            # caldav fell back to httpx (niquests not installed). Calendar
+            # calls still work, each one a fresh Nextcloud login as before.
+            logger.warning(
+                "caldav is not using niquests; CalDAV requests will not reuse "
+                "the bearer token's Nextcloud session"
+            )
+            return
+        hooks["pre_request"].append(self._send_session_cookies)
+        hooks["response"].append(self._keep_session_cookies)
+
+    def _send_session_cookies(self, request: Any) -> Any:
+        header = get_cookie_header(self._session_cookies.jar, request)
+        if header:
+            request.headers["Cookie"] = header
+        return request
+
+    def _keep_session_cookies(self, response: Any, **_: Any) -> Any:
+        if response.request is not None and response.raw is not None:
+            extract_cookies_to_jar(
+                self._session_cookies.jar, response.request, response.raw
+            )
+        return response
+
+
 class CalendarClient:
     """Client for Nextcloud CalDAV calendar and task operations."""
 
@@ -312,6 +366,7 @@ class CalendarClient:
         auth_username: str | None = None,
         password: str | None = None,
         token: str | None = None,
+        session_cookies: httpx.Cookies | None = None,
     ):
         """Initialize CalendarClient with AsyncDAVClient.
 
@@ -329,6 +384,10 @@ class CalendarClient:
                 the UID for OIDC-provisioned users.
             password: App password / login password — selects ``auth_type="basic"``
             token: OAuth bearer token — selects ``auth_type="bearer"``
+            session_cookies: Jar holding this bearer token's Nextcloud session
+                (see ``session_cookies.py``), shared with the httpx client so
+                CalDAV requests reuse the session instead of logging in each
+                time. Used only with ``token``.
 
         Pass exactly one of ``password`` or ``token``. Passing neither leaves
         the underlying client unauthenticated.
@@ -359,12 +418,25 @@ class CalendarClient:
         # the same mechanism desktop clients (Evolution/KDE) rely on (issue #830).
         # list_calendars() overrides this header to "Off" on its own PROPFIND so
         # it can still detect subscriptions and flag them read-only.
-        self._dav_client = AsyncDAVClient(
+        headers = {"X-NC-CalDAV-Webcal-Caching": "On"}
+        dav_client_kwargs: dict[str, Any] = {}
+        if token is not None and session_cookies is not None:
+            # Once the request carries a session cookie Nextcloud's DAV auth
+            # treats it as logged in and demands a CSRF pass for every method
+            # but GET/HEAD/OPTIONS; OCS-APIRequest is what passes it (the httpx
+            # leg's BearerAuth sends the same header).
+            headers["OCS-APIRequest"] = "true"
+            dav_client_cls: type[AsyncDAVClient] = _SessionCookieDAVClient
+            dav_client_kwargs["session_cookies"] = session_cookies
+        else:
+            dav_client_cls = AsyncDAVClient
+        self._dav_client = dav_client_cls(
             url=f"{base_url}/remote.php/dav/",
             username=auth_username,
             ssl_verify_cert=get_nextcloud_ssl_verify(),  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]  # caldav types say bool|str but passes through to niquests which accepts SSLContext
-            headers={"X-NC-CalDAV-Webcal-Caching": "On"},
+            headers=headers,
             **auth_kwargs,
+            **dav_client_kwargs,
         )
         self._calendar_home_url = f"{base_url}/remote.php/dav/calendars/{username}/"
         self._principal_resolved = False

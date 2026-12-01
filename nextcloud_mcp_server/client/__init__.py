@@ -170,7 +170,7 @@ class NextcloudClient:
         # Cookies are dropped unless the caller supplies a jar to keep
         # Nextcloud's session in (bearer pass-through, one jar per token; see
         # session_cookies.py). The CalDAV client below has its own HTTP stack
-        # and takes no part in that.
+        # and is handed the same jar.
         transport: AsyncBaseTransport
         if session_cookies is None:
             transport = AsyncDisableCookieTransport(nextcloud_httpx_transport())
@@ -199,6 +199,7 @@ class NextcloudClient:
             auth_username=auth_username,
             password=password,
             token=token,
+            session_cookies=session_cookies,
         )
         self.contacts = ContactsClient(self._client, username)
         self.cookbook = CookbookClient(self._client, username)
