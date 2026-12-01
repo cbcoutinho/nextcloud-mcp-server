@@ -108,12 +108,6 @@ def _fake_client() -> MagicMock:
     return client
 
 
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 @pytest.fixture
 def provider_url() -> Iterator[str]:
     """The real server, stateless with JSON responses, on a free local port."""
@@ -139,11 +133,15 @@ def provider_url() -> Iterator[str]:
             ),
         )
         app = mcp.streamable_http_app(stateless_http=True, json_response=True)
-        port = _free_port()
-        server = uvicorn.Server(
-            uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+        # Bound here and handed to uvicorn, so no other process can take the
+        # port between picking it and serving on it.
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
+        thread = threading.Thread(
+            target=server.run, kwargs={"sockets": [sock]}, daemon=True
         )
-        thread = threading.Thread(target=server.run, daemon=True)
         thread.start()
         deadline = time.monotonic() + 10
         while not server.started:
@@ -151,12 +149,14 @@ def provider_url() -> Iterator[str]:
                 pytest.fail("in-process MCP server did not start")
             time.sleep(0.05)
         try:
-            # The verifier requires the host to be spelled localhost; it falls
-            # back to 127.0.0.1 if localhost resolves to ::1 first.
+            # The verifier requires the host to be spelled localhost. Its HTTP
+            # client tries each address localhost resolves to, so ::1 first
+            # still reaches 127.0.0.1.
             yield f"http://localhost:{port}"
         finally:
             server.should_exit = True
             thread.join(timeout=10)
+            sock.close()
             assert not thread.is_alive(), "in-process MCP server did not stop"
 
 
@@ -166,6 +166,8 @@ def test_verify_astrolabe_mcp_jsonrpc_pact(provider_url: str) -> None:
     verifier.state_handler(_PROVIDER_STATES, teardown=False)
 
     if _LOCAL_PACT_DIR:  # an explicit local pact wins over the broker
+        # Strict on purpose: a local dir is a pact someone chose to check, so
+        # finding none there is an error, unlike an empty broker.
         verifier.add_source(_LOCAL_PACT_DIR)
     else:
         broker = verifier.broker_source(
