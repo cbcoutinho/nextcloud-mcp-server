@@ -588,8 +588,13 @@ async def read_document_bytes(
     data, size, current = await client.webdav.read_file_range(
         row["path"], offset, length
     )
-    if etag is not None and normalize_etag(etag) != current:
+    # A 416 carries no etag, so only a page that came with one is checked.
+    if etag is not None and current is not None and normalize_etag(etag) != current:
         return _conflict(current)
+    if size is None:  # no Content-Range: fall back to the listed size
+        size = listed if listed is not None else offset + len(data)
+    if offset and offset >= size:
+        raise ValueError(f"offset {offset} is past the end ({size} bytes)")
     mime_type = "application/pdf"
     return _result(
         f"{row['path']}: bytes {offset} to {offset + len(data)} of {size} ({mime_type})",

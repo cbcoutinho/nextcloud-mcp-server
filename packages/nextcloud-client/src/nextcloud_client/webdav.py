@@ -66,6 +66,12 @@ class VersionLabelRejected(Exception):
     """The server answered a version-label PROPPATCH but refused the update."""
 
 
+def _range_total(response: Response) -> int | None:
+    """The total size from ``Content-Range: bytes <range>/<total>``, if given."""
+    total = response.headers.get("content-range", "").rpartition("/")[2]
+    return int(total) if total.isdigit() else None
+
+
 def _read_complete_body(response: Response, label: str) -> bytes:
     """Return the response body, raising on a short read vs ``Content-Length``.
 
@@ -1011,26 +1017,40 @@ class WebDAVClient(BaseNextcloudClient):
 
     async def read_file_range(
         self, path: str, offset: int, length: int
-    ) -> tuple[bytes, int, str | None]:
+    ) -> tuple[bytes, int | None, str | None]:
         """Read ``length`` bytes of a file from ``offset`` with a ranged GET.
 
         Returns ``(data, total_size, etag)``. ``data`` is shorter than
-        ``length`` at the end of the file. A server that ignores ``Range``
-        answers 200 with the whole file; the requested slice is cut from it.
+        ``length`` at the end of the file, and empty at or past it (416).
+        ``total_size`` is None when the server doesn't say.
+
+        A server that ignores ``Range`` answers 200 with the whole file, and the
+        slice is cut from it: every page then costs a full download. Nextcloud's
+        WebDAV honours ``Range``, so this is logged as unexpected.
         """
         await self._ensure_principal_id()
-        response = await self._make_request(
-            "GET",
-            self._webdav_path(path),
-            headers={"Range": f"bytes={offset}-{offset + length - 1}"},
-        )
+        try:
+            response = await self._make_request(
+                "GET",
+                self._webdav_path(path),
+                headers={"Range": f"bytes={offset}-{offset + length - 1}"},
+            )
+        except HTTPStatusError as e:
+            if e.response.status_code != 416:
+                raise
+            # Range Not Satisfiable: an empty file, or offset at/past the end.
+            # Content-Range: bytes */<total>
+            return b"", _range_total(e.response), None
         data = _read_complete_body(response, path)
         etag = normalize_etag(response.headers.get("etag"))
         if response.status_code != 206:
+            logger.warning(
+                "Server ignored Range for %s (status %s); sliced the full body",
+                path,
+                response.status_code,
+            )
             return data[offset : offset + length], len(data), etag
-        # Content-Range: bytes <first>-<last>/<total>
-        total = response.headers.get("content-range", "").rpartition("/")[2]
-        return data, int(total) if total.isdigit() else offset + len(data), etag
+        return data, _range_total(response), etag
 
     async def get_preview(self, path: str, size: int) -> tuple[bytes, str]:
         """Fetch Nextcloud's preview of a file, scaled to fit ``size`` x ``size``.

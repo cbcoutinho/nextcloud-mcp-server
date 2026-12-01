@@ -956,6 +956,26 @@ async def test_read_document_bytes_refuses_an_offset_past_the_end(stub, mocker):
     stub.webdav.read_file_range.assert_not_called()
 
 
+async def test_read_document_bytes_falls_back_to_the_listed_size(stub, mocker):
+    """No Content-Range: the size must not shrink to this page, or the view stops."""
+    stub.webdav.find_files_by_ids.return_value = [
+        {"path": "/Docs/report.pdf", "content_type": "application/pdf", "size": 10}
+    ]
+    stub.webdav.read_file_range = mocker.AsyncMock(return_value=(b"%PDF", None, "e1"))
+    res = await dv.read_document_bytes(ctx=mocker.MagicMock(), file_id=7, length=4)
+    assert res.structured_content["size"] == 10
+
+
+async def test_read_document_bytes_reads_an_empty_file_as_one_empty_page(stub, mocker):
+    stub.webdav.find_files_by_ids.return_value = [
+        {"path": "/Docs/report.pdf", "content_type": "application/pdf", "size": 0}
+    ]
+    stub.webdav.read_file_range = mocker.AsyncMock(return_value=(b"", 0, None))
+    res = await dv.read_document_bytes(ctx=mocker.MagicMock(), file_id=7, etag='"e1"')
+    s = res.structured_content
+    assert not res.is_error and (s["length"], s["size"]) == (0, 0)
+
+
 def test_read_document_bytes_publishes_offset_and_its_page_cap():
     """Astrolabe picks the paged viewer from ``offset`` in tools/list (ADR-043 §7)."""
     from mcp.server.mcpserver.tools import Tool

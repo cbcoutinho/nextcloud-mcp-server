@@ -468,7 +468,6 @@ function showLaunchText(result, sc) {
   $("pages").append(pre);
 }
 async function onToolResult(result, reopening = false) {
-  if (!reopening) reopened = false;
   if (result.isError) throw new Error((result.content || []).map((c) => c.text || "").join(" ") || "Tool failed");
   const sc = result.structuredContent;
   // openLinks is independent of serverTools, so the link works in the fallback too.
@@ -478,7 +477,7 @@ async function onToolResult(result, reopening = false) {
   // A host replaying a non-viewer result, or one that can't proxy tools/call
   // (no hostCapabilities.serverTools): show the launch text, deep link included.
   if (!sc || !Array.isArray(sc.chunks) || !hostCaps.serverTools) return showLaunchText(result, sc);
-  doc = sc; selected = new Set(); textSel = null; toast(""); endPreview(); setTool("select");
+  doc = sc; doc.reopened = reopening; selected = new Set(); textSel = null; toast(""); endPreview(); setTool("select");
   document.body.classList.toggle("readonly", doc.can?.save === false);
   document.querySelector('[data-tab="passages"]').hidden = !doc.chunks.length;
   if (!doc.chunks.length && drawerTab === "passages") drawerTab = "changes";
@@ -548,13 +547,12 @@ async function readPdfBytes() {
 
 // The file changed since it was opened. Reopen it once, clearing staged changes
 // (their geometry belongs to the old version); a second change in a row stops.
-let reopened = false;
+// The flag lives on doc, so a fresh open from the host starts over.
 async function reopenChanged() {
-  if (reopened) {
+  if (doc.reopened) {
     setStatus("This file keeps changing. Reopen it to see the latest version.", true);
     return;
   }
-  reopened = true;
   const n = activeChanges().length;
   const args = { file_id: doc.file_id };
   if (doc.focus_chunk != null) args.chunk_index = doc.focus_chunk;
