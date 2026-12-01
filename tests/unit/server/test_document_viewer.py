@@ -423,12 +423,18 @@ async def test_open_document_says_when_the_chunk_list_is_truncated(stub, mocker)
         ({"chunk_index": 5}, None),  # not in the index: open unfocused
         ({"chunk_start": 0, "chunk_end": 14}, 0),
         ({"chunk_start": 0, "chunk_end": 15}, None),  # stale link: no near match
+        ({"chunk_index": 0, "chunk_start": 5, "chunk_end": 9}, 0),  # index wins
         ({}, None),
     ],
 )
 async def test_open_document_resolves_the_focus_chunk(stub, mocker, args, focus):
     res = await dv.open_document(ctx=mocker.MagicMock(), file_id=7, **args)
     assert res.structured_content["focus_chunk"] == focus
+
+
+def test_a_chunk_indexed_without_offsets_never_matches_an_offset_link():
+    chunks = [{"index": 0, "start": None, "end": None}]
+    assert dv._focus_chunk(chunks, None, 0, 0) is None
 
 
 async def test_open_document_needs_both_offsets(stub, mocker):
