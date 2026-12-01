@@ -457,6 +457,13 @@ $("drawerClose").onclick = closeDrawer;
 $("openLink").onclick = () => request("ui/open-link", { url: $("openLink").dataset.url }).catch((err) => setStatus(err.message, true));
 $("scrim").onclick = closeDrawer;
 
+function showLaunchText(result, sc) {
+  $("pages").innerHTML = "";
+  const pre = document.createElement("pre");
+  pre.textContent = (result.content || []).map((c) => c.text || "").join("\n");
+  if (sc && !hostCaps.serverTools) setStatus("This host can't run the viewer; showing a summary.");
+  $("pages").append(pre);
+}
 async function onToolResult(result) {
   if (result.isError) throw new Error((result.content || []).map((c) => c.text || "").join(" ") || "Tool failed");
   const sc = result.structuredContent;
@@ -466,14 +473,7 @@ async function onToolResult(result) {
   if (link) $("openLink").dataset.url = link;
   // A host replaying a non-viewer result, or one that can't proxy tools/call
   // (no hostCapabilities.serverTools): show the launch text, deep link included.
-  if (!sc || !Array.isArray(sc.chunks) || !hostCaps.serverTools) {
-    $("pages").innerHTML = "";
-    const pre = document.createElement("pre");
-    pre.textContent = (result.content || []).map((c) => c.text || "").join("\n");
-    if (sc && !hostCaps.serverTools) setStatus("This host can't run the viewer; showing a summary.");
-    $("pages").append(pre);
-    return;
-  }
+  if (!sc || !Array.isArray(sc.chunks) || !hostCaps.serverTools) return showLaunchText(result, sc);
   doc = sc; selected = new Set(); textSel = null; toast(""); endPreview(); setTool("select");
   document.body.classList.toggle("readonly", doc.can?.save === false);
   // Regions the model proposed (open_document redact_text=…): staged for review, never saved by the model.
@@ -963,15 +963,15 @@ function renderTray() {
   }
   const b = document.createElement("b"); b.textContent = "Preview — not saved. ";
   msg.append(b, countsText(previewing) + ". The original is not changed.");
-  const label = document.createElement("label"); label.textContent = "Save as ";
-  const name = document.createElement("input"); name.type = "text"; name.id = "saveName"; name.spellcheck = false;
-  name.value = defaultCopyName(); name.addEventListener("input", () => { nameEdited = true; });
-  label.append(name);
   if (doc?.can?.save === false) {
     const note = document.createElement("span"); note.className = "msg"; note.textContent = "Saving a copy needs write access.";
     tray.append(msg, note, button("Back", backFromPreview));
     return;
   }
+  const label = document.createElement("label"); label.textContent = "Save as ";
+  const name = document.createElement("input"); name.type = "text"; name.id = "saveName"; name.spellcheck = false;
+  name.value = defaultCopyName(); name.addEventListener("input", () => { nameEdited = true; });
+  label.append(name);
   tray.append(msg, label, button("Back", backFromPreview), button("Save copy", save, "danger"));
 }
 function button(text, onclick, cls) { const b = document.createElement("button"); b.textContent = text; b.onclick = onclick; if (cls) b.className = cls; return b; }

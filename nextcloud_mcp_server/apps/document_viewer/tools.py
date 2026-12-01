@@ -257,14 +257,7 @@ async def open_document(
         # ADR-035 link to the file in Nextcloud; None without a browser base URL.
         "deep_link": file_url(browser_base(), file_id),
     }
-    deep_link = structured["deep_link"]
-    lines = [
-        f"{title}",
-        f"Path: {path}",
-        *([f"Open in Nextcloud: {deep_link}"] if deep_link else []),
-        f"Pages: {structured['page_count'] or 'unknown'}",
-        f"{len(chunks)} indexed chunks" + ("" if chunks else " (file not indexed yet)"),
-    ]
+    lines = _summary_lines(structured)
     if len(chunks) >= MAX_CHUNKS:
         lines.append(f"Only the first {MAX_CHUNKS} chunks are listed.")
     if staging:
@@ -331,6 +324,19 @@ def _stage(
         if r["term"] not in too_broad
     ]
     return _Staging(texts, terms, regions, hits, too_broad)
+
+
+def _summary_lines(sc: dict[str, Any]) -> list[str]:
+    """The launch text's head: what the file is, where it lives, what's indexed."""
+    lines = [sc["title"], f"Path: {sc['path']}"]
+    if sc["deep_link"]:
+        lines.append(f"Open in Nextcloud: {sc['deep_link']}")
+    n = len(sc["chunks"])
+    lines += [
+        f"Pages: {sc['page_count'] or 'unknown'}",
+        f"{n} indexed chunks" + ("" if n else " (file not indexed yet)"),
+    ]
+    return lines
 
 
 def _staging_lines(st: _Staging) -> list[str]:
