@@ -5,6 +5,16 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.231.0 (2026-12-01)
+
+### Feat
+
+- **viewer**: focus a chunk by its offsets; focus_chunk is null on no match (ADR-043 §5)
+
+### Fix
+
+- **viewer**: no semicolon in open_document's description (metacharacter guard)
+
 ## v0.230.0 (2026-12-01)
 
 ### Feat
