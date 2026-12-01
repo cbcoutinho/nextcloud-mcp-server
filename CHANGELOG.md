@@ -5,6 +5,18 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.232.0 (2026-12-01)
+
+### Feat
+
+- **viewer**: page the passage list; the first page holds the focus (ADR-043 §5)
+
+### Fix
+
+- **viewer**: accurate page hint; stop paging if the cursor doesn't advance (round-3 review)
+- **viewer**: pass exclude_image_points at each chunk read (ADR-042 §4 guard)
+- **viewer**: stale index lists from the start; hint names real chunks (round-1 review)
+
 ## v0.231.0 (2026-12-01)
 
 ### Feat
