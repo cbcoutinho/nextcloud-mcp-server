@@ -125,6 +125,13 @@ def provider_url() -> Iterator[str]:
         ),
         patch.object(dv, "get_settings", return_value=viewer_settings),
         patch.object(dv, "browser_base", return_value=None),
+        # Single-user mode (ADR-043 §9A): no OAuth, so a request without a token
+        # passes the scope checks. Pinned here, not read from the environment,
+        # where a login-flow setting refuses every call for lacking a token.
+        patch(
+            "nextcloud_mcp_server.auth.scope_authorization.get_settings",
+            return_value=MagicMock(enable_login_flow=False),
+        ),
     ):
         mcp = NextcloudMCPServer(
             "Nextcloud MCP",
