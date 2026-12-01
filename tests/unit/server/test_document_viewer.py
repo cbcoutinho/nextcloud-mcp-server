@@ -682,6 +682,20 @@ async def test_open_document_without_vector_sync_skips_the_index(stub, mocker):
     assert "no search index on this server" in res.content[0].text
 
 
+async def test_open_document_says_an_unindexed_file_is_not_indexed_yet(stub, mocker):
+    stub_qdrant = mocker.MagicMock()
+    stub_qdrant.scroll = mocker.AsyncMock(return_value=([], None))
+    mocker.patch.object(
+        dv, "get_qdrant_client", mocker.AsyncMock(return_value=stub_qdrant)
+    )
+    mocker.patch.object(
+        dv, "get_settings", return_value=mocker.MagicMock(vector_sync_enabled=True)
+    )
+    res = await dv.open_document(ctx=mocker.MagicMock(), file_id=7)
+    assert res.structured_content["chunks"] == []
+    assert "0 indexed chunks (file not indexed yet)" in res.content[0].text
+
+
 def test_the_viewer_tools_are_app_only():
     tools = {b.fn.__name__: b for b in _viewer_apps().tools()}
     for name in (
