@@ -19,6 +19,8 @@ from nextcloud_mcp_server.redaction.pdf import (
     RedactTerm,
     Region,
     find_text,
+    hidden_content,
+    page_texts,
     redact,
     stage,
 )
@@ -133,6 +135,40 @@ def test_redacted_copy_drops_metadata_and_attachments():
     with pymupdf.open(stream=out, filetype="pdf") as doc:
         assert not any(doc.metadata.get(k) for k in ("title", "author"))
         assert doc.embfile_names() == []
+
+
+def _marked_content_pdf() -> bytes:
+    """ "Hello" drawn inside marked content whose /ActualText names someone,
+    followed by an empty marked-content span with an /Alt naming someone else."""
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((72, 72), "Hello", fontsize=11)
+        xref = page.get_contents()[0]
+        doc.update_stream(
+            xref,
+            b"/Span <</ActualText (Jane Doe)>> BDC\n"
+            + doc.xref_stream(xref)
+            + b"\nEMC\n/Span <</Alt (Tom Brown)>> BDC EMC\n",
+        )
+        return doc.tobytes()
+
+
+def test_page_text_reads_actual_text_but_not_alt():
+    """Pins what the SAR residual check sees in marked content (MuPDF 1.28):
+    ``/ActualText`` replaces the glyphs it spans, so a name in it is caught
+    (and the glyphs are not read); ``/Alt`` is not read at all."""
+    assert page_texts(_marked_content_pdf()) == ["Jane Doe\n"]
+
+
+def test_layer_names_are_blanked_and_checked():
+    with pymupdf.open(stream=PDF, filetype="pdf") as doc:
+        ocg = doc.add_ocg("Jane Doe's notes")
+        doc[0].insert_text((72, 400), "On a layer", fontsize=11, oc=ocg)
+        src = doc.tobytes()
+    assert "layer names" in hidden_content(src)
+    out = redact(src, [])
+    assert hidden_content(out) == []
+    assert b"Jane" not in pymupdf.open(stream=out, filetype="pdf").tobytes(expand=255)
 
 
 def test_an_unreadable_pdf_is_a_value_error():

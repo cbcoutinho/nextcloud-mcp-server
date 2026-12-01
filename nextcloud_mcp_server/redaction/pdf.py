@@ -270,8 +270,8 @@ def redact(pdf: bytes, regions: Sequence[Region]) -> bytes:
 
 # Catalog entries that can carry text outside the pages' text layer: the
 # outline, form fields, document JavaScript and named destinations (the Names
-# tree), open actions, page labels, alt/actual text in the structure tree, and
-# private application data.
+# tree), open actions, page labels, alt/actual text in the structure tree,
+# optional-content (layer) names, and private application data.
 _HIDDEN_CATALOG_KEYS = (
     "Outlines",
     "AcroForm",
@@ -285,10 +285,12 @@ _HIDDEN_CATALOG_KEYS = (
     "Threads",
     "SpiderInfo",
     "Collection",
+    "OCProperties",
 )
 # Page entries likewise: annotations (notes, free text, popups, form widgets,
-# links), page actions, the pre-redaction thumbnail and private data.
-_HIDDEN_PAGE_KEYS = ("Annots", "AA", "Thumb", "PieceInfo", "B")
+# links), page actions, the pre-redaction thumbnail, private data and the
+# page's own XMP metadata stream.
+_HIDDEN_PAGE_KEYS = ("Annots", "AA", "Thumb", "PieceInfo", "B", "Metadata")
 
 
 def _strip_hidden(doc: pymupdf.Document) -> None:
@@ -305,6 +307,19 @@ def _strip_hidden(doc: pymupdf.Document) -> None:
     for page in doc:
         for key in _HIDDEN_PAGE_KEYS:
             doc.xref_set_key(page.xref, key, "null")
+    # A layer's name stays reachable from the page resources of the content it
+    # marks, so dropping OCProperties alone keeps it.
+    for xref in _layers(doc):
+        doc.xref_set_key(xref, "Name", "()")
+
+
+def _layers(doc: pymupdf.Document) -> list[int]:
+    """Every optional-content group (layer) object in ``doc``, named or not."""
+    return [
+        xref
+        for xref in range(1, doc.xref_length())
+        if doc.xref_get_key(xref, "Type") == ("name", "/OCG")
+    ]
 
 
 def hidden_content(pdf: bytes) -> list[str]:
@@ -329,6 +344,8 @@ def hidden_content(pdf: bytes) -> list[str]:
             for key in _HIDDEN_PAGE_KEYS:
                 if doc.xref_get_key(page.xref, key)[0] != "null":
                     found.add(key)
+        if any(doc.xref_get_key(x, "Name")[1] for x in _layers(doc)):
+            found.add("layer names")
     return sorted(found)
 
 
