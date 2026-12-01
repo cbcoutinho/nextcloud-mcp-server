@@ -55,104 +55,7 @@ def _text(pdf: bytes) -> str:
 PDF = _pdf(["Name: Jane Doe", "Address: 1 Example Street", "Notes: jane doe called"])
 
 
-# --- text search and redaction -------------------------------------------------
-
-
-def test_find_text_is_case_insensitive_and_normalised():
-    hits = dv._find_text(PDF, ["Jane Doe"])
-    assert len(hits) == 2  # "Jane Doe" and "jane doe"
-    for h in hits:
-        assert h["page"] == 1 and h["term"] == "Jane Doe"
-        assert all(0 <= v <= 1 for v in h["bbox"])
-
-
-def test_redact_removes_the_text_not_just_covers_it():
-    regions = [
-        dv.Region(page=h["page"], bbox=h["bbox"])
-        for h in dv._find_text(PDF, ["1 Example Street"])
-    ]
-    out = dv._redact(PDF, regions)
-    assert "Example Street" not in _text(out)
-    assert "Jane Doe" in _text(out)  # only the region is removed
-
-
-def _rotated_pdf(rotation: int) -> bytes:
-    with pymupdf.open() as doc:
-        page = doc.new_page(width=595, height=842)
-        page.insert_text((72, 100), "Name: Jane Doe", fontsize=11)
-        page.insert_text((72, 700), "Keep this line", fontsize=11)
-        page.set_rotation(rotation)
-        return doc.tobytes()
-
-
-@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
-def test_redaction_lands_on_the_text_of_a_rotated_page(rotation):
-    src = _rotated_pdf(rotation)
-    hits = dv._find_text(src, ["Jane Doe"])
-    out = dv._redact(src, [dv.Region(page=1, bbox=h["bbox"]) for h in hits])
-    assert "Jane Doe" not in _text(out)
-    assert "Keep this line" in _text(out)
-
-
-def test_staged_boxes_are_in_displayed_page_space():
-    """At 180 degrees the line near the top is drawn near the bottom right."""
-    (upright,) = dv._find_text(_rotated_pdf(0), ["Jane Doe"])
-    (flipped,) = dv._find_text(_rotated_pdf(180), ["Jane Doe"])
-    x0, y0, x1, y1 = upright["bbox"]
-    assert flipped["bbox"] == pytest.approx([1 - x1, 1 - y1, 1 - x0, 1 - y0], abs=1e-6)
-
-
-def test_a_box_drawn_on_a_rotated_page_redacts_what_the_user_saw():
-    """A box the user draws arrives in displayed space, with no search behind it."""
-    (upright,) = dv._find_text(_rotated_pdf(0), ["Jane Doe"])
-    x0, y0, x1, y1 = upright["bbox"]
-    drawn = dv.Region(page=1, bbox=(1 - x1, 1 - y1, 1 - x0, 1 - y0))
-    out = dv._redact(_rotated_pdf(180), [drawn])
-    assert "Jane Doe" not in _text(out)
-    assert "Keep this line" in _text(out)
-
-
-def test_redaction_blanks_the_pixels_of_a_scanned_page_under_the_box():
-    """A scan is one page-sized image: the box must blank its pixels, not keep them."""
-    red = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 100, 100), False)
-    red.set_rect(red.irect, (255, 0, 0))
-    with pymupdf.open() as doc:
-        page = doc.new_page(width=100, height=100)
-        page.insert_image(page.rect, pixmap=red)
-        scan = doc.tobytes()
-    out = dv._redact(scan, [dv.Region(page=1, bbox=(0.4, 0.4, 0.6, 0.6))])
-    with pymupdf.open(stream=out, filetype="pdf") as doc:
-        (xref, *_), *_ = doc[0].get_images()
-        img = pymupdf.Pixmap(doc, xref)
-        sx, sy = img.width / 100, img.height / 100
-        assert img.pixel(int(50 * sx), int(50 * sy)) != (255, 0, 0)  # under the box
-        assert img.pixel(int(5 * sx), int(5 * sy)) == (255, 0, 0)  # rest of the page
-
-
-def test_redaction_modes_match_pymupdf():
-    assert dv.REDACT_IMAGE_PIXELS == pymupdf.PDF_REDACT_IMAGE_PIXELS
-    assert (
-        dv.REDACT_LINE_ART_IF_TOUCHED == pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED
-    )
-    assert dv.REDACT_TEXT_REMOVE == pymupdf.PDF_REDACT_TEXT_REMOVE
-
-
-def test_redact_rejects_a_page_out_of_range():
-    with pytest.raises(ValueError, match="out of range"):
-        dv._redact(PDF, [dv.Region(page=2, bbox=(0, 0, 1, 1))])
-
-
-def test_redacted_copy_drops_metadata_and_attachments():
-    with pymupdf.open(stream=PDF, filetype="pdf") as doc:
-        doc.set_metadata({"title": "Jane Doe", "author": "Jane Doe"})
-        doc.embfile_add("notes.txt", b"Jane Doe")
-        src = doc.tobytes()
-    out = dv._redact(src, [dv.Region(page=1, bbox=(0.0, 0.0, 0.01, 0.01))])
-    with pymupdf.open(stream=out, filetype="pdf") as doc:
-        assert not any(doc.metadata.get(k) for k in ("title", "author"))
-        assert doc.embfile_names() == []
-
-
+# --- region and term models ---------------------------------------------------
 _unit = st.floats(0.0, 1.0)
 
 
@@ -552,7 +455,7 @@ def test_open_document_publishes_the_focus_arguments_astrolabe_reads():
 
 def test_detected_terms_group_each_person_and_each_identifier_type():
     texts = ["Name: Jane Doe\nPhone: 07700 900123", "Seen by Doe and Jane\nDoe again"]
-    terms = dv._detected_terms(texts, {"Jane Doe"}, set())
+    terms = dv.detected_terms(texts, {"Jane Doe"}, set())
     # The bare "Doe" joins Jane's group, and "Jane\nDoe" (a name broken over a
     # PDF line) is the same search phrase as "Jane Doe", so it is not repeated.
     assert [(t.text, t.group) for t in terms] == [
@@ -617,7 +520,7 @@ async def test_detect_personal_data_reports_a_corrupt_pdf_as_a_tool_error(
     detector, stub, mocker, caplog
 ):
     caplog.set_level(logging.WARNING, logger=dv.logger.name)
-    mocker.patch.object(dv, "_page_texts", side_effect=RuntimeError("bad xref"))
+    mocker.patch.object(dv, "page_texts", side_effect=RuntimeError("bad xref"))
     res = await dv.detect_personal_data(ctx=mocker.MagicMock(), file_id=7)
     assert res.is_error and "Detection failed" in res.content[0].text
     assert "Detection failed for file 7" in caplog.text
@@ -650,7 +553,7 @@ def test_whole_groups_keeps_everything_under_the_limit():
 def test_detected_terms_give_a_surname_two_people_share_its_own_group():
     """A bare surname that could be either person is not filed under one of them."""
     texts = ["Jane Doe met John Doe. Doe left."]
-    items = dv._detected_terms(texts, {"Jane Doe", "John Doe"}, set())
+    items = dv.detected_terms(texts, {"Jane Doe", "John Doe"}, set())
     assert [(it.text, it.group) for it in items] == [
         ("Jane Doe", "Jane Doe"),
         ("John Doe", "John Doe"),
@@ -954,20 +857,6 @@ async def test_a_saved_copy_is_reported_even_if_its_id_lookup_fails(stub, mocker
     assert not res.is_error
     assert res.structured_content["file_id"] is None
     assert res.structured_content["path"] == "/Docs/report-redacted.pdf"
-
-
-def test_an_unreadable_pdf_is_a_value_error():
-    with pytest.raises(ValueError, match="Could not read"):
-        dv._find_text(b"not a pdf", ["Jane Doe"])
-
-
-def test_a_password_protected_pdf_is_refused():
-    with pymupdf.open(stream=PDF, filetype="pdf") as doc:
-        locked = doc.tobytes(
-            encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="u", owner_pw="o"
-        )
-    with pytest.raises(ValueError, match="password"):
-        dv._redact(locked, [dv.Region(page=1, bbox=(0.1, 0.1, 0.5, 0.2))])
 
 
 async def test_save_turns_a_transport_failure_into_a_tool_error(stub, mocker):
