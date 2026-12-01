@@ -1694,8 +1694,9 @@ def _app_extensions(settings: Settings) -> list[Apps]:
     try:
         import nextcloud_mcp_server.apps.document_viewer.tools  # noqa: F401, PLC0415
     except ModuleNotFoundError as e:
-        if (e.name or "").startswith("nextcloud_mcp_server"):  # our own: a bug
-            raise
+        name = e.name or ""
+        if name == "nextcloud_mcp_server" or name.startswith("nextcloud_mcp_server."):
+            raise  # our own module missing: a bug, not a missing extra
         logger.info("Document viewer not offered: %s is not installed", e.name)
 
     apps = build_apps(settings)

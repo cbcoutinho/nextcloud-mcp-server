@@ -522,6 +522,7 @@ async function renderPages(dataB64) {
   const io = new IntersectionObserver((entries) => {
     for (const e of entries) if (e.isIntersecting) { io.unobserve(e.target); drawPage(pdf, e.target); }
   }, { root: host, rootMargin: "600px" });
+  doc.page_count ??= pdf.numPages;  // unindexed files carry no count; the Info tab reads it
   for (let n = 1; n <= pdf.numPages; n++) {
     const page = await pdf.getPage(n);
     const vp = page.getViewport({ scale: 1 });
