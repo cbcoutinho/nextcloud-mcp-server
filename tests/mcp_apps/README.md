@@ -22,7 +22,9 @@ The tests use files that ship with every fresh Nextcloud install
 (`Reasons to use Nextcloud.pdf`, `Nextcloud Manual.pdf`, `Readme.md`,
 `Nextcloud.png`), looked up by path through MCP, so no test data is uploaded.
 The indexed-PDF test tags its file `vector-index` and waits for indexing (up to
-3 minutes).
+3 minutes). The tag is left in place: CI throws the stack away, and on a local
+rerun the file is already indexed, so the wait returns at once. To exercise the
+wait again locally, untag the file or recreate the stack.
 
 ## Rules
 

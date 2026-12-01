@@ -23,8 +23,12 @@ export async function indexed(mcp: Mcp, name: string, timeout = 180_000): Promis
   await expect
     .poll(
       async () => {
-        const text = (await mcp.callTool('open_document', { file_id: id })).content?.[0]?.text ?? '';
-        return /\b0 indexed chunks\b/.test(text) ? 0 : 1;
+        const r = await mcp.callTool('open_document', { file_id: id });
+        const text = r.content?.[0]?.text ?? '';
+        // Fail fast on an error rather than polling it as "not indexed yet".
+        expect(r.isError, `open_document failed: ${text}`).toBeFalsy();
+        // Positive evidence only: a changed wording must not read as "indexed".
+        return /\b[1-9]\d* indexed chunks?\b/.test(text) ? 1 : 0;
       },
       { timeout, intervals: [5_000], message: `${name} never got indexed` },
     )
