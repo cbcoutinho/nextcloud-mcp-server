@@ -423,12 +423,15 @@ _CHUNK_FIELDS = [
 ]
 
 
-def _file_points(file_id: int, *conditions: FieldCondition) -> Filter:
-    """The text points of one indexed file, narrowed by ``conditions``."""
+def _file_points(file_id: int, *conditions: Any) -> Filter:
+    """One indexed file's points, narrowed by ``conditions``.
+
+    Callers pass ``exclude_image_points()`` themselves, where the image-point
+    guard test (ADR-042 §4) can see it.
+    """
     return Filter(
         must=[
             get_placeholder_filter(),
-            exclude_image_points(),
             FieldCondition(key="doc_type", match=MatchValue(value="file")),
             FieldCondition(key="doc_id", match=MatchValue(value=str(file_id))),
             *conditions,
@@ -449,6 +452,7 @@ async def _chunk_at(file_id: int, start: int, end: int) -> int | None:
         collection_name=get_settings().get_collection_name(),
         scroll_filter=_file_points(
             file_id,
+            exclude_image_points(),
             FieldCondition(key="chunk_start_offset", match=MatchValue(value=start)),
             FieldCondition(key="chunk_end_offset", match=MatchValue(value=end)),
         ),
@@ -475,7 +479,9 @@ async def _chunk_page(
     collection = get_settings().get_collection_name()
     end = start + PAGE_CHUNKS
     in_page = _file_points(
-        file_id, FieldCondition(key="chunk_index", range=Range(gte=start, lt=end))
+        file_id,
+        exclude_image_points(),
+        FieldCondition(key="chunk_index", range=Range(gte=start, lt=end)),
     )
     # Access was proven by _resolve; a deduplicated shared file can carry one
     # point per owner for the same chunk, so keep the first per chunk_index.
@@ -499,7 +505,9 @@ async def _chunk_page(
     later, _ = await qdrant.scroll(
         collection_name=collection,
         scroll_filter=_file_points(
-            file_id, FieldCondition(key="chunk_index", range=Range(gte=end))
+            file_id,
+            exclude_image_points(),
+            FieldCondition(key="chunk_index", range=Range(gte=end)),
         ),
         limit=1,
         with_vectors=False,
