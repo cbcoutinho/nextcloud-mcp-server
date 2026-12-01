@@ -110,6 +110,8 @@
   .zoom span { min-width: 3.2em; text-align: center; font-size: 12px; color: var(--muted); }
   .zoom button { padding: 4px 8px; }
   #drawerBtn { position: relative; flex: none; }
+  /* can.save false (ADR-043 §3): no control that ends in a save */
+  body.readonly #tools [data-tool="redact"], body.readonly #stageSel, body.readonly #detectRow { display: none !important; }
   #drawerBtn .badge { position: absolute; top: -6px; right: -6px; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--danger); color: #fff; font-size: 11px; line-height: 18px; text-align: center; }
   @media (max-width: 520px) { #status, .zoom span { display: none; } }
 
@@ -221,6 +223,7 @@
     <span id="zoomLevel">100%</span>
     <button class="ghost" id="zoomIn" title="Zoom in" aria-label="Zoom in">+</button>
   </div>
+  <button class="ghost" id="openLink" hidden title="Open in Nextcloud" aria-label="Open in Nextcloud">↗</button>
   <button class="ghost" id="fullscreen" hidden title="Toggle fullscreen" aria-label="Toggle fullscreen">⤢</button>
   <button id="drawerBtn" title="Changes, passages and file info" aria-label="Open the side drawer" aria-expanded="false">☰<span class="badge" id="badge" hidden></span></button>
 </header>
@@ -355,6 +358,7 @@ window.addEventListener("message", (e) => {
 
 // ---- host context: theme, sizing, display mode ----------------------------
 let ctx = {};
+let hostCaps = {};  // hostCapabilities from ui/initialize (ADR-043 §3)
 const WIDE = 900;   // px of view width at which the drawer docks beside the page
 function applyContext(c) {
   const root = document.documentElement;
@@ -449,19 +453,25 @@ function syncDrawer() {
 for (const b of document.querySelectorAll(".tabs [data-tab]")) b.onclick = () => openDrawer(b.dataset.tab);
 $("drawerBtn").onclick = () => (drawerOpen ? closeDrawer() : openDrawer());
 $("drawerClose").onclick = closeDrawer;
+$("openLink").onclick = () => request("ui/open-link", { url: doc.deep_link }).catch((err) => setStatus(err.message, true));
 $("scrim").onclick = closeDrawer;
 
 async function onToolResult(result) {
   if (result.isError) throw new Error((result.content || []).map((c) => c.text || "").join(" ") || "Tool failed");
   const sc = result.structuredContent;
-  if (!sc || !Array.isArray(sc.chunks)) {      // a host replaying a non-viewer result: show the text
+  // A host replaying a non-viewer result, or one that can't proxy tools/call
+  // (no hostCapabilities.serverTools): show the launch text, deep link included.
+  if (!sc || !Array.isArray(sc.chunks) || !hostCaps.serverTools) {
     $("pages").innerHTML = "";
     const pre = document.createElement("pre");
     pre.textContent = (result.content || []).map((c) => c.text || "").join("\n");
+    if (sc && !hostCaps.serverTools) setStatus("This host can't run the viewer; showing a summary.");
     $("pages").append(pre);
     return;
   }
   doc = sc; selected = new Set(); textSel = null; toast(""); endPreview(); setTool("select");
+  document.body.classList.toggle("readonly", doc.can?.save === false);
+  $("openLink").hidden = !(doc.deep_link && hostCaps.openLinks);
   // Regions the model proposed (open_document redact_text=…): staged for review, never saved by the model.
   staged = (sc.staged_regions || []).map((r) => ({ kind: "redact", page: r.page, bbox: r.bbox, term: r.term, group: r.group, on: true, source: "model" }));
   $("title").textContent = doc.title || doc.path || "Document " + doc.file_id;
@@ -953,6 +963,11 @@ function renderTray() {
   const name = document.createElement("input"); name.type = "text"; name.id = "saveName"; name.spellcheck = false;
   name.value = defaultCopyName(); name.addEventListener("input", () => { nameEdited = true; });
   label.append(name);
+  if (doc?.can?.save === false) {
+    const note = document.createElement("span"); note.className = "msg"; note.textContent = "Saving a copy needs write access.";
+    tray.append(msg, note, button("Back", backFromPreview));
+    return;
+  }
   tray.append(msg, label, button("Back", backFromPreview), button("Save copy", save, "danger"));
 }
 function button(text, onclick, cls) { const b = document.createElement("button"); b.textContent = text; b.onclick = onclick; if (cls) b.className = cls; return b; }
@@ -1035,6 +1050,7 @@ layout();
     appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] },
   });
   ctx = init?.hostContext || {};
+  hostCaps = init?.hostCapabilities || {};
   applyContext(ctx);
   notify("ui/notifications/initialized", {});
 })().catch((err) => setStatus("Host handshake failed: " + err.message, true));
