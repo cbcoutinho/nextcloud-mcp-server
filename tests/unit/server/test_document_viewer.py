@@ -335,6 +335,8 @@ def stub(mocker):
     point = mocker.MagicMock(
         payload={
             "chunk_index": 0,
+            "chunk_start_offset": 0,
+            "chunk_end_offset": 14,
             "page_number": 1,
             "page_count": 1,
             "excerpt": "Name: Jane Doe",
@@ -412,6 +414,43 @@ async def test_open_document_says_when_the_chunk_list_is_truncated(stub, mocker)
     mocker.patch.object(dv, "MAX_CHUNKS", 1)
     res = await dv.open_document(ctx=mocker.MagicMock(), file_id=7)
     assert "Only the first 1 chunks are listed." in res.content[0].text
+
+
+@pytest.mark.parametrize(
+    ("args", "focus"),
+    [
+        ({"chunk_index": 0}, 0),
+        ({"chunk_index": 5}, None),  # not in the index: open unfocused
+        ({"chunk_start": 0, "chunk_end": 14}, 0),
+        ({"chunk_start": 0, "chunk_end": 15}, None),  # stale link: no near match
+        ({"chunk_index": 0, "chunk_start": 5, "chunk_end": 9}, 0),  # index wins
+        ({}, None),
+    ],
+)
+async def test_open_document_resolves_the_focus_chunk(stub, mocker, args, focus):
+    res = await dv.open_document(ctx=mocker.MagicMock(), file_id=7, **args)
+    assert res.structured_content["focus_chunk"] == focus
+
+
+def test_a_chunk_indexed_without_offsets_never_matches_an_offset_link():
+    chunks = [{"index": 0, "start": None, "end": None}]
+    assert dv._focus_chunk(chunks, None, 0, 0) is None
+
+
+async def test_open_document_needs_both_offsets(stub, mocker):
+    with pytest.raises(ValueError, match="together"):
+        await dv.open_document(ctx=mocker.MagicMock(), file_id=7, chunk_start=0)
+    stub.webdav.find_files_by_ids.assert_not_called()
+
+
+def test_open_document_publishes_the_focus_arguments_astrolabe_reads():
+    """Astrolabe picks focus-by-offset from these names in tools/list (ADR-043 §5)."""
+    from mcp.server.mcpserver.tools import Tool
+
+    props = Tool.from_function(dv.open_document).parameters["properties"]
+    assert {"chunk_start", "chunk_end"} <= props.keys()
+    bound = props["chunk_index"]["anyOf"][0]
+    assert (bound["minimum"], bound["maximum"]) == (0, 1_000_000)
 
 
 # --- detect_personal_data ----------------------------------------------------------

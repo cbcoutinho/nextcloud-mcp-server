@@ -61,6 +61,8 @@ _VENDOR_DIR = Path(__file__).with_name("vendor") / "pdfjs"
 MAX_BYTES = 25 * 1024 * 1024
 # apply_changes' scopes; open_document reports can.save from the same tuple.
 SAVE_SCOPES = ("files.read", "files.write")
+# Astrolabe validates chunk_index against the same bound.
+MAX_CHUNK_INDEX = 1_000_000
 MAX_CHUNKS = 1000  # shortcut: one scroll page; paginate if docs exceed this
 # A term matching more than this is almost certainly a fragment ("D", "mother").
 MAX_TERM_REGIONS = 100
@@ -196,7 +198,9 @@ def _result(text: str, structured: dict[str, Any]) -> CallToolResult:
 async def open_document(
     ctx: Context,
     file_id: int,
-    chunk_index: int | None = None,
+    chunk_index: Annotated[int | None, Field(ge=0, le=MAX_CHUNK_INDEX)] = None,
+    chunk_start: Annotated[int | None, Field(ge=0)] = None,
+    chunk_end: Annotated[int | None, Field(ge=0)] = None,
     redact_text: Annotated[
         list[Annotated[str, Field(max_length=MAX_TERM_CHARS)] | RedactTerm] | None,
         Field(max_length=MAX_TERMS),
@@ -207,7 +211,11 @@ async def open_document(
 
     Returns title, path, page count and one line per indexed chunk
     tagged with its chunk index and page, e.g. "[c3 p2] Some text".
-    ``chunk_index`` marks the chunk to focus.
+    ``chunk_index`` marks the chunk to focus. Or pass ``chunk_start`` and
+    ``chunk_end``, a chunk's character offsets as search results and citation
+    links carry them. The server resolves them to the chunk. ``focus_chunk`` in
+    the result is the focused chunk, or null when nothing matches. With both,
+    ``chunk_index`` wins.
     ``redact_text``: exact strings to propose for redaction (e.g. an ID number).
     Every occurrence is staged in the viewer for the user to review and accept.
     Matching is exact and case-insensitive, so prefer full distinctive phrases
@@ -222,6 +230,8 @@ async def open_document(
     phone numbers". Omit it otherwise.
     The user saves a redacted copy. The original is never changed.
     """
+    if (chunk_start is None) != (chunk_end is None):
+        raise ValueError("Pass chunk_start and chunk_end together")
     client, row = await _resolve(ctx, file_id)
     items = [RedactTerm(text=t) if isinstance(t, str) else t for t in redact_text or []]
     staging: _Staging | None = None
@@ -236,6 +246,7 @@ async def open_document(
     first, chunks = await _indexed_chunks(file_id)
     path = row["path"]
     title = first.get("title") or PurePosixPath(path).name
+    focus = _focus_chunk(chunks, chunk_index, chunk_start, chunk_end)
     can_save, _missing = check_scopes(ctx, *SAVE_SCOPES)
     structured = {
         "file_id": file_id,
@@ -243,7 +254,7 @@ async def open_document(
         "title": title,
         "mime_type": row.get("content_type") or "",
         "page_count": first.get("page_count"),
-        "focus_chunk": chunk_index,
+        "focus_chunk": focus,
         "chunks": chunks,
         "etag": etag,
         "staged_regions": staging.regions if staging else [],
@@ -266,6 +277,32 @@ async def open_document(
         for c in chunks
     ]
     return _result("\n".join(lines), structured)
+
+
+def _focus_chunk(
+    chunks: list[dict[str, Any]],
+    chunk_index: int | None,
+    chunk_start: int | None,
+    chunk_end: int | None,
+) -> int | None:
+    """The chunk to focus, or None when the index or offsets match no chunk.
+
+    Offsets must match a chunk exactly: after a re-index with different
+    chunking, a near match would focus the wrong passage, and None lets the
+    view say the link is stale (ADR-043 §5).
+    """
+    if chunk_index is not None:
+        return chunk_index if any(c["index"] == chunk_index for c in chunks) else None
+    if chunk_start is None:
+        return None
+    return next(
+        (
+            c["index"]
+            for c in chunks
+            if (c["start"], c["end"]) == (chunk_start, chunk_end)
+        ),
+        None,
+    )
 
 
 def _is_pdf(row: dict[str, Any]) -> bool:
@@ -403,6 +440,8 @@ async def _indexed_chunks(file_id: int) -> tuple[dict[str, Any], list[dict[str, 
         with_vectors=False,
         with_payload=[
             "chunk_index",
+            "chunk_start_offset",
+            "chunk_end_offset",
             "page_number",
             "page_end",
             "page_count",
@@ -422,6 +461,8 @@ async def _indexed_chunks(file_id: int) -> tuple[dict[str, Any], list[dict[str, 
             "index": i,
             "page": pl.get("page_number"),
             "page_end": pl.get("page_end"),
+            "start": pl.get("chunk_start_offset"),
+            "end": pl.get("chunk_end_offset"),
             "bboxes": pl.get("chunk_bbox") or [],
             "text": pl.get("excerpt") or "",
         }
