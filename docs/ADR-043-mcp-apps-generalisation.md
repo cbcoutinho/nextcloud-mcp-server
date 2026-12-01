@@ -136,10 +136,15 @@ claim cites code, a PR or public documentation.
   - The `BaseResponse` rule in `CLAUDE.md` still applies to the
     structured content. App tools keep returning `CallToolResult` only where
     they need both text and `structuredContent`.
-- One `register_view(name, html_path, *, csp=None)` builds every view's
-  resource the same way:
-  - inline vendored assets after the hash check;
+- One `register_view(uri, html, *, title, csp=None, enabled=...)` builds every
+  view's resource the same way (`nextcloud_mcp_server/apps/`):
+  - `html` is a function returning the page **as served**. Inlining vendored
+    assets after the hash check stays with the view for now, because today's
+    inliner is pdf.js-specific. It moves into shared code with the second view
+    (§8);
   - set the `_meta.ui` block, the scopes union and a content version (§4);
+  - `enabled(settings)` is the view's own gate (see "Each view gates itself"
+    below);
   - build the resources **lazily**: `register_view` only records the view,
     and the resources are built when `_app_extensions()` assembles the extension
     at server start. By then every `app_tool` has been imported, so the scopes
