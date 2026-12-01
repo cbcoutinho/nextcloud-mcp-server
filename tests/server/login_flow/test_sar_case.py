@@ -276,8 +276,8 @@ def _three_page_pdf(term: str) -> bytes:
 async def test_sar_case_page_range_of_indexed_pdf(
     nc_mcp_login_flow_client, login_flow_static_client_token, nc_client
 ):
-    """A page range exports only those pages of an indexed PDF, rebuilt from
-    the real chunker's offsets and page numbers."""
+    """A page range exports only those pages of an indexed PDF: the original,
+    cut to those pages and redacted in place."""
     mcp = nc_mcp_login_flow_client
     term = f"quorvex{uuid.uuid4().hex[:12]}"
     folder = f"/SAR-e2e-{uuid.uuid4().hex[:8]}"
@@ -376,14 +376,23 @@ async def test_sar_case_page_range_of_indexed_pdf(
         done = await _wait_exported(get_case)
         assert done["case"]["state"] == "ready_for_audit", done
         assert done["latest_export"]["failed"] == 0
+        # A text-layer PDF arrives as its redacted original (ADR-040 v2).
+        assert done["latest_export"]["rendering"] == {"original_layout": 1, "text": 0}
 
         zf = await _archive(nc_client, done["case"]["exports"][0]["archive_path"])
         (doc_name,) = [n for n in zf.namelist() if n.startswith("documents/")]
-        text = _pdf_text(zf.read(doc_name))
+        exported = zf.read(doc_name)
+        text = _pdf_text(exported)
         assert "Page two" in text and "Jane Doe" in text
-        assert "[PERSON_1] raised a concern" in text
+        assert "Karen" not in text and "Smith" not in text
+        # The name is under a box labelled with its placeholder.
+        assert "[PERSON_1]" in text and "raised a concern" in text
+        assert "Reason for inclusion" not in text  # not the text render
         # Only the requested page: neither neighbour made it into the export.
+        with pymupdf.open(stream=exported, filetype="pdf") as doc:
+            assert doc.page_count == 1
         assert "Page one" not in text and "Page three" not in text
-        assert "2-2" in _pdf_text(zf.read("index.pdf"))
+        index = _pdf_text(zf.read("index.pdf"))
+        assert "2-2" in index and "Original layout" in index
     finally:
         await nc_client.webdav.delete_resource(folder)

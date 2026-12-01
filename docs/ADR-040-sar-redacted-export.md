@@ -75,14 +75,15 @@ the MCP server:
 ```
 <output folder>/
 ├── <name>.zip
-│   ├── index.pdf       per document: number, redacted title, reason, pages, redaction counts;
-│   │                   failed documents with the reason
+│   ├── index.pdf       per document: number, redacted title, reason, pages, method
+│   │                   (original layout / text), redaction counts; failed documents with the reason
 │   ├── documents/      one PDF per document, e.g. 002-[PERSON_3]-letter.pdf
 │   └── searches.pdf    the queries, when supplied
 └── <name>.status.json  job status: counts only, never names
 ```
 
-- Output is extracted text rendered to PDF. Original layout is not preserved.
+- A PDF with a real text layer is exported as the original, redacted in place;
+  everything else is extracted text rendered to PDF (see *Revision 2* below).
 - Titles, filenames and reasons are redacted along with the text; filenames
   routinely carry third parties' names, and a reason can repeat one.
 - Placeholders are numbered across the whole archive: `[PERSON_3]` is the same
@@ -187,6 +188,42 @@ the output folder is the durable record, so status is readable from any replica.
 A job interrupted by a restart shows as stale and is resubmitted. A dedicated
 queue is the upgrade path once usage warrants it.
 
+## Revision 2 — 2026-12-01: original layout where possible
+
+Laying the text out anew loses tables, letterheads and page structure an
+auditor and the data subject rely on. The document viewer (ADR-043) already
+redacts real PDFs on the server, through `nextcloud_mcp_server/redaction/pdf.py`,
+so the export now uses it.
+
+- **Original layout.** A `file` item whose original is a PDF with a real text
+  layer (every selected page has text and is mostly free of images) is exported
+  as that PDF, cut to the item's page range and redacted in place. Every hit
+  the archive-wide redactor makes on the page text is located on the page and
+  replaced by a black box labelled with its placeholder, numbered as in the
+  index and every other document. Text under a box is removed, not covered, and
+  metadata, XMP and attachments are stripped. Names and addresses for such an
+  item are detected in that page text, which is the text being redacted.
+- **Text render** for everything else: scanned or image-only PDFs, other file
+  types, PDFs over 25 MB, notes, Deck cards and every other doc type.
+- **Fail-closed.** The redacted copy's text is re-extracted and run through the
+  same redactor. The document falls back to the text render, and the index
+  records why, when anything remains, when a hit could not be located on the
+  page (ligatures, hyphenation, line breaks), when a term would be dropped, or
+  when PyMuPDF fails on it. Staging runs with no caps: the viewer's limits on
+  broad terms do not apply. A fallback never fails the export.
+- **Labels shrink to fit.** A label is printed at the largest size from 11pt
+  down to 4pt that fits its box on one line; a box too small for even that
+  stays unlabelled. The box is always applied, and the index's counts come
+  from the redactor either way.
+- **Originals are spooled.** Each original is downloaded once, after the live
+  access check, to a temporary directory and read back one at a time, so the
+  text names are detected in and the bytes redacted are the same file version.
+- **Status.** The export status gains `rendering` (`original_layout`, `text`),
+  set when the export is done; `original_layout + text == processed - failed`.
+- Locating a hit uses PyMuPDF's search, which ignores case and matches inside
+  longer words: a short detected token can black out the same letters in
+  another word. That over-redacts, it never leaks.
+
 ## Consequences
 
 - **NER recall is below 100%.** Propagation and token expansion narrow the gap;
@@ -195,8 +232,9 @@ queue is the upgrade path once usage warrants it.
 - **Over-redaction is expected**, archive-wide: a common word tagged as a name
   is replaced in every document.
 - **OCR-damaged names** are caught only if detected in that damaged form.
-- **The export reflects the index.** A document changed since it was indexed is
-  exported as indexed.
+- **The export reflects the index** for text renders: a document changed since
+  it was indexed is exported as indexed. An original-layout document is
+  exported as it is when the export runs.
 - **Names, addresses and three identifier kinds only.** Dates of birth, staff
   or student IDs and other personal data are out of scope for now.
 - **Throughput** depends on the NER backend: CPU inference is two orders of
