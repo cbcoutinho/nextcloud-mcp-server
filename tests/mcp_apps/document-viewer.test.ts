@@ -26,6 +26,24 @@ test('an indexed PDF renders pages', async ({ mcp, inspector }) => {
   await expect(app.locator('canvas').first()).toBeVisible({ timeout: 30_000 });
 });
 
+// ADR-043 §5: search results and citation links carry only a chunk's offsets.
+// The server resolves them to the chunk; offsets matching no chunk give null.
+test('open_document focuses a chunk given by its offsets', async ({ mcp, inspector }) => {
+  const id = await indexed(mcp, PDF);
+  type Chunk = { index: number; start: number; end: number; bboxes: unknown[] };
+  const open = async (args: object) => {
+    const r = await mcp.callTool('open_document', { file_id: id, ...args });
+    expect(r.isError).toBeFalsy();
+    return r.structuredContent as { focus_chunk: number | null; chunks: Chunk[] };
+  };
+  const target = (await open({})).chunks.filter((c) => c.bboxes.length).at(-1)!;
+  const { start, end } = target;
+  expect((await open({ chunk_start: start, chunk_end: end })).focus_chunk).toBe(target.index);
+  expect((await open({ chunk_start: start, chunk_end: end + 1 })).focus_chunk).toBeNull();
+  const app = (await inspector.renderTool('open_document', { file_id: id, chunk_start: start, chunk_end: end })).app();
+  await expect(app.locator(`rect.chunk.focus[data-chunk="${target.index}"]`).first()).toBeAttached({ timeout: 30_000 });
+});
+
 // ADR-043 §2: indexing is opt-in by tag, so an untagged copy has no chunks.
 // The viewer still renders its pages; it just has no passage UI.
 test('an unindexed PDF renders pages without passages', async ({ mcp, inspector }) => {
