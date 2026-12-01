@@ -204,14 +204,24 @@ so the export now uses it.
   index and every other document. Text under a box is removed, not covered, and
   metadata, XMP and attachments are stripped. Names and addresses for such an
   item are detected in that page text, which is the text being redacted.
+  The original-layout PDF intentionally omits the item's title and reason for
+  inclusion, which a text render prints at its top: it stays the original
+  document, and both are listed, redacted, in the index.
 - **Hidden content is stripped.** The page text is not the only place a PDF
   holds text, and neither the redactor nor the residual check reads the rest.
   The redacted copy loses every annotation (notes, free text, popups, form
   widgets, links such as `mailto:`), the form (AcroForm), the outline, the
   Names tree (document JavaScript, named destinations), open and additional
   actions, page labels, the structure tree (alt and actual text), page
-  thumbnails and private application data. The export then checks the copy,
-  and any of these still present sends the document to the text render. The
+  thumbnails, each page's own XMP stream, private application data, and the
+  optional-content properties; every layer's name is blanked too, since the
+  page resources still reach it. The export then checks the copy, and any of
+  these still present sends the document to the text render. Marked content
+  inside the page content stream is not stripped: MuPDF reads its
+  `/ActualText` as the page text, in place of the glyphs it spans, so the
+  redactor and the residual check see a name there; an `/Alt` on marked
+  content is not read and not removed (rare outside tagged PDFs, whose
+  structure tree is dropped). The
   document viewer's saved copies (ADR-043) go through the same `redact()` and
   are stripped the same way.
 - **Text render** for everything else: scanned or image-only PDFs, PDFs whose
@@ -231,6 +241,8 @@ so the export now uses it.
 - **Originals are spooled.** Each original is downloaded once, after the live
   access check, to a temporary directory and read back one at a time, so the
   text names are detected in and the bytes redacted are the same file version.
+  A spooled original is deleted as soon as it can no longer be used: once its
+  document is redacted or falls back, or when its item fails.
 - **Status.** The export status gains `rendering` (`original_layout`, `text`),
   set when the export is done; `original_layout + text == processed - failed`.
 - Locating a hit uses PyMuPDF's search, which ignores case and matches inside
