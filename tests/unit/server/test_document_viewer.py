@@ -777,6 +777,7 @@ async def test_save_refuses_when_the_file_changed_since_review(stub, mocker):
     stub.webdav.write_file = mocker.AsyncMock()
     res = await _save(mocker, confirmation=_accepted())
     assert res.is_error and "conflict" in res.content[0].text
+    assert res.structured_content == {"conflict": True, "etag": "e2"}
     stub.webdav.write_file.assert_not_called()
 
 
@@ -808,17 +809,95 @@ async def test_accepting_the_suggested_name_steps_like_the_default(stub, mocker)
     assert res.structured_content["path"] == "/Docs/report-redacted-v2.pdf"
 
 
-async def test_an_oversized_file_is_refused_before_downloading(stub, mocker):
-    stub.webdav.find_files_by_ids.return_value = [
+def _big_pdf_row() -> list[dict]:
+    return [
         {
             "path": "/Docs/report.pdf",
             "content_type": "application/pdf",
             "size": dv.MAX_BYTES + 1,
         }
     ]
+
+
+async def test_staging_refuses_an_oversized_file_before_downloading(stub, mocker):
+    """Staging loads the whole PDF into pymupdf, so the whole-file cap stays there."""
+    stub.webdav.find_files_by_ids.return_value = _big_pdf_row()
     with pytest.raises(ValueError, match="cap"):
-        await dv.read_document_bytes(ctx=mocker.MagicMock(), file_id=7)
+        await dv.open_document(ctx=mocker.MagicMock(), file_id=7, redact_text=["x"])
     stub.webdav.read_file.assert_not_called()
+
+
+async def test_read_document_bytes_reads_one_page_of_any_size_file(stub, mocker):
+    stub.webdav.find_files_by_ids.return_value = _big_pdf_row()
+    stub.webdav.read_file_range = mocker.AsyncMock(
+        return_value=(b"%PDF", dv.MAX_BYTES + 1, "e1")
+    )
+    res = await dv.read_document_bytes(
+        ctx=mocker.MagicMock(), file_id=7, offset=0, length=4, etag='"e1"'
+    )
+    s = res.structured_content
+    assert not res.is_error
+    assert (s["offset"], s["length"], s["size"]) == (0, 4, dv.MAX_BYTES + 1)
+    stub.webdav.read_file_range.assert_called_once_with("/Docs/report.pdf", 0, 4)
+    stub.webdav.read_file.assert_not_called()
+
+
+async def test_read_document_bytes_reports_a_changed_file_as_a_conflict(stub, mocker):
+    stub.webdav.read_file_range = mocker.AsyncMock(return_value=(b"%PDF", 4, "e2"))
+    res = await dv.read_document_bytes(ctx=mocker.MagicMock(), file_id=7, etag='"e1"')
+    assert res.is_error
+    assert res.structured_content == {"conflict": True, "etag": "e2"}
+
+
+async def test_read_document_bytes_refuses_an_offset_past_the_end(stub, mocker):
+    stub.webdav.find_files_by_ids.return_value = [
+        {"path": "/Docs/report.pdf", "content_type": "application/pdf", "size": 10}
+    ]
+    stub.webdav.read_file_range = mocker.AsyncMock()
+    with pytest.raises(ValueError, match="past the end"):
+        await dv.read_document_bytes(ctx=mocker.MagicMock(), file_id=7, offset=10)
+    stub.webdav.read_file_range.assert_not_called()
+
+
+async def test_a_file_that_shrinks_mid_read_is_a_conflict(stub, mocker):
+    """The listed size allowed the offset, but the read says it is past the end."""
+    stub.webdav.find_files_by_ids.return_value = [
+        {"path": "/Docs/report.pdf", "content_type": "application/pdf", "size": 10}
+    ]
+    stub.webdav.read_file_range = mocker.AsyncMock(return_value=(b"", 4, None))
+    res = await dv.read_document_bytes(
+        ctx=mocker.MagicMock(), file_id=7, offset=6, etag='"e1"'
+    )
+    assert res.is_error and res.structured_content["conflict"] is True
+
+
+async def test_read_document_bytes_falls_back_to_the_listed_size(stub, mocker):
+    """No Content-Range: the size must not shrink to this page, or the view stops."""
+    stub.webdav.find_files_by_ids.return_value = [
+        {"path": "/Docs/report.pdf", "content_type": "application/pdf", "size": 10}
+    ]
+    stub.webdav.read_file_range = mocker.AsyncMock(return_value=(b"%PDF", None, "e1"))
+    res = await dv.read_document_bytes(ctx=mocker.MagicMock(), file_id=7, length=4)
+    assert res.structured_content["size"] == 10
+
+
+async def test_read_document_bytes_reads_an_empty_file_as_one_empty_page(stub, mocker):
+    stub.webdav.find_files_by_ids.return_value = [
+        {"path": "/Docs/report.pdf", "content_type": "application/pdf", "size": 0}
+    ]
+    stub.webdav.read_file_range = mocker.AsyncMock(return_value=(b"", 0, None))
+    res = await dv.read_document_bytes(ctx=mocker.MagicMock(), file_id=7, etag='"e1"')
+    s = res.structured_content
+    assert not res.is_error and (s["length"], s["size"]) == (0, 0)
+
+
+def test_read_document_bytes_publishes_offset_and_its_page_cap():
+    """Astrolabe picks the paged viewer from ``offset`` in tools/list (ADR-043 §7)."""
+    from mcp.server.mcpserver.tools import Tool
+
+    props = Tool.from_function(dv.read_document_bytes).parameters["properties"]
+    assert {"offset", "length", "etag"} <= props.keys()
+    assert props["length"]["maximum"] == dv.READ_PAGE_BYTES
 
 
 async def test_read_document_bytes_refuses_a_non_pdf(stub, mocker):
