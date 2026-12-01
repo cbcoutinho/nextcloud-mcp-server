@@ -476,6 +476,8 @@ async function onToolResult(result) {
   if (!sc || !Array.isArray(sc.chunks) || !hostCaps.serverTools) return showLaunchText(result, sc);
   doc = sc; selected = new Set(); textSel = null; toast(""); endPreview(); setTool("select");
   document.body.classList.toggle("readonly", doc.can?.save === false);
+  document.querySelector('[data-tab="passages"]').hidden = !doc.chunks.length;
+  if (!doc.chunks.length && drawerTab === "passages") drawerTab = "changes";
   // Regions the model proposed (open_document redact_text=…): staged for review, never saved by the model.
   staged = (sc.staged_regions || []).map((r) => ({ kind: "redact", page: r.page, bbox: r.bbox, term: r.term, group: r.group, on: true, source: "model" }));
   $("title").textContent = doc.title || doc.path || "Document " + doc.file_id;
@@ -505,10 +507,11 @@ async function renderPages(dataB64) {
   if (isPdf) await pdfjsReady;
   if (!isPdf || !window.pdfjsLib) {
     host.innerHTML = '<div class="empty"></div>';
-    host.firstChild.textContent = !isPdf ? "No page preview for " + (doc.mime_type || "this file type") + " — the passages are in the drawer."
-                                        : "pdf.js could not be loaded (check the resource CSP) — the passages are in the drawer.";
+    const where = doc.chunks.length ? " — the passages are in the drawer." : ".";
+    host.firstChild.textContent = (!isPdf ? "No page preview for " + (doc.mime_type || "this file type")
+                                          : "pdf.js could not be loaded (check the resource CSP)") + where;
     setStatus("");
-    openDrawer("passages");
+    if (doc.chunks.length) openDrawer("passages");
     return;
   }
   setStatus("Loading…");
@@ -519,6 +522,7 @@ async function renderPages(dataB64) {
   const io = new IntersectionObserver((entries) => {
     for (const e of entries) if (e.isIntersecting) { io.unobserve(e.target); drawPage(pdf, e.target); }
   }, { root: host, rootMargin: "600px" });
+  doc.page_count ??= pdf.numPages;  // unindexed files carry no count; the Info tab reads it
   for (let n = 1; n <= pdf.numPages; n++) {
     const page = await pdf.getPage(n);
     const vp = page.getViewport({ scale: 1 });
