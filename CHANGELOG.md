@@ -5,6 +5,24 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.233.0 (2026-12-01)
+
+### BREAKING CHANGE
+
+- read_document_bytes returns one page (at most 2 MiB from
+offset 0 by default) instead of the whole file. Callers read until
+offset + length reaches size. Hosts that need the old behaviour detect
+the paged tool by the `offset` property in its inputSchema.
+
+### Feat
+
+- **viewer**: paged, etag-guarded read_document_bytes (ADR-043 §5)
+
+### Fix
+
+- **viewer**: shrink mid-read is a conflict; short read errors; ASCII-only Content-Range total (round-2 review)
+- **viewer**: 416 reads as an empty page; unknown size falls back to the listed one (round-1 review)
+
 ## v0.232.1 (2026-12-01)
 
 ### Refactor
