@@ -1,0 +1,151 @@
+"""app_tool / register_view / build_apps (ADR-043 §2, §4)."""
+
+from types import SimpleNamespace
+from typing import Annotated
+
+import pytest
+from mcp.server.elicitation import (
+    AcceptedElicitation,
+    DeclinedElicitation,
+    ElicitationResult,
+)
+from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.resolve import Resolve
+from pydantic import BaseModel
+
+from nextcloud_mcp_server import apps as registry
+from nextcloud_mcp_server.apps import (
+    EFFECT_META_KEY,
+    SCOPES_META_KEY,
+    VERSION_META_KEY,
+    app_tool,
+    build_apps,
+    register_view,
+)
+
+pytestmark = pytest.mark.unit
+
+URI = "ui://test/view.html"
+SETTINGS = SimpleNamespace()
+
+
+@pytest.fixture(autouse=True)
+def fresh_registry(monkeypatch):
+    monkeypatch.setattr(registry, "_VIEWS", {})
+    register_view(URI, lambda: "<p>v1</p>", title="Test view")
+
+
+class Confirm(BaseModel):
+    confirm: bool
+
+
+async def _ask(ctx: Context) -> Confirm:
+    return Confirm(confirm=True)
+
+
+def _in_place_tool():
+    @app_tool(URI, "files.write", effect="in_place", title="Edit")
+    async def edit(
+        ctx: Context,
+        item: int,
+        confirmation: Annotated[ElicitationResult[Confirm], Resolve(_ask)],
+    ) -> str:
+        return f"edited {item}"
+
+    return edit
+
+
+def _ctx(elicitation: bool):
+    caps = SimpleNamespace(elicitation=object() if elicitation else None)
+    return SimpleNamespace(client_capabilities=caps)
+
+
+def test_effect_is_required():
+    with pytest.raises(TypeError):
+        app_tool(URI, "files.read")  # ty: ignore[missing-argument]
+
+
+def test_tools_bind_only_to_a_registered_view():
+    with pytest.raises(ValueError, match="register_view"):
+        app_tool("ui://test/other.html", effect="read")
+
+
+def test_effect_sets_the_read_only_hint_and_is_published():
+    @app_tool(URI, "files.read", effect="read")
+    async def look(ctx: Context) -> str:
+        return ""
+
+    @app_tool(URI, "files.write", effect="copy")
+    async def copy(ctx: Context) -> str:
+        return ""
+
+    tools = {b.fn.__name__: b for b in build_apps(SETTINGS).tools()}  # ty: ignore[invalid-argument-type]
+    assert tools["look"].kwargs["annotations"].read_only_hint is True
+    assert tools["copy"].kwargs["annotations"].read_only_hint is False
+    assert tools["look"].meta[EFFECT_META_KEY] == "read"
+    assert tools["copy"].meta[EFFECT_META_KEY] == "copy"
+
+
+def test_scopes_union_and_version_do_not_depend_on_declaration_order():
+    apps_before = build_apps(SETTINGS)  # ty: ignore[invalid-argument-type]
+    assert apps_before.resources()[0].resource.meta[SCOPES_META_KEY] == []
+
+    @app_tool(URI, "files.write", effect="copy")
+    async def late(ctx: Context) -> str:
+        return ""
+
+    apps = build_apps(SETTINGS)  # ty: ignore[invalid-argument-type]
+    (res,) = apps.resources()
+    (tool,) = apps.tools()
+    assert res.resource.meta[SCOPES_META_KEY] == ["files.write"]
+    assert tool.meta[VERSION_META_KEY] == res.resource.meta[VERSION_META_KEY]
+
+
+def test_version_follows_the_served_html():
+    v1 = build_apps(SETTINGS).resources()[0].resource.meta[VERSION_META_KEY]  # ty: ignore[invalid-argument-type]
+    registry._VIEWS[URI].html = lambda: "<p>v2</p>"
+    v2 = build_apps(SETTINGS).resources()[0].resource.meta[VERSION_META_KEY]  # ty: ignore[invalid-argument-type]
+    assert v1 != v2
+
+
+def test_a_disabled_view_and_its_tools_are_left_out(monkeypatch):
+    monkeypatch.setattr(registry, "_VIEWS", {})
+    register_view(URI, lambda: "", title="Off", enabled=lambda s: False)
+
+    @app_tool(URI, effect="read")
+    async def look(ctx: Context) -> str:
+        return ""
+
+    apps = build_apps(SETTINGS)  # ty: ignore[invalid-argument-type]
+    assert not apps.resources() and not apps.tools()
+
+
+def test_an_in_place_tool_needs_a_confirmation_parameter():
+    with pytest.raises(TypeError, match="ElicitationResult"):
+
+        @app_tool(URI, "files.write", effect="in_place")
+        async def edit(ctx: Context, item: int) -> str:
+            return ""
+
+
+async def test_an_in_place_tool_is_refused_without_elicitation():
+    edit = _in_place_tool()
+    accepted = AcceptedElicitation(data=Confirm(confirm=True))
+    res = await edit(ctx=_ctx(elicitation=False), item=1, confirmation=accepted)
+    assert res.is_error and "elicitation" in res.content[0].text
+
+
+async def test_an_in_place_tool_is_refused_when_the_user_declines():
+    edit = _in_place_tool()
+    res = await edit(
+        ctx=_ctx(elicitation=True), item=1, confirmation=DeclinedElicitation()
+    )
+    assert res.is_error and "decline" in res.content[0].text
+
+
+async def test_an_in_place_tool_runs_after_an_accepted_elicitation():
+    edit = _in_place_tool()
+    accepted = AcceptedElicitation(data=Confirm(confirm=True))
+    assert await edit(ctx=_ctx(elicitation=True), item=1, confirmation=accepted) == (
+        "edited 1"
+    )

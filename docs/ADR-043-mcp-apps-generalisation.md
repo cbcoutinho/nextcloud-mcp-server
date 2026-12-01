@@ -596,12 +596,13 @@ Listed so the gap between Proposed and Accepted is visible, not silent:
 
 1. Does claude.ai or Le Chat apply the documented tool result cap to
    app-initiated `tools/call`? This sets the §5 paging cap.
-2. Should `nextcloud-mcp/version` instead be a version component in the URI
-   (`ui://nextcloud-mcp/document-viewer.html?v=<hash>`)? That makes caching
-   automatic on every host, at the cost of tools pointing at a changing URI.
-   Leaning towards: `_meta` is enough while Astrolabe is the only host known to
-   cache views. Switch to the URI form only if a host we can't modify is shown
-   to cache by URI. Decide before the first `register_view` PR.
+2. ~~Should `nextcloud-mcp/version` instead be a version component in the URI
+   (`ui://nextcloud-mcp/document-viewer.html?v=<hash>`)?~~ **Decided
+   (2026-12-01): `_meta`.** The version stays in `_meta` and the URI stays
+   stable, because Astrolabe is the only host known to cache views and it reads
+   `tools/list`. The URI form would make caching automatic on every host, at
+   the cost of tools pointing at a changing URI. Revisit it if caching becomes
+   a real problem, for example a host we can't modify is shown to cache by URI.
 3. Will MCP standardise per-tool scopes? Neither the apps spec nor the core
    draft has a field today. Core relies on `insufficient_scope` step-up, and a
    tool-scopes working group exists (SEP-1302). Migrate

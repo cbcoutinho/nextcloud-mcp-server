@@ -1685,12 +1685,16 @@ def _lazy_endpoint(module: str, name: str) -> Callable[[Request], Awaitable[Resp
 
 
 def _app_extensions(settings: Settings) -> list[Apps]:
-    """MCP Apps (document viewer POC); needs Qdrant, so only with vector sync."""
-    if not settings.vector_sync_enabled:
-        return []
-    from nextcloud_mcp_server.server.document_viewer import apps  # noqa: PLC0415
+    """MCP App views (ADR-043); each view decides whether this deployment gets it."""
+    from nextcloud_mcp_server.apps import build_apps  # noqa: PLC0415
 
-    return [apps]
+    # Importing a view module registers its view and tools. The document viewer
+    # needs the semantic extra (pymupdf, qdrant), which vector sync implies.
+    if settings.vector_sync_enabled:
+        import nextcloud_mcp_server.server.document_viewer  # noqa: F401, PLC0415
+
+    apps = build_apps(settings)
+    return [apps] if apps.resources() else []
 
 
 def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None = None):

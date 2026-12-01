@@ -14,6 +14,7 @@ import importlib.util
 import logging
 import re
 from pathlib import Path
+from types import SimpleNamespace
 
 import pymupdf
 import pytest
@@ -22,9 +23,20 @@ from hypothesis import strategies as st
 from mcp.server.elicitation import AcceptedElicitation, DeclinedElicitation
 from pydantic import ValidationError
 
+from nextcloud_mcp_server.apps import (
+    EFFECT_META_KEY,
+    SCOPES_META_KEY,
+    VERSION_META_KEY,
+    build_apps,
+)
 from nextcloud_mcp_server.server import document_viewer as dv
 
 pytestmark = pytest.mark.unit
+
+
+def _viewer_apps():
+    """The extension as a vector-sync deployment builds it."""
+    return build_apps(SimpleNamespace(vector_sync_enabled=True))  # ty: ignore[invalid-argument-type]
 
 
 def _pdf(lines: list[str]) -> bytes:
@@ -566,28 +578,49 @@ def test_every_viewer_tool_publishes_the_scopes_it_enforces():
     """A host's proxy mints each call's token from _meta; it must match the gate."""
     from nextcloud_mcp_server.auth import get_required_scopes
 
-    bindings = dv.apps.tools()
+    bindings = _viewer_apps().tools()
     assert len(bindings) == 5
     for b in bindings:
-        published = b.meta[dv.SCOPES_META_KEY]
+        published = b.meta[SCOPES_META_KEY]
         assert published == get_required_scopes(b.fn) and published, b.fn.__name__
     write = {
-        b.fn.__name__ for b in bindings if "files.write" in b.meta[dv.SCOPES_META_KEY]
+        b.fn.__name__ for b in bindings if "files.write" in b.meta[SCOPES_META_KEY]
     }
     assert write == {"apply_changes"}
 
 
 def test_the_viewer_resource_publishes_every_scope_its_tools_need():
     """A host lists the viewer's tools with these; the IdP trims them per user."""
-    (binding,) = dv.apps.resources()
+    apps = _viewer_apps()
+    (binding,) = apps.resources()
     meta = binding.resource.meta
-    union = {s for b in dv.apps.tools() for s in b.meta[dv.SCOPES_META_KEY]}
-    assert meta[dv.SCOPES_META_KEY] == sorted(union) == ["files.read", "files.write"]
+    union = {s for b in apps.tools() for s in b.meta[SCOPES_META_KEY]}
+    assert meta[SCOPES_META_KEY] == sorted(union) == ["files.read", "files.write"]
     assert meta["ui"]["csp"]["resourceDomains"] == ["https://cdnjs.cloudflare.com"]
 
 
+def test_every_viewer_tool_carries_the_view_version_and_its_effect():
+    """A host checks freshness from tools/list; the version must match resources/read."""
+    apps = _viewer_apps()
+    (binding,) = apps.resources()
+    version = binding.resource.meta[VERSION_META_KEY]
+    assert re.fullmatch(r"[0-9a-f]{16}", version)
+    effects = {}
+    for b in apps.tools():
+        assert b.meta[VERSION_META_KEY] == version, b.fn.__name__
+        effects[b.fn.__name__] = b.meta[EFFECT_META_KEY]
+        read_only = b.kwargs["annotations"].read_only_hint
+        assert read_only is (b.meta[EFFECT_META_KEY] == "read"), b.fn.__name__
+    assert effects.pop("apply_changes") == "copy"
+    assert set(effects.values()) == {"read"}
+
+
+def test_the_viewer_is_left_out_without_vector_sync():
+    assert not build_apps(SimpleNamespace(vector_sync_enabled=False)).resources()  # ty: ignore[invalid-argument-type]
+
+
 def test_the_viewer_tools_are_app_only():
-    tools = {b.fn.__name__: b for b in dv.apps.tools()}
+    tools = {b.fn.__name__: b for b in _viewer_apps().tools()}
     for name in (
         "detect_personal_data",
         "preview_changes",
