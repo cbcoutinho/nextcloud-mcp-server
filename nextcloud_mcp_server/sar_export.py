@@ -380,8 +380,9 @@ def redact_original(
     Fail-closed: raises :class:`_Fallback` if a hit cannot be located on the
     page, a term would be dropped, the redacted copy's text still holds a
     hit, or it still has content outside the page text (annotations, form
-    fields, outline, actions) that ``redact`` should have removed. Only on success are the entities added to ``seen``. Pages are
-    redacted one by one, as a hit across a page break cannot be located.
+    fields, outline, actions) that ``redact`` should have removed. Only on
+    success are the entities added to ``seen``. Pages are redacted one by
+    one, as a hit across a page break cannot be located.
     """
     from nextcloud_mcp_server.redaction.pdf import (  # noqa: PLC0415
         MAX_TERM_CHARS,

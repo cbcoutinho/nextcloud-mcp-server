@@ -793,6 +793,13 @@ async def test_names_outside_the_page_text_are_stripped_from_the_original(
     assert status.rendering is not None and status.rendering.original_layout == 1
     assert "Karen" not in _every_pdf_object(exported)
     assert "karen" not in _every_pdf_object(exported)
+    # Independent of ``hidden_content``: the saved file's raw bytes carry no
+    # name, and every hidden-content key left in a catalog or page dictionary
+    # is null, which the PDF spec treats as absent (ISO 32000 7.3.7).
+    assert b"Karen" not in exported and b"karen" not in exported
+    for key in (b"/Annots", b"/AcroForm", b"/Outlines", b"/OpenAction", b"/Names"):
+        assert re.findall(re.escape(key) + rb"(?!\s*null\b)", exported) == [], key
+    assert b"/JS" not in exported and b"/JavaScript" not in exported
     with pymupdf.open(stream=exported, filetype="pdf") as doc:
         assert doc.get_toc() == []
         page = doc[0]
