@@ -86,7 +86,6 @@ VIEWER_URI = register_view(
     # for the fallback, a vendored file missing or off its pin, on hosts that
     # honour it.
     csp=ResourceCsp(resource_domains=["https://cdnjs.cloudflare.com"]),
-    enabled=lambda settings: settings.vector_sync_enabled,  # geometry is in Qdrant
 )
 
 
@@ -334,9 +333,15 @@ def _summary_lines(sc: dict[str, Any]) -> list[str]:
     n = len(sc["chunks"])
     lines += [
         f"Pages: {sc['page_count'] or 'unknown'}",
-        f"{n} indexed chunks" + ("" if n else " (file not indexed yet)"),
+        f"{n} indexed chunks" + ("" if n else f" ({_no_chunks_reason()})"),
     ]
     return lines
+
+
+def _no_chunks_reason() -> str:
+    if get_settings().vector_sync_enabled:
+        return "file not indexed yet"
+    return "no search index on this server"
 
 
 def _staging_lines(st: _Staging) -> list[str]:
@@ -377,7 +382,13 @@ def _staging_lines(st: _Staging) -> list[str]:
 
 
 async def _indexed_chunks(file_id: int) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    """The first chunk's payload and every chunk's geometry, by chunk index."""
+    """The first chunk's payload and every chunk's geometry, by chunk index.
+
+    Without vector sync there is no index: no chunks, and the view renders the
+    file without passage outlines (ADR-043 §2, problem 3).
+    """
+    if not get_settings().vector_sync_enabled:
+        return {}, []
     points, _ = await (await get_qdrant_client()).scroll(
         collection_name=get_settings().get_collection_name(),
         scroll_filter=Filter(

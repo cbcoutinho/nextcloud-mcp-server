@@ -1689,9 +1689,14 @@ def _app_extensions(settings: Settings) -> list[Apps]:
     from nextcloud_mcp_server.apps import build_apps  # noqa: PLC0415
 
     # Importing a view module registers its view and tools. The document viewer
-    # needs the semantic extra (pymupdf, qdrant), which vector sync implies.
-    if settings.vector_sync_enabled:
+    # needs the semantic extra installed (pymupdf, the NER gateway client), but
+    # not vector sync enabled: without the index it renders without passages.
+    try:
         import nextcloud_mcp_server.apps.document_viewer.tools  # noqa: F401, PLC0415
+    except ModuleNotFoundError as e:
+        if (e.name or "").startswith("nextcloud_mcp_server"):  # our own: a bug
+            raise
+        logger.info("Document viewer not offered: %s is not installed", e.name)
 
     apps = build_apps(settings)
     return [apps] if apps.resources() else []

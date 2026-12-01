@@ -26,6 +26,24 @@ test('an indexed PDF renders pages', async ({ mcp, inspector }) => {
   await expect(app.locator('canvas').first()).toBeVisible({ timeout: 30_000 });
 });
 
+// ADR-043 §2: indexing is opt-in by tag, so an untagged copy has no chunks.
+// The viewer still renders its pages; it just has no passage UI.
+test('an unindexed PDF renders pages without passages', async ({ mcp, inspector }) => {
+  const copy = 'Unindexed viewer copy.pdf';
+  const c = await mcp.callTool('nc_webdav_copy_resource', { source_path: PDF, destination_path: copy, overwrite: true });
+  expect(c.isError).toBeFalsy();
+  try {
+    const id = await fileId(mcp, copy);
+    const result = await inspector.renderTool('open_document', { file_id: id });
+    expect(result).not.toBeError();
+    const app = result.app();
+    await expect(app.locator('canvas').first()).toBeVisible({ timeout: 30_000 });
+    await expect(app.locator('[data-tab="passages"]')).toBeHidden();
+  } finally {
+    await mcp.callTool('nc_webdav_delete_resource', { path: copy });
+  }
+});
+
 test('a non-PDF file shows the no-page-preview state', async ({ mcp, inspector }) => {
   const id = await fileId(mcp, TEXT);
   const app = (await inspector.renderTool('open_document', { file_id: id })).app();

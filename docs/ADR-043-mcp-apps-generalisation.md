@@ -28,7 +28,7 @@ extension (apps spec 2026-01-26) via the python-sdk's `mcp.server.apps.Apps`:
 | Launch tool | `open_document` (model-visible) | Returns chunk geometry, staged changes, etag |
 | App tools | `read_document_bytes`, `detect_personal_data`, `preview_changes`, `apply_changes` (`visibility=["app"]`) | Called only by the view, through the host |
 | Scopes metadata | `_meta["nextcloud-mcp/scopes"]` on each tool and the view | Lets a host proxy mint a per-call token |
-| Registration | `_app_extensions()` in `app.py` | Only when vector sync is enabled |
+| Registration | `_app_extensions()` in `app.py` | When the semantic extra is installed; without vector sync it renders without passages |
 
 Astrolabe is a host in two places: the Astrolabe page and the Nextcloud
 Assistant chat (via a reference widget). The host lives in

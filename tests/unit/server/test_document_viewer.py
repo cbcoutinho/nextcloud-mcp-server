@@ -659,18 +659,27 @@ def test_every_viewer_tool_carries_the_view_version_and_its_effect():
     assert set(effects.values()) == {"read"}
 
 
-def test_the_viewer_is_left_out_without_vector_sync():
-    assert not build_apps(SimpleNamespace(vector_sync_enabled=False)).resources()  # ty: ignore[invalid-argument-type]
-
-
-def test_the_server_registers_the_viewer_with_vector_sync():
-    """_app_extensions imports the view module before build_apps reads the registry."""
+@pytest.mark.parametrize("vector_sync", [True, False])
+def test_the_server_registers_the_viewer_with_or_without_vector_sync(vector_sync):
+    """ADR-043 §2: the viewer needs pymupdf, not the index; _app_extensions imports it."""
     from nextcloud_mcp_server.app import _app_extensions
 
-    settings = SimpleNamespace(vector_sync_enabled=True)
+    settings = SimpleNamespace(vector_sync_enabled=vector_sync)
     (apps,) = _app_extensions(settings)  # ty: ignore[invalid-argument-type]
     assert "open_document" in {b.fn.__name__ for b in apps.tools()}
-    assert _app_extensions(SimpleNamespace(vector_sync_enabled=False)) == []  # ty: ignore[invalid-argument-type]
+
+
+async def test_open_document_without_vector_sync_skips_the_index(stub, mocker):
+    """No Qdrant call, no chunks, and the launch text says why."""
+    mocker.patch.object(
+        dv, "get_settings", return_value=mocker.MagicMock(vector_sync_enabled=False)
+    )
+    qdrant = mocker.patch.object(dv, "get_qdrant_client")
+    res = await dv.open_document(ctx=mocker.MagicMock(), file_id=7)
+    qdrant.assert_not_called()
+    assert res.structured_content["chunks"] == []
+    assert res.structured_content["page_count"] is None
+    assert "no search index on this server" in res.content[0].text
 
 
 def test_the_viewer_tools_are_app_only():
