@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Refresh nextcloud_mcp_server/server/vendor/pdfjs/ from the pins in the viewer.
+"""Refresh nextcloud_mcp_server/apps/document_viewer/vendor/pdfjs/ from the pins in the viewer.
 
-The cdnjs <script> tags in document_viewer.html are the pin: Renovate's `html`
+The cdnjs <script> tags in view.html are the pin: Renovate's `html`
 manager bumps their URLs. This downloads each pinned file, checks it against
 the tag's `integrity` hash, writes it into vendor/pdfjs/, and removes files no
 tag pins any more.
@@ -33,15 +33,20 @@ import sys
 import urllib.request
 from pathlib import Path
 
-SERVER_DIR = Path(__file__).resolve().parent.parent / "nextcloud_mcp_server" / "server"
-VIEWER_FILE = SERVER_DIR / "document_viewer.html"
-VENDOR_DIR = SERVER_DIR / "vendor" / "pdfjs"
-# Must equal document_viewer._SCRIPT_TAG (a unit test checks).
+VIEWER_DIR = (
+    Path(__file__).resolve().parent.parent
+    / "nextcloud_mcp_server"
+    / "apps"
+    / "document_viewer"
+)
+VIEWER_FILE = VIEWER_DIR / "view.html"
+VENDOR_DIR = VIEWER_DIR / "vendor" / "pdfjs"
+# Must equal document_viewer.tools._SCRIPT_TAG (a unit test checks).
 SCRIPT_TAG = re.compile(
     r'<script\b[^>]*?\bsrc="(?P<url>https://cdnjs\.cloudflare\.com/[^"]*/(?P<name>[\w.-]+\.m?js))"'
     r'[^>]*?\bintegrity="(?P<sri>(?P<alg>sha256|sha384|sha512)-[A-Za-z0-9+/=]+)"[^>]*></script>'
 )
-# Must equal document_viewer._WASM_TAG (a unit test checks).
+# Must equal document_viewer.tools._WASM_TAG (a unit test checks).
 WASM_TAG = re.compile(
     r'<script type="application/wasm" data-src="(?P<url>https://cdn\.jsdelivr\.net/npm/'
     r'pdfjs-dist@(?P<ver>[\w.-]+)/wasm/(?P<name>[\w.-]+\.wasm))"'

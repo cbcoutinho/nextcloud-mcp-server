@@ -1,10 +1,10 @@
 # pdf.js (vendored)
 
-Unmodified copies of the pdf.js files pinned in `../../document_viewer.html`
+Unmodified copies of the pdf.js files pinned in `../../view.html`
 (Apache-2.0, Mozilla Foundation):
 
 - `pdf.min.mjs`, `pdf.worker.min.mjs`, pinned by the cdnjs `<script>` tags.
-  `document_viewer.py` inlines them in place of those tags, after checking each
+  `tools.py` inlines them in place of those tags, after checking each
   file against the tag's `integrity` hash. They are inlined because hosts do not
   reliably honour `_meta.ui.csp.resourceDomains`: claude.ai serves MCP App views
   with `script-src 'self' 'unsafe-inline' 'unsafe-eval' blob: data:` and blocks
@@ -22,7 +22,7 @@ Unmodified copies of the pdf.js files pinned in `../../document_viewer.html`
   pages render blank, while text PDFs are unaffected.
 
 Do not edit these files. Renovate's `html` manager bumps the cdnjs URLs in
-`document_viewer.html`, and the `pdf.js repin` workflow
+`view.html`, and the `pdf.js repin` workflow
 (`.github/workflows/pdfjs-repin.yml`) then runs
 
     python3 scripts/sync_pdfjs.py --repin

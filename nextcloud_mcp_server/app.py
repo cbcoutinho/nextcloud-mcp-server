@@ -1691,7 +1691,7 @@ def _app_extensions(settings: Settings) -> list[Apps]:
     # Importing a view module registers its view and tools. The document viewer
     # needs the semantic extra (pymupdf, qdrant), which vector sync implies.
     if settings.vector_sync_enabled:
-        import nextcloud_mcp_server.server.document_viewer  # noqa: F401, PLC0415
+        import nextcloud_mcp_server.apps.document_viewer.tools  # noqa: F401, PLC0415
 
     apps = build_apps(settings)
     return [apps] if apps.resources() else []
