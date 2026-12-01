@@ -9,6 +9,7 @@ class FakeQdrant:
 
     The file, placeholder and image conditions are not modelled: every payload
     belongs to the one file under test.
+    Paging uses list positions as offsets, where real Qdrant uses point ids.
     """
 
     KEYS = {"chunk_index", "chunk_start_offset", "chunk_end_offset"}

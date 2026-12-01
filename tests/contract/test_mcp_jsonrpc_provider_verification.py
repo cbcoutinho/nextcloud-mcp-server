@@ -31,7 +31,6 @@ import socket
 import threading
 import time
 from collections.abc import Iterator
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -120,6 +119,7 @@ def provider_url() -> Iterator[str]:
     """The real server, stateless with JSON responses, on a free local port."""
     from nextcloud_mcp_server.app import _app_extensions  # noqa: PLC0415
     from nextcloud_mcp_server.apps.document_viewer import tools as dv  # noqa: PLC0415
+    from nextcloud_mcp_server.config import Settings  # noqa: PLC0415
     from nextcloud_mcp_server.errors import NextcloudMCPServer  # noqa: PLC0415
 
     viewer_settings = MagicMock(vector_sync_enabled=True)
@@ -134,7 +134,9 @@ def provider_url() -> Iterator[str]:
     ):
         mcp = NextcloudMCPServer(
             "Nextcloud MCP",
-            extensions=_app_extensions(SimpleNamespace(vector_sync_enabled=True)),  # ty: ignore[invalid-argument-type]
+            extensions=_app_extensions(
+                MagicMock(spec=Settings, vector_sync_enabled=True)
+            ),
         )
         app = mcp.streamable_http_app(stateless_http=True, json_response=True)
         port = _free_port()
@@ -149,10 +151,13 @@ def provider_url() -> Iterator[str]:
                 pytest.fail("in-process MCP server did not start")
             time.sleep(0.05)
         try:
+            # The verifier requires the host to be spelled localhost; it falls
+            # back to 127.0.0.1 if localhost resolves to ::1 first.
             yield f"http://localhost:{port}"
         finally:
             server.should_exit = True
             thread.join(timeout=10)
+            assert not thread.is_alive(), "in-process MCP server did not stop"
 
 
 def test_verify_astrolabe_mcp_jsonrpc_pact(provider_url: str) -> None:
@@ -173,6 +178,8 @@ def test_verify_astrolabe_mcp_jsonrpc_pact(provider_url: str) -> None:
         # build until it has verified once.
         broker.include_pending()
         # WIP: astrolabe's feature-branch pacts verify here before they merge.
+        # Fixed on purpose: the date only bounds which branch pacts count as
+        # WIP, and this provider had none before it.
         broker.include_wip_since("2026-12-01")
         broker.consumer_version(main_branch=True)
         broker.consumer_version(deployed_or_released=True)
