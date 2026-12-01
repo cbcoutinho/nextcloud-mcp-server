@@ -115,6 +115,13 @@ class _Doc:
     original: Path | None = None
     pages: list[str] | None = None
 
+    def drop_original(self) -> None:
+        """Delete the spooled original once it can no longer be used, so a
+        failed item does not hold up to 25 MB of disk until the export ends."""
+        if self.original is not None:
+            self.original.unlink(missing_ok=True)
+            self.original = None
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -425,7 +432,7 @@ def redact_original(
         raise _Fallback("text remained after redaction")
     if hidden_content(out):
         raise _Fallback("content outside the page text could not be removed")
-    seen |= hit
+    seen.update(hit)
     return out
 
 
@@ -716,6 +723,7 @@ async def _run_export(
             names |= found
             addresses |= places
         else:
+            doc.drop_original()
             status.failed_items.append(
                 SarFailedItem(
                     doc_type=doc.item.doc_type, doc_id=doc.item.doc_id, error=doc.error
@@ -775,7 +783,7 @@ def _render(
             logger.warning("SAR export: in-place redaction failed", exc_info=True)
             fallback = "the PDF could not be redacted in place"
         finally:
-            doc.original.unlink(missing_ok=True)
+            doc.drop_original()
         logger.info("SAR export: document exported as text (%s)", fallback)
         method = f"{TEXT} (fallback: {fallback})"
     else:
@@ -796,6 +804,7 @@ def _build_archive(
         for n, doc in enumerate(docs, 1):
             pages = _pages(doc.item)
             if doc.error is not None:
+                doc.drop_original()
                 rows.append({"n": n, "error": doc.error, "pages": pages, "counts": {}})
                 continue
             seen: set[tuple[str, str]] = set()

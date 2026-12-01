@@ -743,7 +743,8 @@ async def test_a_name_in_small_print_is_boxed_even_without_room_for_a_label(
 
 def _pdf_with_hidden_names() -> bytes:
     """A text PDF that also names someone in a note, a form field, a bookmark,
-    a mailto link, a page label and document JavaScript."""
+    a mailto link, a page label, document JavaScript, a layer name and a page
+    XMP stream."""
     with pymupdf.open() as doc:
         page = doc.new_page()
         for i, line in enumerate(LETTER_LINES):
@@ -769,6 +770,13 @@ def _pdf_with_hidden_names() -> bytes:
         js = doc.get_new_xref()
         doc.update_object(js, "<< /S /JavaScript /JS (app.alert('Karen Smith')) >>")
         doc.xref_set_key(catalog, "OpenAction", f"{js} 0 R")
+        # A layer named after someone, and a page-level XMP stream.
+        ocg = doc.add_ocg("Notes by Karen Smith")
+        page.insert_text((72, 500), "On a layer", fontsize=11, oc=ocg)
+        xmp = doc.get_new_xref()
+        doc.update_object(xmp, "<< /Type /Metadata /Subtype /XML >>")
+        doc.update_stream(xmp, b"<x:xmpmeta><dc:creator>Karen Smith</dc:creator>")
+        doc.xref_set_key(page.xref, "Metadata", f"{xmp} 0 R")
         return doc.tobytes()
 
 
@@ -797,7 +805,15 @@ async def test_names_outside_the_page_text_are_stripped_from_the_original(
     # name, and every hidden-content key left in a catalog or page dictionary
     # is null, which the PDF spec treats as absent (ISO 32000 7.3.7).
     assert b"Karen" not in exported and b"karen" not in exported
-    for key in (b"/Annots", b"/AcroForm", b"/Outlines", b"/OpenAction", b"/Names"):
+    for key in (
+        b"/Annots",
+        b"/AcroForm",
+        b"/Outlines",
+        b"/OpenAction",
+        b"/Names",
+        b"/OCProperties",
+        b"/Metadata",
+    ):
         assert re.findall(re.escape(key) + rb"(?!\s*null\b)", exported) == [], key
     assert b"/JS" not in exported and b"/JavaScript" not in exported
     with pymupdf.open(stream=exported, filetype="pdf") as doc:
@@ -807,6 +823,52 @@ async def test_names_outside_the_page_text_are_stripped_from_the_original(
         assert page.get_links() == []
         assert not doc.is_form_pdf
     assert "[PERSON_1]" in _pdf_text(exported)
+
+
+async def test_a_failed_item_drops_its_spooled_original_at_once(originals, monkeypatch):
+    real_spool, real_write = sar_export.spool_original, sar_export._write_status
+    spooled = []
+
+    async def spool_then_fail(nc, doc, dest):
+        await real_spool(nc, doc, dest)
+        assert dest.exists()
+        spooled.append(dest)
+        raise sar_export._ItemError("gone")
+
+    async def write_status(nc, status):
+        # Written right after each item in pass 1: the spool file is gone by
+        # then, not left until the export's temp dir closes.
+        assert not any(p.exists() for p in spooled)
+        await real_write(nc, status)
+
+    monkeypatch.setattr(sar_export, "spool_original", spool_then_fail)
+    monkeypatch.setattr(sar_export, "_write_status", write_status)
+    originals.originals["1"] = (_text_pdf([LETTER_LINES]), "application/pdf")
+    status, _, exported = await _export(originals, [_file("1")])
+    assert spooled and exported == [] and status.failed == 1
+
+
+async def test_a_name_in_actual_text_does_not_survive(originals):
+    # MuPDF reads /ActualText as the page text, so NER, staging and the
+    # residual check all see the name (test_redaction_pdf pins that).
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        for i, line in enumerate(LETTER_LINES[2:] + ["Signed:"]):
+            page.insert_text((72, 72 + 18 * i), line, fontsize=11)
+        xref = page.get_contents()[0]
+        stream = doc.xref_stream(xref)
+        doc.update_stream(
+            xref,
+            stream.replace(
+                b"BT", b"/Span <</ActualText (Karen Smith)>> BDC BT", 1
+            ).rsplit(b"ET", 1)[0]
+            + b"ET EMC\nQ\n",
+        )
+        pdf = doc.tobytes()
+    assert "Karen Smith" in _pdf_text(pdf)
+    originals.originals["1"] = (pdf, "application/pdf")
+    _, _, (exported,) = await _export(originals, [_file("1")])
+    assert "Karen" not in _pdf_text(exported)
 
 
 async def test_hidden_content_left_after_redaction_falls_back(originals, monkeypatch):
