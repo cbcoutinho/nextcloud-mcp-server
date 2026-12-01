@@ -739,3 +739,76 @@ async def test_a_name_in_small_print_is_boxed_even_without_room_for_a_label(
     assert "Karen" not in text and "Smith" not in text
     assert "Jane Doe" in text
     assert status.rendering is not None and status.rendering.original_layout == 1
+
+
+def _pdf_with_hidden_names() -> bytes:
+    """A text PDF that also names someone in a note, a form field, a bookmark,
+    a mailto link, a page label and document JavaScript."""
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        for i, line in enumerate(LETTER_LINES):
+            page.insert_text((72, 72 + 18 * i), line, fontsize=11)
+        page.add_text_annot((400, 72), "Ask Karen Smith about this")
+        page.add_freetext_annot(pymupdf.Rect(300, 600, 500, 640), "Karen Smith")
+        field = pymupdf.Widget()
+        field.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+        field.field_name = "contact"
+        field.field_value = "Karen Smith"
+        field.rect = pymupdf.Rect(72, 300, 300, 330)
+        page.add_widget(field)
+        page.insert_link(
+            {
+                "kind": pymupdf.LINK_URI,
+                "from": pymupdf.Rect(72, 400, 300, 420),
+                "uri": "mailto:karen.smith@example.org",
+            }
+        )
+        doc.set_toc([[1, "Letter from Karen Smith", 1]])
+        doc.set_page_labels([{"startpage": 0, "prefix": "Karen-", "style": "D"}])
+        catalog = doc.pdf_catalog()
+        js = doc.get_new_xref()
+        doc.update_object(js, "<< /S /JavaScript /JS (app.alert('Karen Smith')) >>")
+        doc.xref_set_key(catalog, "OpenAction", f"{js} 0 R")
+        return doc.tobytes()
+
+
+def _every_pdf_object(data: bytes) -> str:
+    """Every object and decompressed stream in ``data``, as text."""
+    parts = []
+    with pymupdf.open(stream=data, filetype="pdf") as doc:
+        for xref in range(1, doc.xref_length()):
+            parts.append(doc.xref_object(xref))
+            if doc.xref_is_stream(xref):
+                parts.append((doc.xref_stream(xref) or b"").decode("latin-1"))
+    return "\n".join(parts)
+
+
+async def test_names_outside_the_page_text_are_stripped_from_the_original(
+    originals,
+):
+    pdf = _pdf_with_hidden_names()
+    assert "Karen" in _every_pdf_object(pdf)  # the fixture does carry them
+    originals.originals["1"] = (pdf, "application/pdf")
+    status, _, (exported,) = await _export(originals, [_file("1")])
+    assert status.rendering is not None and status.rendering.original_layout == 1
+    assert "Karen" not in _every_pdf_object(exported)
+    assert "karen" not in _every_pdf_object(exported)
+    with pymupdf.open(stream=exported, filetype="pdf") as doc:
+        assert doc.get_toc() == []
+        page = doc[0]
+        assert page.first_annot is None and page.first_widget is None
+        assert page.get_links() == []
+        assert not doc.is_form_pdf
+    assert "[PERSON_1]" in _pdf_text(exported)
+
+
+async def test_hidden_content_left_after_redaction_falls_back(originals, monkeypatch):
+    from nextcloud_mcp_server.redaction import pdf as redaction_pdf
+
+    originals.originals["1"] = (_text_pdf([LETTER_LINES]), "application/pdf")
+    monkeypatch.setattr(redaction_pdf, "hidden_content", lambda pdf: ["annotations"])
+    status, zf, (exported,) = await _export(originals, [_file("1")])
+    assert "Reason for inclusion" in _pdf_text(exported)
+    index = " ".join(_pdf_text(zf.read("index.pdf")).split())
+    assert "outside the page text" in index
+    assert status.rendering is not None and status.rendering.text == 1

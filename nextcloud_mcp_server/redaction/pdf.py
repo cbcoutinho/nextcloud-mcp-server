@@ -226,8 +226,10 @@ def redact(pdf: bytes, regions: Sequence[Region]) -> bytes:
     and line art it touches goes too. A :class:`LabelledRegion` with a label
     prints it, white on the black box, shrinking it to fit down to
     :data:`MIN_LABEL_FONT_SIZE`; a label that cannot fit even then is left
-    off, and the box is applied all the same. Metadata, XMP and embedded files are
-    stripped. Raises ValueError for a region off the document.
+    off, and the box is applied all the same. Metadata, XMP, embedded files
+    and every other place a PDF can hold text outside its pages' text layer
+    (see :func:`_strip_hidden`) are stripped. Raises ValueError for a region
+    off the document.
     """
     labels: list[tuple[int, pymupdf.Rect, str]] = []
     with pymupdf_serialized(), open_pdf(pdf) as doc:
@@ -262,7 +264,72 @@ def redact(pdf: bytes, regions: Sequence[Region]) -> bytes:
         doc.del_xml_metadata()
         for name in doc.embfile_names():
             doc.embfile_del(name)
+        _strip_hidden(doc)
         return doc.tobytes(garbage=3, deflate=True)
+
+
+# Catalog entries that can carry text outside the pages' text layer: the
+# outline, form fields, document JavaScript and named destinations (the Names
+# tree), open actions, page labels, alt/actual text in the structure tree, and
+# private application data.
+_HIDDEN_CATALOG_KEYS = (
+    "Outlines",
+    "AcroForm",
+    "Names",
+    "Dests",
+    "OpenAction",
+    "AA",
+    "PageLabels",
+    "StructTreeRoot",
+    "PieceInfo",
+    "Threads",
+    "SpiderInfo",
+    "Collection",
+)
+# Page entries likewise: annotations (notes, free text, popups, form widgets,
+# links), page actions, the pre-redaction thumbnail and private data.
+_HIDDEN_PAGE_KEYS = ("Annots", "AA", "Thumb", "PieceInfo", "B")
+
+
+def _strip_hidden(doc: pymupdf.Document) -> None:
+    """Remove everything that holds text outside the pages' text layer.
+
+    ``get_text`` never reads these, so a name in them would survive both the
+    redaction and any residual check over the page text. Runs after the
+    redactions are applied, so no redaction annotation is left to keep.
+    """
+    doc.set_toc([])
+    catalog = doc.pdf_catalog()
+    for key in _HIDDEN_CATALOG_KEYS:
+        doc.xref_set_key(catalog, key, "null")
+    for page in doc:
+        for key in _HIDDEN_PAGE_KEYS:
+            doc.xref_set_key(page.xref, key, "null")
+
+
+def hidden_content(pdf: bytes) -> list[str]:
+    """What in ``pdf`` can hold text outside its pages' text layer.
+
+    Empty for anything :func:`redact` produced; a caller that must fail
+    closed checks it rather than trusting the stripping.
+    """
+    found: set[str] = set()
+    with pymupdf_serialized(), open_pdf(pdf) as doc:
+        if doc.get_toc():
+            found.add("outline")
+        if doc.embfile_count():
+            found.add("embedded files")
+        catalog = doc.pdf_catalog()
+        for key in _HIDDEN_CATALOG_KEYS:
+            if doc.xref_get_key(catalog, key)[0] != "null":
+                found.add(key)
+        for page in doc:
+            if page.first_annot or page.first_widget or page.get_links():
+                found.add("annotations")
+            for key in _HIDDEN_PAGE_KEYS:
+                if doc.xref_get_key(page.xref, key)[0] != "null":
+                    found.add(key)
+    return sorted(found)
 
 
 def _draw_label(page: pymupdf.Page, rect: pymupdf.Rect, label: str) -> bool:
