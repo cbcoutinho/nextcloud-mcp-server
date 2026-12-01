@@ -11,6 +11,7 @@ from mcp.server.elicitation import (
 )
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.resolve import Resolve
+from mcp.types import ToolAnnotations
 from pydantic import BaseModel
 
 from nextcloud_mcp_server import apps as registry
@@ -32,6 +33,12 @@ SETTINGS = SimpleNamespace()
 @pytest.fixture(autouse=True)
 def fresh_registry(monkeypatch):
     monkeypatch.setattr(registry, "_VIEWS", {})
+    # These tests are about effect, not scopes: run require_scopes in BasicAuth
+    # mode whatever the environment's deployment mode is.
+    monkeypatch.setattr(
+        "nextcloud_mcp_server.auth.scope_authorization.get_settings",
+        lambda: SimpleNamespace(enable_login_flow=False),
+    )
     register_view(URI, lambda: "<p>v1</p>", title="Test view")
 
 
@@ -86,6 +93,27 @@ def test_effect_sets_the_read_only_hint_and_is_published():
     assert tools["copy"].meta[EFFECT_META_KEY] == "copy"
 
 
+def test_an_in_place_tool_is_marked_destructive():
+    edit = _in_place_tool()
+    (binding,) = build_apps(SETTINGS).tools()  # ty: ignore[invalid-argument-type]
+    assert binding.fn is edit
+    assert binding.kwargs["annotations"].destructive_hint is True
+    assert binding.kwargs["annotations"].read_only_hint is False
+
+
+@pytest.mark.parametrize(
+    ("effect", "annotations"),
+    [
+        ("read", ToolAnnotations(read_only_hint=False)),
+        ("copy", ToolAnnotations(read_only_hint=True)),
+        ("in_place", ToolAnnotations(destructive_hint=False)),
+    ],
+)
+def test_an_explicit_hint_that_contradicts_effect_raises(effect, annotations):
+    with pytest.raises(ValueError, match="contradicts"):
+        app_tool(URI, effect=effect, annotations=annotations)
+
+
 def test_scopes_union_and_version_do_not_depend_on_declaration_order():
     apps_before = build_apps(SETTINGS)  # ty: ignore[invalid-argument-type]
     assert apps_before.resources()[0].resource.meta[SCOPES_META_KEY] == []
@@ -133,6 +161,15 @@ async def test_an_in_place_tool_is_refused_without_elicitation():
     accepted = AcceptedElicitation(data=Confirm(confirm=True))
     res = await edit(ctx=_ctx(elicitation=False), item=1, confirmation=accepted)
     assert res.is_error and "elicitation" in res.content[0].text
+
+
+async def test_an_in_place_tool_is_refused_on_a_plain_confirmation_value():
+    """Only an AcceptedElicitation counts; a bare value passed straight in does not."""
+    edit = _in_place_tool()
+    res = await edit(
+        ctx=_ctx(elicitation=True), item=1, confirmation=Confirm(confirm=True)
+    )
+    assert res.is_error and "Not changed" in res.content[0].text
 
 
 async def test_an_in_place_tool_is_refused_when_the_user_declines():

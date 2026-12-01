@@ -81,8 +81,10 @@ def app_tool(
 ) -> Callable[[_F], _F]:
     """Bind a tool to ``view``, enforcing and publishing ``scopes`` and ``effect``.
 
-    ``effect`` sets ``annotations.read_only_hint`` (true only for ``"read"``), so
-    the hint hosts use to classify writes can't drift from the declaration.
+    ``effect`` sets ``annotations.read_only_hint`` (true only for ``"read"``) and,
+    for ``"in_place"``, ``destructive_hint`` (ADR-017), so the hints hosts use to
+    classify writes can't drift from the declaration. An explicit hint that
+    contradicts ``effect`` raises.
     """
     if view not in _VIEWS:
         raise ValueError(f"register_view({view!r}) before binding tools to it")
@@ -91,15 +93,21 @@ def app_tool(
     annotations = tool_kwargs.pop("annotations", None) or ToolAnnotations(
         open_world_hint=True
     )
-    tool_kwargs["annotations"] = annotations.model_copy(
-        update={"read_only_hint": effect == "read"}
-    )
+    derived = {"read_only_hint": effect == "read"}
+    if effect == "in_place":
+        derived["destructive_hint"] = True
+    for hint, value in derived.items():
+        given = getattr(annotations, hint)
+        if given is not None and given != value:
+            raise ValueError(f"{hint}={given} contradicts effect={effect!r}")
+    tool_kwargs["annotations"] = annotations.model_copy(update=derived)
 
     def decorator(fn: _F) -> _F:
         gated = require_scopes(*scopes)(fn)
         if effect == "in_place":
             gated = _require_elicitation(gated)
         _VIEWS[view].tools.append(_Tool(gated, list(scopes), effect, tool_kwargs))
+        # The wrappers keep fn's signature (functools.wraps), which ty can't see.
         return gated  # ty: ignore[invalid-explicit-return]
 
     return decorator
@@ -113,9 +121,14 @@ def _require_elicitation(fn: Callable[..., Any]) -> Callable[..., Any]:
     """Fail closed unless the client elicits and the user accepted (ADR-043 §4).
 
     The tool must take its confirmation as a ``Resolve``-d ``ElicitationResult``
-    parameter. A resolver may return a plain value without asking, so the
-    client's elicitation capability is checked here too: no host's own UI is
-    trusted to have confirmed an in-place write.
+    parameter. A resolver may return a plain value without asking, and the SDK
+    passes that on as an ``AcceptedElicitation`` too, so the client's
+    elicitation capability is checked here as well: no host's own UI is trusted
+    to have confirmed an in-place write.
+
+    Parameters are resolved before this wrapper runs. That ordering is harmless:
+    a client that can elicit passes the capability check anyway, and one that
+    can't was never prompted.
     """
     name = getattr(fn, "__name__", repr(fn))
     confirmations = list(find_resolved_parameters(fn))
@@ -156,7 +169,13 @@ def view_version(html: str) -> str:
 
 
 def build_apps(settings: Settings) -> Apps:
-    """Assemble the extension from every registered view this deployment enables."""
+    """Assemble the extension from every registered view this deployment enables.
+
+    Each view's HTML is built here, at server start, so an exception from a
+    view's ``html()`` stops the server instead of failing the first
+    ``resources/read``. (The document viewer itself degrades rather than
+    raising when a vendored asset is missing or off its pin.)
+    """
     apps = Apps()
     for view in _VIEWS.values():
         if not view.enabled(settings):
