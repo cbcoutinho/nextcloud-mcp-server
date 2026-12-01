@@ -77,6 +77,8 @@ MAX_ORIGINAL_BYTES = 25 * 1024 * 1024
 # looks scanned: the document is exported as text.
 _MIN_PAGE_CHARS = 16
 _MAX_IMAGE_COVERAGE = 0.5
+# What a text layer yields for a glyph with no Unicode mapping.
+_UNMAPPED_GLYPH = "\ufffd"
 
 ORIGINAL_LAYOUT = "Original layout"
 TEXT = "Text"
@@ -333,8 +335,9 @@ def _select_text_pages(
     """Cut the PDF at ``path`` down to pages ``first..last`` in place and
     return their text, or ``None`` if it is not a PDF with a real text layer.
 
-    Fail-closed: every selected page must carry text and be mostly free of
-    images, since a name in a scan has no text to find and would survive.
+    Fail-closed: every selected page must carry text, map every glyph to
+    Unicode and be mostly free of images, since a name in a scan or in
+    unmapped glyphs has no text to find and would survive.
     """
     from nextcloud_mcp_server.document_processors._native_locks import (  # noqa: PLC0415
         pymupdf_serialized,
@@ -358,6 +361,9 @@ def _select_text_pages(
         pages = [page.get_text() for page in doc]
         if any(
             len(text.strip()) < _MIN_PAGE_CHARS
+            # Glyphs with no Unicode mapping: the page can show a name its
+            # text layer cannot spell, so neither NER nor the check sees it.
+            or _UNMAPPED_GLYPH in text
             or _page_image_coverage(page) > _MAX_IMAGE_COVERAGE
             for page, text in zip(doc, pages, strict=True)
         ):

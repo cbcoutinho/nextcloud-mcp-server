@@ -812,3 +812,20 @@ async def test_hidden_content_left_after_redaction_falls_back(originals, monkeyp
     index = " ".join(_pdf_text(zf.read("index.pdf")).split())
     assert "outside the page text" in index
     assert status.rendering is not None and status.rendering.text == 1
+
+
+async def test_a_page_with_unmapped_glyphs_is_a_text_render(originals, monkeypatch):
+    originals.originals["1"] = (_text_pdf([LETTER_LINES]), "application/pdf")
+    real_get_text = pymupdf.Page.get_text
+    with monkeypatch.context() as m:
+        # U+FFFD: glyphs the text layer cannot map, e.g. a name in a font
+        # without a ToUnicode map.
+        m.setattr(
+            pymupdf.Page,
+            "get_text",
+            lambda self, *a, **k: real_get_text(self, *a, **k) + "\ufffd" * 3,
+        )
+        status, zf, (exported,) = await _export(originals, [_file("1")])
+    assert status.rendering is not None
+    assert (status.rendering.original_layout, status.rendering.text) == (0, 1)
+    assert "Reason for inclusion" in _pdf_text(exported)
