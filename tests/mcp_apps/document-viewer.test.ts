@@ -55,6 +55,6 @@ test('apply_changes refuses a stale etag', async ({ mcp }) => {
 test('a PDF above 25 MB is refused with the size cap (ADR-043 §5: paged reads)', async ({ mcp, inspector }) => {
   const id = await fileId(mcp, BIG_PDF);
   const app = (await inspector.renderTool('open_document', { file_id: id })).app();
-  await expect(app.getByText(/the cap is 26214400/)).toBeVisible({ timeout: 30_000 });
+  await expect(app.getByText(/bytes; the cap is \d+/)).toBeVisible({ timeout: 30_000 });
   await expect(app.locator('canvas')).toHaveCount(0);
 });

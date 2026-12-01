@@ -20,7 +20,8 @@ export async function fileId(mcp: Mcp, name: string): Promise<number> {
 /** Tag a file for indexing and wait until open_document reports indexed chunks. */
 export async function indexed(mcp: Mcp, name: string, timeout = 180_000): Promise<number> {
   const id = await fileId(mcp, name);
-  await mcp.callTool('nc_webdav_tag_file', { path: name, tag: 'vector-index' });
+  const tagged = await mcp.callTool('nc_webdav_tag_file', { path: name, tag: 'vector-index' });
+  expect(tagged.isError, `tagging ${name} failed: ${tagged.content?.[0]?.text ?? ''}`).toBeFalsy();
   await expect
     .poll(
       async () => {

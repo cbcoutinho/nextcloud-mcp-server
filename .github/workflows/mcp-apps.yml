@@ -63,6 +63,16 @@ jobs:
         # The locked Playwright from node_modules, not npx.
         run: npm run browsers -- --with-deps
 
+      # The tests use the files Nextcloud's post-install puts in the admin's root.
+      - name: Wait for Nextcloud
+        run: |
+          for i in $(seq 1 60); do
+            curl -sSf http://localhost:8080/status.php 2>/dev/null | grep -q '"installed":true' && echo "ready" && exit 0
+            sleep 5
+          done
+          docker compose --profile single-user logs app
+          exit 1
+
       - name: Wait for the MCP server
         run: |
           for i in $(seq 1 60); do
