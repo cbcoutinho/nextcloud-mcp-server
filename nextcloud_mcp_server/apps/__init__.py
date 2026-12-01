@@ -90,6 +90,8 @@ def app_tool(
         raise ValueError(f"register_view({view!r}) before binding tools to it")
     if effect not in ("read", "copy", "in_place"):
         raise ValueError(f"unknown effect {effect!r}")
+    if "meta" in tool_kwargs:
+        raise ValueError("app_tool owns the tool's _meta (scopes, effect, version)")
     annotations = tool_kwargs.pop("annotations", None) or ToolAnnotations(
         open_world_hint=True
     )
@@ -103,12 +105,12 @@ def app_tool(
     tool_kwargs["annotations"] = annotations.model_copy(update=derived)
 
     def decorator(fn: _F) -> _F:
-        gated = require_scopes(*scopes)(fn)
-        if effect == "in_place":
-            gated = _require_elicitation(gated)
+        # Scopes outermost: a caller without them gets the scope error, not the
+        # elicitation refusal.
+        inner = _require_elicitation(fn) if effect == "in_place" else fn
+        gated = require_scopes(*scopes)(inner)
         _VIEWS[view].tools.append(_Tool(gated, list(scopes), effect, tool_kwargs))
-        # The wrappers keep fn's signature (functools.wraps), which ty can't see.
-        return gated  # ty: ignore[invalid-explicit-return]
+        return gated
 
     return decorator
 
@@ -165,7 +167,7 @@ def _require_elicitation(fn: Callable[..., Any]) -> Callable[..., Any]:
 
 def view_version(html: str) -> str:
     """Content version of a view as served, so a vendored-asset bump changes it."""
-    return hashlib.sha256(html.encode()).hexdigest()[:16]
+    return hashlib.sha256(html.encode("utf-8")).hexdigest()[:16]
 
 
 def build_apps(settings: Settings) -> Apps:

@@ -23,6 +23,7 @@ from nextcloud_mcp_server.apps import (
     build_apps,
     register_view,
 )
+from nextcloud_mcp_server.auth.scope_authorization import InsufficientScopeError
 
 pytestmark = pytest.mark.unit
 
@@ -186,3 +187,23 @@ async def test_an_in_place_tool_runs_after_an_accepted_elicitation():
     assert await edit(ctx=_ctx(elicitation=True), item=1, confirmation=accepted) == (
         "edited 1"
     )
+
+
+def test_app_tool_rejects_a_caller_supplied_meta():
+    with pytest.raises(ValueError, match="owns the tool's _meta"):
+        app_tool(URI, effect="read", meta={"x": 1})
+
+
+async def test_an_in_place_tool_checks_scopes_before_elicitation(monkeypatch):
+    """A caller without the scope gets the scope error, not the elicitation refusal."""
+    edit = _in_place_tool()
+    monkeypatch.setattr(
+        "nextcloud_mcp_server.auth.scope_authorization.get_settings",
+        lambda: SimpleNamespace(enable_login_flow=True),
+    )
+    with pytest.raises(InsufficientScopeError):
+        await edit(
+            ctx=_ctx(elicitation=False),
+            item=1,
+            confirmation=AcceptedElicitation(data=Confirm(confirm=True)),
+        )
