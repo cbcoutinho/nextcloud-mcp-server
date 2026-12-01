@@ -515,7 +515,7 @@ async function loadOtherChunkPages() {
       cursor = r.next_cursor;
     }
   } catch (e) {
-    toast("Only some passages loaded: " + e.message);
+    if (doc === opened) toast("Only some passages loaded: " + e.message);
   }
   if (doc !== opened) return;
   doc.chunks = [...byIndex.values()].sort((a, b) => a.index - b.index);

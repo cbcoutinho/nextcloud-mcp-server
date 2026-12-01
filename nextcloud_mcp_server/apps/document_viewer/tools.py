@@ -250,6 +250,11 @@ async def open_document(
     # The page holding the focus chunk comes first, wherever it sits.
     page_start = focus // PAGE_CHUNKS * PAGE_CHUNKS if focus is not None else 0
     first, chunks, next_cursor = await _chunk_page(file_id, page_start)
+    if not chunks and page_start:
+        # A focus past the last chunk (a stale link): list from the start, so
+        # the title and page count still come from the index.
+        page_start = 0
+        first, chunks, next_cursor = await _chunk_page(file_id, 0)
     if not any(c["index"] == focus for c in chunks):
         focus = None
     path = row["path"]
@@ -278,9 +283,9 @@ async def open_document(
         "deep_link": file_url(browser_base(), file_id),
     }
     lines = _summary_lines(structured)
-    if page_start or next_cursor is not None:
+    if chunks and (page_start or next_cursor is not None):
         lines.append(
-            f"Listed: chunks c{page_start} to c{page_start + PAGE_CHUNKS - 1} only. "
+            f"Listed: chunks c{chunks[0]['index']} to c{chunks[-1]['index']} only. "
             "Pass chunk_index to list the chunks around another index."
         )
     if staging:
@@ -512,6 +517,8 @@ async def _chunk_page(
         }
         for i, pl in sorted(by_index.items())
     ]
+    # A sparse index can make the next page empty. The view then just makes one
+    # more call, and the page after it ends the walk.
     return next(iter(by_index.values()), {}), chunks, end if later else None
 
 

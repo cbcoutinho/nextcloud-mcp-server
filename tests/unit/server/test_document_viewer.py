@@ -475,6 +475,23 @@ async def test_open_document_puts_the_focus_chunk_on_the_first_page(stub, mocker
     assert s["chunk_page"] == {"start": 2, "next": 4}
 
 
+async def test_a_stale_index_past_the_end_lists_from_the_start(stub, mocker):
+    mocker.patch.object(dv, "PAGE_CHUNKS", 2)
+    stub.qdrant.payloads[:] = [{**_chunk(i), "title": "Report"} for i in range(3)]
+    res = await dv.open_document(ctx=mocker.MagicMock(), file_id=7, chunk_index=9)
+    s = res.structured_content
+    assert s["focus_chunk"] is None
+    assert (s["title"], s["page_count"]) == ("Report", 1)
+    assert s["chunk_page"] == {"start": 0, "next": 2}
+
+
+async def test_the_hint_names_only_chunks_that_exist(stub, mocker):
+    mocker.patch.object(dv, "PAGE_CHUNKS", 2)
+    stub.qdrant.payloads[:] = [_chunk(i) for i in range(3)]
+    res = await dv.open_document(ctx=mocker.MagicMock(), file_id=7, chunk_index=2)
+    assert "Listed: chunks c2 to c2 only." in res.content[0].text
+
+
 async def test_read_document_chunks_pages_through_the_rest(stub, mocker):
     mocker.patch.object(dv, "PAGE_CHUNKS", 2)
     stub.qdrant.payloads += [_chunk(i) for i in range(1, 5)]
