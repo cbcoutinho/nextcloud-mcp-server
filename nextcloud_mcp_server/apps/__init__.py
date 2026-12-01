@@ -1,0 +1,222 @@
+"""MCP App views and the tools bound to them (ADR-043 §2, §4).
+
+``register_view`` declares a ``ui://`` view and ``app_tool`` binds a tool to it.
+Both only record; ``build_apps`` assembles the ``Apps`` extension at server
+start, once every view module has been imported. Only then are the scopes
+union and the content version complete, so neither depends on declaration
+order.
+"""
+
+import hashlib
+import inspect
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from functools import wraps
+from typing import Any, Literal, TypeVar
+
+from mcp.server.apps import APP_MIME_TYPE, Apps, ResourceCsp, TextResource
+from mcp.server.elicitation import AcceptedElicitation
+from mcp.server.mcpserver.resolve import find_resolved_parameters
+from mcp.server.mcpserver.utilities.context_injection import find_context_parameter
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
+
+from nextcloud_mcp_server.auth import require_scopes
+from nextcloud_mcp_server.config import Settings
+
+logger = logging.getLogger(__name__)
+
+# Namespaced _meta keys a host may read and must be able to ignore (ADR-043 §4).
+SCOPES_META_KEY = "nextcloud-mcp/scopes"
+VERSION_META_KEY = "nextcloud-mcp/version"
+EFFECT_META_KEY = "nextcloud-mcp/effect"
+
+# read: changes nothing. copy: creates new data and never modifies or deletes
+# existing data (the author's promise; pin both collision paths in tests).
+# in_place: changes or deletes existing data; refused without elicitation.
+Effect = Literal["read", "copy", "in_place"]
+
+_F = TypeVar("_F", bound=Callable[..., Any])
+
+
+@dataclass
+class _Tool:
+    fn: Callable[..., Any]
+    scopes: list[str]
+    effect: Effect
+    kwargs: dict[str, Any]
+
+
+@dataclass
+class _View:
+    uri: str
+    html: Callable[[], str]
+    title: str
+    csp: ResourceCsp | None
+    enabled: Callable[[Settings], bool]
+    tools: list[_Tool] = field(default_factory=list)
+
+
+_VIEWS: dict[str, _View] = {}
+
+
+def register_view(
+    uri: str,
+    html: Callable[[], str],
+    *,
+    title: str,
+    csp: ResourceCsp | None = None,
+    enabled: Callable[[Settings], bool] = lambda _settings: True,
+) -> str:
+    """Declare a view. ``html`` builds the page as served (inlining included);
+    ``enabled`` gates the view and its tools per deployment. Returns ``uri``."""
+    if uri in _VIEWS:
+        raise ValueError(f"view {uri!r} is already registered")
+    _VIEWS[uri] = _View(uri, html, title, csp, enabled)
+    return uri
+
+
+def app_tool(
+    view: str, *scopes: str, effect: Effect, **tool_kwargs: Any
+) -> Callable[[_F], _F]:
+    """Bind a tool to ``view``, enforcing and publishing ``scopes`` and ``effect``.
+
+    ``effect`` sets ``annotations.read_only_hint`` (true only for ``"read"``) and,
+    for ``"in_place"``, ``destructive_hint`` (ADR-017), so the hints hosts use to
+    classify writes can't drift from the declaration. An explicit hint that
+    contradicts ``effect`` raises.
+    """
+    if view not in _VIEWS:
+        raise ValueError(f"register_view({view!r}) before binding tools to it")
+    if effect not in ("read", "copy", "in_place"):
+        raise ValueError(f"unknown effect {effect!r}")
+    if "meta" in tool_kwargs:
+        raise ValueError("app_tool owns the tool's _meta (scopes, effect, version)")
+    annotations = tool_kwargs.pop("annotations", None) or ToolAnnotations(
+        open_world_hint=True
+    )
+    derived = {"read_only_hint": effect == "read"}
+    if effect == "in_place":
+        derived["destructive_hint"] = True
+    for hint, value in derived.items():
+        given = getattr(annotations, hint)
+        if given is not None and given != value:
+            raise ValueError(f"{hint}={given} contradicts effect={effect!r}")
+    tool_kwargs["annotations"] = annotations.model_copy(update=derived)
+
+    def decorator(fn: _F) -> _F:
+        # Scopes outermost: a caller without them gets the scope error, not the
+        # elicitation refusal.
+        inner = _require_elicitation(fn) if effect == "in_place" else fn
+        gated = require_scopes(*scopes)(inner)
+        _VIEWS[view].tools.append(_Tool(gated, list(scopes), effect, tool_kwargs))
+        return gated
+
+    return decorator
+
+
+def _refusal(text: str) -> CallToolResult:
+    return CallToolResult(content=[TextContent(type="text", text=text)], is_error=True)
+
+
+def _require_elicitation(fn: Callable[..., Any]) -> Callable[..., Any]:
+    """Fail closed unless the client elicits and the user accepted (ADR-043 §4).
+
+    The tool must take its confirmation as a ``Resolve``-d ``ElicitationResult``
+    parameter. A resolver may return a plain value without asking, and the SDK
+    passes that on as an ``AcceptedElicitation`` too, so the client's
+    elicitation capability is checked here as well: no host's own UI is trusted
+    to have confirmed an in-place write.
+
+    Parameters are resolved before this wrapper runs. That ordering is harmless:
+    a client that can elicit passes the capability check anyway, and one that
+    can't was never prompted.
+    """
+    name = getattr(fn, "__name__", repr(fn))
+    confirmations = list(find_resolved_parameters(fn))
+    if not confirmations:
+        raise TypeError(
+            f"in_place tool {name!r} needs a Resolve-d ElicitationResult "
+            "parameter for its confirmation"
+        )
+    ctx_param = find_context_parameter(fn)
+    if ctx_param is None:
+        raise TypeError(f"in_place tool {name!r} needs a Context parameter")
+    if not inspect.iscoroutinefunction(fn):
+        raise TypeError(f"in_place tool {name!r} must be async")
+    signature = inspect.signature(fn)
+
+    @wraps(fn)
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        # A missing argument leaves its name out of `bound`; for the context or
+        # a confirmation that reads as "not asked", so the call is refused.
+        bound = signature.bind_partial(*args, **kwargs).arguments
+        ctx = bound.get(ctx_param)
+        caps = getattr(ctx, "client_capabilities", None)
+        if caps is None or caps.elicitation is None:
+            logger.info("Refused %s: the client cannot elicit", name)
+            return _refusal(
+                "Not changed: this edits existing data, which needs a client "
+                "that can ask you to confirm (elicitation)."
+            )
+        for p in confirmations:
+            answer = bound.get(p)
+            if not isinstance(answer, AcceptedElicitation):
+                action = getattr(answer, "action", "no answer")
+                return _refusal(f"Not changed: {action}.")
+        return await fn(*args, **kwargs)
+
+    return wrapper
+
+
+def view_version(html: str) -> str:
+    """Content version of a view as served, so a vendored-asset bump changes it."""
+    return hashlib.sha256(html.encode("utf-8")).hexdigest()[:16]
+
+
+def build_apps(settings: Settings) -> Apps:
+    """Assemble the extension from every registered view this deployment enables.
+
+    Each view's HTML is built here, at server start, so an exception from a
+    view's ``html()`` stops the server instead of failing the first
+    ``resources/read``. (The document viewer itself degrades rather than
+    raising when a vendored asset is missing or off its pin.)
+    """
+    apps = Apps()
+    for view in _VIEWS.values():
+        if not view.enabled(settings):
+            continue
+        html = view.html()
+        version = view_version(html)
+        for t in view.tools:
+            apps.tool(
+                resource_uri=view.uri,
+                meta={
+                    SCOPES_META_KEY: t.scopes,
+                    EFFECT_META_KEY: t.effect,
+                    VERSION_META_KEY: version,
+                },
+                **t.kwargs,
+            )(t.fn)
+        ui = (
+            {"csp": view.csp.model_dump(by_alias=True, exclude_none=True)}
+            if view.csp
+            else {}
+        )
+        # add_resource rather than add_html_resource: only this way can _meta
+        # carry our keys next to the "ui" entry.
+        apps.add_resource(
+            TextResource(
+                uri=view.uri,
+                name=view.uri,
+                title=view.title,
+                mime_type=APP_MIME_TYPE,
+                text=html,
+                meta={
+                    "ui": ui,
+                    SCOPES_META_KEY: sorted({s for t in view.tools for s in t.scopes}),
+                    VERSION_META_KEY: version,
+                },
+            )
+        )
+    return apps
