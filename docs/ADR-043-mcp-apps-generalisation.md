@@ -24,7 +24,7 @@ extension (apps spec 2026-01-26) via the python-sdk's `mcp.server.apps.Apps`:
 
 | Piece | Where | Role |
 |---|---|---|
-| View | `ui://nextcloud-mcp/document-viewer.html` (`server/document_viewer.html`) | ~1,000 lines of HTML/JS, pdf.js and its wasm inlined at serve time (~2 MB) |
+| View | `ui://nextcloud-mcp/document-viewer.html` (`apps/document_viewer/view.html`) | ~1,000 lines of HTML/JS, pdf.js and its wasm inlined at serve time (~2 MB) |
 | Launch tool | `open_document` (model-visible) | Returns chunk geometry, staged changes, etag |
 | App tools | `read_document_bytes`, `detect_personal_data`, `preview_changes`, `apply_changes` (`visibility=["app"]`) | Called only by the view, through the host |
 | Scopes metadata | `_meta["nextcloud-mcp/scopes"]` on each tool and the view | Lets a host proxy mint a per-call token |
