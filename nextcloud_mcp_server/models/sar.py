@@ -245,6 +245,18 @@ class SarFailedItem(BaseModel):
     error: str
 
 
+class SarExportRendering(BaseModel):
+    """How the exported documents were rendered. Counts only, never content."""
+
+    original_layout: int = Field(
+        description="Documents exported as their original PDF, redacted in place."
+    )
+    text: int = Field(
+        description="Documents exported as a text render: not a PDF with a "
+        "text layer, or the in-place redaction failed its residual check."
+    )
+
+
 class SarExportStatus(BaseResponse):
     """Progress of a SAR export, as recorded in its status file."""
 
@@ -265,6 +277,11 @@ class SarExportStatus(BaseResponse):
     )
     message: str | None = Field(
         default=None, description="Why the whole export failed, if it did."
+    )
+    rendering: SarExportRendering | None = Field(
+        default=None,
+        description="How the exported documents were rendered; set once the "
+        "export is done, when original_layout + text == processed - failed.",
     )
     started_at: str
     updated_at: str
