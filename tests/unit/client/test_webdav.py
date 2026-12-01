@@ -1768,3 +1768,36 @@ async def test_list_directory_reports_exactly_the_listed_properties(case):
         client = WebDAVClient(http, "alice")
         client._principal_discovered = True
         assert await client.list_directory(path) == expected
+
+
+@pytest.mark.unit
+async def test_read_file_range_sends_range_and_reads_the_total_size(mocker):
+    mock_http_client = AsyncMock()
+    client = WebDAVClient(mock_http_client, "testuser")
+    response = mocker.Mock(
+        status_code=206,
+        content=b"cdef",
+        headers={
+            "content-range": "bytes 2-5/10",
+            "content-length": "4",
+            "etag": '"e1"',
+        },
+    )
+    mock_http_client.request = AsyncMock(return_value=response)
+
+    data, total, etag = await client.read_file_range("doc.pdf", 2, 4)
+
+    assert (data, total, etag) == (b"cdef", 10, "e1")
+    assert mock_http_client.request.call_args.kwargs["headers"]["Range"] == "bytes=2-5"
+
+
+@pytest.mark.unit
+async def test_read_file_range_slices_a_whole_file_when_range_is_ignored(mocker):
+    mock_http_client = AsyncMock()
+    client = WebDAVClient(mock_http_client, "testuser")
+    response = mocker.Mock(
+        status_code=200, content=b"abcdefghij", headers={"content-length": "10"}
+    )
+    mock_http_client.request = AsyncMock(return_value=response)
+
+    assert await client.read_file_range("doc.pdf", 8, 4) == (b"ij", 10, None)

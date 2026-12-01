@@ -1009,6 +1009,29 @@ class WebDAVClient(BaseNextcloudClient):
             logger.error("Unexpected error reading file '%s': %s", path, e)
             raise e
 
+    async def read_file_range(
+        self, path: str, offset: int, length: int
+    ) -> tuple[bytes, int, str | None]:
+        """Read ``length`` bytes of a file from ``offset`` with a ranged GET.
+
+        Returns ``(data, total_size, etag)``. ``data`` is shorter than
+        ``length`` at the end of the file. A server that ignores ``Range``
+        answers 200 with the whole file; the requested slice is cut from it.
+        """
+        await self._ensure_principal_id()
+        response = await self._make_request(
+            "GET",
+            self._webdav_path(path),
+            headers={"Range": f"bytes={offset}-{offset + length - 1}"},
+        )
+        data = _read_complete_body(response, path)
+        etag = normalize_etag(response.headers.get("etag"))
+        if response.status_code != 206:
+            return data[offset : offset + length], len(data), etag
+        # Content-Range: bytes <first>-<last>/<total>
+        total = response.headers.get("content-range", "").rpartition("/")[2]
+        return data, int(total) if total.isdigit() else offset + len(data), etag
+
     async def get_preview(self, path: str, size: int) -> tuple[bytes, str]:
         """Fetch Nextcloud's preview of a file, scaled to fit ``size`` x ``size``.
 
