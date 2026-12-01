@@ -213,7 +213,7 @@ async def open_document(
     tagged with its chunk index and page, e.g. "[c3 p2] Some text".
     ``chunk_index`` marks the chunk to focus. Or pass ``chunk_start`` and
     ``chunk_end``, a chunk's character offsets as search results and citation
-    links carry them; the server resolves them to the chunk. ``focus_chunk`` in
+    links carry them. The server resolves them to the chunk. ``focus_chunk`` in
     the result is the focused chunk, or null when nothing matches. With both,
     ``chunk_index`` wins.
     ``redact_text``: exact strings to propose for redaction (e.g. an ID number).
