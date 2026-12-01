@@ -237,6 +237,7 @@ async def open_document(
     first, chunks = await _indexed_chunks(file_id)
     path = row["path"]
     title = first.get("title") or PurePosixPath(path).name
+    can_save, _missing = check_scopes(ctx, *SAVE_SCOPES)
     structured = {
         "file_id": file_id,
         "path": path,
@@ -252,18 +253,18 @@ async def open_document(
         "detect_available": redaction_available(get_settings()),
         # What the user may do (ADR-043 §3): the view hides controls whose
         # action is false. Same check as require_scopes on apply_changes.
-        "can": {"save": check_scopes(ctx, *SAVE_SCOPES)[0]},
+        "can": {"save": can_save},
         # ADR-035 link to the file in Nextcloud; None without a browser base URL.
         "deep_link": file_url(browser_base(), file_id),
     }
+    deep_link = structured["deep_link"]
     lines = [
         f"{title}",
         f"Path: {path}",
+        *([f"Open in Nextcloud: {deep_link}"] if deep_link else []),
         f"Pages: {structured['page_count'] or 'unknown'}",
         f"{len(chunks)} indexed chunks" + ("" if chunks else " (file not indexed yet)"),
     ]
-    if structured["deep_link"]:
-        lines.insert(2, f"Open in Nextcloud: {structured['deep_link']}")
     if len(chunks) >= MAX_CHUNKS:
         lines.append(f"Only the first {MAX_CHUNKS} chunks are listed.")
     if staging:
