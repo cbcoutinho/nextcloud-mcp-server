@@ -1,0 +1,260 @@
+"""PDF redaction: find text, stage regions, and burn redactions into a copy.
+
+Shared by the document viewer (ADR-043 §2) and any non-UI caller. Regions are
+normalised to the page (0..1, top-left origin) in displayed, i.e. rotated,
+page space, the way a viewer draws the page. Every PyMuPDF call runs under
+:func:`pymupdf_serialized`; callers on the event loop offload these
+functions to a worker thread.
+
+pymupdf is imported here at module level, so this submodule stays off the core
+import path: ``nextcloud_mcp_server.redaction`` never imports it eagerly.
+"""
+
+from collections import Counter
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Annotated, Any
+
+import pymupdf
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from nextcloud_mcp_server.document_processors._native_locks import (
+    pymupdf_serialized,
+)
+from nextcloud_mcp_server.redaction import (
+    ADDRESS,
+    EMAIL,
+    NI,
+    PERSON,
+    PHONE,
+    Redactor,
+)
+
+MAX_TERM_CHARS = 200
+MAX_LABEL_CHARS = 60
+# pymupdf's PDF_REDACT_* values (set at runtime, so invisible to type checkers).
+REDACT_IMAGE_PIXELS = 2
+REDACT_LINE_ART_IF_TOUCHED = 2
+REDACT_TEXT_REMOVE = 0
+# pymupdf.TEXT_ALIGN_CENTER, likewise.
+_ALIGN_CENTER = 1
+
+
+class RedactTerm(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    text: str = Field(
+        max_length=MAX_TERM_CHARS,
+        description="Exact text as it appears in the document",
+    )
+    group: str | None = Field(
+        default=None,
+        max_length=60,
+        description=(
+            "Label to group this text under for review: a person ('Mother', "
+            "'Person A'), a data type ('Phone numbers', 'Addresses') or a section, "
+            "whichever fits the user's request."
+        ),
+    )
+
+
+_Coord = Annotated[float, Field(allow_inf_nan=False)]
+
+
+class Region(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    page: int = Field(ge=1)  # 1-based
+    bbox: tuple[_Coord, _Coord, _Coord, _Coord]  # normalised 0..1, top-left origin
+
+    @field_validator("bbox")
+    @classmethod
+    def _ordered_on_page(
+        cls, v: tuple[float, float, float, float]
+    ) -> tuple[float, float, float, float]:
+        """Clamp to the page (a drag may overshoot an edge); refuse inverted boxes."""
+        x0, y0, x1, y1 = (min(max(c, 0.0), 1.0) for c in v)
+        if x0 >= x1 or y0 >= y1:
+            raise ValueError("bbox must have x0 < x1 and y0 < y1 within the page")
+        return x0, y0, x1, y1
+
+
+class LabelledRegion(Region):
+    """A region whose black box carries a label, e.g. ``[PERSON_3]``."""
+
+    label: str | None = Field(default=None, max_length=MAX_LABEL_CHARS)
+
+
+def open_pdf(pdf: bytes) -> pymupdf.Document:
+    """Open ``pdf``, turning an unreadable or locked file into a ValueError."""
+    try:
+        doc = pymupdf.open(stream=pdf, filetype="pdf")
+    except Exception as e:  # pymupdf raises several types for bad input
+        raise ValueError("Could not read the PDF") from e
+    if doc.needs_pass:
+        doc.close()
+        raise ValueError("The PDF is password-protected")
+    return doc
+
+
+def find_text(pdf: bytes, needles: list[str]) -> list[dict[str, Any]]:
+    """Every hit of each needle as a normalised region (the model-proposes path)."""
+    found = []
+    with pymupdf_serialized(), open_pdf(pdf) as doc:
+        for page in doc:
+            w, h = page.rect.width, page.rect.height
+            for needle in needles:
+                for hit in page.search_for(needle):
+                    # Hits are in unrotated page space; the viewer draws the
+                    # page as displayed, so normalise in displayed space.
+                    r = hit * page.rotation_matrix
+                    found.append(
+                        {
+                            "page": page.number + 1,
+                            "bbox": [r.x0 / w, r.y0 / h, r.x1 / w, r.y1 / h],
+                            "term": needle,
+                        }
+                    )
+    return found
+
+
+def page_texts(pdf: bytes) -> list[str]:
+    """Each page's text layer, in page order."""
+    with pymupdf_serialized(), open_pdf(pdf) as doc:
+        return [page.get_text() for page in doc]
+
+
+# Review group for each pattern-detected type; a person gets their own group.
+DETECT_GROUPS = {
+    ADDRESS: "Addresses",
+    EMAIL: "Email addresses",
+    NI: "NI numbers",
+    PHONE: "Phone numbers",
+}
+
+
+def detected_terms(
+    texts: list[str], names: set[str], addresses: set[str]
+) -> list[RedactTerm]:
+    """What the SAR redactor would replace in ``texts``, as review terms.
+
+    Each person is one group, named by the longest form seen for them, holding
+    every form found ("Jane Doe", "Doe", "J. Doe" when detected); other
+    identifiers are grouped by type. Matching reuses the SAR export's rules
+    (ADR-040): propagation, token expansion, role words never names.
+    """
+    found: list[tuple[str, str, str]] = []
+    redactor = Redactor(names, addresses=addresses)
+    for text in texts:
+        redactor.redact(text, found=found)
+    shown: dict[str, str] = {}
+    for label, key, surface in found:
+        if label == PERSON:
+            # A PDF line break inside a name is a space to search_for.
+            surface = " ".join(surface.split())
+            if len(surface) > len(shown.get(key, "")):
+                shown[key] = surface
+    terms: dict[str, RedactTerm] = {}
+    for label, key, surface in found:
+        text = " ".join(surface.split())[:MAX_TERM_CHARS]
+        group = shown[key] if label == PERSON else DETECT_GROUPS[label]
+        # First group wins, as in open_document: a surface is staged once.
+        terms.setdefault(text.casefold(), RedactTerm(text=text, group=group[:60]))
+    return list(terms.values())
+
+
+@dataclass
+class Staging:
+    """What :func:`stage` located, and every term it could not stage."""
+
+    texts: list[str]
+    terms: list[str]
+    regions: list[dict[str, Any]]
+    hits: Counter[str]
+    too_broad: set[str]
+    short: list[str] = field(default_factory=list)
+
+    @property
+    def missing(self) -> list[str]:
+        """Searched-for terms with no hit in the text layer."""
+        return [t for t in self.terms if t not in self.hits]
+
+
+def stage(
+    pdf: bytes,
+    items: list[RedactTerm],
+    max_term_regions: int | None = None,
+    min_term_chars: int = 1,
+) -> Staging:
+    """Find each term's regions, reporting every term it could not stage.
+
+    A term shorter than ``min_term_chars`` (after stripping) is not searched
+    (``short``); one with more than ``max_term_regions`` hits is left out whole
+    (``too_broad``; ``None`` means no limit); one with no hit is ``missing``.
+    A region carries its term's ``group`` when it has one.
+    """
+    groups: dict[str, str] = {}
+    for it in items:
+        if it.group:
+            groups.setdefault(it.text, it.group)
+    texts = [it.text for it in items]
+    terms = [t for t in texts if len(t.strip()) >= min_term_chars]
+    short = [t for t in texts if len(t.strip()) < min_term_chars]
+    found = find_text(pdf, terms)
+    hits = Counter(r["term"] for r in found)
+    too_broad = (
+        set()
+        if max_term_regions is None
+        else {t for t, n in hits.items() if n > max_term_regions}
+    )
+    regions = [
+        {**r, "group": groups[r["term"]]} if r["term"] in groups else r
+        for r in found
+        if r["term"] not in too_broad
+    ]
+    return Staging(texts, terms, regions, hits, too_broad, short)
+
+
+def redact(pdf: bytes, regions: Sequence[Region]) -> bytes:
+    """``pdf`` with everything under each region removed, as a new PDF.
+
+    Text under a box is removed, not covered; scan pixels under it are blanked
+    and line art it touches goes too. A :class:`LabelledRegion` with a label
+    prints it, white on the black box. Metadata, XMP and embedded files are
+    stripped. Raises ValueError for a region off the document.
+    """
+    with pymupdf_serialized(), open_pdf(pdf) as doc:
+        for r in regions:
+            if not 1 <= r.page <= doc.page_count:
+                raise ValueError(f"Page {r.page} out of range 1..{doc.page_count}")
+            page = doc[r.page - 1]
+            w, h = page.rect.width, page.rect.height
+            x0, y0, x1, y1 = r.bbox
+            # Regions are in displayed (rotated) space, as the viewer shows the
+            # page; redaction annotations take unrotated page coordinates.
+            shown = pymupdf.Rect(x0 * w, y0 * h, x1 * w, y1 * h)
+            rect = shown * page.derotation_matrix
+            label = getattr(r, "label", None)
+            if label:
+                page.add_redact_annot(
+                    rect,
+                    text=label,
+                    fill=(0, 0, 0),
+                    text_color=(1, 1, 1),
+                    align=_ALIGN_CENTER,
+                )
+            else:
+                page.add_redact_annot(rect, fill=(0, 0, 0))
+        for page in doc:
+            # Scans are one page-sized image, so blank only the pixels under a
+            # box (removing the image would drop the whole page). Line art the
+            # box touches goes too.
+            page.apply_redactions(
+                images=REDACT_IMAGE_PIXELS,
+                graphics=REDACT_LINE_ART_IF_TOUCHED,
+                text=REDACT_TEXT_REMOVE,
+            )
+        # Metadata, XMP and attachments can repeat what was redacted; drop them.
+        doc.set_metadata({})
+        doc.del_xml_metadata()
+        for name in doc.embfile_names():
+            doc.embfile_del(name)
+        return doc.tobytes(garbage=3, deflate=True)

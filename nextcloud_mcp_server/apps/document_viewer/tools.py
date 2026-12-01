@@ -13,40 +13,36 @@ import hashlib
 import logging
 import re
 from collections import Counter
-from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Annotated, Any, Literal
 
 import anyio
-import pymupdf
 from mcp.server.apps import ResourceCsp
 from mcp.server.elicitation import AcceptedElicitation, ElicitationResult
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.resolve import Elicit, Resolve
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from nextcloud_client.webdav import normalize_etag
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field
 from qdrant_client.models import FieldCondition, Filter, MatchValue, Range
 
 from nextcloud_mcp_server.apps import app_tool, register_view
 from nextcloud_mcp_server.auth.scope_authorization import check_scopes
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.context import get_client
-from nextcloud_mcp_server.document_processors._native_locks import (
-    pymupdf_serialized,
-)
 from nextcloud_mcp_server.features import redaction_available
 from nextcloud_mcp_server.links import browser_base, file_url
 from nextcloud_mcp_server.providers.ner import NerError
-from nextcloud_mcp_server.redaction import (
-    ADDRESS,
-    EMAIL,
-    NI,
-    PERSON,
-    PHONE,
-    Redactor,
-    detect_entities,
-    get_ner_client,
+from nextcloud_mcp_server.redaction import detect_entities, get_ner_client
+from nextcloud_mcp_server.redaction.pdf import (
+    MAX_TERM_CHARS,
+    RedactTerm,
+    Region,
+    Staging,
+    detected_terms,
+    page_texts,
+    redact,
+    stage,
 )
 from nextcloud_mcp_server.vector.placeholder import (
     exclude_image_points,
@@ -70,16 +66,10 @@ MAX_TERM_REGIONS = 100
 WARN_TERM_REGIONS = 25
 MIN_TERM_CHARS = 3
 MAX_TERMS = 50
-MAX_TERM_CHARS = 200
 MAX_REGIONS = MAX_TERMS * MAX_TERM_REGIONS
 # shortcut: linear -vN probe, and each taken name re-uploads the whole copy.
 # Probe with get_file_info first if copies pile up.
 MAX_COPY_SUFFIX = 100
-# pymupdf's PDF_REDACT_* values (set at runtime, so invisible to type checkers).
-REDACT_IMAGE_PIXELS = 2
-REDACT_LINE_ART_IF_TOUCHED = 2
-REDACT_TEXT_REMOVE = 0
-
 # _viewer_html is defined below; the lambda defers the lookup to server start.
 VIEWER_URI = register_view(
     "ui://nextcloud-mcp/document-viewer.html",
@@ -90,23 +80,6 @@ VIEWER_URI = register_view(
     # honour it.
     csp=ResourceCsp(resource_domains=["https://cdnjs.cloudflare.com"]),
 )
-
-
-class RedactTerm(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    text: str = Field(
-        max_length=MAX_TERM_CHARS,
-        description="Exact text as it appears in the document",
-    )
-    group: str | None = Field(
-        default=None,
-        max_length=60,
-        description=(
-            "Label to group this text under for review: a person ('Mother', "
-            "'Person A'), a data type ('Phone numbers', 'Addresses') or a section, "
-            "whichever fits the user's request."
-        ),
-    )
 
 
 class ReviewButton(BaseModel):
@@ -128,26 +101,6 @@ class Review(BaseModel):
     model_config = ConfigDict(extra="forbid")
     heading: str | None = Field(default=None, max_length=60)
     buttons: list[ReviewButton] = Field(default_factory=list, max_length=6)
-
-
-_Coord = Annotated[float, Field(allow_inf_nan=False)]
-
-
-class Region(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    page: int = Field(ge=1)  # 1-based
-    bbox: tuple[_Coord, _Coord, _Coord, _Coord]  # normalised 0..1, top-left origin
-
-    @field_validator("bbox")
-    @classmethod
-    def _ordered_on_page(
-        cls, v: tuple[float, float, float, float]
-    ) -> tuple[float, float, float, float]:
-        """Clamp to the page (a drag may overshoot an edge); refuse inverted boxes."""
-        x0, y0, x1, y1 = (min(max(c, 0.0), 1.0) for c in v)
-        if x0 >= x1 or y0 >= y1:
-            raise ValueError("bbox must have x0 < x1 and y0 < y1 within the page")
-        return x0, y0, x1, y1
 
 
 class RedactChange(Region):
@@ -235,10 +188,12 @@ async def open_document(
         raise ValueError("Pass chunk_start and chunk_end together")
     client, row = await _resolve(ctx, file_id)
     items = [RedactTerm(text=t) if isinstance(t, str) else t for t in redact_text or []]
-    staging: _Staging | None = None
+    staging: Staging | None = None
     if items:
         data, etag = await _download_pdf(client, row)
-        staging = await anyio.to_thread.run_sync(_stage, data, items)
+        staging = await anyio.to_thread.run_sync(
+            stage, data, items, MAX_TERM_REGIONS, MIN_TERM_CHARS
+        )
     else:
         info = await client.webdav.get_file_info(row["path"])
         if not info:
@@ -317,43 +272,6 @@ async def _download_pdf(client: Any, row: dict[str, Any]) -> tuple[bytes, str | 
     return data, etag
 
 
-@dataclass
-class _Staging:
-    texts: list[str]
-    terms: list[str]
-    regions: list[dict[str, Any]]
-    hits: Counter[str]
-    too_broad: set[str]
-
-
-def _stage(
-    pdf: bytes, items: list[RedactTerm], max_term_regions: int | None = None
-) -> _Staging:
-    """Find each term's regions, dropping fragments that match too much.
-
-    ``max_term_regions`` (default MAX_TERM_REGIONS) guards against a model's
-    over-broad term ("the"); detected identifiers are whole names and numbers,
-    so detection raises it.
-    """
-    groups: dict[str, str] = {}
-    for it in items:
-        if it.group:
-            groups.setdefault(it.text, it.group)
-    texts = [it.text for it in items]
-    terms = [t for t in texts if len(t.strip()) >= MIN_TERM_CHARS]
-    found = _find_text(pdf, terms)
-    hits = Counter(r["term"] for r in found)
-    if max_term_regions is None:
-        max_term_regions = MAX_TERM_REGIONS
-    too_broad = {t for t, n in hits.items() if n > max_term_regions}
-    regions = [
-        {**r, "group": groups[r["term"]]} if r["term"] in groups else r
-        for r in found
-        if r["term"] not in too_broad
-    ]
-    return _Staging(texts, terms, regions, hits, too_broad)
-
-
 def _summary_lines(sc: dict[str, Any]) -> list[str]:
     """The launch text's head: what the file is, where it lives, what's indexed."""
     lines = [sc["title"], f"Path: {sc['path']}"]
@@ -373,9 +291,9 @@ def _no_chunks_reason() -> str:
     return "no search index on this server"
 
 
-def _staging_lines(st: _Staging) -> list[str]:
+def _staging_lines(st: Staging) -> list[str]:
     """What was staged, plus each kind of term that was not, for the model."""
-    missing = [t for t in st.terms if t not in st.hits]
+    missing = st.missing
     staged_terms = len(st.terms) - len(missing) - len(st.too_broad)
     lines = [
         f"Staged {len(st.regions)} region(s) for redaction in the viewer "
@@ -393,7 +311,7 @@ def _staging_lines(st: _Staging) -> list[str]:
         ),
         (
             f"Skipped (shorter than {MIN_TERM_CHARS} characters): ",
-            [t for t in st.texts if len(t.strip()) < MIN_TERM_CHARS],
+            st.short,
         ),
         (
             f"Not staged, too broad (over {MAX_TERM_REGIONS} regions each; use a "
@@ -576,83 +494,6 @@ async def read_document_bytes(ctx: Context, file_id: int) -> CallToolResult:
     )
 
 
-def _open_pdf(pdf: bytes) -> pymupdf.Document:
-    """Open ``pdf``, turning an unreadable or locked file into a ValueError."""
-    try:
-        doc = pymupdf.open(stream=pdf, filetype="pdf")
-    except Exception as e:  # pymupdf raises several types for bad input
-        raise ValueError("Could not read the PDF") from e
-    if doc.needs_pass:
-        doc.close()
-        raise ValueError("The PDF is password-protected")
-    return doc
-
-
-def _find_text(pdf: bytes, needles: list[str]) -> list[dict[str, Any]]:
-    """Every hit of each needle as a normalised region (the model-proposes path)."""
-    found = []
-    with pymupdf_serialized(), _open_pdf(pdf) as doc:
-        for page in doc:
-            w, h = page.rect.width, page.rect.height
-            for needle in needles:
-                for hit in page.search_for(needle):
-                    # Hits are in unrotated page space; the viewer draws the
-                    # page as displayed, so normalise in displayed space.
-                    r = hit * page.rotation_matrix
-                    found.append(
-                        {
-                            "page": page.number + 1,
-                            "bbox": [r.x0 / w, r.y0 / h, r.x1 / w, r.y1 / h],
-                            "term": needle,
-                        }
-                    )
-    return found
-
-
-# Review group for each pattern-detected type; a person gets their own group.
-_DETECT_GROUPS = {
-    ADDRESS: "Addresses",
-    EMAIL: "Email addresses",
-    NI: "NI numbers",
-    PHONE: "Phone numbers",
-}
-
-
-def _page_texts(pdf: bytes) -> list[str]:
-    with pymupdf_serialized(), _open_pdf(pdf) as doc:
-        return [page.get_text() for page in doc]
-
-
-def _detected_terms(
-    texts: list[str], names: set[str], addresses: set[str]
-) -> list[RedactTerm]:
-    """What the SAR redactor would replace in ``texts``, as review terms.
-
-    Each person is one group, named by the longest form seen for them, holding
-    every form found ("Jane Doe", "Doe", "J. Doe" when detected); other
-    identifiers are grouped by type. Matching reuses the SAR export's rules
-    (ADR-040): propagation, token expansion, role words never names.
-    """
-    found: list[tuple[str, str, str]] = []
-    redactor = Redactor(names, addresses=addresses)
-    for text in texts:
-        redactor.redact(text, found=found)
-    shown: dict[str, str] = {}
-    for label, key, surface in found:
-        if label == PERSON:
-            # A PDF line break inside a name is a space to search_for.
-            surface = " ".join(surface.split())
-            if len(surface) > len(shown.get(key, "")):
-                shown[key] = surface
-    terms: dict[str, RedactTerm] = {}
-    for label, key, surface in found:
-        text = " ".join(surface.split())[:MAX_TERM_CHARS]
-        group = shown[key] if label == PERSON else _DETECT_GROUPS[label]
-        # First group wins, as in open_document: a surface is staged once.
-        terms.setdefault(text.casefold(), RedactTerm(text=text, group=group[:60]))
-    return list(terms.values())
-
-
 @app_tool(
     VIEWER_URI,
     "files.read",
@@ -682,17 +523,19 @@ async def detect_personal_data(ctx: Context, file_id: int) -> CallToolResult:
     except ValueError as e:  # not found, not a PDF, too large: written for the user
         return _error(str(e))
     try:
-        texts = await anyio.to_thread.run_sync(_page_texts, data)
+        texts = await anyio.to_thread.run_sync(page_texts, data)
         names, addresses = await detect_entities(await get_ner_client(settings), texts)
-        items = _detected_terms(texts, names, addresses)
-        staging = await anyio.to_thread.run_sync(_stage, data, items, MAX_REGIONS)
+        items = detected_terms(texts, names, addresses)
+        staging = await anyio.to_thread.run_sync(
+            stage, data, items, MAX_REGIONS, MIN_TERM_CHARS
+        )
     except NerError:
         logger.warning("NER failed for file %s", file_id, exc_info=True)
         return _error("Detection failed: the NER service did not answer. Try again.")
     except Exception:  # e.g. a corrupt PDF; pymupdf raises several types
         logger.warning("Detection failed for file %s", file_id, exc_info=True)
         return _error("Detection failed; try again.")
-    # _stage leaves out a term with more than MAX_REGIONS hits. Leave out the rest
+    # stage leaves out a term with more than MAX_REGIONS hits. Leave out the rest
     # of its group too, so a person is never half-staged, and count it as dropped.
     group_of = {it.text: it.group for it in items}
     broad = {group_of[t] for t in staging.too_broad}
@@ -742,35 +585,6 @@ def _whole_groups(
     return kept, len(sizes) - len(kept_groups)
 
 
-def _redact(pdf: bytes, regions: list[Region]) -> bytes:
-    with pymupdf_serialized(), _open_pdf(pdf) as doc:
-        for r in regions:
-            if not 1 <= r.page <= doc.page_count:
-                raise ValueError(f"Page {r.page} out of range 1..{doc.page_count}")
-            page = doc[r.page - 1]
-            w, h = page.rect.width, page.rect.height
-            x0, y0, x1, y1 = r.bbox
-            # Regions are in displayed (rotated) space, as the viewer shows the
-            # page; redaction annotations take unrotated page coordinates.
-            shown = pymupdf.Rect(x0 * w, y0 * h, x1 * w, y1 * h)
-            page.add_redact_annot(shown * page.derotation_matrix, fill=(0, 0, 0))
-        for page in doc:
-            # Scans are one page-sized image, so blank only the pixels under a
-            # box (removing the image would drop the whole page). Line art the
-            # box touches goes too.
-            page.apply_redactions(
-                images=REDACT_IMAGE_PIXELS,
-                graphics=REDACT_LINE_ART_IF_TOUCHED,
-                text=REDACT_TEXT_REMOVE,
-            )
-        # Metadata, XMP and attachments can repeat what was redacted; drop them.
-        doc.set_metadata({})
-        doc.del_xml_metadata()
-        for name in doc.embfile_names():
-            doc.embfile_del(name)
-        return doc.tobytes(garbage=3, deflate=True)
-
-
 def _apply(pdf: bytes, changes: list[Change]) -> bytes:
     """``pdf`` with every change applied, in memory. Dispatches on ``kind``."""
     if not changes:
@@ -782,7 +596,7 @@ def _apply(pdf: bytes, changes: list[Change]) -> bytes:
                 redactions.append(change)
             case kind:  # A new kind must be handled here, not silently dropped.
                 raise ValueError(f"Unsupported change kind {kind!r}")
-    return _redact(pdf, redactions)
+    return redact(pdf, redactions)
 
 
 async def _preview(ctx: Context, file_id: int, changes: list[Change]) -> CallToolResult:
