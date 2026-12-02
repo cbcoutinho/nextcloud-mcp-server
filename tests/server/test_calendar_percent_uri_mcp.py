@@ -76,4 +76,6 @@ async def test_calendar_with_a_literal_percent_in_its_uri_round_trips(
         try:
             await nc_client.calendar.delete_calendar(stored_uri)
         except Exception as e:
-            logger.warning("Could not delete calendar %s: %s", stored_uri, e)
+            logger.warning(
+                "Could not delete calendar %s: %s", stored_uri, e, exc_info=True
+            )
