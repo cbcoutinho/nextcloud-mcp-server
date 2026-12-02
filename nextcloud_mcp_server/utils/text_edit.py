@@ -528,9 +528,11 @@ def grep_lines(
     it stopped early, that line may have been searched only in part.
 
     Lines are decoded one at a time, only as far as the search reads: a file
-    with invalid UTF-8 raises even when matches came before the bad line, but
-    lines after a ``match_limit`` or ``response_limit`` stop (and their
-    context) are never decoded, so they cannot make it fail.
+    with invalid UTF-8 raises even when matches came before the bad line.
+    After a ``match_limit`` or ``response_limit`` stop, only the after-context
+    of the last matches is still read. A line there that is not valid UTF-8
+    ends that context early instead of raising, and later lines are never
+    read, so they cannot make the finished search fail.
 
     Raises:
         GrepQueryError: ``query`` is empty or contains a line break.
@@ -549,14 +551,15 @@ def grep_lines(
     scanned = 0
 
     for number, raw in enumerate(lines, start=1):
-        if stop is not None and not pending:
-            break
         if deadline is not None and clock() > deadline:
             stop = stop or "time_limit"
             break
         try:
             text = _strip_eol(raw).decode("utf-8")
         except UnicodeDecodeError as e:
+            if stop is not None:
+                # The search is over: this line was only wanted as context.
+                break
             raise NotUtf8Error(number) from e
         if number == 1 and text.startswith(_BOM):
             text = text[1:]
@@ -600,6 +603,8 @@ def grep_lines(
                 if context:
                     pending.append(match)
 
+        if stop is not None and not pending:
+            break
         if context:
             before.append(shown)
             del before[:-context]

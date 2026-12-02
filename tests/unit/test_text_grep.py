@@ -153,6 +153,38 @@ def test_invalid_utf8_raises_with_the_line():
     assert exc.value.line == 2
 
 
+def test_invalid_utf8_in_after_context_past_a_limit_cuts_the_context():
+    body = b"x\nok\nx\nbad \xff\nmore\n"
+
+    result = _grep(body, "x", max_matches=1, context=3)
+
+    assert _positions(result) == [(1, 1)]
+    assert [c.text for c in result.matches[0].after] == ["ok", "x"]
+    assert result.stop_reason == "match_limit"
+    assert result.truncated
+
+
+def test_invalid_utf8_after_a_match_still_raises_while_scanning():
+    with pytest.raises(NotUtf8Error) as exc:
+        _grep(b"x\nbad \xff\n", "x", context=0)
+
+    assert exc.value.line == 2
+
+
+def test_a_stop_without_context_reads_no_further_line():
+    read: list[bytes] = []
+
+    def lines():
+        for raw in (b"x\n", b"x\n", b"never\n"):
+            read.append(raw)
+            yield raw
+
+    result = grep_lines(lines(), "x", max_matches=1, context=0)
+
+    assert result.stop_reason == "match_limit"
+    assert read == [b"x\n", b"x\n"]
+
+
 @pytest.mark.parametrize("query", ["", "a\nb", "a\r"])
 def test_empty_or_multiline_query_is_refused(query):
     with pytest.raises(GrepQueryError):
