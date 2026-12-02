@@ -1085,8 +1085,10 @@ async function startPreview() {
   if (!changes.length) return;
   clearSelection(); setStatus("Preparing preview…"); toast("");
   try {
+    const opened = doc;
     const sc = (await callTool("preview_changes", { file_id: doc.file_id, changes, etag: doc.etag })).structuredContent;
     const pdf = await loadPdf(b64ToBytes(sc.data_b64));
+    if (doc !== opened) { pdf.destroy(); return; }   // another file was opened meanwhile
     previewing = changes; previewPdf = pdf; nameEdited = false;
     document.body.classList.add("previewing");
     renderTray();
