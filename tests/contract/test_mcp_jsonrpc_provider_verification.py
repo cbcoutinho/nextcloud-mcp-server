@@ -1,0 +1,209 @@
+"""Provider verification: astrolabe -> nextcloud-mcp-server ``POST /mcp``.
+
+Astrolabe's PHP drives this server's MCP JSON-RPC surface for the MCP App
+viewer (ADR-043 §9A, Deck card #1769): the handshake, ``tools/list`` (it reads
+the viewer tools' argument names, scopes and view URI) and ``tools/call
+open_document`` (it reads ``structuredContent.focus_chunk``). Astrolabe
+publishes that as a pact against the provider pacticipant
+``nextcloud-mcp-server-mcp``, separate from the ``/api/v1`` pact, because this
+surface is verified here against an in-process server whose provider states
+are fakes, not against the live docker stack.
+
+The server is the real ``NextcloudMCPServer`` with the real app extensions,
+served stateless with JSON responses, as astrolabe's client expects. Only
+what lies behind the tools is faked: the Nextcloud client and the Qdrant
+index, with one indexed file (4242).
+
+Environment-gated like the ``/api/v1`` verifier; one pact source is needed:
+- ``PACT_VERIFY_MCP=true`` with ``PACT_BROKER`` (+ ``PACT_USERNAME`` /
+  ``PACT_PASSWORD``). The opt-in keeps a plain ``pytest -m contract`` run
+  (the consumer job, which is off the tailnet) from reaching for the broker.
+  Or
+- ``PACT_MCP_PACT_DIR``: a local directory holding astrolabe's
+  ``astrolabe-nextcloud-mcp-server-mcp.json``.
+
+``PACT_PROVIDER_VERSION``, ``PACT_PROVIDER_BRANCH`` and
+``PACT_PUBLISH_RESULTS`` work as in ``test_mcp_provider_verification.py``.
+"""
+
+import os
+import socket
+import threading
+import time
+from collections.abc import Iterator
+from unittest.mock import AsyncMock, MagicMock, patch
+
+import pytest
+import uvicorn
+from pact import Verifier
+
+from tests.support.fake_qdrant import FakeQdrant
+
+PROVIDER_NAME = "nextcloud-mcp-server-mcp"
+FILE_ID = 4242
+
+_BROKER_URL = os.environ.get("PACT_BROKER")
+_BROKER_USERNAME = os.environ.get("PACT_USERNAME")
+_BROKER_PASSWORD = os.environ.get("PACT_PASSWORD")
+_BROKER_READY = bool(
+    os.environ.get("PACT_VERIFY_MCP", "").lower() == "true"
+    and _BROKER_URL
+    and _BROKER_USERNAME
+    and _BROKER_PASSWORD
+)
+_LOCAL_PACT_DIR = os.environ.get("PACT_MCP_PACT_DIR")
+
+pytestmark = [
+    pytest.mark.contract,
+    pytest.mark.skipif(
+        not (_BROKER_READY or _LOCAL_PACT_DIR),
+        reason=(
+            "/mcp provider verification needs a pact source: "
+            "PACT_VERIFY_MCP=true with PACT_BROKER (+ PACT_USERNAME/"
+            "PACT_PASSWORD), or PACT_MCP_PACT_DIR."
+        ),
+    ),
+]
+
+# File 4242's index: chunk 1 sits at offsets 120..480, nothing at 121..480,
+# and chunk 2 exists. Every provider state below holds for this one index.
+_CHUNKS = [(0, 0, 120), (1, 120, 480), (2, 480, 900), (3, 900, 1200)]
+_PAYLOADS = [
+    {
+        "chunk_index": i,
+        "chunk_start_offset": start,
+        "chunk_end_offset": end,
+        "page_number": 1,
+        "page_count": 1,
+        "title": "Report",
+        "excerpt": f"Passage {i}",
+        "chunk_bbox": [],
+    }
+    for i, start, end in _CHUNKS
+]
+
+
+def _no_setup(**_: object) -> None:
+    """The fixed index above already satisfies the state."""
+
+
+# Keys match astrolabe's given(...) strings exactly. A mapping (not a
+# catch-all dispatcher) makes the verifier fail on a state nobody handles.
+_PROVIDER_STATES = {
+    "the document viewer tools are listed": _no_setup,
+    "file 4242 is indexed": _no_setup,
+    "file 4242 is indexed with a chunk at offsets 120..480": _no_setup,
+    "file 4242 is indexed but no chunk has offsets 121..480": _no_setup,
+}
+
+
+def _fake_client() -> MagicMock:
+    client = MagicMock()
+    client.webdav.find_files_by_ids = AsyncMock(
+        return_value=[
+            {"path": "/Documents/report.pdf", "content_type": "application/pdf"}
+        ]
+    )
+    client.webdav.get_file_info = AsyncMock(return_value={"etag": '"e1"'})
+    return client
+
+
+@pytest.fixture
+def provider_url() -> Iterator[str]:
+    """The real server, stateless with JSON responses, on a free local port."""
+    from nextcloud_mcp_server.app import _app_extensions  # noqa: PLC0415
+    from nextcloud_mcp_server.apps.document_viewer import tools as dv  # noqa: PLC0415
+    from nextcloud_mcp_server.config import Settings  # noqa: PLC0415
+    from nextcloud_mcp_server.errors import NextcloudMCPServer  # noqa: PLC0415
+
+    viewer_settings = MagicMock(vector_sync_enabled=True)
+    viewer_settings.get_collection_name.return_value = "pact"
+    with (
+        patch.object(dv, "get_client", AsyncMock(return_value=_fake_client())),
+        patch.object(
+            dv, "get_qdrant_client", AsyncMock(return_value=FakeQdrant(_PAYLOADS))
+        ),
+        patch.object(dv, "get_settings", return_value=viewer_settings),
+        patch.object(dv, "browser_base", return_value=None),
+        # Single-user mode (ADR-043 §9A): no OAuth, so a request without a token
+        # passes the scope checks. Pinned here, not read from the environment,
+        # where a login-flow setting refuses every call for lacking a token.
+        patch(
+            "nextcloud_mcp_server.auth.scope_authorization.get_settings",
+            return_value=MagicMock(enable_login_flow=False),
+        ),
+    ):
+        mcp = NextcloudMCPServer(
+            "Nextcloud MCP",
+            extensions=_app_extensions(
+                MagicMock(spec=Settings, vector_sync_enabled=True)
+            ),
+        )
+        app = mcp.streamable_http_app(stateless_http=True, json_response=True)
+        # Bound here and handed to uvicorn, so no other process can take the
+        # port between picking it and serving on it.
+        sock = socket.socket()
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        server = uvicorn.Server(uvicorn.Config(app, log_level="warning"))
+        thread = threading.Thread(
+            target=server.run, kwargs={"sockets": [sock]}, daemon=True
+        )
+        thread.start()
+        deadline = time.monotonic() + 10
+        while not server.started:
+            if time.monotonic() > deadline or not thread.is_alive():
+                pytest.fail("in-process MCP server did not start")
+            time.sleep(0.05)
+        try:
+            # The verifier requires the host to be spelled localhost. Its HTTP
+            # client tries each address localhost resolves to, so ::1 first
+            # still reaches 127.0.0.1.
+            yield f"http://localhost:{port}"
+        finally:
+            server.should_exit = True
+            thread.join(timeout=10)
+            sock.close()
+            assert not thread.is_alive(), "in-process MCP server did not stop"
+
+
+def test_verify_astrolabe_mcp_jsonrpc_pact(provider_url: str) -> None:
+    """The server honours every /mcp interaction astrolabe published."""
+    verifier = Verifier(PROVIDER_NAME).add_transport(url=provider_url)
+    verifier.state_handler(_PROVIDER_STATES, teardown=False)
+
+    if _LOCAL_PACT_DIR:  # an explicit local pact wins over the broker
+        # Strict on purpose: a local dir is a pact someone chose to check, so
+        # finding none there is an error, unlike an empty broker.
+        verifier.add_source(_LOCAL_PACT_DIR)
+    else:
+        broker = verifier.broker_source(
+            _BROKER_URL,
+            username=_BROKER_USERNAME,
+            password=_BROKER_PASSWORD,
+            selector=True,
+        )
+        # Pending: a new astrolabe interaction reports without failing this
+        # build until it has verified once.
+        broker.include_pending()
+        # WIP: astrolabe's feature-branch pacts verify here before they merge.
+        # Fixed on purpose: the date only bounds which branch pacts count as
+        # WIP, and this provider had none before it.
+        broker.include_wip_since("2026-12-01")
+        broker.consumer_version(main_branch=True)
+        broker.consumer_version(deployed_or_released=True)
+        provider_branch = os.environ.get("PACT_PROVIDER_BRANCH")
+        if provider_branch:
+            broker.provider_branch(provider_branch)
+        broker.build()
+        # No pact yet is not a failure: astrolabe publishes this contract on its
+        # own cadence, and until then there is nothing to verify.
+        verifier.set_error_on_empty_pact(enabled=False)
+
+    if os.environ.get("PACT_PUBLISH_RESULTS", "").lower() == "true":
+        verifier.set_publish_options(
+            version=os.environ.get("PACT_PROVIDER_VERSION", "dev"),
+            branch=os.environ.get("PACT_PROVIDER_BRANCH"),
+        )
+
+    verifier.verify()

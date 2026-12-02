@@ -30,6 +30,7 @@ from nextcloud_mcp_server.apps import (
     build_apps,
 )
 from nextcloud_mcp_server.apps.document_viewer import tools as dv
+from tests.support.fake_qdrant import FakeQdrant
 
 pytestmark = pytest.mark.unit
 
@@ -236,45 +237,6 @@ def _chunk(i: int, start: int | None = None, end: int | None = None) -> dict:
     }
 
 
-class _FakeQdrant:
-    """Scroll over payloads, honouring the chunk conditions the viewer filters on.
-
-    The file, placeholder and image conditions are not modelled: every payload
-    belongs to the one file under test.
-    """
-
-    KEYS = {"chunk_index", "chunk_start_offset", "chunk_end_offset"}
-
-    def __init__(self, payloads: list[dict]):
-        self.payloads = payloads
-
-    def _keeps(self, payload: dict, condition) -> bool:
-        if getattr(condition, "key", None) not in self.KEYS:
-            return True
-        value = payload.get(condition.key)
-        if condition.match is not None:
-            return value == condition.match.value
-        r = condition.range
-        return (
-            value is not None
-            and value >= (r.gte or 0)
-            and (r.lt is None or value < r.lt)
-        )
-
-    async def scroll(self, *, scroll_filter, limit, offset=None, **_):
-        hits = [
-            pl
-            for pl in self.payloads
-            if all(self._keeps(pl, c) for c in scroll_filter.must)
-        ]
-        start = offset or 0
-        page = hits[start : start + limit]
-        more = start + limit < len(hits)
-        return [SimpleNamespace(payload=pl) for pl in page], (
-            start + limit if more else None
-        )
-
-
 @pytest.fixture
 def stub(mocker):
     client = mocker.MagicMock()
@@ -287,7 +249,7 @@ def stub(mocker):
     client.webdav.get_file_info = mocker.AsyncMock(return_value={"etag": '"e1"'})
     mocker.patch.object(dv, "get_client", mocker.AsyncMock(return_value=client))
     # Chunk 0 twice: a shared file carries one point per owner for each chunk.
-    qdrant = _FakeQdrant([_chunk(0, 0, 14), _chunk(0, 0, 14)])
+    qdrant = FakeQdrant([_chunk(0, 0, 14), _chunk(0, 0, 14)])
     mocker.patch.object(dv, "get_qdrant_client", mocker.AsyncMock(return_value=qdrant))
     client.qdrant = qdrant  # tests add chunks through stub.qdrant.payloads
     mocker.patch.object(dv, "get_settings", return_value=mocker.MagicMock())
