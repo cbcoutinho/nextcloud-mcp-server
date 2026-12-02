@@ -289,6 +289,12 @@ server promises to keep. The server side of that promise is `effect` (§2).
   is a **breaking change** to `read_document_bytes` and `preview_changes`. It
   lands with a `BREAKING CHANGE:` commit footer, and its PR names the release
   that carries it ("paged in 0.x.0").
+
+  *Status (Deck #1771):* `read_document_bytes` has been paged since 0.233.0.
+  `preview_changes` now takes the etag and returns a PDF of only the changed
+  pages, plus `pages`, the original page numbers in order. The view keeps the
+  original it already read and swaps in just those pages. CHANGELOG.md's
+  BREAKING CHANGE entry names the release.
 - **Pages are etag-guarded.** Each paged read takes the etag that the launch
   tool returned. If the file changed between pages, the server returns the same
   conflict error as `apply_changes` with a stale etag.

@@ -258,3 +258,15 @@ def redact(pdf: bytes, regions: Sequence[Region]) -> bytes:
         for name in doc.embfile_names():
             doc.embfile_del(name)
         return doc.tobytes(garbage=3, deflate=True)
+
+
+def select_pages(pdf: bytes, pages: Sequence[int]) -> bytes:
+    """Only ``pages`` (1-based, in the order given) of ``pdf``, as a new PDF.
+
+    A preview sends the view just the pages a change touched, not the whole
+    file again (ADR-043 §5). Callers pass pages already checked against the
+    document (``redact`` refuses one off it).
+    """
+    with pymupdf_serialized(), open_pdf(pdf) as doc:
+        doc.select([n - 1 for n in pages])
+        return doc.tobytes(garbage=3, deflate=True)
