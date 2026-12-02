@@ -13,12 +13,16 @@ import pytest
 
 from nextcloud_mcp_server.redaction.pdf import (
     REDACT_IMAGE_PIXELS,
+    REDACT_IMAGE_REMOVE,
     REDACT_LINE_ART_IF_TOUCHED,
     REDACT_TEXT_REMOVE,
     LabelledRegion,
     RedactTerm,
     Region,
     find_text,
+    has_images,
+    hidden_content,
+    page_texts,
     redact,
     stage,
 )
@@ -115,8 +119,49 @@ def test_redaction_blanks_the_pixels_of_a_scanned_page_under_the_box():
 
 def test_redaction_modes_match_pymupdf():
     assert REDACT_IMAGE_PIXELS == pymupdf.PDF_REDACT_IMAGE_PIXELS
+    assert REDACT_IMAGE_REMOVE == pymupdf.PDF_REDACT_IMAGE_REMOVE
     assert REDACT_LINE_ART_IF_TOUCHED == pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED
     assert REDACT_TEXT_REMOVE == pymupdf.PDF_REDACT_TEXT_REMOVE
+
+
+def _page_with_images(*rects: tuple[float, float, float, float]) -> bytes:
+    grey = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 20, 20), False)
+    grey.set_rect(grey.irect, (128, 128, 128))
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((72, 72), "Some text on the page", fontsize=11)
+        for rect in rects:
+            page.insert_image(pymupdf.Rect(rect), pixmap=grey)
+        return doc.tobytes()
+
+
+def test_blank_images_removes_every_image_and_labels_its_box():
+    pdf = _page_with_images((72, 200, 272, 300), (72, 400, 272, 500))
+    assert has_images(pdf)
+    out = redact(pdf, [], blank_images=True)
+    assert not has_images(out)
+    assert _text(out).count("[IMAGE]") == 2
+    assert "Some text on the page" in _text(out)
+    # Without it, images stay: the viewer keeps pictures it was not asked to redact.
+    assert has_images(redact(pdf, []))
+
+
+def test_a_tiny_image_is_blanked_without_a_label():
+    out = redact(_page_with_images((300, 300, 306, 304)), [], blank_images=True)
+    assert not has_images(out)
+    assert "[IMAGE]" not in _text(out)
+
+
+def test_whole_page_text_includes_text_off_the_visible_page():
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((72, 72), "Shown", fontsize=11)
+        page.insert_text((72, 700), "Cropped", fontsize=11)
+        page.insert_text((72, 900), "Offpage", fontsize=11)
+        page.set_cropbox(pymupdf.Rect(0, 0, 595, 600))
+        pdf = doc.tobytes()
+    assert page_texts(pdf) == ["Shown\n"]
+    assert page_texts(pdf, whole=True) == ["Shown\nCropped\nOffpage\n"]
 
 
 def test_redact_rejects_a_page_out_of_range():
@@ -133,6 +178,40 @@ def test_redacted_copy_drops_metadata_and_attachments():
     with pymupdf.open(stream=out, filetype="pdf") as doc:
         assert not any(doc.metadata.get(k) for k in ("title", "author"))
         assert doc.embfile_names() == []
+
+
+def _marked_content_pdf() -> bytes:
+    """ "Hello" drawn inside marked content whose /ActualText names someone,
+    followed by an empty marked-content span with an /Alt naming someone else."""
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((72, 72), "Hello", fontsize=11)
+        xref = page.get_contents()[0]
+        doc.update_stream(
+            xref,
+            b"/Span <</ActualText (Jane Doe)>> BDC\n"
+            + doc.xref_stream(xref)
+            + b"\nEMC\n/Span <</Alt (Tom Brown)>> BDC EMC\n",
+        )
+        return doc.tobytes()
+
+
+def test_page_text_reads_actual_text_but_not_alt():
+    """Pins what the SAR residual check sees in marked content (MuPDF 1.28):
+    ``/ActualText`` replaces the glyphs it spans, so a name in it is caught
+    (and the glyphs are not read); ``/Alt`` is not read at all."""
+    assert page_texts(_marked_content_pdf()) == ["Jane Doe\n"]
+
+
+def test_layer_names_are_blanked_and_checked():
+    with pymupdf.open(stream=PDF, filetype="pdf") as doc:
+        ocg = doc.add_ocg("Jane Doe's notes")
+        doc[0].insert_text((72, 400), "On a layer", fontsize=11, oc=ocg)
+        src = doc.tobytes()
+    assert "layer names" in hidden_content(src)
+    out = redact(src, [])
+    assert hidden_content(out) == []
+    assert b"Jane" not in pymupdf.open(stream=out, filetype="pdf").tobytes(expand=255)
 
 
 def test_an_unreadable_pdf_is_a_value_error():
@@ -175,6 +254,33 @@ def test_a_labelled_box_lands_on_a_rotated_page():
     (hit,) = find_text(src, ["Jane Doe"])
     out = redact(src, [LabelledRegion(page=1, bbox=hit["bbox"], label="[P1]")])
     assert "Jane Doe" not in _text(out) and "[P1]" in _text(out)
+
+
+def _small_print_pdf() -> bytes:
+    with pymupdf.open() as doc:
+        doc.new_page().insert_text((72, 100), "Seen by Doe today", fontsize=7)
+        return doc.tobytes()
+
+
+def test_a_label_shrinks_to_fit_a_small_box():
+    """At 11pt "[PERSON_3]" overflows a 7pt surname; it prints smaller instead."""
+    src = _small_print_pdf()
+    (hit,) = find_text(src, ["Doe"])
+    out = redact(src, [LabelledRegion(page=1, bbox=hit["bbox"], label="[P_3]")])
+    assert "Doe" not in _text(out)
+    assert "[P_3]" in _text(out)
+
+
+def test_a_label_too_long_for_its_box_is_left_off_and_the_box_applied():
+    src = _small_print_pdf()
+    (hit,) = find_text(src, ["Doe"])
+    out = redact(
+        src, [LabelledRegion(page=1, bbox=hit["bbox"], label="[PERSON_12345]")]
+    )
+    text = _text(out)
+    assert "Doe" not in text
+    assert "[" not in text and "PERSON" not in text  # no partial label either
+    assert "Seen by" in text
 
 
 def test_stage_reports_every_term_it_could_not_stage():

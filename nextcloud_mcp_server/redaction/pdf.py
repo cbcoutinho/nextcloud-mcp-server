@@ -34,10 +34,19 @@ MAX_TERM_CHARS = 200
 MAX_LABEL_CHARS = 60
 # pymupdf's PDF_REDACT_* values (set at runtime, so invisible to type checkers).
 REDACT_IMAGE_PIXELS = 2
+REDACT_IMAGE_REMOVE = 1
 REDACT_LINE_ART_IF_TOUCHED = 2
 REDACT_TEXT_REMOVE = 0
 # pymupdf.TEXT_ALIGN_CENTER, likewise.
 _ALIGN_CENTER = 1
+# A label starts at this size and shrinks in steps until it fits its box; below
+# the minimum the box stays unlabelled rather than printing illegible text.
+LABEL_FONT_SIZE = 11.0
+MIN_LABEL_FONT_SIZE = 4.0
+_LABEL_FONT_STEP = 0.5
+_WHITE = (1, 1, 1)
+# What a blanked picture's box says.
+IMAGE_LABEL = "[IMAGE]"
 
 
 class RedactTerm(BaseModel):
@@ -116,10 +125,21 @@ def find_text(pdf: bytes, needles: list[str]) -> list[dict[str, Any]]:
     return found
 
 
-def page_texts(pdf: bytes) -> list[str]:
-    """Each page's text layer, in page order."""
+def page_texts(pdf: bytes, *, whole: bool = False) -> list[str]:
+    """Each page's text layer, in page order.
+
+    By default only the visible text, as ``get_text`` clips to the CropBox
+    and the MediaBox. ``whole`` reads every character in the content
+    streams, including text cropped off or drawn outside the page, which a
+    viewer shows again once the CropBox is reset.
+    """
     with pymupdf_serialized(), open_pdf(pdf) as doc:
-        return [page.get_text() for page in doc]
+        if not whole:
+            return [page.get_text() for page in doc]
+        flags = pymupdf.TEXTFLAGS_TEXT & ~pymupdf.TEXT_MEDIABOX_CLIP
+        return [
+            page.get_text(flags=flags, clip=pymupdf.INFINITE_RECT()) for page in doc
+        ]
 
 
 # Review group for each pattern-detected type; a person gets their own group.
@@ -213,14 +233,25 @@ def stage(
     return Staging(texts, terms, regions, hits, too_broad, short)
 
 
-def redact(pdf: bytes, regions: Sequence[Region]) -> bytes:
+def redact(
+    pdf: bytes, regions: Sequence[Region], *, blank_images: bool = False
+) -> bytes:
     """``pdf`` with everything under each region removed, as a new PDF.
 
     Text under a box is removed, not covered; scan pixels under it are blanked
     and line art it touches goes too. A :class:`LabelledRegion` with a label
-    prints it, white on the black box. Metadata, XMP and embedded files are
-    stripped. Raises ValueError for a region off the document.
+    prints it, white on the black box, shrinking it to fit down to
+    :data:`MIN_LABEL_FONT_SIZE`; a label that cannot fit even then is left
+    off, and the box is applied all the same. Metadata, XMP, embedded files
+    and every other place a PDF can hold text outside its pages' text layer
+    (see :func:`_strip_hidden`) are stripped. With ``blank_images`` every
+    raster image (each placement, inline images and images inside form
+    XObjects too) is removed and replaced by a black box labelled
+    :data:`IMAGE_LABEL`, as a name in a picture has no text to find; a caller
+    that must fail closed checks :func:`has_images` on the result. Raises
+    ValueError for a region off the document.
     """
+    labels: list[tuple[int, pymupdf.Rect, str]] = []
     with pymupdf_serialized(), open_pdf(pdf) as doc:
         for r in regions:
             if not 1 <= r.page <= doc.page_count:
@@ -232,32 +263,176 @@ def redact(pdf: bytes, regions: Sequence[Region]) -> bytes:
             # page; redaction annotations take unrotated page coordinates.
             shown = pymupdf.Rect(x0 * w, y0 * h, x1 * w, y1 * h)
             rect = shown * page.derotation_matrix
+            page.add_redact_annot(rect, fill=(0, 0, 0))
             label = getattr(r, "label", None)
             if label:
-                page.add_redact_annot(
-                    rect,
-                    text=label,
-                    fill=(0, 0, 0),
-                    text_color=(1, 1, 1),
-                    align=_ALIGN_CENTER,
-                )
-            else:
-                page.add_redact_annot(rect, fill=(0, 0, 0))
+                labels.append((r.page - 1, rect, label))
+        if blank_images:
+            labels += _box_images(doc)
         for page in doc:
             # Scans are one page-sized image, so blank only the pixels under a
-            # box (removing the image would drop the whole page). Line art the
-            # box touches goes too.
+            # box (removing the image would drop the whole page), unless every
+            # image goes. Line art the box touches goes too.
             page.apply_redactions(
-                images=REDACT_IMAGE_PIXELS,
+                images=REDACT_IMAGE_REMOVE if blank_images else REDACT_IMAGE_PIXELS,
                 graphics=REDACT_LINE_ART_IF_TOUCHED,
                 text=REDACT_TEXT_REMOVE,
             )
+        # Labels go on after the redactions, so removing text cannot take them.
+        for number, rect, label in labels:
+            _draw_label(doc[number], rect, label)
         # Metadata, XMP and attachments can repeat what was redacted; drop them.
         doc.set_metadata({})
         doc.del_xml_metadata()
         for name in doc.embfile_names():
             doc.embfile_del(name)
+        _strip_hidden(doc)
         return doc.tobytes(garbage=3, deflate=True)
+
+
+def _box_images(doc: pymupdf.Document) -> list[tuple[int, pymupdf.Rect, str]]:
+    """Put a redaction box over every image placement in ``doc``.
+
+    Returns the boxes to label. ``get_image_info`` lists each placement,
+    inline images and images drawn by form XObjects included, in unrotated
+    page space as redaction annotations take. A placement wholly off the
+    page gets no box; :func:`has_images` still finds it.
+    """
+    boxes: list[tuple[int, pymupdf.Rect, str]] = []
+    for number in range(doc.page_count):
+        page = doc[number]
+        for info in page.get_image_info():
+            rect = pymupdf.Rect(info["bbox"]) & page.mediabox
+            if rect.is_empty:
+                continue
+            page.add_redact_annot(rect, fill=(0, 0, 0))
+            boxes.append((number, rect, IMAGE_LABEL))
+    return boxes
+
+
+def has_images(pdf: bytes) -> bool:
+    """Whether ``pdf`` still holds any raster image, placed or not."""
+    with pymupdf_serialized(), open_pdf(pdf) as doc:
+        if any(
+            doc.xref_get_key(xref, "Subtype") == ("name", "/Image")
+            for xref in range(1, doc.xref_length())
+        ):
+            return True
+        return any(page.get_image_info() for page in doc)
+
+
+# Catalog entries that can carry text outside the pages' text layer: the
+# outline, form fields, document JavaScript and named destinations (the Names
+# tree), open actions, page labels, alt/actual text in the structure tree,
+# optional-content (layer) names, and private application data.
+_HIDDEN_CATALOG_KEYS = (
+    "Outlines",
+    "AcroForm",
+    "Names",
+    "Dests",
+    "OpenAction",
+    "AA",
+    "PageLabels",
+    "StructTreeRoot",
+    "PieceInfo",
+    "Threads",
+    "SpiderInfo",
+    "Collection",
+    "OCProperties",
+)
+# Page entries likewise: annotations (notes, free text, popups, form widgets,
+# links), page actions, the pre-redaction thumbnail, private data and the
+# page's own XMP metadata stream.
+_HIDDEN_PAGE_KEYS = ("Annots", "AA", "Thumb", "PieceInfo", "B", "Metadata")
+
+
+def _strip_hidden(doc: pymupdf.Document) -> None:
+    """Remove everything that holds text outside the pages' text layer.
+
+    ``get_text`` never reads these, so a name in them would survive both the
+    redaction and any residual check over the page text. Runs after the
+    redactions are applied, so no redaction annotation is left to keep.
+    """
+    doc.set_toc([])
+    catalog = doc.pdf_catalog()
+    for key in _HIDDEN_CATALOG_KEYS:
+        doc.xref_set_key(catalog, key, "null")
+    for page in doc:
+        for key in _HIDDEN_PAGE_KEYS:
+            doc.xref_set_key(page.xref, key, "null")
+    # A layer's name stays reachable from the page resources of the content it
+    # marks, so dropping OCProperties alone keeps it.
+    for xref in _layers(doc):
+        doc.xref_set_key(xref, "Name", "()")
+
+
+def _layers(doc: pymupdf.Document) -> list[int]:
+    """Every optional-content group (layer) object in ``doc``, named or not."""
+    return [
+        xref
+        for xref in range(1, doc.xref_length())
+        if doc.xref_get_key(xref, "Type") == ("name", "/OCG")
+    ]
+
+
+def hidden_content(pdf: bytes) -> list[str]:
+    """What in ``pdf`` can hold text outside its pages' text layer.
+
+    Empty for anything :func:`redact` produced; a caller that must fail
+    closed checks it rather than trusting the stripping.
+    """
+    found: set[str] = set()
+    with pymupdf_serialized(), open_pdf(pdf) as doc:
+        if doc.get_toc():
+            found.add("outline")
+        if doc.embfile_count():
+            found.add("embedded files")
+        catalog = doc.pdf_catalog()
+        for key in _HIDDEN_CATALOG_KEYS:
+            if doc.xref_get_key(catalog, key)[0] != "null":
+                found.add(key)
+        for page in doc:
+            if page.first_annot or page.first_widget or page.get_links():
+                found.add("annotations")
+            for key in _HIDDEN_PAGE_KEYS:
+                if doc.xref_get_key(page.xref, key)[0] != "null":
+                    found.add(key)
+        if any(doc.xref_get_key(x, "Name")[1] for x in _layers(doc)):
+            found.add("layer names")
+    return sorted(found)
+
+
+def _draw_label(page: pymupdf.Page, rect: pymupdf.Rect, label: str) -> bool:
+    """Print ``label`` centred in ``rect`` at the largest size that fits.
+
+    PyMuPDF's own redaction label silently draws nothing when its text does
+    not fit, which leaves narrow hits (a short surname in small type) as blank
+    boxes, so the label is drawn here. Returns whether it was printed.
+    """
+    size = LABEL_FONT_SIZE
+    while size >= MIN_LABEL_FONT_SIZE:
+        if pymupdf.get_text_length(label, fontsize=size) > rect.width:
+            # One line only: a label wrapped mid-word reads as two fragments.
+            size -= _LABEL_FONT_STEP
+            continue
+        shape = page.new_shape()
+        spare = shape.insert_textbox(
+            rect, label, fontsize=size, color=_WHITE, align=_ALIGN_CENTER
+        )
+        if spare >= 0:
+            # Fits: redraw it centred vertically in the spare height.
+            shape = page.new_shape()
+            shape.insert_textbox(
+                rect + (0, spare / 2, 0, spare / 2),
+                label,
+                fontsize=size,
+                color=_WHITE,
+                align=_ALIGN_CENTER,
+            )
+            shape.commit()
+            return True
+        size -= _LABEL_FONT_STEP
+    return False
 
 
 def select_pages(pdf: bytes, pages: Sequence[int]) -> bytes:

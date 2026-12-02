@@ -56,6 +56,25 @@ class FakeWebDAV:
         self.files: dict[str, bytes] = {}
         self.existing = set(existing)
         self.fail_writes_with: int | None = None
+        # file id -> (bytes, content type) of an original in Nextcloud
+        self.originals: dict[str, tuple[bytes, str]] = {}
+
+    async def find_files_by_ids(self, file_ids):
+        return [
+            {
+                "file_id": i,
+                "path": f"/private/{i}",
+                "content_type": self.originals[str(i)][1],
+                "size": len(self.originals[str(i)][0]),
+            }
+            for i in file_ids
+            if str(i) in self.originals
+        ]
+
+    async def stream_to_file(self, path, dest, *, max_bytes=None, expected_type=None):
+        data = self.originals[path.rsplit("/", 1)[1]][0]
+        dest.write_bytes(data)
+        return len(data), "application/pdf", "e"
 
     async def write_file(self, path, content, content_type=None, if_match=None):
         if self.fail_writes_with is not None:
@@ -539,3 +558,438 @@ async def test_document_text_refuses_inaccessible_file(qdrant):
     with pytest.raises(sar_export._ItemError, match="not accessible"):
         await sar_export.document_text(FakeReader(accessible=False), "dpo", item)
     assert qdrant.filters == []  # refused before touching the index
+
+
+# --- Original layout (ADR-040 v2) --------------------------------------------
+
+LETTER_LINES = [
+    "Jane Doe met Karen Smith on Monday.",
+    "Karen Smith wrote to karen@example.org later.",
+    "Nothing else of note happened here at all.",
+]
+
+
+def _text_pdf(pages: list[list[str]], fontsize: float = 11) -> bytes:
+    with pymupdf.open() as doc:
+        for lines in pages:
+            page = doc.new_page()
+            for i, line in enumerate(lines):
+                page.insert_text((72, 72 + 18 * i), line, fontsize=fontsize)
+        doc.set_metadata({"author": "Karen Smith"})
+        return doc.tobytes()
+
+
+def _image_pdf() -> bytes:
+    pix = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 50, 50), False)
+    pix.set_rect(pix.irect, (200, 200, 200))
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_image(page.rect, pixmap=pix)
+        return doc.tobytes()
+
+
+@pytest.fixture
+def originals(monkeypatch):
+    """Index text for ids 1-9 and a FakeWebDAV to put originals in."""
+    index_text = {
+        str(i): (f"Doc {i}", "Jane Doe met Karen Smith. Tom Brown chaired.")
+        for i in range(1, 10)
+    }
+
+    async def fake_document_text(nc, user_id, item):
+        return index_text[item.doc_id]
+
+    monkeypatch.setattr(sar_export, "document_text", fake_document_text)
+    return FakeWebDAV()
+
+
+async def _export(webdav, items, keep=("Jane Doe",)):
+    status = _status()
+    status.total = len(items)
+    await sar_export.run_export(
+        FakeClient(webdav), FakeNer(), status, "SAR-1", list(keep), items, []
+    )
+    zf = zipfile.ZipFile(io.BytesIO(webdav.files["/Team/SAR/SAR-1.zip"]))
+    docs = sorted(n for n in zf.namelist() if n.startswith("documents/"))
+    return status, zf, [zf.read(n) for n in docs]
+
+
+def _file(doc_id: str, **pages) -> SarItem:
+    return SarItem(doc_type="file", doc_id=doc_id, reason="r", **pages)
+
+
+def _page_count(data: bytes) -> int:
+    with pymupdf.open(stream=data, filetype="pdf") as doc:
+        return doc.page_count
+
+
+async def test_text_pdf_is_exported_as_the_redacted_original(originals):
+    pdf = _text_pdf([LETTER_LINES, ["Page two mentions Tom Brown again today."]])
+    originals.originals["1"] = (pdf, "application/pdf")
+    status, zf, (exported, note) = await _export(
+        originals, [_file("1"), SarItem(doc_type="note", doc_id="2", reason="r")]
+    )
+    text = _pdf_text(exported)
+    assert _page_count(exported) == 2
+    assert "Karen" not in text and "Tom Brown" not in text
+    assert "karen@example.org" not in text
+    assert "Jane Doe" in text  # the subject is kept
+    # Archive-wide numbering: the labels are the placeholders the index uses.
+    assert "[PERSON_1]" in text and "[PERSON_2]" in text and "[EMAIL_1]" in text
+    assert "Nothing else of note" in text  # layout kept: untouched lines stay
+    with pymupdf.open(stream=exported, filetype="pdf") as doc:
+        assert not doc.metadata.get("author")
+    assert "Reason for inclusion" in _pdf_text(note)  # the note is a text render
+    index = _pdf_text(zf.read("index.pdf"))
+    assert "Original layout" in index and "Text" in index
+    assert status.rendering is not None
+    assert (status.rendering.original_layout, status.rendering.text) == (1, 1)
+    assert status.rendering.original_layout + status.rendering.text == (
+        status.processed - status.failed
+    )
+    saved = json.loads(originals.files["/Team/SAR/SAR-1.status.json"])
+    assert saved["rendering"] == {"original_layout": 1, "text": 1}
+
+
+async def test_scans_non_pdfs_and_oversized_files_are_text_renders(
+    originals, monkeypatch
+):
+    originals.originals["1"] = (_image_pdf(), "application/pdf")
+    originals.originals["2"] = (b"Karen Smith", "text/plain")
+    originals.originals["3"] = (_text_pdf([LETTER_LINES]), "application/pdf")
+    monkeypatch.setattr(sar_export, "MAX_ORIGINAL_BYTES", 100)
+    status, _, exported = await _export(
+        originals, [_file("1"), _file("2"), _file("3"), _file("4")]
+    )
+    assert status.rendering is not None
+    assert (status.rendering.original_layout, status.rendering.text) == (0, 4)
+    for data in exported:
+        text = _pdf_text(data)
+        assert "Reason for inclusion" in text
+        assert "Karen" not in text and "[PERSON_" in text
+
+
+async def test_a_residual_hit_falls_back_to_text(originals, monkeypatch):
+    from nextcloud_mcp_server.redaction import pdf as redaction_pdf
+
+    originals.originals["1"] = (_text_pdf([LETTER_LINES]), "application/pdf")
+    # The redacted copy still reads "Karen Smith", as if every box missed.
+    monkeypatch.setattr(redaction_pdf, "redact", lambda pdf, regions, **kw: pdf)
+    status, zf, (exported,) = await _export(originals, [_file("1")])
+    text = _pdf_text(exported)
+    assert "Reason for inclusion" in text and "Karen" not in text
+    assert "[PERSON_1]" in text  # same numbering as the attempt
+    index = _pdf_text(zf.read("index.pdf"))
+    assert "fallback: text remained after redaction" in " ".join(index.split())
+    assert status.rendering is not None and status.rendering.text == 1
+
+
+async def test_an_unlocatable_hit_falls_back_to_text(originals, monkeypatch):
+    from nextcloud_mcp_server.redaction import pdf as redaction_pdf
+
+    originals.originals["1"] = (_text_pdf([LETTER_LINES]), "application/pdf")
+    monkeypatch.setattr(redaction_pdf, "find_text", lambda pdf, needles: [])
+    status, zf, (exported,) = await _export(originals, [_file("1")])
+    assert "Karen" not in _pdf_text(exported)
+    index = " ".join(_pdf_text(zf.read("index.pdf")).split())
+    assert "could not be located" in index
+    assert status.rendering is not None and status.rendering.original_layout == 0
+
+
+async def test_a_pymupdf_error_falls_back_for_that_document_only(
+    originals, monkeypatch
+):
+    from nextcloud_mcp_server.redaction import pdf as redaction_pdf
+
+    def broken(pdf, regions, **kw):
+        raise RuntimeError("mupdf")
+
+    originals.originals["1"] = (_text_pdf([LETTER_LINES]), "application/pdf")
+    monkeypatch.setattr(redaction_pdf, "redact", broken)
+    status, _, (exported, _) = await _export(originals, [_file("1"), _file("2")])
+    assert status.state == "done"
+    assert "Karen" not in _pdf_text(exported)
+    assert status.rendering is not None and status.rendering.text == 2
+
+
+async def test_a_page_range_exports_only_those_pages_of_the_original(originals):
+    pages = [
+        ["Page one is about Tom Brown and others."],
+        ["Page two is about Karen Smith alone here."],
+        ["Page three is about Tom Brown once more."],
+    ]
+    originals.originals["1"] = (_text_pdf(pages), "application/pdf")
+    status, _, (exported,) = await _export(
+        originals, [_file("1", page_start=2, page_end=2)]
+    )
+    text = _pdf_text(exported)
+    assert _page_count(exported) == 1
+    assert "Page two" in text and "Page one" not in text and "Page three" not in text
+    assert "Karen" not in text and "[PERSON_" in text
+    assert status.rendering is not None and status.rendering.original_layout == 1
+
+
+async def test_a_name_in_small_print_is_boxed_even_without_room_for_a_label(
+    originals,
+):
+    pdf = _text_pdf([["Seen by Karen Smith and Jane Doe on the day."]], fontsize=3)
+    originals.originals["1"] = (pdf, "application/pdf")
+    status, _, (exported,) = await _export(originals, [_file("1")])
+    text = _pdf_text(exported)
+    assert "Karen" not in text and "Smith" not in text
+    assert "Jane Doe" in text
+    assert status.rendering is not None and status.rendering.original_layout == 1
+
+
+def _pdf_with_hidden_names() -> bytes:
+    """A text PDF that also names someone in a note, a form field, a bookmark,
+    a mailto link, a page label, document JavaScript, a layer name and a page
+    XMP stream."""
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        for i, line in enumerate(LETTER_LINES):
+            page.insert_text((72, 72 + 18 * i), line, fontsize=11)
+        page.add_text_annot((400, 72), "Ask Karen Smith about this")
+        page.add_freetext_annot(pymupdf.Rect(300, 600, 500, 640), "Karen Smith")
+        field = pymupdf.Widget()
+        field.field_type = pymupdf.PDF_WIDGET_TYPE_TEXT
+        field.field_name = "contact"
+        field.field_value = "Karen Smith"
+        field.rect = pymupdf.Rect(72, 300, 300, 330)
+        page.add_widget(field)
+        page.insert_link(
+            {
+                "kind": pymupdf.LINK_URI,
+                "from": pymupdf.Rect(72, 400, 300, 420),
+                "uri": "mailto:karen.smith@example.org",
+            }
+        )
+        doc.set_toc([[1, "Letter from Karen Smith", 1]])
+        doc.set_page_labels([{"startpage": 0, "prefix": "Karen-", "style": "D"}])
+        catalog = doc.pdf_catalog()
+        js = doc.get_new_xref()
+        doc.update_object(js, "<< /S /JavaScript /JS (app.alert('Karen Smith')) >>")
+        doc.xref_set_key(catalog, "OpenAction", f"{js} 0 R")
+        # A layer named after someone, and a page-level XMP stream.
+        ocg = doc.add_ocg("Notes by Karen Smith")
+        page.insert_text((72, 500), "On a layer", fontsize=11, oc=ocg)
+        xmp = doc.get_new_xref()
+        doc.update_object(xmp, "<< /Type /Metadata /Subtype /XML >>")
+        doc.update_stream(xmp, b"<x:xmpmeta><dc:creator>Karen Smith</dc:creator>")
+        doc.xref_set_key(page.xref, "Metadata", f"{xmp} 0 R")
+        return doc.tobytes()
+
+
+def _every_pdf_object(data: bytes) -> str:
+    """Every object and decompressed stream in ``data``, as text."""
+    parts = []
+    with pymupdf.open(stream=data, filetype="pdf") as doc:
+        for xref in range(1, doc.xref_length()):
+            parts.append(doc.xref_object(xref))
+            if doc.xref_is_stream(xref):
+                parts.append((doc.xref_stream(xref) or b"").decode("latin-1"))
+    return "\n".join(parts)
+
+
+async def test_names_outside_the_page_text_are_stripped_from_the_original(
+    originals,
+):
+    pdf = _pdf_with_hidden_names()
+    assert "Karen" in _every_pdf_object(pdf)  # the fixture does carry them
+    originals.originals["1"] = (pdf, "application/pdf")
+    status, _, (exported,) = await _export(originals, [_file("1")])
+    assert status.rendering is not None and status.rendering.original_layout == 1
+    assert "Karen" not in _every_pdf_object(exported)
+    assert "karen" not in _every_pdf_object(exported)
+    # Independent of ``hidden_content``: the saved file's raw bytes carry no
+    # name, and every hidden-content key left in a catalog or page dictionary
+    # is null, which the PDF spec treats as absent (ISO 32000 7.3.7).
+    assert b"Karen" not in exported and b"karen" not in exported
+    for key in (
+        b"/Annots",
+        b"/AcroForm",
+        b"/Outlines",
+        b"/OpenAction",
+        b"/Names",
+        b"/OCProperties",
+        b"/Metadata",
+    ):
+        assert re.findall(re.escape(key) + rb"(?!\s*null\b)", exported) == [], key
+    assert b"/JS" not in exported and b"/JavaScript" not in exported
+    with pymupdf.open(stream=exported, filetype="pdf") as doc:
+        assert doc.get_toc() == []
+        page = doc[0]
+        assert page.first_annot is None and page.first_widget is None
+        assert page.get_links() == []
+        assert not doc.is_form_pdf
+    assert "[PERSON_1]" in _pdf_text(exported)
+
+
+async def test_a_failed_item_drops_its_spooled_original_at_once(originals, monkeypatch):
+    real_spool, real_write = sar_export.spool_original, sar_export._write_status
+    spooled = []
+
+    async def spool_then_fail(nc, doc, dest):
+        await real_spool(nc, doc, dest)
+        assert dest.exists()
+        spooled.append(dest)
+        raise sar_export._ItemError("gone")
+
+    async def write_status(nc, status):
+        # Written right after each item in pass 1: the spool file is gone by
+        # then, not left until the export's temp dir closes.
+        assert not any(p.exists() for p in spooled)
+        await real_write(nc, status)
+
+    monkeypatch.setattr(sar_export, "spool_original", spool_then_fail)
+    monkeypatch.setattr(sar_export, "_write_status", write_status)
+    originals.originals["1"] = (_text_pdf([LETTER_LINES]), "application/pdf")
+    status, _, exported = await _export(originals, [_file("1")])
+    assert spooled and exported == [] and status.failed == 1
+
+
+async def test_a_name_in_actual_text_does_not_survive(originals):
+    # MuPDF reads /ActualText as the page text, so NER, staging and the
+    # residual check all see the name (test_redaction_pdf pins that).
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        for i, line in enumerate(LETTER_LINES[2:] + ["Signed:"]):
+            page.insert_text((72, 72 + 18 * i), line, fontsize=11)
+        xref = page.get_contents()[0]
+        stream = doc.xref_stream(xref)
+        doc.update_stream(
+            xref,
+            stream.replace(
+                b"BT", b"/Span <</ActualText (Karen Smith)>> BDC BT", 1
+            ).rsplit(b"ET", 1)[0]
+            + b"ET EMC\nQ\n",
+        )
+        pdf = doc.tobytes()
+    assert "Karen Smith" in _pdf_text(pdf)
+    originals.originals["1"] = (pdf, "application/pdf")
+    _, _, (exported,) = await _export(originals, [_file("1")])
+    assert "Karen" not in _pdf_text(exported)
+
+
+async def test_hidden_content_left_after_redaction_falls_back(originals, monkeypatch):
+    from nextcloud_mcp_server.redaction import pdf as redaction_pdf
+
+    originals.originals["1"] = (_text_pdf([LETTER_LINES]), "application/pdf")
+    monkeypatch.setattr(redaction_pdf, "hidden_content", lambda pdf: ["annotations"])
+    status, zf, (exported,) = await _export(originals, [_file("1")])
+    assert "Reason for inclusion" in _pdf_text(exported)
+    index = " ".join(_pdf_text(zf.read("index.pdf")).split())
+    assert "outside the page text" in index
+    assert status.rendering is not None and status.rendering.text == 1
+
+
+async def test_a_page_with_unmapped_glyphs_is_a_text_render(originals, monkeypatch):
+    originals.originals["1"] = (_text_pdf([LETTER_LINES]), "application/pdf")
+    real_get_text = pymupdf.Page.get_text
+    with monkeypatch.context() as m:
+        # U+FFFD: glyphs the text layer cannot map, e.g. a name in a font
+        # without a ToUnicode map.
+        m.setattr(
+            pymupdf.Page,
+            "get_text",
+            lambda self, *a, **k: real_get_text(self, *a, **k) + "\ufffd" * 3,
+        )
+        status, zf, (exported,) = await _export(originals, [_file("1")])
+    assert status.rendering is not None
+    assert (status.rendering.original_layout, status.rendering.text) == (0, 1)
+    assert "Reason for inclusion" in _pdf_text(exported)
+
+
+def _picture_of(text: str) -> pymupdf.Pixmap:
+    """A raster image of ``text``: a signature or a scanned stamp."""
+    with pymupdf.open() as src:
+        page = src.new_page(width=250, height=200)
+        page.insert_text((20, 100), text, fontsize=24)
+        return page.get_pixmap()
+
+
+def _no_images_left(data: bytes) -> bool:
+    with pymupdf.open(stream=data, filetype="pdf") as doc:
+        return not any(
+            doc.xref_get_key(x, "Subtype") == ("name", "/Image")
+            for x in range(1, doc.xref_length())
+        ) and not any(page.get_image_info() for page in doc)
+
+
+async def test_a_name_in_a_picture_does_not_reach_the_original(originals):
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        for i, line in enumerate(LETTER_LINES):
+            page.insert_text((72, 72 + 18 * i), line, fontsize=11)
+        # About 10% of the page: under the scan threshold, so original layout.
+        page.insert_image(
+            pymupdf.Rect(72, 300, 322, 500), pixmap=_picture_of("Tom Brown")
+        )
+        pdf = doc.tobytes()
+    originals.originals["1"] = (pdf, "application/pdf")
+    status, _, (exported,) = await _export(originals, [_file("1")])
+    assert status.rendering is not None and status.rendering.original_layout == 1
+    assert _no_images_left(exported)
+    assert "[IMAGE]" in _pdf_text(exported)
+
+
+async def test_every_kind_of_image_placement_is_blanked(originals):
+    pix = _picture_of("Tom Brown")
+    with pymupdf.open() as src:
+        form = src.new_page(width=125, height=100)
+        form.insert_image(form.rect, pixmap=pix)
+        with pymupdf.open() as doc:
+            page = doc.new_page()
+            for i, line in enumerate(LETTER_LINES):
+                page.insert_text((72, 72 + 18 * i), line, fontsize=11)
+            # One image placed twice, once more inside a form XObject.
+            page.insert_image(pymupdf.Rect(72, 300, 197, 400), pixmap=pix)
+            page.insert_image(pymupdf.Rect(222, 300, 347, 400), pixmap=pix)
+            page.show_pdf_page(pymupdf.Rect(72, 450, 197, 550), src, 0)
+            # And an inline image.
+            page.clean_contents()
+            xref = page.get_contents()[0]
+            inline = b"\nq 60 0 0 40 400 100 cm BI /W 2 /H 1 /CS /G /BPC 8 ID \x80\x40 EI Q\n"
+            doc.update_stream(xref, page.read_contents() + inline)
+            pdf = doc.tobytes()
+    with pymupdf.open(stream=pdf, filetype="pdf") as doc:
+        assert len(doc[0].get_image_info()) == 4
+    originals.originals["1"] = (pdf, "application/pdf")
+    status, _, (exported,) = await _export(originals, [_file("1")])
+    assert status.rendering is not None and status.rendering.original_layout == 1
+    assert _no_images_left(exported)
+    assert "Karen" not in _pdf_text(exported)
+
+
+async def test_an_image_that_cannot_be_blanked_falls_back(originals, monkeypatch):
+    from nextcloud_mcp_server.redaction import pdf as redaction_pdf
+
+    originals.originals["1"] = (_text_pdf([LETTER_LINES]), "application/pdf")
+    monkeypatch.setattr(redaction_pdf, "has_images", lambda pdf: True)
+    status, zf, (exported,) = await _export(originals, [_file("1")])
+    assert "Reason for inclusion" in _pdf_text(exported)
+    index = " ".join(_pdf_text(zf.read("index.pdf")).split())
+    assert "an image could not be blanked" in index
+    assert status.rendering is not None and status.rendering.text == 1
+
+
+@pytest.mark.parametrize("y", [700, 900], ids=["below-cropbox", "outside-mediabox"])
+async def test_text_outside_the_visible_page_is_not_recoverable(originals, y):
+    with pymupdf.open() as doc:
+        page = doc.new_page()  # 595 x 842
+        for i, line in enumerate(LETTER_LINES):
+            page.insert_text((72, 72 + 18 * i), line, fontsize=11)
+        page.insert_text((72, y), "Copy to Tom Brown", fontsize=11)
+        page.set_cropbox(pymupdf.Rect(0, 0, 595, 600))
+        pdf = doc.tobytes()
+    originals.originals["1"] = (pdf, "application/pdf")
+    status, zf, (exported,) = await _export(originals, [_file("1")])
+    with pymupdf.open(stream=exported, filetype="pdf") as doc:
+        page = doc[0]
+        page.set_cropbox(page.mediabox)
+        flags = pymupdf.TEXTFLAGS_TEXT & ~pymupdf.TEXT_MEDIABOX_CLIP
+        whole = page.get_text(flags=flags, clip=pymupdf.INFINITE_RECT())
+    assert "Tom" not in whole and "Brown" not in whole
+    index = " ".join(_pdf_text(zf.read("index.pdf")).split())
+    assert "text outside the visible page area" in index
+    assert status.rendering is not None and status.rendering.text == 1
