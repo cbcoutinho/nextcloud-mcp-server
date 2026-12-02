@@ -30,7 +30,8 @@
   with a tool, or a selection staged from the selection bar. Staged → Preview → Save copy | Back.
 
   Tools it calls (via the host's tools/call proxy):
-    read_document_bytes(file_id, offset, etag)           app-only, a page of PDF bytes for pdf.js
+    read_document_bytes(file_id, offset, etag)           app-only, a page of PDF or image bytes
+    read_document_text(file_id, offset, etag)            app-only, a page of a text file
     read_document_chunks(file_id, cursor)                app-only, the passage pages open_document left out
     detect_personal_data(file_id)                        app-only, NER + pattern proposals, writes nothing
     preview_changes(file_id, changes[], etag)            app-only, only the changed pages, writes nothing
@@ -154,6 +155,11 @@
   .textLayer .endOfContent.active { top: 0; }
   body.drawing .textLayer { pointer-events: none; }
   .empty { color: var(--muted); text-align: center; margin-top: 15%; padding: 0 16px; }
+  /* text and image modes (ADR-043 §5) */
+  pre.text { margin: 0 auto; max-width: calc(900px * var(--zoom, 1)); padding: 16px; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: var(--radius);
+    white-space: pre-wrap; overflow-wrap: anywhere; font: calc(13px * var(--zoom, 1)) / 1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  pre.text mark { background: rgba(0,130,201,.18); color: inherit; outline: 2px solid var(--accent); border-radius: 2px; }
+  img.image { display: block; margin: 0 auto; max-width: calc(100% * var(--zoom, 1)); height: auto; background: #fff; box-shadow: 0 1px 8px rgba(0,0,0,.25); }
 
   /* ---- floating selection bar ---- */
   #selbar { position: fixed; z-index: 30; display: flex; gap: 4px; align-items: center; padding: 4px; background: var(--bg); border: 1px solid var(--border); border-radius: calc(var(--radius) + 2px); box-shadow: var(--shadow); max-width: calc(100vw - 16px); }
@@ -480,7 +486,8 @@ async function onToolResult(result, reopening = false) {
   if (!sc || !Array.isArray(sc.chunks) || !hostCaps.serverTools) return showLaunchText(result, sc);
   doc?.pdf?.destroy();   // free the previous version's pdf.js document
   doc = sc; doc.reopened = reopening; selected = new Set(); textSel = null; toast(""); endPreview(); setTool("select");
-  document.body.classList.toggle("readonly", doc.can?.save === false);
+  // Only PDFs can be redacted, so other files get the same no-save controls as can.save false.
+  document.body.classList.toggle("readonly", doc.can?.save === false || doc.mode !== "pdf");
   document.querySelector('[data-tab="passages"]').hidden = !doc.chunks.length;
   if (!doc.chunks.length && drawerTab === "passages") drawerTab = "changes";
   // Regions the model proposed (open_document redact_text=…): staged for review, never saved by the model.
@@ -529,9 +536,9 @@ async function loadOtherChunkPages() {
 }
 
 // ---- pages ------------------------------------------------------------------
-// Paged, etag-guarded read of the PDF (ADR-043 §5). A stale etag throws with
+// Paged, etag-guarded read of the PDF or image (ADR-043 §5). A stale etag throws with
 // e.result.structuredContent.conflict set.
-async function readPdfBytes() {
+async function readFileBytes() {
   const parts = [];
   let offset = 0, size = 1;
   while (offset < size) {
@@ -546,6 +553,65 @@ async function readPdfBytes() {
   let at = 0;
   for (const part of parts) { out.set(part, at); at += part.length; }
   return out;
+}
+
+// The same for a text file, in characters; a stale etag throws the same way.
+async function readFileText() {
+  const parts = [];
+  let offset = 0, size = 1;
+  while (offset < size) {
+    const sc = (await callTool("read_document_text", { file_id: doc.file_id, offset, etag: doc.etag })).structuredContent;
+    if (!sc.length) break;   // never loop on an empty page
+    parts.push(sc.text);
+    offset += sc.length; size = sc.size;
+    setStatus("Loading… " + Math.round((100 * offset) / size) + "%");
+  }
+  if (offset < size) throw new Error("Short read: got " + offset + " of " + size + " characters. Reopen the file.");
+  return parts.join("");
+}
+
+// Text and image modes: one block, no pages. Text marks one passage at a time by its
+// offsets, which count code points like the server's (hence Array.from, not UTF-16 indexes).
+async function renderOther(host) {
+  const opened = doc;
+  setStatus("Loading…");
+  let content;
+  try {
+    content = doc.mode === "text" ? await readFileText() : await readFileBytes();
+  } catch (e) {
+    if (e.result?.structuredContent?.conflict) return reopenChanged();
+    throw e;
+  }
+  if (doc !== opened) return;   // another file was opened meanwhile
+  if (doc.mode === "text") {
+    doc.text = content;
+    const pre = document.createElement("pre");
+    pre.className = "text"; pre.textContent = content;
+    host.append(pre);
+    setStatus(content.length + " characters");
+    return;
+  }
+  const img = document.createElement("img");
+  img.className = "image"; img.alt = doc.title || doc.path || "";
+  const url = URL.createObjectURL(new Blob([content], { type: doc.mime_type || "" }));
+  img.onload = () => URL.revokeObjectURL(url);
+  img.onerror = () => {
+    URL.revokeObjectURL(url);
+    host.innerHTML = '<div class="empty"></div>';
+    host.firstChild.textContent = "This image could not be shown (" + (doc.mime_type || "unknown type") + ").";
+  };
+  img.src = url;
+  host.append(img);
+  setStatus("");
+}
+function markText(i) {
+  const pre = document.querySelector("pre.text"), c = chunkById(i);
+  if (!pre || !c || c.start == null || c.end == null) return null;
+  doc.textPoints ??= Array.from(doc.text);
+  const pts = doc.textPoints, m = document.createElement("mark");
+  m.dataset.chunk = i; m.textContent = pts.slice(c.start, c.end).join("");
+  pre.replaceChildren(pts.slice(0, c.start).join(""), m, pts.slice(c.end).join(""));
+  return m;
 }
 
 // The file changed since it was opened. Reopen it once, clearing staged changes
@@ -569,7 +635,8 @@ async function renderPages(preview) {
   const host = $("pages");
   const keep = [host.scrollLeft, host.scrollTop];   // preview/back/save re-render: stay on the same spot
   host.innerHTML = ""; sizer.disconnect();
-  const isPdf = /pdf/i.test(doc.mime_type || "") || /\.pdf$/i.test(doc.path || "");
+  if (doc.mode === "text" || doc.mode === "image") return renderOther(host);
+  const isPdf = doc.mode === "pdf";
   if (isPdf) await pdfjsReady;
   if (!isPdf || !window.pdfjsLib) {
     host.innerHTML = '<div class="empty"></div>';
@@ -587,7 +654,7 @@ async function renderPages(preview) {
     setStatus("Loading…");
     let bytes;
     try {
-      bytes = await readPdfBytes();
+      bytes = await readFileBytes();
     } catch (e) {
       if (e.result?.structuredContent?.conflict) return reopenChanged();
       throw e;
@@ -877,6 +944,7 @@ function scrollPagesTo(el, center = true) {
   });
 }
 function scrollToChunk(i) {
+  if (doc.mode === "text") { const m = markText(i); if (m) scrollPagesTo(m); return; }
   const r = document.querySelector('rect.chunk[data-chunk="' + i + '"]');
   if (r) scrollPagesTo(r);
   else { const c = chunkById(i); const card = c && document.querySelector('.page[data-page="' + c.page + '"]'); if (card) scrollPagesTo(card, false); }

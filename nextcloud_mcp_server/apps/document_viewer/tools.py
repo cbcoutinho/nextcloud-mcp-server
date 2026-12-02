@@ -45,6 +45,10 @@ from nextcloud_mcp_server.redaction.pdf import (
     select_pages,
     stage,
 )
+from nextcloud_mcp_server.utils.text_edit import (
+    is_editable_text,
+    normalize_content_type,
+)
 from nextcloud_mcp_server.vector.placeholder import (
     exclude_image_points,
     get_placeholder_filter,
@@ -61,6 +65,8 @@ MAX_BYTES = 25 * 1024 * 1024
 # shortcut: provisional per-call cap for paged reads; set it from the measured
 # host result limits (ADR-043 open question 1, Deck card #1779).
 READ_PAGE_BYTES = 2 * 1024 * 1024
+# shortcut: provisional per-call cap for text pages, in characters; #1779 as above.
+READ_TEXT_CHARS = 1_000_000
 # apply_changes' scopes; open_document reports can.save from the same tuple.
 SAVE_SCOPES = ("files.read", "files.write")
 # Astrolabe validates chunk_index against the same bound.
@@ -226,6 +232,9 @@ async def open_document(
         "path": path,
         "title": title,
         "mime_type": row.get("content_type") or "",
+        # How the view shows the file: pdf (pages), image, text, or null (no
+        # preview, only the passages).
+        "mode": _mode(row),
         "page_count": first.get("page_count"),
         "focus_chunk": focus,
         "chunks": chunks,
@@ -261,6 +270,21 @@ async def open_document(
 def _is_pdf(row: dict[str, Any]) -> bool:
     mime = (row.get("content_type") or "").lower()
     return "pdf" in mime or str(row.get("path", "")).lower().endswith(".pdf")
+
+
+def _is_image(row: dict[str, Any]) -> bool:
+    return normalize_content_type(row.get("content_type")).startswith("image/")
+
+
+def _mode(row: dict[str, Any]) -> Literal["pdf", "image", "text"] | None:
+    """How the viewer shows the file. An SVG is an image here, not text."""
+    if _is_pdf(row):
+        return "pdf"
+    if _is_image(row):
+        return "image"
+    if is_editable_text(row.get("content_type"), str(row.get("path", ""))):
+        return "text"
+    return None
 
 
 async def _download_pdf(client: Any, row: dict[str, Any]) -> tuple[bytes, str | None]:
@@ -492,15 +516,16 @@ async def read_document_bytes(
     length: Annotated[int, Field(ge=1, le=READ_PAGE_BYTES)] = READ_PAGE_BYTES,
     etag: str | None = None,
 ) -> CallToolResult:
-    """Return up to ``length`` bytes (base64) of a PDF from ``offset``.
+    """Return up to ``length`` bytes (base64) of a PDF or image from ``offset``.
 
     The viewer reads the file in pages until ``offset + length`` reaches
     ``size``. Pass the ``etag`` open_document returned: if the file changed
     since, the result is a conflict error carrying the current etag.
     """
     client, row = await _resolve(ctx, file_id)
-    if not _is_pdf(row):
-        raise ValueError(f"{row['path']} is not a PDF; the viewer needs a PDF")
+    mode = _mode(row)
+    if mode not in ("pdf", "image"):
+        raise ValueError(f"{row['path']} is not a PDF or an image")
     listed = row.get("size")
     if offset and listed is not None and offset >= listed:
         raise ValueError(f"offset {offset} is past the end ({listed} bytes)")
@@ -518,7 +543,11 @@ async def read_document_bytes(
         if etag is not None:
             return _conflict(current)
         raise ValueError(f"offset {offset} is past the end ({size} bytes)")
-    mime_type = "application/pdf"
+    mime_type = (
+        "application/pdf"
+        if mode == "pdf"
+        else normalize_content_type(row.get("content_type"))
+    )
     return _result(
         f"{row['path']}: bytes {offset} to {offset + len(data)} of {size} ({mime_type})",
         {
@@ -528,6 +557,57 @@ async def read_document_bytes(
             "size": size,
             "etag": current,
             "data_b64": base64.b64encode(data).decode(),
+        },
+    )
+
+
+@app_tool(
+    VIEWER_URI,
+    "files.read",
+    visibility=["app"],
+    title="Read Document Text",
+    effect="read",
+)
+async def read_document_text(
+    ctx: Context,
+    file_id: int,
+    offset: Annotated[int, Field(ge=0)] = 0,
+    window: Annotated[int, Field(ge=1, le=READ_TEXT_CHARS)] = READ_TEXT_CHARS,
+    etag: str | None = None,
+) -> CallToolResult:
+    """Return up to ``window`` characters of a text file from ``offset``.
+
+    For files open_document reports with ``mode`` "text". Offsets count
+    characters (Unicode code points) of the UTF-8 decoded file, as the index's
+    chunk offsets do. The viewer reads pages until ``offset + length`` reaches
+    ``size``. Pass the ``etag`` open_document returned: if the file changed
+    since, the result is a conflict error carrying the current etag.
+    """
+    client, row = await _resolve(ctx, file_id)
+    if _mode(row) != "text":
+        raise ValueError(f"{row['path']} is not a text file")
+    if (row.get("size") or 0) > MAX_BYTES:
+        raise ValueError(f"File is {row['size']} bytes; the cap is {MAX_BYTES}")
+    # shortcut: each page downloads the whole file (capped above) to slice by
+    # character; switch to ranged reads if large text files become common.
+    data, _, current = await client.webdav.read_file(row["path"])
+    # As in read_document_bytes, a missing current etag is not a conflict.
+    if etag is not None and current is not None and normalize_etag(etag) != current:
+        return _conflict(current)
+    text = data.decode("utf-8", errors="replace")
+    if offset and offset >= len(text):
+        raise ValueError(f"offset {offset} is past the end ({len(text)} characters)")
+    part = text[offset : offset + window]
+    mime_type = normalize_content_type(row.get("content_type")) or "text/plain"
+    return _result(
+        f"{row['path']}: characters {offset} to {offset + len(part)} of {len(text)} ({mime_type})",
+        {
+            "mime_type": mime_type,
+            "offset": offset,
+            "length": len(part),
+            "size": len(text),
+            "etag": current,
+            "text": part,
         },
     )
 
