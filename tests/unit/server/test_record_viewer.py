@@ -150,6 +150,22 @@ def res_meta(apps):
     return res.resource.meta
 
 
+@pytest.mark.parametrize(
+    ("user_scopes", "visible"),
+    [
+        ({"openid", "profile"}, False),  # no read scope: hidden, like require_scopes
+        ({"openid", "mail.read"}, True),  # one of the four is enough
+        ({"notes.read", "deck.read", "news.read", "mail.read"}, True),
+    ],
+)
+def test_tools_list_shows_open_record_to_holders_of_any_read_scope(
+    user_scopes, visible
+):
+    from nextcloud_mcp_server.auth.scope_authorization import has_required_scopes
+
+    assert has_required_scopes(rv.open_record, user_scopes) is visible
+
+
 def test_any_scope_needs_scopes():
     with pytest.raises(ValueError, match="any_scope"):
         apps_registry.app_tool(rv.RECORD_URI, effect="read", any_scope=True)

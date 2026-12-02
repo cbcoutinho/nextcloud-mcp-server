@@ -155,6 +155,9 @@ def _require_any_scope(
             )
         return await fn(*args, **kwargs)
 
+    # tools/list filtering (has_required_scopes) hides the tool from a caller
+    # holding none of these, as require_scopes' _required_scopes does.
+    wrapper._any_scopes = list(scopes)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
     return wrapper
 
 
