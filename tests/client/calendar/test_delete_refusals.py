@@ -29,7 +29,7 @@ def _client(mocker, *, delete_raises: Exception | None = None) -> CalendarClient
     client._principal_resolved = True
     mocker.patch.object(client, "_ensure_calendar_home", mocker.AsyncMock())
     mocker.patch.object(
-        client, "_get_calendar", mocker.Mock(return_value=mocker.Mock())
+        client, "_get_calendar", mocker.AsyncMock(return_value=mocker.Mock())
     )
 
     obj = mocker.Mock()

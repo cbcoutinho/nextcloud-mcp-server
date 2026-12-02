@@ -34,7 +34,7 @@ async def test_calendar_event_custom_fields_preservation(nc_client):
 
     try:
         # Get the calendar object from the caldav library
-        calendar = nc_client.calendar._get_calendar(calendar_name)
+        calendar = await nc_client.calendar._get_calendar(calendar_name)
         event = await nc_client.calendar._async_object_by_uid(calendar, event_uid)
         await _maybe_await(event.load())
 
@@ -306,7 +306,7 @@ async def test_calendar_event_roundtrip_data_loss_demonstration(nc_client):
 
     try:
         # Get the calendar object and event
-        calendar = nc_client.calendar._get_calendar(calendar_name)
+        calendar = await nc_client.calendar._get_calendar(calendar_name)
         event = await nc_client.calendar._async_object_by_uid(calendar, event_uid)
         await _maybe_await(event.load())
 

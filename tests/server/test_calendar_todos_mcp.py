@@ -509,7 +509,7 @@ async def test_mcp_todo_href_mismatch(
 
     try:
         # PUT the todo with a filename that differs from the UID
-        calendar = nc_client.calendar._get_calendar(calendar_name)
+        calendar = await nc_client.calendar._get_calendar(calendar_name)
         put_url = f"{calendar.url}{different_filename}.ics"
         await calendar.client.put(
             put_url,
