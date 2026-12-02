@@ -26,7 +26,7 @@ extension (apps spec 2026-01-26) via the python-sdk's `mcp.server.apps.Apps`:
 |---|---|---|
 | View | `ui://nextcloud-mcp/document-viewer.html` (`apps/document_viewer/view.html`) | ~1,000 lines of HTML/JS, pdf.js and its wasm inlined at serve time (~2 MB) |
 | Launch tool | `open_document` (model-visible) | Returns the page of chunk geometry holding the focus (by `chunk_index` or offsets), staged changes, etag |
-| App tools | `read_document_bytes`, `read_document_chunks`, `detect_personal_data`, `preview_changes`, `apply_changes` (`visibility=["app"]`) | Called only by the view, through the host |
+| App tools | `read_document_bytes`, `read_document_text`, `read_document_chunks`, `detect_personal_data`, `preview_changes`, `apply_changes` (`visibility=["app"]`) | Called only by the view, through the host |
 | Scopes metadata | `_meta["nextcloud-mcp/scopes"]` on each tool and the view | Lets a host proxy mint a per-call token |
 | Registration | `_app_extensions()` in `app.py` | When the semantic extra is installed; without vector sync it renders without passages |
 
@@ -313,6 +313,19 @@ server promises to keep. The server side of that promise is `effect` (§2).
   byte reads. Plain text and markdown come first; CSV tables and other formats
   follow as separate work. Images render from the paged byte reads as a blob
   URL, so the view stays self-contained.
+
+  *Status (Deck #1773):*
+  - `open_document` returns `mode`, which tells the view how to show the
+    file: `pdf`, `image`, `text`, or null for no preview.
+  - `read_document_text(file_id, offset, window, etag)` pages a text file by
+    code point, as the index's chunk offsets count, and returns the same
+    conflict result on a stale etag. "Text" is the allow-list that
+    `nc_webdav_edit_file` uses; an SVG counts as an image.
+  - `read_document_bytes` also serves images, with their own MIME type.
+  - In text mode the view marks the focused passage by its offsets. Redact
+    controls are hidden for every file that is not a PDF.
+  - CSV tables remain follow-up work. Each text page currently downloads the
+    whole file, capped at 25 MB, to slice it by character.
 - **Passage lists are paged.** `open_document` returns the first page of
   indexed passages with a cursor, instead of a fixed cap (today
   `MAX_CHUNKS = 1000`, which silently loses later passages). The first page
