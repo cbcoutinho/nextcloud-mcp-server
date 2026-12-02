@@ -5,6 +5,23 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.234.0 (2026-12-02)
+
+### BREAKING CHANGE
+
+- preview_changes requires `etag`, and its data_b64 holds only
+the changed pages (mapped by the new `pages` field), not the whole PDF.
+
+### Feat
+
+- **viewer**: preview_changes returns only the changed pages (ADR-043 §5)
+
+### Fix
+
+- **viewer**: drop a preview that returns after another file was opened (round-3 review)
+- **viewer**: destroy a PDF loaded for a version replaced mid-load (round-2 review)
+- **viewer**: free the previous pdf.js document; tolerate draws on a destroyed one (round-1 review)
+
 ## v0.233.1 (2026-12-02)
 
 ### Fix
