@@ -158,7 +158,7 @@ def _text_only_chunks(doc: Any) -> list[dict[str, Any]]:
 class PdfParseFailed(Exception):
     """A PDF parse failed in the isolated worker.
 
-    ``reason`` is one of ``timeout`` | ``oom`` | ``interrupted`` | ``error`` and
+    ``reason`` is one of ``timeout`` | ``oom`` | ``worker_died`` | ``interrupted`` | ``error`` and
     maps directly to the ``astrolabe_document_parse_failed_total{reason}`` metric label.
     """
 
@@ -442,9 +442,17 @@ async def _run_classified(
             # space (not RSS), so practical fragmentation risk is low.
             raise PdfParseFailed("oom", str(e)) from e
         except BrokenWorkerProcess as e:
-            # Worker died without a clean exception (e.g. SIGKILL from the OS OOM
-            # killer beating the rlimit). Treat as an out-of-memory failure.
-            raise PdfParseFailed("oom", str(e)) from e
+            # The worker died or was gone before it answered: the kernel OOM
+            # killer beating the rlimit, a crash in native code, or a pooled
+            # worker killed while idle. Labelled apart from "oom" because anyio
+            # raises it bare (empty message), so folding it into "oom" hid a
+            # test-harness kill as a memory problem for a month (Deck #1686).
+            # Retryable like "oom"; the cause chain is logged since the label
+            # alone cannot say which of these it was.
+            logger.warning("PDF parse worker died: %r", e.__cause__ or e)
+            raise PdfParseFailed(
+                "worker_died", f"parse worker died: {e.__cause__ or e!r}"
+            ) from e
         except (KeyboardInterrupt, SystemExit) as e:  # NOSONAR(S5754)
             # The worker raised a BaseException and anyio re-raises it here.
             # Uncaught, it escapes every `except Exception` above us and tears
@@ -514,7 +522,7 @@ async def run_isolated_pdf_parse(
 ) -> list[dict[str, Any]]:
     """Parse a PDF in an isolated worker subprocess with a memory cap and timeout.
 
-    Raises ``PdfParseFailed`` (reason ``timeout`` | ``oom`` | ``interrupted`` |
+    Raises ``PdfParseFailed`` (reason ``timeout`` | ``oom`` | ``worker_died`` | ``interrupted`` |
     ``error``) instead of taking the pod down. On timeout the worker process is
     killed (``cancellable``).
 

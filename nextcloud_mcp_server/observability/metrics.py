@@ -499,7 +499,9 @@ document_escalation_suppressed_total = Counter(
 document_parse_failed_total = Counter(
     "astrolabe_document_parse_failed_total",
     "Document parses that failed in the isolated worker (process killed)",
-    ["reason"],  # reason: timeout | oom | interrupted | error | unreadable
+    [
+        "reason"
+    ],  # reason: timeout | oom | worker_died | interrupted | error | unreadable
 )
 
 # Documents dead-lettered after a terminal parse failure: the failing tier had
@@ -514,7 +516,7 @@ document_dead_lettered_total = Counter(
     "astrolabe_document_dead_lettered_total",
     "Documents dead-lettered by a terminal parse failure (no escalation tier) "
     "or by repeated index failures",
-    # reason: a parse-failure reason (timeout | oom | interrupted | error |
+    # reason: a parse-failure reason (timeout | oom | worker_died | interrupted | error |
     # oversize | unreadable | unsupported_type) OR a vector.processor._drop_reason value
     # (timeout | connection | rate_limit | server | qdrant | other) for the
     # repeated-index-failure path. Keep in step with record_document_dead_lettered's
@@ -1833,7 +1835,7 @@ def record_document_parse_failed(reason: str) -> None:
     """Record a hard parse failure from the isolated worker.
 
     Args:
-        reason: ``timeout`` | ``oom`` | ``interrupted`` | ``error`` (from the
+        reason: ``timeout`` | ``oom`` | ``worker_died`` | ``interrupted`` | ``error`` (from the
             isolated worker);
             ``unreadable`` -- the engine could not open the bytes as a document
             at all, i.e. the file's content does not match the mime type its
@@ -1895,7 +1897,7 @@ def record_document_dead_lettered(reason: str) -> None:
 
     Args:
         reason: for a **terminal parse failure** — ``timeout`` | ``oom`` |
-            ``interrupted`` | ``error`` (the reason carried from the isolated worker),
+            ``worker_died`` | ``interrupted`` | ``error`` (the reason carried from the isolated worker),
             ``oversize`` (rejected by the pre-parse size guard, which no tier can
             ever parse), ``unreadable`` (the bytes are not a document the engine
             can open -- no tier will do better, so it is terminal on the first
