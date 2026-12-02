@@ -582,8 +582,9 @@ async def read_document_text(
     characters (Unicode code points) of the file decoded as the indexer decodes
     it (UTF-8 without a BOM, else cp1252, else latin-1), so the index's chunk
     offsets point into the same text. The viewer reads pages, advancing
-    ``offset`` by each result's ``length``, until it reaches ``size``. Pass the ``etag`` open_document returned: if the file changed
-    since, the result is a conflict error carrying the current etag.
+    ``offset`` by each result's ``length``, until it reaches ``size``. Pass
+    the ``etag`` open_document returned: if the file changed since, the
+    result is a conflict error carrying the current etag.
     """
     client, row = await _resolve(ctx, file_id)
     if _mode(row) != "text":
@@ -598,7 +599,7 @@ async def read_document_text(
     # As in read_document_bytes, a missing current etag is not a conflict.
     if etag is not None and current is not None and normalize_etag(etag) != current:
         return _conflict(current)
-    text, _encoding = decode_text(data)
+    text, _ = decode_text(data)
     if offset and offset >= len(text):
         raise ValueError(f"offset {offset} is past the end ({len(text)} characters)")
     part = text[offset : offset + window]
