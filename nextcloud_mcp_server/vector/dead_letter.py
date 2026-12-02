@@ -187,7 +187,8 @@ async def mark_dead_letter(
 
     Keyed by content (``etag``) + escalation config (``tiers_sig``); the scanner
     skips re-queuing while both match. ``reason`` is the parse failure reason
-    (``timeout`` | ``oom`` | ``interrupted`` | ``error``). Fail-safe: a Qdrant
+    (``timeout`` | ``oom`` | ``worker_died`` | ``interrupted`` | ``error``).
+    Fail-safe: a Qdrant
     error is logged, not raised — a missed mark just means the document is
     retried (the bounded prior behaviour), never a crash.
 

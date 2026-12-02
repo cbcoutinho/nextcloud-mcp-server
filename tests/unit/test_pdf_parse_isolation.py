@@ -88,13 +88,24 @@ async def test_memory_error_classified_as_oom(monkeypatch):
     assert exc.value.reason == "oom"
 
 
-async def test_broken_worker_classified_as_oom(monkeypatch):
+async def test_broken_worker_classified_as_worker_died(monkeypatch, caplog):
+    # Deck #1686: anyio raises BrokenWorkerProcess bare, chained from the real
+    # error. Reported as "oom" it hid a killed pooled worker as a memory problem;
+    # the cause must reach both the message and the log.
     async def fake(*args, **kwargs):
-        raise BrokenWorkerProcess("worker died")
+        try:
+            raise BrokenPipeError("stdin closed")
+        except BrokenPipeError as cause:
+            raise BrokenWorkerProcess from cause
 
+    caplog.set_level(
+        "WARNING", logger="nextcloud_mcp_server.document_processors._isolation"
+    )
     with pytest.raises(PdfParseFailed) as exc:
         await _run(monkeypatch, fake)
-    assert exc.value.reason == "oom"
+    assert exc.value.reason == "worker_died"
+    assert "stdin closed" in str(exc.value)
+    assert "stdin closed" in caplog.text
 
 
 @pytest.mark.parametrize("exc_type", [KeyboardInterrupt, SystemExit])

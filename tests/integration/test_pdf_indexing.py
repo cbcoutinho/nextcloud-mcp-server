@@ -26,7 +26,7 @@ pytestmark = pytest.mark.integration
 # runner the pool registers its kill-at-exit callback on the *test's* task, so
 # the worker is SIGKILLed when the first parsing test ends yet stays in the idle
 # pool; the next test picked it up and failed with a bare BrokenWorkerProcess,
-# reported as parse_failed_reason="oom" (Deck #1686). Production is unaffected:
+# then reported as parse_failed_reason="oom" (Deck #1686). Production is unaffected:
 # there the root task lives as long as the server.
 ONE_SHOT = {"one_shot_parse": True}
 
