@@ -413,6 +413,16 @@ vendored assets. Whether to adopt the ext-apps SDK's `App` class (which needs a
 bundling step) is decided then, by comparing it against the hand-rolled bridge
 on the second view.
 
+*Decision (Deck #1777): keep the hand-rolled bridge, now shared.*
+- `apps/_shared/bridge.js` holds the JSON-RPC requests, `callTool`, the
+  `ui/initialize` handshake, and the dispatch of host notifications. Each
+  view references it as `<script src="../_shared/bridge.js">`, and
+  `apps.inline_shared` inlines it when the view is served. The tag still loads
+  the file when a view is opened on its own from the source tree.
+- The record viewer, the second view, needed about 60 lines from it. The SDK's
+  `App` class would add a bundling step to both views and change none of what
+  they do, so it is not adopted. Revisit if a view needs SDK-only behaviour.
+
 ### 9. Contract and end-to-end tests
 
 Three boundaries, each with the right tool.
@@ -561,6 +571,14 @@ Nextcloud (ADR-029, *Upstream Nextcloud apps*).
         generalisation §8 warns about. Until this view exists, Astrolabe keeps
         a minimal fallback for those types, so its chunk viewer can be removed
         for files first.
+        *Status (Deck #1777):* the record viewer ships as
+        `ui://nextcloud-mcp/record-viewer.html` with one read-only tool,
+        `open_record(doc_type, doc_id, chunk_start?, chunk_end?)`, for
+        `note`, `deck_card`, `news_item` and `mail_message`. Calendar events
+        are not indexed, so there is nothing to open. The text is fetched live,
+        rebuilt as the indexer builds it, so chunk offsets point into it.
+        `focus` is null when they no longer fit. One tool serves four apps, so
+        it publishes no scopes and checks the app's read scope per call.
       - SAR case review.
       - Search-results map (PCA coordinates already exist).
       - Deck board.

@@ -15,6 +15,7 @@ import logging
 import re
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pymupdf
 import pytest
@@ -23,6 +24,7 @@ from hypothesis import strategies as st
 from mcp.server.elicitation import AcceptedElicitation, DeclinedElicitation
 from pydantic import ValidationError
 
+from nextcloud_mcp_server import apps as apps_registry
 from nextcloud_mcp_server.apps import (
     EFFECT_META_KEY,
     SCOPES_META_KEY,
@@ -36,8 +38,12 @@ pytestmark = pytest.mark.unit
 
 
 def _viewer_apps():
-    """The extension as a vector-sync deployment builds it."""
-    return build_apps(SimpleNamespace(vector_sync_enabled=True))  # ty: ignore[invalid-argument-type]
+    """The document viewer's part of the extension, as a vector-sync deployment
+    builds it. Other views (the record viewer) are left out, whatever this test
+    process happened to import."""
+    only = {dv.VIEWER_URI: apps_registry._VIEWS[dv.VIEWER_URI]}
+    with patch.dict(apps_registry._VIEWS, only, clear=True):
+        return build_apps(SimpleNamespace(vector_sync_enabled=True))  # ty: ignore[invalid-argument-type]
 
 
 def _pdf(lines: list[str]) -> bytes:
@@ -1067,6 +1073,8 @@ def test_every_external_script_is_pinned_with_sri():
     tags = re.findall(
         r"<script\b[^>]*(?<![\w-])src=[^>]*>", dv._VIEWER_FILE.read_text()
     )
+    # The shared bridge is ours and inlined at serve time, not an external pin.
+    tags = [t for t in tags if 'src="../_shared/' not in t]
     assert len(tags) == 2
     for tag in tags:
         assert 'src="https://cdnjs.cloudflare.com/' in tag

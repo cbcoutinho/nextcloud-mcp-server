@@ -610,7 +610,7 @@ async def get_chunk_with_context(
     )
 
     # Fetch full document text (notes, deck cards, news items, etc.)
-    full_text = await _fetch_document_text(nc_client, doc_id, doc_type, user_id)
+    full_text = await fetch_document_text(nc_client, doc_id, doc_type, user_id)
     if full_text is None:
         logger.warning(
             "Could not fetch document text for %s %s, skipping context expansion",
@@ -673,7 +673,7 @@ async def get_chunk_with_context(
     )
 
 
-async def _fetch_document_text(
+async def fetch_document_text(
     nc_client: NextcloudClient, doc_id: str, doc_type: str, user_id: str
 ) -> str | None:
     """Fetch full text content of a document.

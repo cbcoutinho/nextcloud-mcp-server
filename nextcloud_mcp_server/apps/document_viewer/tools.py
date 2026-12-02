@@ -26,7 +26,7 @@ from nextcloud_client.webdav import normalize_etag
 from pydantic import BaseModel, ConfigDict, Field
 from qdrant_client.models import FieldCondition, Filter, MatchValue, Range
 
-from nextcloud_mcp_server.apps import app_tool, register_view
+from nextcloud_mcp_server.apps import app_tool, inline_shared, register_view
 from nextcloud_mcp_server.auth.scope_authorization import check_scopes
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.context import get_client
@@ -1045,7 +1045,8 @@ def _embed_vendored_wasm(html: str) -> str:
 
 def _viewer_html() -> str:
     try:
-        return _embed_vendored_wasm(_inline_vendored_scripts(_VIEWER_FILE.read_text()))
+        html = inline_shared(_VIEWER_FILE.read_text())
+        return _embed_vendored_wasm(_inline_vendored_scripts(html))
     except FileNotFoundError:
         logger.warning("%s missing; serving a placeholder viewer", _VIEWER_FILE)
         return "<!doctype html><p>Document viewer not installed.</p>"

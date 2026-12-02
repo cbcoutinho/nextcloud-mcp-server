@@ -10,9 +10,11 @@ order.
 import hashlib
 import inspect
 import logging
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import wraps
+from pathlib import Path
 from typing import Any, Literal, TypeVar
 
 from mcp.server.apps import APP_MIME_TYPE, Apps, ResourceCsp, TextResource
@@ -167,6 +169,27 @@ def _require_elicitation(fn: Callable[..., Any]) -> Callable[..., Any]:
         return await fn(*args, **kwargs)
 
     return wrapper
+
+
+_SHARED_DIR = Path(__file__).with_name("_shared")
+_SHARED_TAG = re.compile(r'<script src="\.\./_shared/([\w.-]+\.js)"></script>')
+
+
+def inline_shared(html: str) -> str:
+    """Inline each ``<script src="../_shared/X.js">`` tag (ADR-043 §8).
+
+    Views stay self-contained as served, and the relative tag still loads the
+    file when a view is opened on its own from the source tree. A missing file
+    raises, which ``build_apps`` turns into a failed start.
+    """
+
+    def inline(m: re.Match[str]) -> str:
+        code = (_SHARED_DIR / m.group(1)).read_text()
+        if "</script" in code.lower():
+            raise ValueError(f"_shared/{m.group(1)} must not contain '</script'")
+        return f"<script>\n{code}</script>"
+
+    return _SHARED_TAG.sub(inline, html)
 
 
 def view_version(html: str) -> str:
