@@ -581,8 +581,8 @@ async def read_document_text(
     For files open_document reports with ``mode`` "text". Offsets count
     characters (Unicode code points) of the file decoded as the indexer decodes
     it (UTF-8 without a BOM, else cp1252, else latin-1), so the index's chunk
-    offsets point into the same text. The viewer reads pages until ``offset + length`` reaches
-    ``size``. Pass the ``etag`` open_document returned: if the file changed
+    offsets point into the same text. The viewer reads pages, advancing
+    ``offset`` by each result's ``length``, until it reaches ``size``. Pass the ``etag`` open_document returned: if the file changed
     since, the result is a conflict error carrying the current etag.
     """
     client, row = await _resolve(ctx, file_id)

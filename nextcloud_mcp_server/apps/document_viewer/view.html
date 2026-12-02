@@ -544,9 +544,10 @@ async function readFileBytes() {
   let offset = 0, size = 1;
   while (offset < size) {
     const sc = (await callTool("read_document_bytes", { file_id: doc.file_id, offset, etag: doc.etag })).structuredContent;
-    if (!sc.length) break;   // never loop on an empty page
+    size = sc.size;
+    if (!sc.length) break;   // never loop on an empty page (an empty file is size 0)
     parts.push(b64ToBytes(sc.data_b64));
-    offset += sc.length; size = sc.size;
+    offset += sc.length;
     setStatus("Loading… " + Math.round((100 * offset) / size) + "%");
   }
   if (offset < size) throw new Error("Short read: got " + offset + " of " + size + " bytes. Reopen the file.");
@@ -562,9 +563,10 @@ async function readFileText() {
   let offset = 0, size = 1;
   while (offset < size) {
     const sc = (await callTool("read_document_text", { file_id: doc.file_id, offset, etag: doc.etag })).structuredContent;
-    if (!sc.length) break;   // never loop on an empty page
+    size = sc.size;
+    if (!sc.length) break;   // never loop on an empty page (an empty file is size 0)
     parts.push(sc.text);
-    offset += sc.length; size = sc.size;
+    offset += sc.length;
     setStatus("Loading… " + Math.round((100 * offset) / size) + "%");
   }
   if (offset < size) throw new Error("Short read: got " + offset + " of " + size + " characters. Reopen the file.");

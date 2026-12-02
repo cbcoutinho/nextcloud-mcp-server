@@ -971,6 +971,14 @@ async def test_read_document_text_caps_the_downloaded_size(stub, mocker):
         await dv.read_document_text(ctx=mocker.MagicMock(), file_id=7)
 
 
+async def test_read_document_text_reads_an_empty_file_as_one_empty_page(stub, mocker):
+    _text_file(stub, "")
+    s = (
+        await dv.read_document_text(ctx=mocker.MagicMock(), file_id=7, etag='"e1"')
+    ).structured_content
+    assert (s["length"], s["size"], s["text"]) == (0, 0, "")
+
+
 async def test_read_document_text_reports_a_changed_file_as_a_conflict(stub, mocker):
     _text_file(stub, "hello", etag="e2")
     res = await dv.read_document_text(ctx=mocker.MagicMock(), file_id=7, etag='"e1"')
