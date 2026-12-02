@@ -385,8 +385,8 @@ async def test_sar_case_page_range_of_indexed_pdf(
         text = _pdf_text(exported)
         assert "Page two" in text and "Jane Doe" in text
         assert "Karen" not in text and "Smith" not in text
-        # The name is under a box labelled with its placeholder.
-        assert "[PERSON_1]" in text and "raised a concern" in text
+        # The name is under a plain black box: no placeholder printed on it.
+        assert "[PERSON_" not in text and "raised a concern" in text
         assert "Reason for inclusion" not in text  # not the text render
         # Only the requested page: neither neighbour made it into the export.
         with pymupdf.open(stream=exported, filetype="pdf") as doc:

@@ -382,7 +382,7 @@ def _select_text_pages(
 def redact_original(
     pdf: bytes, pages: list[str], redactor: Redactor, seen: set[tuple[str, str]]
 ) -> bytes:
-    """``pdf`` with every hit ``redactor`` makes on ``pages`` boxed and labelled.
+    """``pdf`` with every hit ``redactor`` makes on ``pages`` under a black box.
 
     Fail-closed: raises :class:`_Fallback` if a hit cannot be located on the
     page, a term would be dropped, the redacted copy's text still holds a
@@ -397,8 +397,8 @@ def redact_original(
     """
     from nextcloud_mcp_server.redaction.pdf import (  # noqa: PLC0415
         MAX_TERM_CHARS,
-        LabelledRegion,
         RedactTerm,
+        Region,
         has_images,
         hidden_content,
         page_texts,
@@ -416,24 +416,19 @@ def redact_original(
     for text in pages:
         redactor.redact(text, hit, found)
     # search_for matches across line breaks as a space and ignores case.
-    labels: dict[str, tuple[str, str]] = {}
-    for label, key, surface in found:
+    terms: dict[str, str] = {}
+    for _, _, surface in found:
         term = " ".join(surface.split())
         if len(term) > MAX_TERM_CHARS:
             raise _Fallback("a redaction too long to locate")
-        labels.setdefault(term.casefold(), (term, redactor.placeholder(label, key)))
+        terms.setdefault(term.casefold(), term)
     # No caps: the viewer's limits on broad terms must not drop a hit here.
-    staged = stage(pdf, [RedactTerm(text=term) for term, _ in labels.values()])
+    staged = stage(pdf, [RedactTerm(text=term) for term in terms.values()])
     if staged.missing or staged.too_broad or staged.short:
         raise _Fallback("a redaction could not be located on the page")
     out = redact(
         pdf,
-        [
-            LabelledRegion(
-                page=r["page"], bbox=r["bbox"], label=labels[r["term"].casefold()][1]
-            )
-            for r in staged.regions
-        ],
+        [Region(page=r["page"], bbox=r["bbox"]) for r in staged.regions],
         blank_images=True,
     )
     residual: list[tuple[str, str, str]] = []
