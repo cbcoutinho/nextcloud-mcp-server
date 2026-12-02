@@ -15,6 +15,7 @@ from nextcloud_mcp_server.apps import (
     inline_shared,
 )
 from nextcloud_mcp_server.apps.record_viewer import tools as rv
+from nextcloud_mcp_server.auth import get_required_scopes
 from nextcloud_mcp_server.auth.scope_authorization import InsufficientScopeError
 
 pytestmark = pytest.mark.unit
@@ -97,6 +98,18 @@ async def test_a_long_text_is_cut_and_says_so(stub, mocker, monkeypatch):
     assert sc["deep_link"] == "https://nc.example/index.php/apps/deck/card/3"
 
 
+async def test_a_passage_past_the_cut_says_so(stub, mocker, monkeypatch):
+    """Not 'changed since indexed': the text is only cut short."""
+    monkeypatch.setattr(rv, "MAX_TEXT_CHARS", 8)
+    end = len(NOTE)
+    res = await _open(
+        mocker, doc_type="note", doc_id=5, chunk_start=end - 4, chunk_end=end
+    )
+    assert res.structured_content["focus"] is None
+    assert "past the part shown" in res.content[0].text
+    assert "changed since" not in res.content[0].text
+
+
 async def test_news_and_mail_have_no_deep_link(stub, mocker):
     sc = (await _open(mocker, doc_type="news_item", doc_id=3)).structured_content
     assert sc["deep_link"] is None
@@ -109,12 +122,25 @@ def test_the_record_view_is_read_only_and_self_contained():
     (tool,) = apps.tools()
     assert tool.fn.__name__ == "open_record"
     assert tool.meta[EFFECT_META_KEY] == "read"
-    # One tool serves four apps, so it checks the scope per call, not up front.
-    assert tool.meta[SCOPES_META_KEY] == []
-    (res,) = apps.resources()
-    html = res.resource.text
+    # Hosts mint the call's token from these (Astrolabe drops a tool publishing
+    # none); the tool checks the one each doc_type needs.
+    scopes = ["deck.read", "mail.read", "news.read", "notes.read"]
+    assert tool.meta[SCOPES_META_KEY] == scopes
+    assert res_meta(apps)[SCOPES_META_KEY] == scopes
+    assert get_required_scopes(tool.fn) == []  # not all four at once
+    html = apps.resources()[0].resource.text
     assert "const mcpBridge" in html and 'src="../_shared/' not in html
     assert "<script src=" not in html
+
+
+def res_meta(apps):
+    (res,) = apps.resources()
+    return res.resource.meta
+
+
+def test_any_scope_needs_scopes():
+    with pytest.raises(ValueError, match="any_scope"):
+        apps_registry.app_tool(rv.RECORD_URI, effect="read", any_scope=True)
 
 
 def test_both_views_inline_the_shared_bridge():

@@ -33,8 +33,8 @@ MAX_TEXT_CHARS = 1_000_000
 PREVIEW_CHARS = 500
 
 RecordType = Literal["note", "deck_card", "news_item", "mail_message"]
-# The scope each type needs, checked per call: one tool serves every type, so it
-# can't declare a single scope set up front.
+# The scope each type needs. One tool serves every type: it publishes all four
+# (a host mints the call's token from them) and checks the one a call needs.
 READ_SCOPES: dict[str, str] = {
     "note": "notes.read",
     "deck_card": "deck.read",
@@ -49,7 +49,13 @@ RECORD_URI = register_view(
 )
 
 
-@app_tool(RECORD_URI, title="Open Record", effect="read")
+@app_tool(
+    RECORD_URI,
+    *sorted(READ_SCOPES.values()),
+    title="Open Record",
+    effect="read",
+    any_scope=True,
+)
 async def open_record(
     ctx: Context,
     doc_type: RecordType,
@@ -106,7 +112,9 @@ async def open_record(
     if focus:
         lines += ["Marked passage:", text[chunk_start:chunk_end][:PREVIEW_CHARS]]
     else:
-        if chunk_start is not None:
+        if truncated and chunk_end is not None and chunk_end <= size:
+            lines.append("The passage lies past the part shown; it is not marked.")
+        elif chunk_start is not None:
             lines.append(
                 "The passage offsets don't fit the current text; it changed "
                 "since it was indexed."

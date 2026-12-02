@@ -577,8 +577,11 @@ Nextcloud (ADR-029, *Upstream Nextcloud apps*).
         `note`, `deck_card`, `news_item` and `mail_message`. Calendar events
         are not indexed, so there is nothing to open. The text is fetched live,
         rebuilt as the indexer builds it, so chunk offsets point into it.
-        `focus` is null when they no longer fit. One tool serves four apps, so
-        it publishes no scopes and checks the app's read scope per call.
+        `focus` is null when they no longer fit. One tool serves four apps:
+        it publishes all four read scopes, since a host mints each call's
+        token from the published set and Astrolabe lists no viewer tool that
+        publishes none. It checks only the scope the call's `doc_type` needs
+        (`app_tool(..., any_scope=True)`).
       - SAR case review.
       - Search-results map (PCA coordinates already exist).
       - Deck board.

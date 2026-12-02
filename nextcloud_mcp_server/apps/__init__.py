@@ -79,9 +79,18 @@ def register_view(
 
 
 def app_tool(
-    view: str, *scopes: str, effect: Effect, **tool_kwargs: Any
+    view: str,
+    *scopes: str,
+    effect: Effect,
+    any_scope: bool = False,
+    **tool_kwargs: Any,
 ) -> Callable[[_F], _F]:
     """Bind a tool to ``view``, enforcing and publishing ``scopes`` and ``effect``.
+
+    ``any_scope=True`` publishes ``scopes`` as the set a call may need, without
+    requiring all of them: the tool checks the one each call needs itself. A
+    host mints each call's token from the published set (Astrolabe lists no
+    viewer tool that publishes none), so it must never be empty.
 
     ``effect`` sets ``annotations.read_only_hint`` (true only for ``"read"``) and,
     for ``"in_place"``, ``destructive_hint`` (ADR-017), so the hints hosts use to
@@ -90,6 +99,8 @@ def app_tool(
     """
     if view not in _VIEWS:
         raise ValueError(f"register_view({view!r}) before binding tools to it")
+    if any_scope and not scopes:
+        raise ValueError("any_scope needs the scopes a call may need")
     if effect not in ("read", "copy", "in_place"):
         raise ValueError(f"unknown effect {effect!r}")
     if "meta" in tool_kwargs:
@@ -110,7 +121,7 @@ def app_tool(
         # Scopes outermost: a caller without them gets the scope error, not the
         # elicitation refusal.
         inner = _require_elicitation(fn) if effect == "in_place" else fn
-        gated = require_scopes(*scopes)(inner)
+        gated: Any = inner if any_scope else require_scopes(*scopes)(inner)
         _VIEWS[view].tools.append(_Tool(gated, list(scopes), effect, tool_kwargs))
         return gated
 

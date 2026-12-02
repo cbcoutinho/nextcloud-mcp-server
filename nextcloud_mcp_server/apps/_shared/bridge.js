@@ -3,6 +3,7 @@
 // Hand-rolled on purpose, so views need no bundling step. A view references it as
 // a script tag with src "../_shared/bridge.js"; the server inlines it at serve time
 // (apps.inline_shared), and the relative src still works with the file opened on its own.
+// Its one global is mcpBridge; a view must not declare that name itself.
 const mcpBridge = (() => {
   "use strict";
   let nextId = 1;
