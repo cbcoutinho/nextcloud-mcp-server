@@ -47,10 +47,11 @@ const mcpBridge = (() => {
       return;
     }
     if (m.method === "ui/resource-teardown" || m.method === "ping") {
-      post({ jsonrpc: "2.0", id: m.id, result: {} });
+      if (m.id != null) post({ jsonrpc: "2.0", id: m.id, result: {} });   // a notification gets no reply
       return;
     }
-    handlers[m.method]?.(m.params || {});
+    // Own keys only: "constructor" or "toString" must not reach Object.prototype.
+    if (Object.hasOwn(handlers, m.method)) handlers[m.method](m.params || {});
   });
 
   // handlers: { "<notification method>": (params) => … }. ready(init) runs before the view
