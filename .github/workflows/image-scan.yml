@@ -47,7 +47,7 @@ jobs:
         with:
           image-ref: nextcloud-mcp-server:scan
           # renovate: datasource=github-releases depName=aquasecurity/trivy
-          version: v0.76.2
+          version: v0.77.0
           scanners: vuln
           severity: CRITICAL,HIGH
           ignore-unfixed: true
