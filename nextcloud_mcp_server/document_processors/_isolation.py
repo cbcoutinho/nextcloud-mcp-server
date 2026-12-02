@@ -158,8 +158,9 @@ def _text_only_chunks(doc: Any) -> list[dict[str, Any]]:
 class PdfParseFailed(Exception):
     """A PDF parse failed in the isolated worker.
 
-    ``reason`` is one of ``timeout`` | ``oom`` | ``worker_died`` | ``interrupted`` | ``error`` and
-    maps directly to the ``astrolabe_document_parse_failed_total{reason}`` metric label.
+    ``reason`` is one of ``timeout`` | ``oom`` | ``worker_died`` |
+    ``interrupted`` | ``error`` and maps directly to the
+    ``astrolabe_document_parse_failed_total{reason}`` metric label.
     """
 
     def __init__(self, reason: str, message: str | None = None) -> None:
@@ -522,8 +523,8 @@ async def run_isolated_pdf_parse(
 ) -> list[dict[str, Any]]:
     """Parse a PDF in an isolated worker subprocess with a memory cap and timeout.
 
-    Raises ``PdfParseFailed`` (reason ``timeout`` | ``oom`` | ``worker_died`` | ``interrupted`` |
-    ``error``) instead of taking the pod down. On timeout the worker process is
+    Raises ``PdfParseFailed`` (reason ``timeout`` | ``oom`` | ``worker_died`` |
+    ``interrupted`` | ``error``) instead of taking the pod down. On timeout the worker process is
     killed (``cancellable``).
 
     ``process_slots`` bounds how many parses run concurrently. Without it anyio
