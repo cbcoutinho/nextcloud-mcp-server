@@ -431,6 +431,11 @@ function showLaunchText(result, sc) {
   if (sc && !hostCaps.serverTools) setStatus("This host can't run the viewer; showing a summary.");
   $("pages").append(pre);
 }
+// A pre-0.235 result (a replay, a test double) has no mode; it could only be a PDF or nothing.
+function withMode(sc) {
+  if (!("mode" in sc)) sc.mode = sc.mime_type === "application/pdf" ? "pdf" : null;
+  return sc;
+}
 async function onToolResult(result, reopening = false) {
   if (result.isError) throw new Error((result.content || []).map((c) => c.text || "").join(" ") || "Tool failed");
   const sc = result.structuredContent;
@@ -442,9 +447,7 @@ async function onToolResult(result, reopening = false) {
   // (no hostCapabilities.serverTools): show the launch text, deep link included.
   if (!sc || !Array.isArray(sc.chunks) || !hostCaps.serverTools) return showLaunchText(result, sc);
   doc?.pdf?.destroy();   // free the previous version's pdf.js document
-  doc = sc; doc.reopened = reopening;
-  // A pre-0.235 result (a replay, a test double) has no mode; it could only be a PDF or nothing.
-  if (!("mode" in doc)) doc.mode = doc.mime_type === "application/pdf" ? "pdf" : null;
+  doc = withMode(sc); doc.reopened = reopening;
   selected = new Set(); textSel = null; toast(""); endPreview(); setTool("select");
   // Only PDFs can be redacted, so every other mode (text, image, or null: no preview)
   // gets the same no-save controls as can.save false.

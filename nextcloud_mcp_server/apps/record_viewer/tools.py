@@ -72,14 +72,14 @@ async def open_record(
     changed since it was indexed). Needs the read scope of the item's app
     (notes.read, deck.read, news.read or mail.read). Read-only.
     """
-    if (chunk_start is None) != (chunk_end is None):
-        raise ValueError("Pass chunk_start and chunk_end together")
     scope = READ_SCOPES[doc_type]
     allowed, missing = check_scopes(ctx, scope)
     if not allowed:
         raise InsufficientScopeError(
             sorted(missing), f"Opening a {doc_type} needs the {scope} scope"
         )
+    if (chunk_start is None) != (chunk_end is None):
+        raise ValueError("Pass chunk_start and chunk_end together")
     client = await get_client(ctx)
     text = await fetch_document_text(client, str(doc_id), doc_type, client.username)
     if text is None:
@@ -91,6 +91,7 @@ async def open_record(
     if chunk_start is not None and chunk_end is not None:
         if chunk_start < chunk_end <= len(text):
             focus = {"start": chunk_start, "end": chunk_end}
+    # The indexer puts each type's title first: note, card or news title, mail subject.
     title = text.split("\n", 1)[0].strip()[:200] or f"{doc_type} {doc_id}"
     structured = {
         "doc_type": doc_type,
@@ -112,7 +113,7 @@ async def open_record(
     if focus:
         lines += ["Marked passage:", text[chunk_start:chunk_end][:PREVIEW_CHARS]]
     else:
-        if truncated and chunk_end is not None and chunk_end <= size:
+        if truncated and chunk_end is not None and len(text) < chunk_end <= size:
             lines.append("The passage lies past the part shown; it is not marked.")
         elif chunk_start is not None:
             lines.append(

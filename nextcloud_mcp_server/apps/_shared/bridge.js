@@ -9,7 +9,10 @@ const mcpBridge = (() => {
   let nextId = 1;
   const pending = new Map();
   let handlers = {};
-  const post = (msg) => window.parent.postMessage(msg, "*");
+  // "*": a sandboxed view can't know its host's origin, and with a nested sandbox proxy the
+  // parent's origin is opaque ("null"), which no targetOrigin can name. Messages go only to
+  // window.parent and carry nothing the host doesn't already have.
+  const post = (msg) => window.parent.postMessage(msg, "*"); // NOSONAR(javascript:S2819) see above
 
   function request(method, params) {
     const id = nextId++;
@@ -21,7 +24,7 @@ const mcpBridge = (() => {
   // A tool result with isError throws; err.result keeps it (e.g. structuredContent.conflict).
   async function callTool(name, args) {
     const r = await request("tools/call", { name, arguments: args });
-    if (r && r.isError) {
+    if (r?.isError) {
       const msg = (r.content || []).filter((c) => c.type === "text").map((c) => c.text).join(" ");
       const err = new Error(msg || name + " failed");
       err.result = r;
@@ -30,10 +33,12 @@ const mcpBridge = (() => {
     return r;
   }
 
-  window.addEventListener("message", (e) => {
+  // Trust is by source, not origin: only the parent window (the host, or its sandbox proxy
+  // with an opaque origin) may talk to the view; anything else is dropped here.
+  window.addEventListener("message", (e) => { // NOSONAR(javascript:S2819) checked by e.source
     if (e.source !== window.parent) return;
     const m = e.data;
-    if (!m || m.jsonrpc !== "2.0") return;
+    if (m?.jsonrpc !== "2.0") return;
     if (m.id != null && !m.method) {                      // response to one of ours
       const p = pending.get(m.id);
       if (!p) return;

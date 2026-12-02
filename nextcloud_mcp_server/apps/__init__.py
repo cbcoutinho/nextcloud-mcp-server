@@ -24,6 +24,10 @@ from mcp.server.mcpserver.utilities.context_injection import find_context_parame
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
 from nextcloud_mcp_server.auth import require_scopes
+from nextcloud_mcp_server.auth.scope_authorization import (
+    InsufficientScopeError,
+    check_scopes,
+)
 from nextcloud_mcp_server.config import Settings
 
 logger = logging.getLogger(__name__)
@@ -88,7 +92,8 @@ def app_tool(
     """Bind a tool to ``view``, enforcing and publishing ``scopes`` and ``effect``.
 
     ``any_scope=True`` publishes ``scopes`` as the set a call may need, without
-    requiring all of them: the tool checks the one each call needs itself. A
+    requiring all of them: the tool checks the one each call needs itself, and
+    as a floor a caller holding none of them is refused before it runs. A
     host mints each call's token from the published set (Astrolabe lists no
     viewer tool that publishes none), so it must never be empty.
 
@@ -121,11 +126,36 @@ def app_tool(
         # Scopes outermost: a caller without them gets the scope error, not the
         # elicitation refusal.
         inner = _require_elicitation(fn) if effect == "in_place" else fn
-        gated: Any = inner if any_scope else require_scopes(*scopes)(inner)
+        gated: Any = (
+            _require_any_scope(inner, scopes)
+            if any_scope
+            else require_scopes(*scopes)(inner)
+        )
         _VIEWS[view].tools.append(_Tool(gated, list(scopes), effect, tool_kwargs))
         return gated
 
     return decorator
+
+
+def _require_any_scope(
+    fn: Callable[..., Any], scopes: tuple[str, ...]
+) -> Callable[..., Any]:
+    """Refuse a caller holding none of ``scopes`` (the floor for ``any_scope``)."""
+    ctx_param = find_context_parameter(fn)
+    if ctx_param is None:
+        raise TypeError(f"any_scope tool {fn!r} needs a Context parameter")
+    signature = inspect.signature(fn)
+
+    @wraps(fn)
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        ctx = signature.bind_partial(*args, **kwargs).arguments.get(ctx_param)
+        if not any(check_scopes(ctx, s)[0] for s in scopes):  # ty: ignore[invalid-argument-type]
+            raise InsufficientScopeError(
+                list(scopes), f"Needs one of these scopes: {', '.join(scopes)}"
+            )
+        return await fn(*args, **kwargs)
+
+    return wrapper
 
 
 def _refusal(text: str) -> CallToolResult:

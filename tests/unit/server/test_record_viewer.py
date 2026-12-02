@@ -31,6 +31,7 @@ def stub(mocker):
         rv, "fetch_document_text", mocker.AsyncMock(return_value=NOTE)
     )
     mocker.patch.object(rv, "check_scopes", return_value=(True, set()))
+    mocker.patch.object(apps_registry, "check_scopes", return_value=(True, set()))
     mocker.patch.object(rv, "browser_base", return_value="https://nc.example")
     return SimpleNamespace(client=client, fetch=fetch)
 
@@ -61,6 +62,17 @@ async def test_offsets_that_do_not_fit_the_text_mark_nothing(stub, mocker, start
     )
     assert res.structured_content["focus"] is None
     assert "changed since it was indexed" in res.content[0].text
+
+
+async def test_a_caller_with_none_of_the_published_scopes_is_refused_first(
+    stub, mocker
+):
+    """The any_scope floor: the tool body never runs without one read scope."""
+    apps_registry.check_scopes.return_value = (False, {"notes.read"})
+    with pytest.raises(InsufficientScopeError, match="one of"):
+        await _open(mocker, doc_type="note", doc_id=5)
+    rv.check_scopes.assert_not_called()
+    stub.fetch.assert_not_awaited()
 
 
 async def test_offsets_come_in_pairs(stub, mocker):
