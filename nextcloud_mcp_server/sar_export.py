@@ -387,7 +387,11 @@ def redact_original(
     Fail-closed: raises :class:`_Fallback` if a hit cannot be located on the
     page, a term would be dropped, the redacted copy's text still holds a
     hit, or it still has content outside the page text (annotations, form
-    fields, outline, actions) that ``redact`` should have removed. Only on
+    fields, outline, actions) or a raster image that ``redact`` should have
+    removed. Every image is blanked, as a name in a picture has no text to
+    find. Text outside the visible page (cropped off by the CropBox or drawn
+    outside the MediaBox) also falls back: ``pages`` holds only the visible
+    text, so nothing would detect a name there. Only on
     success are the entities added to ``seen``. Pages are redacted one by
     one, as a hit across a page break cannot be located.
     """
@@ -395,12 +399,18 @@ def redact_original(
         MAX_TERM_CHARS,
         LabelledRegion,
         RedactTerm,
+        has_images,
         hidden_content,
         page_texts,
         redact,
         stage,
     )
 
+    if any(
+        _visible_chars(whole) != _visible_chars(shown)
+        for whole, shown in zip(page_texts(pdf, whole=True), pages, strict=True)
+    ):
+        raise _Fallback("text outside the visible page area")
     found: list[tuple[str, str, str]] = []
     hit: set[tuple[str, str]] = set()
     for text in pages:
@@ -424,16 +434,24 @@ def redact_original(
             )
             for r in staged.regions
         ],
+        blank_images=True,
     )
     residual: list[tuple[str, str, str]] = []
-    for text in page_texts(out):
+    for text in page_texts(out, whole=True):
         redactor.redact(text, found=residual)
     if residual:
         raise _Fallback("text remained after redaction")
     if hidden_content(out):
         raise _Fallback("content outside the page text could not be removed")
+    if has_images(out):
+        raise _Fallback("an image could not be blanked")
     seen.update(hit)
     return out
+
+
+def _visible_chars(text: str) -> int:
+    """How many non-whitespace characters ``text`` holds."""
+    return len("".join(text.split()))
 
 
 # --- Rendering --------------------------------------------------------------

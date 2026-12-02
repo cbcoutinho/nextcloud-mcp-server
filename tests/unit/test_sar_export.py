@@ -673,8 +673,8 @@ async def test_a_residual_hit_falls_back_to_text(originals, monkeypatch):
     from nextcloud_mcp_server.redaction import pdf as redaction_pdf
 
     originals.originals["1"] = (_text_pdf([LETTER_LINES]), "application/pdf")
-    # The redacted copy still reads "Karen Smith", as if a box missed it.
-    monkeypatch.setattr(redaction_pdf, "page_texts", lambda pdf: ["Karen Smith"])
+    # The redacted copy still reads "Karen Smith", as if every box missed.
+    monkeypatch.setattr(redaction_pdf, "redact", lambda pdf, regions, **kw: pdf)
     status, zf, (exported,) = await _export(originals, [_file("1")])
     text = _pdf_text(exported)
     assert "Reason for inclusion" in text and "Karen" not in text
@@ -701,7 +701,7 @@ async def test_a_pymupdf_error_falls_back_for_that_document_only(
 ):
     from nextcloud_mcp_server.redaction import pdf as redaction_pdf
 
-    def broken(pdf, regions):
+    def broken(pdf, regions, **kw):
         raise RuntimeError("mupdf")
 
     originals.originals["1"] = (_text_pdf([LETTER_LINES]), "application/pdf")
@@ -898,3 +898,98 @@ async def test_a_page_with_unmapped_glyphs_is_a_text_render(originals, monkeypat
     assert status.rendering is not None
     assert (status.rendering.original_layout, status.rendering.text) == (0, 1)
     assert "Reason for inclusion" in _pdf_text(exported)
+
+
+def _picture_of(text: str) -> pymupdf.Pixmap:
+    """A raster image of ``text``: a signature or a scanned stamp."""
+    with pymupdf.open() as src:
+        page = src.new_page(width=250, height=200)
+        page.insert_text((20, 100), text, fontsize=24)
+        return page.get_pixmap()
+
+
+def _no_images_left(data: bytes) -> bool:
+    with pymupdf.open(stream=data, filetype="pdf") as doc:
+        return not any(
+            doc.xref_get_key(x, "Subtype") == ("name", "/Image")
+            for x in range(1, doc.xref_length())
+        ) and not any(page.get_image_info() for page in doc)
+
+
+async def test_a_name_in_a_picture_does_not_reach_the_original(originals):
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        for i, line in enumerate(LETTER_LINES):
+            page.insert_text((72, 72 + 18 * i), line, fontsize=11)
+        # About 10% of the page: under the scan threshold, so original layout.
+        page.insert_image(
+            pymupdf.Rect(72, 300, 322, 500), pixmap=_picture_of("Tom Brown")
+        )
+        pdf = doc.tobytes()
+    originals.originals["1"] = (pdf, "application/pdf")
+    status, _, (exported,) = await _export(originals, [_file("1")])
+    assert status.rendering is not None and status.rendering.original_layout == 1
+    assert _no_images_left(exported)
+    assert "[IMAGE]" in _pdf_text(exported)
+
+
+async def test_every_kind_of_image_placement_is_blanked(originals):
+    pix = _picture_of("Tom Brown")
+    with pymupdf.open() as src:
+        form = src.new_page(width=125, height=100)
+        form.insert_image(form.rect, pixmap=pix)
+        with pymupdf.open() as doc:
+            page = doc.new_page()
+            for i, line in enumerate(LETTER_LINES):
+                page.insert_text((72, 72 + 18 * i), line, fontsize=11)
+            # One image placed twice, once more inside a form XObject.
+            page.insert_image(pymupdf.Rect(72, 300, 197, 400), pixmap=pix)
+            page.insert_image(pymupdf.Rect(222, 300, 347, 400), pixmap=pix)
+            page.show_pdf_page(pymupdf.Rect(72, 450, 197, 550), src, 0)
+            # And an inline image.
+            page.clean_contents()
+            xref = page.get_contents()[0]
+            inline = b"\nq 60 0 0 40 400 100 cm BI /W 2 /H 1 /CS /G /BPC 8 ID \x80\x40 EI Q\n"
+            doc.update_stream(xref, page.read_contents() + inline)
+            pdf = doc.tobytes()
+    with pymupdf.open(stream=pdf, filetype="pdf") as doc:
+        assert len(doc[0].get_image_info()) == 4
+    originals.originals["1"] = (pdf, "application/pdf")
+    status, _, (exported,) = await _export(originals, [_file("1")])
+    assert status.rendering is not None and status.rendering.original_layout == 1
+    assert _no_images_left(exported)
+    assert "Karen" not in _pdf_text(exported)
+
+
+async def test_an_image_that_cannot_be_blanked_falls_back(originals, monkeypatch):
+    from nextcloud_mcp_server.redaction import pdf as redaction_pdf
+
+    originals.originals["1"] = (_text_pdf([LETTER_LINES]), "application/pdf")
+    monkeypatch.setattr(redaction_pdf, "has_images", lambda pdf: True)
+    status, zf, (exported,) = await _export(originals, [_file("1")])
+    assert "Reason for inclusion" in _pdf_text(exported)
+    index = " ".join(_pdf_text(zf.read("index.pdf")).split())
+    assert "an image could not be blanked" in index
+    assert status.rendering is not None and status.rendering.text == 1
+
+
+@pytest.mark.parametrize("y", [700, 900], ids=["below-cropbox", "outside-mediabox"])
+async def test_text_outside_the_visible_page_is_not_recoverable(originals, y):
+    with pymupdf.open() as doc:
+        page = doc.new_page()  # 595 x 842
+        for i, line in enumerate(LETTER_LINES):
+            page.insert_text((72, 72 + 18 * i), line, fontsize=11)
+        page.insert_text((72, y), "Copy to Tom Brown", fontsize=11)
+        page.set_cropbox(pymupdf.Rect(0, 0, 595, 600))
+        pdf = doc.tobytes()
+    originals.originals["1"] = (pdf, "application/pdf")
+    status, zf, (exported,) = await _export(originals, [_file("1")])
+    with pymupdf.open(stream=exported, filetype="pdf") as doc:
+        page = doc[0]
+        page.set_cropbox(page.mediabox)
+        flags = pymupdf.TEXTFLAGS_TEXT & ~pymupdf.TEXT_MEDIABOX_CLIP
+        whole = page.get_text(flags=flags, clip=pymupdf.INFINITE_RECT())
+    assert "Tom" not in whole and "Brown" not in whole
+    index = " ".join(_pdf_text(zf.read("index.pdf")).split())
+    assert "text outside the visible page area" in index
+    assert status.rendering is not None and status.rendering.text == 1

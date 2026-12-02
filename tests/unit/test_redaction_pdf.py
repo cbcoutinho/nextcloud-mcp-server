@@ -13,12 +13,14 @@ import pytest
 
 from nextcloud_mcp_server.redaction.pdf import (
     REDACT_IMAGE_PIXELS,
+    REDACT_IMAGE_REMOVE,
     REDACT_LINE_ART_IF_TOUCHED,
     REDACT_TEXT_REMOVE,
     LabelledRegion,
     RedactTerm,
     Region,
     find_text,
+    has_images,
     hidden_content,
     page_texts,
     redact,
@@ -117,8 +119,49 @@ def test_redaction_blanks_the_pixels_of_a_scanned_page_under_the_box():
 
 def test_redaction_modes_match_pymupdf():
     assert REDACT_IMAGE_PIXELS == pymupdf.PDF_REDACT_IMAGE_PIXELS
+    assert REDACT_IMAGE_REMOVE == pymupdf.PDF_REDACT_IMAGE_REMOVE
     assert REDACT_LINE_ART_IF_TOUCHED == pymupdf.PDF_REDACT_LINE_ART_REMOVE_IF_TOUCHED
     assert REDACT_TEXT_REMOVE == pymupdf.PDF_REDACT_TEXT_REMOVE
+
+
+def _page_with_images(*rects: tuple[float, float, float, float]) -> bytes:
+    grey = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 20, 20), False)
+    grey.set_rect(grey.irect, (128, 128, 128))
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((72, 72), "Some text on the page", fontsize=11)
+        for rect in rects:
+            page.insert_image(pymupdf.Rect(rect), pixmap=grey)
+        return doc.tobytes()
+
+
+def test_blank_images_removes_every_image_and_labels_its_box():
+    pdf = _page_with_images((72, 200, 272, 300), (72, 400, 272, 500))
+    assert has_images(pdf)
+    out = redact(pdf, [], blank_images=True)
+    assert not has_images(out)
+    assert _text(out).count("[IMAGE]") == 2
+    assert "Some text on the page" in _text(out)
+    # Without it, images stay: the viewer keeps pictures it was not asked to redact.
+    assert has_images(redact(pdf, []))
+
+
+def test_a_tiny_image_is_blanked_without_a_label():
+    out = redact(_page_with_images((300, 300, 306, 304)), [], blank_images=True)
+    assert not has_images(out)
+    assert "[IMAGE]" not in _text(out)
+
+
+def test_whole_page_text_includes_text_off_the_visible_page():
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((72, 72), "Shown", fontsize=11)
+        page.insert_text((72, 700), "Cropped", fontsize=11)
+        page.insert_text((72, 900), "Offpage", fontsize=11)
+        page.set_cropbox(pymupdf.Rect(0, 0, 595, 600))
+        pdf = doc.tobytes()
+    assert page_texts(pdf) == ["Shown\n"]
+    assert page_texts(pdf, whole=True) == ["Shown\nCropped\nOffpage\n"]
 
 
 def test_redact_rejects_a_page_out_of_range():

@@ -224,6 +224,25 @@ so the export now uses it.
   structure tree is dropped). The
   document viewer's saved copies (ADR-043) go through the same `redact()` and
   are stripped the same way.
+- **Pictures are blanked.** A name in a raster image (a signature, a
+  screenshot, a scanned stamp) has no text for NER or the residual check to
+  read, and the text render never emits pixels, so neither does the original
+  layout. Every image on the exported pages is removed and replaced by a black
+  box labelled `[IMAGE]`, drawn like any other label (unlabelled when it does
+  not fit): each placement of an image, images drawn inside form XObjects and
+  inline images. The export then checks the copy, and any image left, placed
+  or not, sends the document to the text render. The document viewer keeps
+  pictures it was not asked to redact.
+- **Text outside the visible page falls back.** Text extraction clips to the
+  CropBox and the MediaBox, but text cropped off or drawn outside the page
+  survives redaction and the save, and a viewer shows it again once the
+  CropBox is reset. Any such text on an exported page sends the document to
+  the text render (whose text comes from the index), and the residual check
+  reads every character in the content streams, not just the visible ones.
+- **Known gap: text drawn as vector outlines.** Glyphs drawn as paths have no
+  text layer, so nothing detects a name written that way and it reaches the
+  original layout as drawn. The image and unmapped-glyph rules cover the
+  common forms of unreadable text; outlined text is not detected.
 - **Text render** for everything else: scanned or image-only PDFs, PDFs whose
   text layer has unmapped glyphs (U+FFFD: the page can show a name its text
   cannot spell), other file types, PDFs over 25 MB, notes, Deck cards and every
@@ -232,7 +251,9 @@ so the export now uses it.
   same redactor. The document falls back to the text render, and the index
   records why, when anything remains, when a hit could not be located on the
   page (ligatures, hyphenation, line breaks), when a term would be dropped,
-  when hidden content survives stripping, or when PyMuPDF fails on it. Staging runs with no caps: the viewer's limits on
+  when hidden content or an image survives stripping, when a page has text
+  outside its visible area, or when PyMuPDF fails on it. Staging runs with no
+  caps: the viewer's limits on
   broad terms do not apply. A fallback never fails the export.
 - **Labels shrink to fit.** A label is printed at the largest size from 11pt
   down to 4pt that fits its box on one line; a box too small for even that
