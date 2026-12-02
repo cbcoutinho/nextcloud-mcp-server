@@ -592,8 +592,9 @@ async function renderPages(preview) {
       if (e.result?.structuredContent?.conflict) return reopenChanged();
       throw e;
     }
-    pdf = opened.pdf = await loadPdf(bytes);
-    if (doc !== opened) return;   // another file was opened meanwhile
+    pdf = await loadPdf(bytes);
+    if (doc !== opened) { pdf.destroy(); return; }   // another file was opened meanwhile
+    opened.pdf = pdf;
   }
   const swap = new Map((preview?.pages || []).map((n, i) => [n, i + 1]));
 
