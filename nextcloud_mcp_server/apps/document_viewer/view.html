@@ -478,6 +478,7 @@ async function onToolResult(result, reopening = false) {
   // A host replaying a non-viewer result, or one that can't proxy tools/call
   // (no hostCapabilities.serverTools): show the launch text, deep link included.
   if (!sc || !Array.isArray(sc.chunks) || !hostCaps.serverTools) return showLaunchText(result, sc);
+  doc?.pdf?.destroy();   // free the previous version's pdf.js document
   doc = sc; doc.reopened = reopening; selected = new Set(); textSel = null; toast(""); endPreview(); setTool("select");
   document.body.classList.toggle("readonly", doc.can?.save === false);
   document.querySelector('[data-tab="passages"]').hidden = !doc.chunks.length;
@@ -602,8 +603,9 @@ async function renderPages(preview) {
       if (!e.isIntersecting) continue;
       io.unobserve(e.target);
       const n = +e.target.dataset.page;
-      if (swap.has(n)) drawPage(preview.pdf, e.target, swap.get(n));
-      else drawPage(pdf, e.target, n);
+      const drawn = swap.has(n) ? drawPage(preview.pdf, e.target, swap.get(n)) : drawPage(pdf, e.target, n);
+      // A draw still running when its document is destroyed (Back, or another file) fails harmlessly.
+      drawn.catch((err) => console.debug("page " + n + " not drawn:", err));
     }
   }, { root: host, rootMargin: "600px" });
   doc.page_count ??= pdf.numPages;  // unindexed files carry no count; the Info tab reads it
