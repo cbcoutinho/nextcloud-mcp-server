@@ -946,6 +946,31 @@ async def test_read_document_text_pages_by_code_point(stub, mocker):
     assert s["mime_type"] == "text/markdown"
 
 
+@pytest.mark.parametrize(
+    ("raw", "text"),
+    [
+        ("\ufeffHello".encode(), "Hello"),  # a UTF-8 BOM is not text: offset 0 is "H"
+        ("caf\u00e9".encode("cp1252"), "caf\u00e9"),  # not UTF-8: read as cp1252
+    ],
+)
+async def test_read_document_text_decodes_as_the_indexer_does(stub, mocker, raw, text):
+    """Chunk offsets count into the indexer's decode, so the viewer must match it."""
+    _text_file(stub, "")
+    stub.webdav.read_file.return_value = (raw, "text/plain", "e1")
+    res = await dv.read_document_text(ctx=mocker.MagicMock(), file_id=7)
+    assert res.structured_content["text"] == text
+
+
+async def test_read_document_text_caps_the_downloaded_size(stub, mocker):
+    """The listed size can be missing; the download itself is checked too."""
+    stub.webdav.find_files_by_ids.return_value = [
+        {"path": "/a.txt", "content_type": "text/plain"}
+    ]
+    stub.webdav.read_file.return_value = (b"x" * (dv.MAX_BYTES + 1), "text/plain", "e1")
+    with pytest.raises(ValueError, match="cap"):
+        await dv.read_document_text(ctx=mocker.MagicMock(), file_id=7)
+
+
 async def test_read_document_text_reports_a_changed_file_as_a_conflict(stub, mocker):
     _text_file(stub, "hello", etag="e2")
     res = await dv.read_document_text(ctx=mocker.MagicMock(), file_id=7, etag='"e1"')

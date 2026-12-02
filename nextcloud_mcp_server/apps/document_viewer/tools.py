@@ -30,6 +30,7 @@ from nextcloud_mcp_server.apps import app_tool, register_view
 from nextcloud_mcp_server.auth.scope_authorization import check_scopes
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.context import get_client
+from nextcloud_mcp_server.document_processors.text import decode_text
 from nextcloud_mcp_server.features import redaction_available
 from nextcloud_mcp_server.links import browser_base, file_url
 from nextcloud_mcp_server.providers.ner import NerError
@@ -578,8 +579,9 @@ async def read_document_text(
     """Return up to ``window`` characters of a text file from ``offset``.
 
     For files open_document reports with ``mode`` "text". Offsets count
-    characters (Unicode code points) of the UTF-8 decoded file, as the index's
-    chunk offsets do. The viewer reads pages until ``offset + length`` reaches
+    characters (Unicode code points) of the file decoded as the indexer decodes
+    it (UTF-8 without a BOM, else cp1252, else latin-1), so the index's chunk
+    offsets point into the same text. The viewer reads pages until ``offset + length`` reaches
     ``size``. Pass the ``etag`` open_document returned: if the file changed
     since, the result is a conflict error carrying the current etag.
     """
@@ -591,10 +593,12 @@ async def read_document_text(
     # shortcut: each page downloads the whole file (capped above) to slice by
     # character; switch to ranged reads if large text files become common.
     data, _, current = await client.webdav.read_file(row["path"])
+    if len(data) > MAX_BYTES:  # the listed size can be missing or stale
+        raise ValueError(f"File is {len(data)} bytes; the cap is {MAX_BYTES}")
     # As in read_document_bytes, a missing current etag is not a conflict.
     if etag is not None and current is not None and normalize_etag(etag) != current:
         return _conflict(current)
-    text = data.decode("utf-8", errors="replace")
+    text, _encoding = decode_text(data)
     if offset and offset >= len(text):
         raise ValueError(f"offset {offset} is past the end ({len(text)} characters)")
     part = text[offset : offset + window]

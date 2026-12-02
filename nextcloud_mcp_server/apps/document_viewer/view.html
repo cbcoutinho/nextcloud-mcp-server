@@ -486,7 +486,8 @@ async function onToolResult(result, reopening = false) {
   if (!sc || !Array.isArray(sc.chunks) || !hostCaps.serverTools) return showLaunchText(result, sc);
   doc?.pdf?.destroy();   // free the previous version's pdf.js document
   doc = sc; doc.reopened = reopening; selected = new Set(); textSel = null; toast(""); endPreview(); setTool("select");
-  // Only PDFs can be redacted, so other files get the same no-save controls as can.save false.
+  // Only PDFs can be redacted, so every other mode (text, image, or null: no preview)
+  // gets the same no-save controls as can.save false.
   document.body.classList.toggle("readonly", doc.can?.save === false || doc.mode !== "pdf");
   document.querySelector('[data-tab="passages"]').hidden = !doc.chunks.length;
   if (!doc.chunks.length && drawerTab === "passages") drawerTab = "changes";
@@ -567,6 +568,7 @@ async function readFileText() {
     setStatus("Loading… " + Math.round((100 * offset) / size) + "%");
   }
   if (offset < size) throw new Error("Short read: got " + offset + " of " + size + " characters. Reopen the file.");
+  doc.textSize = size;   // in code points, like the server; String.length counts UTF-16 units
   return parts.join("");
 }
 
@@ -588,7 +590,7 @@ async function renderOther(host) {
     const pre = document.createElement("pre");
     pre.className = "text"; pre.textContent = content;
     host.append(pre);
-    setStatus(content.length + " characters");
+    setStatus(doc.textSize + " characters");
     return;
   }
   const img = document.createElement("img");
