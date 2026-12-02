@@ -33,7 +33,7 @@
     read_document_bytes(file_id, offset, etag)           app-only, a page of PDF bytes for pdf.js
     read_document_chunks(file_id, cursor)                app-only, the passage pages open_document left out
     detect_personal_data(file_id)                        app-only, NER + pattern proposals, writes nothing
-    preview_changes(file_id, changes[])                  app-only, changed bytes, writes nothing
+    preview_changes(file_id, changes[], etag)            app-only, only the changed pages, writes nothing
     apply_changes(file_id, changes[], etag, name?)       app-only, writes a NEW copy
   The original is never changed: copies are for sharing externally (like SAR exports). Without
   `name` the server saves "<stem>-redacted.pdf" beside the original, numbering (-v2, -v3, …) if
@@ -401,6 +401,7 @@ let staged = [];             // changes: {kind, page, bbox, on, source: model|bo
 let tool = "select";
 let zoom = 1;
 let previewing = null;       // the changes shown in the current preview, or null
+let previewPdf = null;       // pdf.js document of the preview's changed pages
 let drawerOpen = false, drawerTab = "changes";
 
 // Proposals are reviewed by group with toggles; the user's own changes are listed one by one.
@@ -562,7 +563,8 @@ async function reopenChanged() {
 }
 
 const SVG = "http://www.w3.org/2000/svg";
-async function renderPages(dataB64) {
+// preview: {pdf, pages}. Page i of preview.pdf replaces the original's page preview.pages[i-1].
+async function renderPages(preview) {
   const host = $("pages");
   const keep = [host.scrollLeft, host.scrollTop];   // preview/back/save re-render: stay on the same spot
   host.innerHTML = ""; sizer.disconnect();
@@ -577,19 +579,32 @@ async function renderPages(dataB64) {
     if (doc.chunks.length) openDrawer("passages");
     return;
   }
-  setStatus("Loading…");
-  let bytes;
-  try {
-    bytes = dataB64 ? b64ToBytes(dataB64) : await readPdfBytes();
-  } catch (e) {
-    if (e.result?.structuredContent?.conflict) return reopenChanged();
-    throw e;
+  // The original is read once per opened version; preview, back and save reuse it.
+  const opened = doc;
+  let pdf = opened.pdf;
+  if (!pdf) {
+    setStatus("Loading…");
+    let bytes;
+    try {
+      bytes = await readPdfBytes();
+    } catch (e) {
+      if (e.result?.structuredContent?.conflict) return reopenChanged();
+      throw e;
+    }
+    pdf = opened.pdf = await loadPdf(bytes);
+    if (doc !== opened) return;   // another file was opened meanwhile
   }
-  const pdf = await pdfjsLib.getDocument({ data: bytes, BinaryDataFactory: EmbeddedBinaryDataFactory }).promise;
+  const swap = new Map((preview?.pages || []).map((n, i) => [n, i + 1]));
 
   // Lazy: lay out every page at its real aspect ratio, render a canvas only when it scrolls near.
   const io = new IntersectionObserver((entries) => {
-    for (const e of entries) if (e.isIntersecting) { io.unobserve(e.target); drawPage(pdf, e.target); }
+    for (const e of entries) {
+      if (!e.isIntersecting) continue;
+      io.unobserve(e.target);
+      const n = +e.target.dataset.page;
+      if (swap.has(n)) drawPage(preview.pdf, e.target, swap.get(n));
+      else drawPage(pdf, e.target, n);
+    }
   }, { root: host, rootMargin: "600px" });
   doc.page_count ??= pdf.numPages;  // unindexed files carry no count; the Info tab reads it
   for (let n = 1; n <= pdf.numPages; n++) {
@@ -609,8 +624,10 @@ async function renderPages(dataB64) {
   setStatus(pdf.numPages + (pdf.numPages === 1 ? " page" : " pages"));
 }
 
-async function drawPage(pdf, card) {
-  const page = await pdf.getPage(+card.dataset.page);
+const loadPdf = (bytes) => pdfjsLib.getDocument({ data: bytes, BinaryDataFactory: EmbeddedBinaryDataFactory }).promise;
+
+async function drawPage(pdf, card, n) {
+  const page = await pdf.getPage(n);
   const canvas = card.querySelector("canvas");
   const scale = Math.min(2.5, (1100 * (window.devicePixelRatio || 1)) / page.getViewport({ scale: 1 }).width);
   const vp = page.getViewport({ scale });
@@ -1054,7 +1071,10 @@ function discardAll() {
   redrawOverlays(); refresh();
   toast("Discarded " + n + " staged change(s).");
 }
-function endPreview() { previewing = null; document.body.classList.remove("previewing"); renderTray(); }
+function endPreview() {
+  previewing = null; previewPdf?.destroy(); previewPdf = null;
+  document.body.classList.remove("previewing"); renderTray();
+}
 
 const wireChanges = (list) => list.map(({ kind, page, bbox }) => ({ kind, page, bbox }));
 async function startPreview() {
@@ -1062,13 +1082,18 @@ async function startPreview() {
   if (!changes.length) return;
   clearSelection(); setStatus("Preparing preview…"); toast("");
   try {
-    const r = await callTool("preview_changes", { file_id: doc.file_id, changes });
-    previewing = changes; nameEdited = false;
+    const sc = (await callTool("preview_changes", { file_id: doc.file_id, changes, etag: doc.etag })).structuredContent;
+    const pdf = await loadPdf(b64ToBytes(sc.data_b64));
+    previewing = changes; previewPdf = pdf; nameEdited = false;
     document.body.classList.add("previewing");
     renderTray();
-    await renderPages(r.structuredContent.data_b64);
+    await renderPages({ pdf, pages: sc.pages });
     setStatus("Preview");
-  } catch (err) { endPreview(); setStatus(""); toast("Preview failed: " + err.message, { err: true }); refresh(); }
+  } catch (err) {
+    endPreview(); setStatus("");
+    if (err.result?.structuredContent?.conflict) return reopenChanged();
+    toast("Preview failed: " + err.message, { err: true }); refresh();
+  }
 }
 async function backFromPreview() { endPreview(); await renderPages(); refresh(); toast("Preview closed; nothing was saved."); }
 // "<stem>-redacted.pdf"; the server numbers it (-v2, …) if taken, unless the user typed a name.

@@ -42,6 +42,7 @@ from nextcloud_mcp_server.redaction.pdf import (
     detected_terms,
     page_texts,
     redact,
+    select_pages,
     stage,
 )
 from nextcloud_mcp_server.vector.placeholder import (
@@ -636,18 +637,30 @@ def _apply(pdf: bytes, changes: list[Change]) -> bytes:
     return redact(pdf, redactions)
 
 
-async def _preview(ctx: Context, file_id: int, changes: list[Change]) -> CallToolResult:
+def _changed_pages(pdf: bytes, changes: list[Change], pages: list[int]) -> bytes:
+    return select_pages(_apply(pdf, changes), pages)
+
+
+async def _preview(
+    ctx: Context, file_id: int, changes: list[Change], etag: str
+) -> CallToolResult:
     client, row = await _resolve(ctx, file_id)
-    data, etag = await _download_pdf(client, row)
-    out = await anyio.to_thread.run_sync(_apply, data, changes)
+    data, current = await _download_pdf(client, row)
+    if current is None or normalize_etag(etag) != current:
+        return _conflict(current)
+    pages = sorted({c.page for c in changes})
+    out = await anyio.to_thread.run_sync(_changed_pages, data, changes, pages)
     counts = _counts(changes)
+    listed = ", ".join(map(str, pages))
     return _result(
-        f"Preview of {row['path']} with {_describe(counts)} applied; nothing saved.",
+        f"Preview of {row['path']} with {_describe(counts)} applied "
+        f"(page(s) {listed}); nothing saved.",
         {
             "mime_type": "application/pdf",
             "size": len(out),
             "data_b64": base64.b64encode(out).decode(),
-            "etag": etag,
+            "pages": pages,
+            "etag": current,
             "changes": counts,
         },
     )
@@ -661,14 +674,17 @@ async def _preview(ctx: Context, file_id: int, changes: list[Change]) -> CallToo
     effect="read",
 )
 async def preview_changes(
-    ctx: Context, file_id: int, changes: Changes
+    ctx: Context, file_id: int, changes: Changes, etag: str
 ) -> CallToolResult:
-    """Return the PDF with ``changes`` applied (base64), without saving it.
+    """Return only the changed pages, with ``changes`` applied, without saving.
 
     ``changes`` items are ``{"kind": "redact", "page", "bbox"}`` (bbox
-    normalised 0..1 in displayed page space, top-left origin).
+    normalised 0..1 in displayed page space, top-left origin). The result's
+    ``data_b64`` is a PDF of just the pages in ``pages`` (ascending): its page
+    i is the original's page ``pages[i-1]``. The source must still be at
+    ``etag``, or the result is the ``conflict`` error.
     """
-    return await _preview(ctx, file_id, changes)
+    return await _preview(ctx, file_id, changes, etag)
 
 
 def _default_name(src: str, n: int = 1) -> str:

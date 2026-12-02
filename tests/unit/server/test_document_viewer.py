@@ -704,13 +704,37 @@ def test_the_viewer_tools_are_app_only():
         assert tools[name].meta["ui"]["visibility"] == ["app"], name
 
 
-async def test_preview_changes_returns_the_changed_pdf_and_counts_by_kind(stub, mocker):
+def _pages_pdf(n: int) -> bytes:
+    with pymupdf.open() as doc:
+        for i in range(1, n + 1):
+            doc.new_page().insert_text((72, 72), f"Secret on page {i}", fontsize=11)
+        return doc.tobytes()
+
+
+async def test_preview_changes_returns_only_the_changed_pages(stub, mocker):
+    stub.webdav.read_file.return_value = (_pages_pdf(3), "application/pdf", "e1")
+    whole = (0, 0, 1, 1)
     res = await dv.preview_changes(
-        ctx=mocker.MagicMock(), file_id=7, changes=[_redact(bbox=(0, 0, 1, 1))]
+        ctx=mocker.MagicMock(),
+        file_id=7,
+        changes=[_redact(page=3, bbox=whole), _redact(page=1, bbox=whole)],
+        etag='"e1"',
     )
     s = res.structured_content
-    assert s["changes"] == {"redact": 1} and s["etag"] == "e1"
-    assert "Jane Doe" not in _text(base64.b64decode(s["data_b64"]))
+    assert s["changes"] == {"redact": 2} and s["etag"] == "e1"
+    assert s["pages"] == [1, 3]
+    out = base64.b64decode(s["data_b64"])
+    with pymupdf.open(stream=out, filetype="pdf") as doc:
+        assert doc.page_count == 2
+    assert "Secret" not in _text(out)  # pages 1 and 3 redacted, page 2 left out
+
+
+async def test_preview_changes_refuses_a_stale_etag(stub, mocker):
+    res = await dv.preview_changes(
+        ctx=mocker.MagicMock(), file_id=7, changes=[_redact()], etag='"old"'
+    )
+    assert res.is_error
+    assert res.structured_content == {"conflict": True, "etag": "e1"}
 
 
 async def test_save_steps_past_existing_copies_and_never_overwrites(stub, mocker):
