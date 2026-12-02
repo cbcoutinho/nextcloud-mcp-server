@@ -289,6 +289,12 @@ server promises to keep. The server side of that promise is `effect` (§2).
   is a **breaking change** to `read_document_bytes` and `preview_changes`. It
   lands with a `BREAKING CHANGE:` commit footer, and its PR names the release
   that carries it ("paged in 0.x.0").
+
+  *Status (Deck #1771):* `read_document_bytes` has been paged since 0.233.0.
+  `preview_changes` now takes the etag and returns a PDF of only the changed
+  pages, plus `pages`, the original page numbers in order. The view keeps the
+  original it already read and swaps in just those pages. CHANGELOG.md's
+  BREAKING CHANGE entry names the release.
 - **Pages are etag-guarded.** Each paged read takes the etag that the launch
   tool returned. If the file changed between pages, the server returns the same
   conflict error as `apply_changes` with a stale etag.
@@ -462,6 +468,30 @@ Provider states: "file N is an indexed PDF", "file N changed since etag E".
    `Bearer .+`, as `McpServerClientPactTest` already does. A per-state token
    would need a custom state-change endpoint, because pact-python's built-in
    handler discards the state handler's return value.
+
+*Status (Deck #1769):*
+
+- **Provider pacticipant.** Astrolabe publishes this contract against
+  `nextcloud-mcp-server-mcp`, separate from the `/api/v1` pact's
+  `nextcloud-mcp-server`.
+- **Where it is verified.** `tests/contract/test_mcp_jsonrpc_provider_verification.py`
+  verifies it against an in-process server. That server is the real
+  `NextcloudMCPServer` with the real app extensions, served stateless with
+  JSON responses.
+  - It is built directly, not through `get_app()`, because `get_app()` needs a
+    deployment's environment.
+  - Only the Nextcloud client and the Qdrant index behind the tools are fakes.
+  - No token is needed: the tools fetch their Nextcloud client from the fake.
+- **What the pact covers.** It holds what Astrolabe's PHP actually sends:
+  - `initialize`;
+  - `notifications/initialized`;
+  - `tools/list`;
+  - `tools/call open_document`: focus by offsets, by stale offsets and by
+    index.
+- **What it doesn't cover yet.** `resources/read` and the `apply_changes`
+  conflict are not in it, because Astrolabe's PHP doesn't make those calls:
+  the view makes them through the host, and they belong to the view harness
+  (§9B).
 
 Moving Astrolabe to protocol 2026-07-28 would remove the need for the
 stateless workaround. That protocol drops sessions and the handshake, so every

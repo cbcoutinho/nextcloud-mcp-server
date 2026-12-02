@@ -618,9 +618,15 @@ This service participates in Pact contract tests (ADR-029) under
 
 - a **consumer** of `astrolabe-cloud-gateway` (sync `POST /v1/ocr` and batch
   `POST /v1/ocr/batch` + `GET /v1/ocr/batch/{job_id}`) and of `astrolabe` (OCS
-  capabilities + credentials-status), and
+  capabilities + credentials-status),
 - a **provider** of the `/api/v1/*` API that the `astrolabe` Nextcloud app
-  consumes (verified via `test_mcp_provider_verification.py`).
+  consumes (verified via `test_mcp_provider_verification.py`), and
+- a **provider** of the `POST /mcp` JSON-RPC surface astrolabe drives for the
+  MCP App viewer. It is a separate pacticipant, `nextcloud-mcp-server-mcp`,
+  verified by `test_mcp_jsonrpc_provider_verification.py` against an
+  in-process stateless server with faked provider states (ADR-043 §9A).
+  Locally: `PACT_MCP_PACT_DIR=<dir with astrolabe's pact> uv run pytest -m
+  contract tests/contract/test_mcp_jsonrpc_provider_verification.py`.
 
 **Upstream Nextcloud is not a Pact participant.** The Nextcloud server and its
 apps that we don't own (Mail, WebDAV, `/core/preview`, Notes, Deck, Tables, …)

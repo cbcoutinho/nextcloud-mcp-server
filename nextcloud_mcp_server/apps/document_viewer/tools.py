@@ -42,6 +42,7 @@ from nextcloud_mcp_server.redaction.pdf import (
     detected_terms,
     page_texts,
     redact,
+    select_pages,
     stage,
 )
 from nextcloud_mcp_server.vector.placeholder import (
@@ -54,7 +55,12 @@ logger = logging.getLogger(__name__)
 
 _VIEWER_FILE = Path(__file__).with_name("view.html")
 _VENDOR_DIR = Path(__file__).with_name("vendor") / "pdfjs"
+# Whole-file cap for the paths that load a PDF into pymupdf: staging,
+# detection, preview and save. Viewing reads in pages and has no cap.
 MAX_BYTES = 25 * 1024 * 1024
+# shortcut: provisional per-call cap for paged reads; set it from the measured
+# host result limits (ADR-043 open question 1, Deck card #1779).
+READ_PAGE_BYTES = 2 * 1024 * 1024
 # apply_changes' scopes; open_document reports can.save from the same tuple.
 SAVE_SCOPES = ("files.read", "files.write")
 # Astrolabe validates chunk_index against the same bound.
@@ -479,16 +485,48 @@ async def read_document_chunks(
     title="Read Document Bytes",
     effect="read",
 )
-async def read_document_bytes(ctx: Context, file_id: int) -> CallToolResult:
-    """Return a file's raw bytes (base64) for the viewer to render."""
+async def read_document_bytes(
+    ctx: Context,
+    file_id: int,
+    offset: Annotated[int, Field(ge=0)] = 0,
+    length: Annotated[int, Field(ge=1, le=READ_PAGE_BYTES)] = READ_PAGE_BYTES,
+    etag: str | None = None,
+) -> CallToolResult:
+    """Return up to ``length`` bytes (base64) of a PDF from ``offset``.
+
+    The viewer reads the file in pages until ``offset + length`` reaches
+    ``size``. Pass the ``etag`` open_document returned: if the file changed
+    since, the result is a conflict error carrying the current etag.
+    """
     client, row = await _resolve(ctx, file_id)
-    data, _ = await _download_pdf(client, row)
+    if not _is_pdf(row):
+        raise ValueError(f"{row['path']} is not a PDF; the viewer needs a PDF")
+    listed = row.get("size")
+    if offset and listed is not None and offset >= listed:
+        raise ValueError(f"offset {offset} is past the end ({listed} bytes)")
+    data, size, current = await client.webdav.read_file_range(
+        row["path"], offset, length
+    )
+    # Unlike _save, a missing etag is not a conflict here: a read changes
+    # nothing, and a 416 (offset at or past the end) carries no etag.
+    if etag is not None and current is not None and normalize_etag(etag) != current:
+        return _conflict(current)
+    if size is None:  # no Content-Range: fall back to the listed size
+        size = listed if listed is not None else offset + len(data)
+    if offset and offset >= size:
+        # The listed size passed the check above, so the file shrank mid-read.
+        if etag is not None:
+            return _conflict(current)
+        raise ValueError(f"offset {offset} is past the end ({size} bytes)")
     mime_type = "application/pdf"
     return _result(
-        f"{row['path']}: {len(data)} bytes ({mime_type})",
+        f"{row['path']}: bytes {offset} to {offset + len(data)} of {size} ({mime_type})",
         {
             "mime_type": mime_type,
-            "size": len(data),
+            "offset": offset,
+            "length": len(data),
+            "size": size,
+            "etag": current,
             "data_b64": base64.b64encode(data).decode(),
         },
     )
@@ -599,18 +637,30 @@ def _apply(pdf: bytes, changes: list[Change]) -> bytes:
     return redact(pdf, redactions)
 
 
-async def _preview(ctx: Context, file_id: int, changes: list[Change]) -> CallToolResult:
+def _changed_pages(pdf: bytes, changes: list[Change], pages: list[int]) -> bytes:
+    return select_pages(_apply(pdf, changes), pages)
+
+
+async def _preview(
+    ctx: Context, file_id: int, changes: list[Change], etag: str
+) -> CallToolResult:
     client, row = await _resolve(ctx, file_id)
-    data, etag = await _download_pdf(client, row)
-    out = await anyio.to_thread.run_sync(_apply, data, changes)
+    data, current = await _download_pdf(client, row)
+    if current is None or normalize_etag(etag) != current:
+        return _conflict(current)
+    pages = sorted({c.page for c in changes})
+    out = await anyio.to_thread.run_sync(_changed_pages, data, changes, pages)
     counts = _counts(changes)
+    listed = ", ".join(map(str, pages))
     return _result(
-        f"Preview of {row['path']} with {_describe(counts)} applied; nothing saved.",
+        f"Preview of {row['path']} with {_describe(counts)} applied "
+        f"(page(s) {listed}); nothing saved.",
         {
             "mime_type": "application/pdf",
             "size": len(out),
             "data_b64": base64.b64encode(out).decode(),
-            "etag": etag,
+            "pages": pages,
+            "etag": current,
             "changes": counts,
         },
     )
@@ -624,14 +674,17 @@ async def _preview(ctx: Context, file_id: int, changes: list[Change]) -> CallToo
     effect="read",
 )
 async def preview_changes(
-    ctx: Context, file_id: int, changes: Changes
+    ctx: Context, file_id: int, changes: Changes, etag: str
 ) -> CallToolResult:
-    """Return the PDF with ``changes`` applied (base64), without saving it.
+    """Return only the changed pages, with ``changes`` applied, without saving.
 
     ``changes`` items are ``{"kind": "redact", "page", "bbox"}`` (bbox
-    normalised 0..1 in displayed page space, top-left origin).
+    normalised 0..1 in displayed page space, top-left origin). The result's
+    ``data_b64`` is a PDF of just the pages in ``pages`` (ascending): its page
+    i is the original's page ``pages[i-1]``. The source must still be at
+    ``etag``, or the result is the ``conflict`` error.
     """
-    return await _preview(ctx, file_id, changes)
+    return await _preview(ctx, file_id, changes, etag)
 
 
 def _default_name(src: str, n: int = 1) -> str:
@@ -729,6 +782,17 @@ def _error(text: str) -> CallToolResult:
     return CallToolResult(content=[TextContent(type="text", text=text)], is_error=True)
 
 
+def _conflict(current: str | None) -> CallToolResult:
+    """The stale-etag error: the view tells it apart by ``conflict`` (ADR-043 §5)."""
+    return CallToolResult(
+        content=[
+            TextContent(type="text", text="conflict: file changed since it was opened")
+        ],
+        structured_content={"conflict": True, "etag": current},
+        is_error=True,
+    )
+
+
 async def _save(
     ctx: Context,
     file_id: int,
@@ -746,7 +810,7 @@ async def _save(
         client, row = await _resolve(ctx, file_id)
         data, current = await _download_pdf(client, row)
         if current is None or normalize_etag(etag) != current:
-            return _error("conflict: file changed since it was opened")
+            return _conflict(current)
         src = row["path"]
         out = await anyio.to_thread.run_sync(_apply, data, changes)
         candidates, explicit = _copy_candidates(src, choice.name, name)

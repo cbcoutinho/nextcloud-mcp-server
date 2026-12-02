@@ -1,7 +1,7 @@
 """Unit tests for WebDAV client."""
 
 import xml.etree.ElementTree as ET
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from urllib.parse import quote, unquote
 from xml.sax.saxutils import escape as xml_escape
 
@@ -13,6 +13,7 @@ from hypothesis import strategies as st
 from nextcloud_client.http import nextcloud_httpx_client
 from nextcloud_client.webdav import (
     WebDAVClient,
+    _range_total,
     like_predicate,
     normalize_etag,
 )
@@ -1768,3 +1769,85 @@ async def test_list_directory_reports_exactly_the_listed_properties(case):
         client = WebDAVClient(http, "alice")
         client._principal_discovered = True
         assert await client.list_directory(path) == expected
+
+
+@pytest.mark.unit
+async def test_read_file_range_sends_range_and_reads_the_total_size(mocker):
+    mock_http_client = AsyncMock()
+    client = WebDAVClient(mock_http_client, "testuser")
+    response = mocker.Mock(
+        status_code=206,
+        content=b"cdef",
+        headers={
+            "content-range": "bytes 2-5/10",
+            "content-length": "4",
+            "etag": '"e1"',
+        },
+    )
+    mock_http_client.request = AsyncMock(return_value=response)
+
+    data, total, etag = await client.read_file_range("doc.pdf", 2, 4)
+
+    assert (data, total, etag) == (b"cdef", 10, "e1")
+    assert mock_http_client.request.call_args.kwargs["headers"]["Range"] == "bytes=2-5"
+
+
+@pytest.mark.unit
+async def test_read_file_range_slices_a_whole_file_when_range_is_ignored(mocker):
+    mock_http_client = AsyncMock()
+    client = WebDAVClient(mock_http_client, "testuser")
+    response = mocker.Mock(
+        status_code=200, content=b"abcdefghij", headers={"content-length": "10"}
+    )
+    mock_http_client.request = AsyncMock(return_value=response)
+
+    assert await client.read_file_range("doc.pdf", 8, 4) == (b"ij", 10, None)
+
+
+@pytest.mark.unit
+async def test_read_file_range_reads_past_the_end_as_an_empty_page(mocker):
+    """416 Range Not Satisfiable: an empty file, or an offset at the end."""
+    from httpx2 import HTTPStatusError
+
+    mock_http_client = AsyncMock()
+    client = WebDAVClient(mock_http_client, "testuser")
+    response = mocker.Mock(status_code=416, headers={"content-range": "bytes */0"})
+    error = HTTPStatusError("416", request=mocker.Mock(), response=response)
+    mocker.patch.object(client, "_make_request", AsyncMock(side_effect=error))
+
+    assert await client.read_file_range("empty.pdf", 0, 4) == (b"", 0, None)
+
+
+@pytest.mark.unit
+async def test_read_file_range_reports_an_unknown_total_as_none(mocker):
+    mock_http_client = AsyncMock()
+    client = WebDAVClient(mock_http_client, "testuser")
+    response = mocker.Mock(
+        status_code=206, content=b"ab", headers={"content-length": "2"}
+    )
+    mock_http_client.request = AsyncMock(return_value=response)
+
+    assert await client.read_file_range("doc.pdf", 0, 2) == (b"ab", None, None)
+
+
+@pytest.mark.unit
+@given(st.text())
+def test_range_total_never_raises_on_any_content_range(header):
+    response = Mock(headers={"content-range": header})
+    total = _range_total(response)
+    assert total is None or (isinstance(total, int) and total >= 0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("header", "total"),
+    [
+        ("bytes 0-1/10", 10),
+        ("bytes */0", 0),
+        ("bytes */*", None),
+        ("bytes 0-1/²", None),
+        ("", None),
+    ],
+)
+def test_range_total_reads_only_an_ascii_total(header, total):
+    assert _range_total(Mock(headers={"content-range": header})) == total

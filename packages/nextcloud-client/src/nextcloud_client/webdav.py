@@ -2,6 +2,7 @@
 
 import logging
 import mimetypes
+import re
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -64,6 +65,18 @@ class UnexpectedContentType(Exception):
 
 class VersionLabelRejected(Exception):
     """The server answered a version-label PROPPATCH but refused the update."""
+
+
+_RANGE_TOTAL = re.compile(r"[0-9]+")
+
+
+def _range_total(response: Response) -> int | None:
+    """The total size from ``Content-Range: bytes <range>/<total>``, if given.
+
+    ASCII digits only: ``str.isdigit`` accepts "²", which ``int`` rejects.
+    """
+    total = response.headers.get("content-range", "").rpartition("/")[2].strip()
+    return int(total) if _RANGE_TOTAL.fullmatch(total) else None
 
 
 def _read_complete_body(response: Response, label: str) -> bytes:
@@ -1008,6 +1021,43 @@ class WebDAVClient(BaseNextcloudClient):
         except Exception as e:
             logger.error("Unexpected error reading file '%s': %s", path, e)
             raise e
+
+    async def read_file_range(
+        self, path: str, offset: int, length: int
+    ) -> tuple[bytes, int | None, str | None]:
+        """Read ``length`` bytes of a file from ``offset`` with a ranged GET.
+
+        Returns ``(data, total_size, etag)``. ``data`` is shorter than
+        ``length`` at the end of the file, and empty at or past it (416).
+        ``total_size`` is None when the server doesn't say.
+
+        A server that ignores ``Range`` answers 200 with the whole file, and the
+        slice is cut from it: every page then costs a full download. Nextcloud's
+        WebDAV honours ``Range``, so this is logged as unexpected.
+        """
+        await self._ensure_principal_id()
+        try:
+            response = await self._make_request(
+                "GET",
+                self._webdav_path(path),
+                headers={"Range": f"bytes={offset}-{offset + length - 1}"},
+            )
+        except HTTPStatusError as e:
+            if e.response.status_code != 416:
+                raise
+            # Range Not Satisfiable: an empty file, or offset at/past the end.
+            # Content-Range: bytes */<total>
+            return b"", _range_total(e.response), None
+        data = _read_complete_body(response, path)
+        etag = normalize_etag(response.headers.get("etag"))
+        if response.status_code != 206:
+            logger.warning(
+                "Server ignored Range for %s (status %s); sliced the full body",
+                path,
+                response.status_code,
+            )
+            return data[offset : offset + length], len(data), etag
+        return data, _range_total(response), etag
 
     async def get_preview(self, path: str, size: int) -> tuple[bytes, str]:
         """Fetch Nextcloud's preview of a file, scaled to fit ``size`` x ``size``.

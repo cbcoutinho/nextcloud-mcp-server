@@ -180,6 +180,21 @@ jobs:
           echo "::warning title=Retrying provider verification::First attempt failed; retrying once to rule out a transient broker/tailnet error."
           uv run --no-build --no-sync pytest -v -m contract tests/contract/test_mcp_provider_verification.py
 
+      # The /mcp JSON-RPC surface (provider nextcloud-mcp-server-mcp, Deck #1769)
+      # verifies against an in-process server with faked provider states, so it
+      # needs no stack, only the broker. Retried once like the step above.
+      - name: Verify /mcp provider against broker pacts
+        if: ${{ env.PACT_BROKER != '' }}
+        env:
+          PACT_VERIFY_MCP: "true"
+          PACT_PROVIDER_VERSION: ${{ github.sha }}
+          PACT_PROVIDER_BRANCH: ${{ github.head_ref || github.ref_name }}
+          PACT_PUBLISH_RESULTS: "true"
+        run: |
+          uv run --no-build --no-sync pytest -v -m contract tests/contract/test_mcp_jsonrpc_provider_verification.py && exit 0
+          echo "::warning title=Retrying /mcp provider verification::First attempt failed; retrying once to rule out a transient broker/tailnet error."
+          uv run --no-build --no-sync pytest -v -m contract tests/contract/test_mcp_jsonrpc_provider_verification.py
+
   can-i-deploy:
     name: can-i-deploy
     runs-on: ubuntu-latest
