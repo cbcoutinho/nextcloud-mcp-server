@@ -5,6 +5,19 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.237.0 (2026-12-02)
+
+### Feat
+
+- **apps**: record viewer for indexed notes, Deck cards, news and mail (ADR-043 §10)
+
+### Fix
+
+- **auth**: tools/list hides an any_scope tool from a caller holding none of its scopes
+- **apps**: bridge dispatches only own handlers and answers ping only with an id (round-3 review)
+- **apps**: any_scope floor, scope check first, justify the bridge's postMessage target (round-2 review)
+- **apps**: publish open_record's read scopes and check one per call; say when a passage is past the cut (round-1 review)
+
 ## v0.236.0 (2026-12-02)
 
 ### Feat
