@@ -1688,16 +1688,20 @@ def _app_extensions(settings: Settings) -> list[Apps]:
     """MCP App views (ADR-043); each view decides whether this deployment gets it."""
     from nextcloud_mcp_server.apps import build_apps  # noqa: PLC0415
 
-    # Importing a view module registers its view and tools. The document viewer
-    # needs the semantic extra installed (pymupdf, the NER gateway client), but
-    # not vector sync enabled: without the index it renders without passages.
-    try:
-        import nextcloud_mcp_server.apps.document_viewer.tools  # noqa: F401, PLC0415
-    except ModuleNotFoundError as e:
-        name = e.name or ""
-        if name == "nextcloud_mcp_server" or name.startswith("nextcloud_mcp_server."):
-            raise  # our own module missing: a bug, not a missing extra
-        logger.info("Document viewer not offered: %s is not installed", e.name)
+    # Importing a view module registers its view and tools. Both views need the
+    # semantic extra installed (the document viewer: pymupdf and the NER gateway
+    # client; the record viewer: the chunk-context fetchers), but not vector
+    # sync enabled: without the index they render without passages.
+    for view in ("document_viewer", "record_viewer"):
+        try:
+            importlib.import_module(f"nextcloud_mcp_server.apps.{view}.tools")
+        except ModuleNotFoundError as e:
+            name = e.name or ""
+            if name == "nextcloud_mcp_server" or name.startswith(
+                "nextcloud_mcp_server."
+            ):
+                raise  # our own module missing: a bug, not a missing extra
+            logger.info("%s not offered: %s is not installed", view, e.name)
 
     apps = build_apps(settings)
     return [apps] if apps.resources() else []

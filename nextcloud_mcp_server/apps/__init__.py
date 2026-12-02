@@ -10,9 +10,11 @@ order.
 import hashlib
 import inspect
 import logging
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import wraps
+from pathlib import Path
 from typing import Any, Literal, TypeVar
 
 from mcp.server.apps import APP_MIME_TYPE, Apps, ResourceCsp, TextResource
@@ -22,6 +24,10 @@ from mcp.server.mcpserver.utilities.context_injection import find_context_parame
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 
 from nextcloud_mcp_server.auth import require_scopes
+from nextcloud_mcp_server.auth.scope_authorization import (
+    InsufficientScopeError,
+    check_scopes,
+)
 from nextcloud_mcp_server.config import Settings
 
 logger = logging.getLogger(__name__)
@@ -77,9 +83,19 @@ def register_view(
 
 
 def app_tool(
-    view: str, *scopes: str, effect: Effect, **tool_kwargs: Any
+    view: str,
+    *scopes: str,
+    effect: Effect,
+    any_scope: bool = False,
+    **tool_kwargs: Any,
 ) -> Callable[[_F], _F]:
     """Bind a tool to ``view``, enforcing and publishing ``scopes`` and ``effect``.
+
+    ``any_scope=True`` publishes ``scopes`` as the set a call may need, without
+    requiring all of them: the tool checks the one each call needs itself, and
+    as a floor a caller holding none of them is refused before it runs. A
+    host mints each call's token from the published set (Astrolabe lists no
+    viewer tool that publishes none), so it must never be empty.
 
     ``effect`` sets ``annotations.read_only_hint`` (true only for ``"read"``) and,
     for ``"in_place"``, ``destructive_hint`` (ADR-017), so the hints hosts use to
@@ -88,6 +104,8 @@ def app_tool(
     """
     if view not in _VIEWS:
         raise ValueError(f"register_view({view!r}) before binding tools to it")
+    if any_scope and not scopes:
+        raise ValueError("any_scope needs the scopes a call may need")
     if effect not in ("read", "copy", "in_place"):
         raise ValueError(f"unknown effect {effect!r}")
     if "meta" in tool_kwargs:
@@ -108,11 +126,39 @@ def app_tool(
         # Scopes outermost: a caller without them gets the scope error, not the
         # elicitation refusal.
         inner = _require_elicitation(fn) if effect == "in_place" else fn
-        gated = require_scopes(*scopes)(inner)
+        gated: Any = (
+            _require_any_scope(inner, scopes)
+            if any_scope
+            else require_scopes(*scopes)(inner)
+        )
         _VIEWS[view].tools.append(_Tool(gated, list(scopes), effect, tool_kwargs))
         return gated
 
     return decorator
+
+
+def _require_any_scope(
+    fn: Callable[..., Any], scopes: tuple[str, ...]
+) -> Callable[..., Any]:
+    """Refuse a caller holding none of ``scopes`` (the floor for ``any_scope``)."""
+    ctx_param = find_context_parameter(fn)
+    if ctx_param is None:
+        raise TypeError(f"any_scope tool {fn!r} needs a Context parameter")
+    signature = inspect.signature(fn)
+
+    @wraps(fn)
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        ctx = signature.bind_partial(*args, **kwargs).arguments.get(ctx_param)
+        if not any(check_scopes(ctx, s)[0] for s in scopes):  # ty: ignore[invalid-argument-type]
+            raise InsufficientScopeError(
+                list(scopes), f"Needs one of these scopes: {', '.join(scopes)}"
+            )
+        return await fn(*args, **kwargs)
+
+    # tools/list filtering (has_required_scopes) hides the tool from a caller
+    # holding none of these, as require_scopes' _required_scopes does.
+    wrapper._any_scopes = list(scopes)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
+    return wrapper
 
 
 def _refusal(text: str) -> CallToolResult:
@@ -167,6 +213,27 @@ def _require_elicitation(fn: Callable[..., Any]) -> Callable[..., Any]:
         return await fn(*args, **kwargs)
 
     return wrapper
+
+
+_SHARED_DIR = Path(__file__).with_name("_shared")
+_SHARED_TAG = re.compile(r'<script src="\.\./_shared/([\w.-]+\.js)"></script>')
+
+
+def inline_shared(html: str) -> str:
+    """Inline each ``<script src="../_shared/X.js">`` tag (ADR-043 §8).
+
+    Views stay self-contained as served, and the relative tag still loads the
+    file when a view is opened on its own from the source tree. A missing file
+    raises, which ``build_apps`` turns into a failed start.
+    """
+
+    def inline(m: re.Match[str]) -> str:
+        code = (_SHARED_DIR / m.group(1)).read_text()
+        if "</script" in code.lower():
+            raise ValueError(f"_shared/{m.group(1)} must not contain '</script'")
+        return f"<script>\n{code}</script>"
+
+    return _SHARED_TAG.sub(inline, html)
 
 
 def view_version(html: str) -> str:

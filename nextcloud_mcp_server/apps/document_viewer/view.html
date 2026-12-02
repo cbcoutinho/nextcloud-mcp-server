@@ -6,7 +6,7 @@
 <title>Document viewer</title>
 <!--
   MCP App view (io.modelcontextprotocol/ui, apps spec 2026-01-26) for nextcloud-mcp-server's
-  open_document tool. Self-contained: the postMessage dialect is hand-rolled below, and
+  open_document tool. Self-contained: the postMessage dialect is apps/_shared/bridge.js (inlined), and
   pdf.js is the only external script, pinned with SRI hashes. The server serves it INLINE: it
   swaps each cdnjs tag below for the matching file in vendor/pdfjs/ after checking the hash,
   because hosts don't reliably honour csp.resourceDomains (claude.ai blocks cdnjs). The tags
@@ -279,6 +279,7 @@
   <button class="ghost" id="selClear" title="Clear the selection" aria-label="Clear the selection">✕</button>
 </div>
 <footer id="tray" hidden></footer>
+<script src="../_shared/bridge.js"></script>
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
@@ -313,58 +314,14 @@ class EmbeddedBinaryDataFactory {
   }
 }
 
-// ---- JSON-RPC over postMessage (View side) -------------------------------
-let nextId = 1;
-const pending = new Map();
-const post = (msg) => window.parent.postMessage(msg, "*");
-function request(method, params) {
-  const id = nextId++;
-  post({ jsonrpc: "2.0", id, method, params });
-  return new Promise((resolve, reject) => pending.set(id, { resolve, reject }));
-}
-const notify = (method, params) => post({ jsonrpc: "2.0", method, params });
-
-async function callTool(name, args) {
-  const r = await request("tools/call", { name, arguments: args });
-  if (r && r.isError) {
-    const msg = (r.content || []).filter((c) => c.type === "text").map((c) => c.text).join(" ");
-    const err = new Error(msg || name + " failed");
-    err.result = r;   // e.g. structuredContent.conflict on a stale etag
-    throw err;
-  }
-  return r;
-}
-
-window.addEventListener("message", (e) => {
-  if (e.source !== window.parent) return;
-  const m = e.data;
-  if (!m || m.jsonrpc !== "2.0") return;
-  if (m.id != null && !m.method) {                      // response to one of ours
-    const p = pending.get(m.id);
-    if (!p) return;
-    pending.delete(m.id);
-    m.error ? p.reject(new Error(m.error.message || "Host error")) : p.resolve(m.result);
-    return;
-  }
-  switch (m.method) {
-    case "ui/notifications/tool-input":
-      setStatus("Opening file " + (m.params?.arguments?.file_id ?? "") + "…");
-      break;
-    case "ui/notifications/tool-result":
-      onToolResult(m.params).catch((err) => setStatus(err.message, true));
-      break;
-    case "ui/notifications/tool-cancelled":
-      setStatus("Cancelled: " + (m.params?.reason || ""), true);
-      break;
-    case "ui/notifications/host-context-changed":
-      applyContext(Object.assign(ctx, m.params || {}));
-      break;
-    case "ui/resource-teardown":
-    case "ping":
-      post({ jsonrpc: "2.0", id: m.id, result: {} });
-      break;
-  }
-});
+// ---- host bridge (apps/_shared/bridge.js, ADR-043 §8) ----------------------
+const { request, notify, callTool } = mcpBridge;
+const hostHandlers = {
+  "ui/notifications/tool-input": (p) => setStatus("Opening file " + (p.arguments?.file_id ?? "") + "…"),
+  "ui/notifications/tool-result": (p) => onToolResult(p).catch((err) => setStatus(err.message, true)),
+  "ui/notifications/tool-cancelled": (p) => setStatus("Cancelled: " + (p.reason || ""), true),
+  "ui/notifications/host-context-changed": (p) => applyContext(Object.assign(ctx, p)),
+};
 
 // ---- host context: theme, sizing, display mode ----------------------------
 let ctx = {};
@@ -474,6 +431,11 @@ function showLaunchText(result, sc) {
   if (sc && !hostCaps.serverTools) setStatus("This host can't run the viewer; showing a summary.");
   $("pages").append(pre);
 }
+// A pre-0.235 result (a replay, a test double) has no mode; it could only be a PDF or nothing.
+function withMode(sc) {
+  if (!("mode" in sc)) sc.mode = sc.mime_type === "application/pdf" ? "pdf" : null;
+  return sc;
+}
 async function onToolResult(result, reopening = false) {
   if (result.isError) throw new Error((result.content || []).map((c) => c.text || "").join(" ") || "Tool failed");
   const sc = result.structuredContent;
@@ -485,7 +447,8 @@ async function onToolResult(result, reopening = false) {
   // (no hostCapabilities.serverTools): show the launch text, deep link included.
   if (!sc || !Array.isArray(sc.chunks) || !hostCaps.serverTools) return showLaunchText(result, sc);
   doc?.pdf?.destroy();   // free the previous version's pdf.js document
-  doc = sc; doc.reopened = reopening; selected = new Set(); textSel = null; toast(""); endPreview(); setTool("select");
+  doc = withMode(sc); doc.reopened = reopening;
+  selected = new Set(); textSel = null; toast(""); endPreview(); setTool("select");
   // Only PDFs can be redacted, so every other mode (text, image, or null: no preview)
   // gets the same no-save controls as can.save false.
   document.body.classList.toggle("readonly", doc.can?.save === false || doc.mode !== "pdf");
@@ -1222,17 +1185,16 @@ document.addEventListener("keydown", (e) => {
 
 // ---- handshake -------------------------------------------------------------
 layout();
-(async () => {
-  const init = await request("ui/initialize", {
-    protocolVersion: "2026-01-26",
-    appInfo: { name: "nextcloud-document-viewer", version: "0.2.0" },
-    appCapabilities: { availableDisplayModes: ["inline", "fullscreen"] },
-  });
-  ctx = init?.hostContext || {};
-  hostCaps = init?.hostCapabilities || {};
-  applyContext(ctx);
-  notify("ui/notifications/initialized", {});
-})().catch((err) => setStatus("Host handshake failed: " + err.message, true));
+mcpBridge.connect(
+  { name: "nextcloud-document-viewer", version: "0.2.0" },
+  { availableDisplayModes: ["inline", "fullscreen"] },
+  hostHandlers,
+  (init) => {
+    ctx = init.hostContext || {};
+    hostCaps = init.hostCapabilities || {};
+    applyContext(ctx);
+  },
+).catch((err) => setStatus("Host handshake failed: " + err.message, true));
 </script>
 </body>
 </html>

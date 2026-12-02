@@ -563,6 +563,12 @@ def has_required_scopes(func: Callable, user_scopes: set[str]) -> bool:
         can_see = has_required_scopes(create_note, limited_user_scopes)  # False
         ```
     """
+    # A tool that needs any one of several scopes (apps.app_tool(any_scope=True))
+    # is visible when the user holds at least one of them.
+    any_of = getattr(func, "_any_scopes", None)
+    if any_of:
+        return bool(set(any_of) & user_scopes)
+
     required = get_required_scopes(func)
 
     # No scopes required → always allow

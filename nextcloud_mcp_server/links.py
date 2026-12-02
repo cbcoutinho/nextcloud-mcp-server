@@ -78,6 +78,21 @@ def file_url(base: str | None, file_id: int | str | None) -> str | None:
     return base + _FILE_PATH.format(file_id=file_id)
 
 
+def record_url(base: str | None, doc_type: str, doc_id: int) -> str | None:
+    """Link to an indexed non-file item (the record viewer), or None.
+
+    Only notes and Deck cards have a route that opens one item; news items and
+    mail messages get None rather than a link to the whole app.
+    """
+    if not base:
+        return None
+    if doc_type == "note":
+        return base + _NOTE_PATH.format(note_id=doc_id)
+    if doc_type == "deck_card":
+        return base + _CARD_PATH.format(card_id=doc_id)
+    return None
+
+
 def _file_url(base: str, item: Any) -> str | None:
     return file_url(base, item.file_id)
 

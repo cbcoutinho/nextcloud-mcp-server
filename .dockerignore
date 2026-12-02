@@ -6,6 +6,7 @@
 
 !nextcloud_mcp_server/**/*.py
 !nextcloud_mcp_server/**/*.html
+!nextcloud_mcp_server/apps/_shared/*.js
 !nextcloud_mcp_server/apps/document_viewer/vendor/pdfjs/*.mjs
 !nextcloud_mcp_server/apps/document_viewer/vendor/pdfjs/*.wasm
 !nextcloud_mcp_server/apps/document_viewer/vendor/pdfjs/LICENSE_*
