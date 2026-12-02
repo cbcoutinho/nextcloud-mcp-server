@@ -5,6 +5,17 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.235.0 (2026-12-02)
+
+### Feat
+
+- **viewer**: text mode via read_document_text, and image rendering (ADR-043 §5)
+
+### Fix
+
+- **viewer**: read an empty file without a short-read error (round-2 review)
+- **viewer**: decode text as the indexer does; cap the downloaded size; count code points (round-1 review)
+
 ## v0.234.0 (2026-12-02)
 
 ### BREAKING CHANGE
