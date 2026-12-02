@@ -84,12 +84,13 @@ jobs:
             `mcp__github_comment__update_claude_comment`. Do not create a
             separate PR comment — the tracking comment is the sticky review.
 
-            End the review with this machine-readable line, written once and only
-            after the review is finished (it is an HTML comment, so it stays hidden):
+            End the review with this machine-readable line as its very last line,
+            on a line of its own, written once and only after the review is finished:
 
-            <!-- claude-review: verdict=VERDICT head=${{ github.event.pull_request.head.sha }} -->
+            claude-review: verdict=VERDICT head=${{ github.event.pull_request.head.sha }}
 
-            Replace VERDICT with exactly one of:
+            Write it as plain text, not inside a code block or an HTML comment (the
+            comment tool strips HTML comments). Replace VERDICT with exactly one of:
             - `approve`: nothing must change before merge. Optional suggestions and
               nits are fine, and so is a short confirmation that earlier findings
               are resolved.
