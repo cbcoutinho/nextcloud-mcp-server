@@ -5,6 +5,21 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.236.0 (2026-12-02)
+
+### Feat
+
+- **sar**: export text-layer PDFs as the redacted original
+
+### Fix
+
+- **sar**: blank every image and fall back on text outside the visible page
+- **sar**: drop a failed item's spooled original at once; test hidden layers, page XMP and ActualText
+- **redaction**: strip page XMP, optional-content properties and layer names; pin ActualText
+- **sar**: export a PDF whose text layer has unmapped glyphs as text
+- **redaction**: strip annotations, forms, outline, links and actions from redacted PDFs
+- **redaction**: shrink a box's label to fit, or leave it off
+
 ## v0.235.0 (2026-12-02)
 
 ### Feat
