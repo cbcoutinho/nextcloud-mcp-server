@@ -445,11 +445,6 @@ class Redactor:
             seen.add(ident)
         return f"[{label}_{self._numbers[ident]}]"
 
-    def placeholder(self, label: str, key: str) -> str:
-        """The placeholder for an entity ``found`` by :meth:`redact`, e.g.
-        ``[PERSON_3]``: the text that replaced it, for labelling a PDF box."""
-        return self._placeholder(label, key, None)
-
     def redact(
         self,
         text: str | None,

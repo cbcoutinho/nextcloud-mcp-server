@@ -2,7 +2,7 @@
 
 Redaction must really remove the text, not cover it, wherever the page is
 rotated; blank scan pixels under a box; and drop metadata and attachments.
-A labelled box prints its label while still removing what lay under it.
+Boxes are plain black: redaction adds no text to the page.
 """
 
 import subprocess
@@ -16,7 +16,6 @@ from nextcloud_mcp_server.redaction.pdf import (
     REDACT_IMAGE_REMOVE,
     REDACT_LINE_ART_IF_TOUCHED,
     REDACT_TEXT_REMOVE,
-    LabelledRegion,
     RedactTerm,
     Region,
     find_text,
@@ -135,21 +134,19 @@ def _page_with_images(*rects: tuple[float, float, float, float]) -> bytes:
         return doc.tobytes()
 
 
-def test_blank_images_removes_every_image_and_labels_its_box():
+def test_blank_images_removes_every_image_without_adding_text():
     pdf = _page_with_images((72, 200, 272, 300), (72, 400, 272, 500))
     assert has_images(pdf)
     out = redact(pdf, [], blank_images=True)
     assert not has_images(out)
-    assert _text(out).count("[IMAGE]") == 2
-    assert "Some text on the page" in _text(out)
+    assert _text(out) == _text(pdf)
     # Without it, images stay: the viewer keeps pictures it was not asked to redact.
     assert has_images(redact(pdf, []))
 
 
-def test_a_tiny_image_is_blanked_without_a_label():
+def test_a_tiny_image_is_blanked():
     out = redact(_page_with_images((300, 300, 306, 304)), [], blank_images=True)
     assert not has_images(out)
-    assert "[IMAGE]" not in _text(out)
 
 
 def test_whole_page_text_includes_text_off_the_visible_page():
@@ -228,59 +225,11 @@ def test_a_password_protected_pdf_is_refused():
         redact(locked, [Region(page=1, bbox=(0.1, 0.1, 0.5, 0.2))])
 
 
-def test_a_labelled_box_prints_its_label_and_removes_the_text_under_it():
+def test_a_box_removes_the_text_under_it_and_adds_none():
     (hit,) = find_text(PDF, ["1 Example Street"])
-    out = redact(PDF, [LabelledRegion(page=1, bbox=hit["bbox"], label="[PERSON_3]")])
-    text = _text(out)
-    assert "[PERSON_3]" in text
-    assert "Example Street" not in text
+    text = _text(redact(PDF, [Region(page=1, bbox=hit["bbox"])]))
+    assert "Example Street" not in text and "[" not in text
     assert "Jane Doe" in text
-
-
-def test_an_unlabelled_box_adds_no_text():
-    (hit,) = find_text(PDF, ["1 Example Street"])
-    plain = redact(PDF, [Region(page=1, bbox=hit["bbox"])])
-    unlabelled = redact(PDF, [LabelledRegion(page=1, bbox=hit["bbox"])])
-    assert _text(plain) == _text(unlabelled)
-    assert "Example Street" not in _text(plain) and "[" not in _text(plain)
-
-
-def test_a_labelled_box_lands_on_a_rotated_page():
-    with pymupdf.open() as doc:
-        page = doc.new_page(width=595, height=842)
-        page.insert_text((72, 100), "Name: Jane Doe", fontsize=11)
-        page.set_rotation(90)
-        src = doc.tobytes()
-    (hit,) = find_text(src, ["Jane Doe"])
-    out = redact(src, [LabelledRegion(page=1, bbox=hit["bbox"], label="[P1]")])
-    assert "Jane Doe" not in _text(out) and "[P1]" in _text(out)
-
-
-def _small_print_pdf() -> bytes:
-    with pymupdf.open() as doc:
-        doc.new_page().insert_text((72, 100), "Seen by Doe today", fontsize=7)
-        return doc.tobytes()
-
-
-def test_a_label_shrinks_to_fit_a_small_box():
-    """At 11pt "[PERSON_3]" overflows a 7pt surname; it prints smaller instead."""
-    src = _small_print_pdf()
-    (hit,) = find_text(src, ["Doe"])
-    out = redact(src, [LabelledRegion(page=1, bbox=hit["bbox"], label="[P_3]")])
-    assert "Doe" not in _text(out)
-    assert "[P_3]" in _text(out)
-
-
-def test_a_label_too_long_for_its_box_is_left_off_and_the_box_applied():
-    src = _small_print_pdf()
-    (hit,) = find_text(src, ["Doe"])
-    out = redact(
-        src, [LabelledRegion(page=1, bbox=hit["bbox"], label="[PERSON_12345]")]
-    )
-    text = _text(out)
-    assert "Doe" not in text
-    assert "[" not in text and "PERSON" not in text  # no partial label either
-    assert "Seen by" in text
 
 
 def test_stage_reports_every_term_it_could_not_stage():

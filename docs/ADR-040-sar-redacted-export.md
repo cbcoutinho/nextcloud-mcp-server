@@ -200,8 +200,10 @@ so the export now uses it.
   mostly free of images) is exported as that PDF, cut to the item's page range
   and redacted in place. Every hit
   the archive-wide redactor makes on the page text is located on the page and
-  replaced by a black box labelled with its placeholder, numbered as in the
-  index and every other document. Text under a box is removed, not covered, and
+  replaced by a plain black box. Nothing is printed on the box: placeholder
+  labels distracted from the document (Deck #1897), and the archive-wide
+  numbering stays in titles, filenames, the index and the text render. Text
+  under a box is removed, not covered, and
   metadata, XMP and attachments are stripped. Names and addresses for such an
   item are detected in that page text, which is the text being redacted.
   The original-layout PDF intentionally omits the item's title and reason for
@@ -228,8 +230,8 @@ so the export now uses it.
   screenshot, a scanned stamp) has no text for NER or the residual check to
   read, and the text render never emits pixels, so neither does the original
   layout. Every image on the exported pages is removed and replaced by a black
-  box labelled `[IMAGE]`, drawn like any other label (unlabelled when it does
-  not fit): each placement of an image, images drawn inside form XObjects and
+  box, unlabelled like every other box: each placement of an image, images
+  drawn inside form XObjects and
   inline images. The export then checks the copy, and any image left, placed
   or not, sends the document to the text render. The document viewer keeps
   pictures it was not asked to redact.

@@ -634,8 +634,8 @@ async def test_text_pdf_is_exported_as_the_redacted_original(originals):
     assert "Karen" not in text and "Tom Brown" not in text
     assert "karen@example.org" not in text
     assert "Jane Doe" in text  # the subject is kept
-    # Archive-wide numbering: the labels are the placeholders the index uses.
-    assert "[PERSON_1]" in text and "[PERSON_2]" in text and "[EMAIL_1]" in text
+    # Plain black boxes: no placeholder is printed on them.
+    assert "[PERSON_" not in text and "[EMAIL_" not in text
     assert "Nothing else of note" in text  # layout kept: untouched lines stay
     with pymupdf.open(stream=exported, filetype="pdf") as doc:
         assert not doc.metadata.get("author")
@@ -725,13 +725,11 @@ async def test_a_page_range_exports_only_those_pages_of_the_original(originals):
     text = _pdf_text(exported)
     assert _page_count(exported) == 1
     assert "Page two" in text and "Page one" not in text and "Page three" not in text
-    assert "Karen" not in text and "[PERSON_" in text
+    assert "Karen" not in text and "[PERSON_" not in text
     assert status.rendering is not None and status.rendering.original_layout == 1
 
 
-async def test_a_name_in_small_print_is_boxed_even_without_room_for_a_label(
-    originals,
-):
+async def test_a_name_in_small_print_is_boxed(originals):
     pdf = _text_pdf([["Seen by Karen Smith and Jane Doe on the day."]], fontsize=3)
     originals.originals["1"] = (pdf, "application/pdf")
     status, _, (exported,) = await _export(originals, [_file("1")])
@@ -822,7 +820,7 @@ async def test_names_outside_the_page_text_are_stripped_from_the_original(
         assert page.first_annot is None and page.first_widget is None
         assert page.get_links() == []
         assert not doc.is_form_pdf
-    assert "[PERSON_1]" in _pdf_text(exported)
+    assert "Karen" not in _pdf_text(exported)
 
 
 async def test_a_failed_item_drops_its_spooled_original_at_once(originals, monkeypatch):
@@ -930,7 +928,7 @@ async def test_a_name_in_a_picture_does_not_reach_the_original(originals):
     status, _, (exported,) = await _export(originals, [_file("1")])
     assert status.rendering is not None and status.rendering.original_layout == 1
     assert _no_images_left(exported)
-    assert "[IMAGE]" in _pdf_text(exported)
+    assert "[IMAGE]" not in _pdf_text(exported)
 
 
 async def test_every_kind_of_image_placement_is_blanked(originals):
