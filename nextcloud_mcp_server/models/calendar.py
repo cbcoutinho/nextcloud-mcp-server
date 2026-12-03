@@ -232,6 +232,11 @@ class DeleteEventResponse(StatusResponse):
     calendar_name: str = Field(
         description="Name of the calendar the event was deleted from"
     )
+    recurrence_id: str | None = Field(
+        default=None,
+        description="Original start of the cancelled occurrence, when only one "
+        "occurrence of a recurring event was deleted",
+    )
 
 
 class CalendarReadError(BaseModel):

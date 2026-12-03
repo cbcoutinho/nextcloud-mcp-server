@@ -1,5 +1,6 @@
 """CalDAV client for Nextcloud calendar and task operations using caldav library."""
 
+import copy
 import datetime as dt
 import inspect
 import logging
@@ -414,6 +415,82 @@ def _as_utc_datetime(value: dt.date) -> dt.datetime:
     if isinstance(value, dt.datetime):
         return value if value.tzinfo else value.replace(tzinfo=dt.UTC)
     return dt.datetime(value.year, value.month, value.day, tzinfo=dt.UTC)
+
+
+# Recurrence fields that describe a series, not one of its occurrences. An
+# override component (RFC 5545 3.8.4.4) must not carry its own rule.
+_SERIES_ONLY_FIELDS = ("recurring", "recurrence_rule", "recurrence_end_date")
+
+
+def _select_master_vevent(cal: Any) -> Any | None:
+    """Pick the series master VEVENT: the one without a RECURRENCE-ID.
+
+    A recurring event stores its modified occurrences in the same resource,
+    each tagged with a RECURRENCE-ID, in no guaranteed order. Taking the first
+    VEVENT in document order lets such an override stand in for the series on
+    read and receive a series-wide update. Mirrors ``_select_master_vtodo``.
+    """
+    components = list(cal.walk("VEVENT"))
+    for component in components:
+        if "recurrence-id" not in component:
+            return component
+    return components[0] if components else None
+
+
+def _occurrence_key(value: dt.date | dt.datetime) -> tuple[str, Any]:
+    """Comparable identity of an occurrence start.
+
+    Aware datetimes compare as instants (an ID reported in the event's zone
+    matches one sent in UTC), floating datetimes by wall time, dates by day.
+    """
+    if isinstance(value, dt.datetime):
+        if value.tzinfo is not None:
+            return ("instant", value.astimezone(dt.UTC))
+        return ("floating", value)
+    return ("date", value)
+
+
+def _parse_recurrence_id(text: str, master_start: dt.date | dt.datetime) -> Any:
+    """Parse a caller's ``recurrence_id`` into the value type of the series start.
+
+    RECURRENCE-ID must have the same value type as the master's DTSTART
+    (RFC 5545 3.8.4.4), and an EXDATE written in another form is ignored by
+    clients. So the caller's ISO string is coerced to the master's shape:
+    a date for an all-day series, the master's zone for a zoned one, a naive
+    wall time for a floating one.
+
+    Raises:
+        ValueError: If ``text`` is not an ISO 8601 date or date-time.
+    """
+    raw = text.strip()
+    try:
+        parsed: dt.date | dt.datetime = dt.datetime.fromisoformat(raw)
+    except ValueError:
+        try:
+            parsed = dt.date.fromisoformat(raw)
+        except ValueError:
+            raise ValueError(
+                f"recurrence_id {text!r} is not an ISO 8601 date or date-time; "
+                "pass the occurrence's original start as nc_calendar_list_events "
+                "reports it in recurrence_id"
+            ) from None
+
+    if not isinstance(master_start, dt.datetime):
+        # All-day series: the occurrence is a day.
+        return parsed.date() if isinstance(parsed, dt.datetime) else parsed
+
+    if not isinstance(parsed, dt.datetime):
+        # A bare date for a timed series: that day at the series' start time.
+        parsed = dt.datetime.combine(parsed, master_start.timetz())
+        return parsed
+
+    master_tz = master_start.tzinfo
+    if master_tz is None:
+        # Floating series: compare wall times; an offset on input is dropped.
+        return parsed.replace(tzinfo=None)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=master_tz)
+    return parsed.astimezone(master_tz)
 
 
 class CalendarClient:
@@ -1107,16 +1184,11 @@ class CalendarClient:
         semantics are preserved on the wire (server-side ``<C:expand>`` would
         UTC-normalize every DTSTART per RFC 4791 §9.6.5).
         """
-        if not do_expand:
-            for component in cal.walk("VEVENT"):
-                return [self._extract_vevent_data(component)]
+        master = _select_master_vevent(cal)
+        if master is None:
             return []
-
-        has_rrule = any("rrule" in component for component in cal.walk("VEVENT"))
-        if not has_rrule:
-            for component in cal.walk("VEVENT"):
-                return [self._extract_vevent_data(component)]
-            return []
+        if not do_expand or "rrule" not in master:
+            return [self._extract_vevent_data(master)]
 
         if start_datetime is None or end_datetime is None:
             # Expansion needs a window. Checked before the try rather than
@@ -1488,6 +1560,90 @@ class CalendarClient:
         return await self._delete_dav_object(
             calendar_name, event_uid, cdav.CompFilter("VEVENT"), "event"
         )
+
+    async def _rewrite_event(
+        self,
+        calendar_name: str,
+        event_uid: str,
+        etag: str,
+        rewrite: Any,
+    ) -> dict[str, Any]:
+        """Read the event resource, apply ``rewrite(raw_ical)``, PUT it back guarded by ETag."""
+        await self._ensure_calendar_home()
+        calendar = await self._get_calendar(calendar_name)
+        event = await self._async_object_by_uid(
+            calendar, event_uid, cdav.CompFilter("VEVENT")
+        )
+        await _maybe_await(event.load(only_if_unloaded=True))
+        if not etag:
+            etag = await self._object_etag(event)
+        updated_ical = await _maybe_await(rewrite(str(event.data or "")))
+        new_etag = await self._conditional_put(
+            event, updated_ical, etag, kind="event", uid=event_uid
+        )
+        return {"uid": event_uid, "href": str(event.url), "etag": new_etag}
+
+    async def update_event_occurrence(
+        self,
+        calendar_name: str,
+        event_uid: str,
+        recurrence_id: str,
+        event_data: dict[str, Any],
+        etag: str = "",
+    ) -> dict[str, Any]:
+        """Change one occurrence of a recurring event, leaving the series as is.
+
+        Writes an override (RFC 5545 RECURRENCE-ID) that starts as a copy of
+        the occurrence, so only the fields in ``event_data`` change. Updating
+        the same occurrence again edits that override.
+
+        Raises:
+            ValueError: If the event does not repeat, ``recurrence_id`` names no
+                occurrence, or ``event_data`` carries series-only fields.
+            DavPreconditionFailed: If the event changed since ``etag`` was read.
+        """
+
+        async def rewrite(raw: str) -> str:
+            needs_organizer = bool(event_data.get("attendees")) or (
+                "ATTENDEE" in raw and "ORGANIZER" not in raw
+            )
+            organizer = await self._organizer_address() if needs_organizer else None
+            return self._override_occurrence(raw, recurrence_id, event_data, organizer)
+
+        result = await self._rewrite_event(calendar_name, event_uid, etag, rewrite)
+        logger.debug("Updated occurrence %s of event %s", recurrence_id, event_uid)
+        return {**result, "recurrence_id": recurrence_id, "status_code": 200}
+
+    async def delete_event_occurrence(
+        self,
+        calendar_name: str,
+        event_uid: str,
+        recurrence_id: str,
+        etag: str = "",
+    ) -> dict[str, Any]:
+        """Cancel one occurrence of a recurring event, leaving the series as is.
+
+        Adds an EXDATE for the occurrence to the series and removes any
+        override it had.
+
+        Raises:
+            ValueError: If the event does not repeat or ``recurrence_id`` names
+                no occurrence.
+            DavPreconditionFailed: If the event changed since ``etag`` was read.
+        """
+        result = await self._rewrite_event(
+            calendar_name,
+            event_uid,
+            etag,
+            lambda raw: self._exclude_occurrence(raw, recurrence_id),
+        )
+        logger.debug("Cancelled occurrence %s of event %s", recurrence_id, event_uid)
+        return {
+            **result,
+            "recurrence_id": recurrence_id,
+            "success": True,
+            "status_code": 200,
+        }
 
     async def get_event(
         self, calendar_name: str, event_uid: str
@@ -2430,13 +2586,13 @@ class CalendarClient:
         return event_data
 
     def _parse_ical_event(self, ical_text: str) -> dict[str, Any] | None:
-        """Parse iCalendar text and extract the first event."""
+        """Parse iCalendar text and extract the series master (or only) event."""
         try:
             cal = Calendar.from_ical(ical_text)
-            for component in cal.walk():
-                if component.name == "VEVENT":
-                    return self._extract_vevent_data(component)
-            return None
+            component = _select_master_vevent(cal)
+            if component is None:
+                return None
+            return self._extract_vevent_data(component)
         except Exception as e:
             logger.error("Error parsing iCalendar event: %s", e)
             return None
@@ -2630,100 +2786,246 @@ class CalendarClient:
         reporting success.
         """
         cal = Calendar.from_ical(raw_ical)
+        component = _select_master_vevent(cal)
+        if component is None:
+            raise ValueError("The stored object holds no VEVENT to update")
+        self._merge_into_vevent(cal, component, event_data, organizer)
+        return cal.to_ical().decode("utf-8")
 
-        for component in cal.walk():
-            if component.name == "VEVENT":
-                # Update only provided properties
-                if "title" in event_data:
-                    component["SUMMARY"] = event_data["title"]
-                if "description" in event_data:
-                    component["DESCRIPTION"] = event_data["description"]
-                if "location" in event_data:
-                    component["LOCATION"] = event_data["location"]
-                if "status" in event_data:
-                    component["STATUS"] = event_data["status"].upper()
-                if "priority" in event_data:
-                    component["PRIORITY"] = event_data["priority"]
-                if "privacy" in event_data:
-                    component["CLASS"] = event_data["privacy"].upper()
-                if "url" in event_data:
-                    component["URL"] = event_data["url"]
+    def _merge_into_vevent(
+        self,
+        cal: Any,
+        component: Any,
+        event_data: dict[str, Any],
+        organizer: vCalAddress | None = None,
+    ) -> None:
+        """Apply ``event_data`` to one VEVENT of ``cal`` in place.
 
-                # Handle categories
-                if "categories" in event_data:
-                    categories_str = event_data["categories"]
-                    if categories_str:
-                        component["CATEGORIES"] = [
-                            c.strip() for c in categories_str.split(",")
-                        ]
-                    elif "CATEGORIES" in component:
-                        del component["CATEGORIES"]
+        Shared by series updates (the master) and occurrence updates (an
+        override). ``cal`` is needed to add VTIMEZONE definitions for any zone
+        the update attaches.
+        """
+        # Update only provided properties
+        if "title" in event_data:
+            component["SUMMARY"] = event_data["title"]
+        if "description" in event_data:
+            component["DESCRIPTION"] = event_data["description"]
+        if "location" in event_data:
+            component["LOCATION"] = event_data["location"]
+        if "status" in event_data:
+            component["STATUS"] = event_data["status"].upper()
+        if "priority" in event_data:
+            component["PRIORITY"] = event_data["priority"]
+        if "privacy" in event_data:
+            component["CLASS"] = event_data["privacy"].upper()
+        if "url" in event_data:
+            component["URL"] = event_data["url"]
 
-                # Handle colour (RFC 7986 COLOR)
-                if "color" in event_data:
-                    color = event_data["color"]
-                    if color:
-                        _warn_if_hex_color(color)
-                        component["COLOR"] = color
-                    elif "COLOR" in component:
-                        del component["COLOR"]
+        # Handle categories
+        if "categories" in event_data:
+            categories_str = event_data["categories"]
+            if categories_str:
+                component["CATEGORIES"] = [c.strip() for c in categories_str.split(",")]
+            elif "CATEGORIES" in component:
+                del component["CATEGORIES"]
 
-                # Handle attendees
-                if "attendees" in event_data:
-                    self._apply_attendees(
-                        component, event_data["attendees"] or "", organizer
-                    )
-                elif (
-                    organizer is not None
-                    and "ATTENDEE" in component
-                    and "ORGANIZER" not in component
-                ):
-                    # Re-apply the stored guests: keeps their parameters and
-                    # adds the missing ORGANIZER + CHAIR.
-                    self._apply_attendees(
-                        component,
-                        ",".join(
-                            _address_key(a) for a in _as_list(component["ATTENDEE"])
-                        ),
-                        organizer,
-                    )
+        # Handle colour (RFC 7986 COLOR)
+        if "color" in event_data:
+            color = event_data["color"]
+            if color:
+                _warn_if_hex_color(color)
+                component["COLOR"] = color
+            elif "COLOR" in component:
+                del component["COLOR"]
 
-                # Handle reminders (VALARM). Omitting all reminder arguments
-                # preserves the stored alarms; ``reminders: []`` clears them.
-                self._apply_reminders(
-                    component,
-                    event_data,
-                    event_data.get("title") or str(component.get("summary", "")),
-                )
+        # Handle attendees
+        if "attendees" in event_data:
+            self._apply_attendees(component, event_data["attendees"] or "", organizer)
+        elif (
+            organizer is not None
+            and "ATTENDEE" in component
+            and "ORGANIZER" not in component
+        ):
+            # Re-apply the stored guests: keeps their parameters and
+            # adds the missing ORGANIZER + CHAIR.
+            self._apply_attendees(
+                component,
+                ",".join(_address_key(a) for a in _as_list(component["ATTENDEE"])),
+                organizer,
+            )
 
-                # Handle dates
-                used_timezones = self._apply_date_updates(component, event_data)
+        # Handle reminders (VALARM). Omitting all reminder arguments
+        # preserves the stored alarms; ``reminders: []`` clears them.
+        self._apply_reminders(
+            component,
+            event_data,
+            event_data.get("title") or str(component.get("summary", "")),
+        )
 
-                # Handle recurrence. This must run *after* _apply_date_updates:
-                # UNTIL's value type follows DTSTART, so an update that flips
-                # all_day and sets recurrence_end_date in one call has to see
-                # the DTSTART being written, not the one being replaced.
-                _apply_recurrence_update(
-                    component, event_data, event_data.get("start_datetime"), "event"
-                )
+        # Handle dates
+        used_timezones = self._apply_date_updates(component, event_data)
 
-                # Update timestamps
-                now = dt.datetime.now(dt.UTC)
-                component["LAST-MODIFIED"] = vDDDTypes(now)
-                component["DTSTAMP"] = vDDDTypes(now)
+        # Handle recurrence. This must run *after* _apply_date_updates: UNTIL's
+        # value type follows DTSTART, so an update that flips all_day and sets
+        # recurrence_end_date in one call has to see the DTSTART being written,
+        # not the one being replaced.
+        _apply_recurrence_update(
+            component, event_data, event_data.get("start_datetime"), "event"
+        )
 
-                # Ensure VTIMEZONE definitions exist for any TZID we just attached.
-                existing_tzids = {
-                    str(sub.get("TZID", ""))
-                    for sub in cal.subcomponents
-                    if sub.name == "VTIMEZONE"
-                }
-                for zi in used_timezones:
-                    if str(zi) not in existing_tzids:
-                        cal.add_component(Timezone.from_tzinfo(zi))
+        # Update timestamps
+        now = dt.datetime.now(dt.UTC)
+        component["LAST-MODIFIED"] = vDDDTypes(now)
+        component["DTSTAMP"] = vDDDTypes(now)
 
-                break
+        # Ensure VTIMEZONE definitions exist for any TZID we just attached.
+        existing_tzids = {
+            str(sub.get("TZID", ""))
+            for sub in cal.subcomponents
+            if sub.name == "VTIMEZONE"
+        }
+        for zi in used_timezones:
+            if str(zi) not in existing_tzids:
+                cal.add_component(Timezone.from_tzinfo(zi))
 
+    # ============= Helper Methods - Single occurrences =============
+
+    @staticmethod
+    def _find_override(cal: Any, key: tuple[str, Any]) -> Any | None:
+        """Return the override VEVENT whose RECURRENCE-ID matches ``key``."""
+        for component in cal.walk("VEVENT"):
+            rid = component.get("recurrence-id")
+            if rid is not None and _occurrence_key(rid.dt) == key:
+                return component
+        return None
+
+    @staticmethod
+    def _series_has_occurrence(cal: Any, master: Any, rid: Any) -> bool:
+        """Whether the series rule (minus its EXDATEs) produces an occurrence at ``rid``.
+
+        Only the master is expanded, so a cancelled occurrence (EXDATE) or one
+        that the rule never produced is reported as absent. That is what keeps a
+        mistyped ``recurrence_id`` from writing a stray EXDATE or an orphan
+        override.
+        """
+        series = Calendar()
+        for sub in cal.subcomponents:
+            if sub.name == "VTIMEZONE":
+                series.add_component(sub)
+        series.add_component(master)
+        step = (
+            dt.timedelta(seconds=1)
+            if isinstance(rid, dt.datetime)
+            else dt.timedelta(days=1)
+        )
+        key = _occurrence_key(rid)
+        try:
+            occurrences = recurring_ical_events.of(series).between(rid, rid + step)
+        except Exception:
+            logger.warning(
+                "Could not expand the series to check occurrence %s", rid, exc_info=True
+            )
+            return False
+        return any(_occurrence_key(occ["DTSTART"].dt) == key for occ in occurrences)
+
+    def _occurrence_target(
+        self, cal: Any, recurrence_id: str
+    ) -> tuple[Any, Any, Any | None]:
+        """Resolve ``recurrence_id`` to (master, parsed id, existing override).
+
+        Raises:
+            ValueError: If the event does not repeat, or no occurrence of the
+                series starts at ``recurrence_id``.
+        """
+        master = _select_master_vevent(cal)
+        if master is None or "recurrence-id" in master:
+            raise ValueError(
+                "The stored object holds no series to take an occurrence from"
+            )
+        if "rrule" not in master and "rdate" not in master:
+            raise ValueError(
+                "This event does not repeat; update or delete it without recurrence_id"
+            )
+        rid = _parse_recurrence_id(recurrence_id, master["DTSTART"].dt)
+        override = self._find_override(cal, _occurrence_key(rid))
+        if override is None and not self._series_has_occurrence(cal, master, rid):
+            raise ValueError(
+                f"No occurrence of this series starts at {recurrence_id}. Pass the "
+                "occurrence's original start, as nc_calendar_list_events reports it "
+                "in recurrence_id; an occurrence that was already cancelled cannot "
+                "be changed."
+            )
+        return master, rid, override
+
+    @staticmethod
+    def _new_override(master: Any, rid: Any) -> Any:
+        """Build an override for occurrence ``rid`` that starts as a copy of it.
+
+        Everything the master carries (summary, location, attendees, alarms,
+        custom properties) is kept, so an occurrence update changes only what
+        the caller passes. The series fields are dropped: an override is one
+        instance, not a rule.
+        """
+        override = copy.deepcopy(master)
+        for prop in ("RRULE", "RDATE", "EXDATE", "DTSTART", "DTEND", "DURATION"):
+            if prop in override:
+                del override[prop]
+        start = master["DTSTART"].dt
+        override.add("dtstart", rid)
+        if "DTEND" in master:
+            end = master["DTEND"].dt
+            new_end = rid + (end - start)
+            if isinstance(end, dt.datetime) and end.tzinfo is not None:
+                new_end = new_end.astimezone(end.tzinfo)
+            override.add("dtend", new_end)
+        elif "DURATION" in master:
+            override.add("duration", master["DURATION"].dt)
+        override.add("recurrence-id", rid)
+        return override
+
+    def _exclude_occurrence(self, raw_ical: str, recurrence_id: str) -> str:
+        """Cancel one occurrence: EXDATE on the master, and drop its override.
+
+        Raises:
+            ValueError: See :meth:`_occurrence_target`.
+        """
+        cal = Calendar.from_ical(raw_ical)
+        master, rid, override = self._occurrence_target(cal, recurrence_id)
+        if override is not None:
+            cal.subcomponents.remove(override)
+        # EXDATE takes the master DTSTART's value type and zone, which rid
+        # already has (_parse_recurrence_id).
+        master.add("exdate", rid)
+        now = dt.datetime.now(dt.UTC)
+        master["LAST-MODIFIED"] = vDDDTypes(now)
+        master["DTSTAMP"] = vDDDTypes(now)
+        return cal.to_ical().decode("utf-8")
+
+    def _override_occurrence(
+        self,
+        raw_ical: str,
+        recurrence_id: str,
+        event_data: dict[str, Any],
+        organizer: vCalAddress | None = None,
+    ) -> str:
+        """Change one occurrence by writing (or editing) its override VEVENT.
+
+        Raises:
+            ValueError: If ``event_data`` carries series-only fields, or see
+                :meth:`_occurrence_target`.
+        """
+        series_fields = [f for f in _SERIES_ONLY_FIELDS if f in event_data]
+        if series_fields:
+            raise ValueError(
+                f"{', '.join(series_fields)} describe the whole series, not one "
+                "occurrence; update the series without recurrence_id"
+            )
+        cal = Calendar.from_ical(raw_ical)
+        master, rid, override = self._occurrence_target(cal, recurrence_id)
+        if override is None:
+            override = self._new_override(master, rid)
+            cal.add_component(override)
+        self._merge_into_vevent(cal, override, event_data, organizer=organizer)
         return cal.to_ical().decode("utf-8")
 
     # ============= Helper Methods - Todo iCalendar =============
