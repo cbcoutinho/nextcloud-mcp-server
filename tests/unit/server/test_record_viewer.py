@@ -141,7 +141,11 @@ def test_the_record_view_is_read_only_and_self_contained():
     assert res_meta(apps)[SCOPES_META_KEY] == scopes
     assert get_required_scopes(tool.fn) == []  # not all four at once
     html = apps.resources()[0].resource.text
-    assert "const mcpBridge" in html and 'src="../_shared/' not in html
+    assert (
+        "const mcpBridge" in html
+        and "const mdRender" in html
+        and 'src="../_shared/' not in html
+    )
     assert "<script src=" not in html
 
 
