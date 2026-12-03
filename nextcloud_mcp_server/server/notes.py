@@ -1,6 +1,7 @@
 import base64
 import binascii
 import logging
+from collections.abc import Callable
 from email.utils import parsedate_to_datetime
 from pathlib import PurePosixPath
 from typing import Annotated, Literal
@@ -8,7 +9,7 @@ from typing import Annotated, Literal
 from httpx2 import HTTPStatusError, RequestError
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.shared.exceptions import MCPError
-from mcp.types import ToolAnnotations
+from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from nextcloud_client import NextcloudClient
 from nextcloud_client.notes import attachment_markdown
 from nextcloud_client.webdav import OversizeDownload
@@ -33,7 +34,16 @@ from nextcloud_mcp_server.models.notes import (
 )
 from nextcloud_mcp_server.observability.metrics import instrument_tool
 from nextcloud_mcp_server.request_context import current_context
+from nextcloud_mcp_server.serialization import compact_json_dumps
 from nextcloud_mcp_server.server.webdav import RAW_CONTENT_MAX_BYTES
+from nextcloud_mcp_server.server.webdav_image import ORIGINAL_MAX_BYTES
+from nextcloud_mcp_server.utils.image_view import (
+    MAX_ENCODED_BYTES,
+    EncodedImage,
+    ImageError,
+    image_tool_result,
+    prepare_image_in_thread,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -375,23 +385,68 @@ async def nc_notes_get_note(note_id: int, ctx: Context) -> Note:
             )
 
 
+#: Image types sent back as an MCP image block: the formats clients and vision
+#: models accept. Any other image (SVG, HEIC, TIFF) is treated like any file.
+_IMAGE_BLOCK_TYPES = frozenset({"image/png", "image/jpeg", "image/gif", "image/webp"})
+
+
+def _max_download_bytes(mime_type: str) -> int:
+    """How much of an attachment the tool downloads.
+
+    An image is scaled down to fit the response, so it gets the limit
+    nc_webdav_view_image has for an original.
+    """
+    if mime_type in _IMAGE_BLOCK_TYPES:
+        return ORIGINAL_MAX_BYTES
+    return RAW_CONTENT_MAX_BYTES
+
+
 def _attachment_uri(note_id: int, filename: str) -> str:
-    return f"nc://Notes/{note_id}/attachments/{filename}"
+    # A literal slash would not match the resource template's last segment.
+    return f"nc://Notes/{note_id}/attachments/{filename.replace('/', '%2F')}"
+
+
+def _attachment_paths(note_id: int, filename: str) -> list[str]:
+    """Where to look for ``filename``, relative to the note's category folder.
+
+    A path with a folder in it is taken as given: it is what the note's
+    Markdown links to (``.attachments.123/photo.png``). A bare name is looked
+    up in the note's attachment folder first, where Notes 6.1 and this
+    server's own uploads put it, then as a flat file next to the note, where
+    Notes 6.0 and earlier put uploads.
+    """
+    if "/" in filename:
+        return [filename]
+    return [f".attachments.{note_id}/{filename}", filename]
 
 
 async def _fetch_attachment(
-    client: NextcloudClient, note_id: int, filename: str
+    client: NextcloudClient,
+    note_id: int,
+    filename: str,
+    max_bytes: int | Callable[[str], int] = RAW_CONTENT_MAX_BYTES,
 ) -> tuple[bytes, str]:
-    """Download an attachment, capped at :data:`RAW_CONTENT_MAX_BYTES`.
+    """Download an attachment through the Notes API, capped at ``max_bytes``.
+
+    The Notes API resolves a path against the note's own category folder, so
+    this works for a note in any category.
 
     Shared by the tool and the resource so both report a missing attachment and
     denied access the same way. :class:`OversizeDownload` propagates: the two
     callers answer it differently.
     """
+    *earlier, last = _attachment_paths(note_id, filename)
     try:
-        return await client.webdav.get_note_attachment(
-            note_id=note_id, filename=filename, max_bytes=RAW_CONTENT_MAX_BYTES
-        )
+        for path in earlier:
+            try:
+                return await client.notes.get_attachment(
+                    note_id, path, max_bytes=max_bytes
+                )
+            except HTTPStatusError as e:
+                if e.response.status_code != 404:
+                    raise
+                logger.debug("No attachment at %r for note %s", path, note_id)
+        return await client.notes.get_attachment(note_id, last, max_bytes=max_bytes)
     except RequestError as e:
         raise MCPError(
             code=-1,
@@ -440,40 +495,105 @@ def _encode_attachment(
     return base64.b64encode(content).decode("ascii"), "base64"
 
 
+async def _image_to_send(
+    content: bytes, mime_type: str, filename: str
+) -> tuple[EncodedImage, str]:
+    """The image block for an attachment, and the message that goes with it.
+
+    Over :data:`MAX_ENCODED_BYTES`, which many phone photos are, the image is
+    scaled down the way nc_webdav_view_image does it.
+    """
+    if len(content) <= MAX_ENCODED_BYTES:
+        return EncodedImage(content, mime_type), "The picture is in the image block."
+    try:
+        prepared = await prepare_image_in_thread(content)
+    # Pillow raises a plain OSError for a truncated PNG, not ImageError.
+    except (ImageError, OSError) as e:
+        raise MCPError(
+            code=-1,
+            message=(
+                f"Attachment {filename} is {len(content)} bytes, too large to "
+                f"send as it is, and cannot be scaled down: {e}."
+            ),
+        )
+    return prepared, (
+        f"The image block holds a smaller copy, {prepared.width}x{prepared.height} "
+        "pixels, because the stored file is too large to send as it is."
+    )
+
+
+def _text_result(response: NoteAttachmentResponse) -> CallToolResult:
+    structured = response.model_dump(mode="json", by_alias=True)
+    return CallToolResult(
+        content=[TextContent(type="text", text=compact_json_dumps(structured))],
+        structured_content=structured,
+    )
+
+
 @require_scopes("notes.read")
+# The attachment API is Notes API 1.4, first shipped in Notes 4.12.3.
+@require_capability("notes", min_version="4.12.3")
 @instrument_tool
 async def nc_notes_get_attachment(
     note_id: int, attachment_filename: str, ctx: Context
-) -> NoteAttachmentResponse:
-    """Get a specific attachment from a note.
+) -> Annotated[CallToolResult, NoteAttachmentResponse]:
+    """Get a specific attachment from a note, such as an image embedded in it.
 
-    ``content`` holds the file's exact bytes, encoded as ``encoding`` says:
-    ``utf-8`` (the text itself) for a ``text/*`` file that is valid UTF-8,
-    ``base64`` for anything else. A file over 5 MB is not returned inline:
-    ``content`` and ``encoding`` are then None and ``message`` says why.
+    A PNG, JPEG, GIF or WebP comes back as an image you can look at, scaled
+    down if it is over 3.5 MB. ``content`` and ``encoding`` are then None.
+
+    For any other file ``content`` holds the exact bytes, encoded as
+    ``encoding`` says: ``utf-8`` (the text itself) for a ``text/*`` file that
+    is valid UTF-8, ``base64`` for anything else. A file over 5 MB is not
+    returned inline: ``content`` and ``encoding`` are then None and
+    ``message`` says why.
+
+    Args:
+        note_id: The note the attachment belongs to, in any category.
+        attachment_filename: The attachment as the note's Markdown links to
+            it, e.g. ".attachments.123/photo.png", or just its file name,
+            e.g. "photo.png". Pass it decoded: "my photo.png", not
+            "my%20photo.png".
     """
     client = await get_client(ctx)
     uri = _attachment_uri(note_id, attachment_filename)
     try:
         content, mime_type = await _fetch_attachment(
-            client, note_id, attachment_filename
+            client, note_id, attachment_filename, _max_download_bytes
         )
     except OversizeDownload:
-        return NoteAttachmentResponse(
+        return _text_result(
+            NoteAttachmentResponse(
+                uri=uri,
+                note_id=note_id,
+                filename=attachment_filename,
+                message=_too_large_message(attachment_filename),
+            )
+        )
+    if mime_type in _IMAGE_BLOCK_TYPES:
+        image, message = await _image_to_send(content, mime_type, attachment_filename)
+        return image_tool_result(
+            image,
+            NoteAttachmentResponse(
+                uri=uri,
+                note_id=note_id,
+                filename=attachment_filename,
+                mime_type=mime_type,
+                size=len(content),
+                message=message,
+            ),
+        )
+    text, encoding = _encode_attachment(content, mime_type)
+    return _text_result(
+        NoteAttachmentResponse(
             uri=uri,
             note_id=note_id,
             filename=attachment_filename,
-            message=_too_large_message(attachment_filename),
+            mime_type=mime_type,
+            size=len(content),
+            encoding=encoding,
+            content=text,
         )
-    text, encoding = _encode_attachment(content, mime_type)
-    return NoteAttachmentResponse(
-        uri=uri,
-        note_id=note_id,
-        filename=attachment_filename,
-        mime_type=mime_type,
-        size=len(content),
-        encoding=encoding,
-        content=text,
     )
 
 

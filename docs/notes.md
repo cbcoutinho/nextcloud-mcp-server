@@ -8,6 +8,7 @@
 | `nc_notes_update_note` | Update an existing note by ID |
 | `nc_notes_append_content` | Append content to an existing note with a clear separator |
 | `nc_notes_delete_note` | Delete a note by ID |
+| `nc_notes_get_attachment` | Read a note's attachment: images come back as images, other files as text or base64 |
 | `nc_notes_upload_attachment` | Attach a file (e.g. an image) to a note, optionally appending the Markdown that shows it |
 | `nc_notes_search_notes` | Search notes by title or content (keyword search) |
 | `nc_notes_list_notes` | List notes (optionally one exact category) with id, title and category, plus `total_found` — the full count, unaffected by `limit` (default 100) |
@@ -39,7 +40,23 @@ copies. If the note changes while the link is being added, the note is left as
 it was and the error names the stored file. Add the markdown yourself rather
 than uploading again.
 
-This server supports adding and retrieving note attachments via WebDAV. Please note the following behavior regarding attachments:
+`nc_notes_get_attachment` reads one back through the same API, so it works for
+notes in any category. Pass the path the note links to
+(`.attachments.123/whiteboard.png`) or just the file name. A PNG, JPEG, GIF or
+WebP comes back as an image block a vision model can look at. An image over
+3.5 MB, such as many phone photos, is sent as a smaller copy, at most 1568
+pixels on its longer edge, and `message` says so. An image over 40 MB is not
+returned.
+
+Any other file comes back in `content`, and `encoding` says how: `utf-8` for a
+text file, `base64` for the rest. Over 5 MB `content` is empty and `message`
+says why.
+
+The `nc://Notes/{note_id}/attachments/{attachment_filename}` resource returns
+the stored bytes of any attachment up to 5 MB, images included. A slash in the
+path is written as `%2F`.
+
+Please note the following behavior regarding attachments:
 
 * When a note is deleted, its attachments remain in the system. This matches the behavior of the official Nextcloud Notes app.
 * Orphaned attachments (attachments whose parent notes have been deleted) may accumulate over time.

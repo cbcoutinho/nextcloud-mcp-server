@@ -85,8 +85,9 @@ class NoteAttachmentResponse(BaseResponse):
 
     ``content`` carries the attachment's exact bytes: as text when the file is
     ``text/*`` and valid UTF-8 (``encoding="utf-8"``), as base64 otherwise
-    (``encoding="base64"``). Over the inline size limit both are None and
-    ``message`` says why.
+    (``encoding="base64"``). Both are None, and ``message`` says why, for an
+    image that travels alongside this as an MCP image block and for a file over
+    the inline size limit.
     """
 
     uri: str = Field(description="Resource URI of the attachment")

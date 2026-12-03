@@ -106,6 +106,34 @@ def _read_complete_body(response: Response, label: str) -> bytes:
     return content
 
 
+async def _read_capped_body(
+    response: Response, label: str, max_bytes: int | None
+) -> bytes:
+    """Read a streamed response into memory, refusing more than ``max_bytes``.
+
+    Raises :class:`OversizeDownload` before reading the body when
+    ``Content-Length`` already exceeds the limit, and mid-body when the bytes
+    that arrive do (the header can be absent or compressed), and
+    :class:`httpx2.RemoteProtocolError` on a short read (#965). ``None`` means
+    no limit.
+    """
+    declared = _expected_content_length(response)
+    if max_bytes is not None and declared is not None and declared > max_bytes:
+        raise OversizeDownload(
+            f"{label!r} is {declared} bytes, over the {max_bytes} byte limit"
+        )
+    buffer = bytearray()
+    async for chunk in response.aiter_bytes():
+        buffer.extend(chunk)
+        if max_bytes is not None and len(buffer) > max_bytes:
+            raise OversizeDownload(
+                f"Download of {label!r} exceeded {max_bytes} bytes "
+                f"(aborted after {len(buffer)})"
+            )
+    _verify_content_length(response, len(buffer), label)
+    return bytes(buffer)
+
+
 def _expected_content_length(response: Response) -> int | None:
     """The comparable ``Content-Length``, or ``None`` when the check can't apply.
 
@@ -787,33 +815,15 @@ class WebDAVClient(BaseNextcloudClient):
     async def _read_capped(
         self, dav_path: str, label: str, max_bytes: int
     ) -> Tuple[bytes, str]:
-        """Stream a GET into memory, refusing more than ``max_bytes``.
+        """GET ``dav_path`` through :func:`_read_capped_body`.
 
-        Returns ``(content, content_type)``. Raises :class:`OversizeDownload`
-        before reading the body when ``Content-Length`` already exceeds the
-        limit, and mid-body when the bytes that arrive do (the header can be
-        absent or compressed), and :class:`httpx2.RemoteProtocolError` on a
-        short read (#965).
+        Returns ``(content, content_type)``.
         """
         async with self._stream_request("GET", dav_path) as response:
             content_type = response.headers.get(
                 "content-type", "application/octet-stream"
             )
-            declared = _expected_content_length(response)
-            if declared is not None and declared > max_bytes:
-                raise OversizeDownload(
-                    f"{label!r} is {declared} bytes, over the {max_bytes} byte limit"
-                )
-            buffer = bytearray()
-            async for chunk in response.aiter_bytes():
-                buffer.extend(chunk)
-                if len(buffer) > max_bytes:
-                    raise OversizeDownload(
-                        f"Download of {label!r} exceeded {max_bytes} bytes "
-                        f"(aborted after {len(buffer)})"
-                    )
-            _verify_content_length(response, len(buffer), label)
-        return bytes(buffer), content_type
+            return await _read_capped_body(response, label, max_bytes), content_type
 
     async def list_directory(self, path: str = "") -> List[Dict[str, Any]]:
         """List files and directories in the specified path via WebDAV PROPFIND."""

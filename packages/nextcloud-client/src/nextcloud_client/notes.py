@@ -2,11 +2,11 @@
 
 import logging
 import mimetypes
-from typing import Any, AsyncIterator, Dict, Optional
+from typing import Any, AsyncIterator, Callable, Dict, Optional
 from urllib.parse import quote
 
 from .base import BaseNextcloudClient
-from .webdav import WebDAVClient
+from .webdav import WebDAVClient, _read_capped_body
 
 logger = logging.getLogger(__name__)
 
@@ -175,6 +175,51 @@ class NotesClient(BaseNextcloudClient):
             "Uploaded attachment %r to note %s as %r", filename, note_id, stored
         )
         return stored
+
+    async def get_attachment(
+        self,
+        note_id: int,
+        path: str,
+        *,
+        max_bytes: int | Callable[[str], int] | None = None,
+    ) -> tuple[bytes, str]:
+        """Download one attachment of a note (Notes API 1.4).
+
+        ``GET /apps/notes/api/v1.4/attachment/{id}?path=...``. Notes resolves
+        ``path`` against the note's own category folder, so the caller needs
+        neither the category nor the notes folder setting.
+
+        Args:
+            note_id: The note the attachment belongs to.
+            path: Path relative to the note's category folder, as the note's
+                Markdown links to it (decoded, not URL-encoded), e.g.
+                ``.attachments.123/photo.png``.
+            max_bytes: Largest body to read, or a function that gives it for
+                the MIME type the server reports. An oversized attachment is
+                never held in memory whole.
+
+        Returns:
+            ``(content, mime_type)``, the type in lower case, without
+            parameters.
+
+        Raises:
+            OversizeDownload: The attachment is larger than ``max_bytes``.
+            HTTPStatusError: 404 for any failure -- Notes answers every
+                attachment error with 404, a missing note included.
+        """
+        async with self._stream_request(
+            "GET",
+            f"/apps/notes/api/v1.4/attachment/{int(note_id)}",
+            params={"path": path},
+        ) as response:
+            content_type = response.headers.get("content-type", "")
+            mime_type = (
+                content_type.split(";", 1)[0].strip().lower()
+                or "application/octet-stream"
+            )
+            if max_bytes is not None and not isinstance(max_bytes, int):
+                max_bytes = max_bytes(mime_type)
+            return await _read_capped_body(response, path, max_bytes), mime_type
 
     async def get_note(self, note_id: int) -> Dict[str, Any]:
         """Get a specific note by ID."""

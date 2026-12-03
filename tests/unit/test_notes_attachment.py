@@ -29,9 +29,9 @@ NOTE_ID = 42
 # (filename, bytes, MIME type Nextcloud reports, encoding the tool should pick)
 CASES = [
     pytest.param(
-        "pixel.png",
-        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\xff\xfe\x00",
-        "image/png",
+        "scan.pdf",
+        b"%PDF-1.7\n\xff\xfe\x00",
+        "application/pdf",
         "base64",
         id="binary",
     ),
@@ -73,7 +73,7 @@ def basicauth_mode():
 @pytest.fixture
 def get_attachment(mocker) -> AsyncMock:
     mock = AsyncMock()
-    client = SimpleNamespace(webdav=SimpleNamespace(get_note_attachment=mock))
+    client = SimpleNamespace(notes=SimpleNamespace(get_attachment=mock))
 
     async def fake_get_client(ctx):
         return client
@@ -124,8 +124,13 @@ async def test_tool_round_trips_bytes(
     assert payload["mime_type"] == mime_type
     assert payload["uri"] == _uri(filename)
     assert payload["success"] is True
-    get_attachment.assert_awaited_once_with(
-        note_id=NOTE_ID, filename=filename, max_bytes=RAW_CONTENT_MAX_BYTES
+    get_attachment.assert_awaited_once()
+    assert get_attachment.await_args.args == (
+        NOTE_ID,
+        f".attachments.{NOTE_ID}/{filename}",
+    )
+    assert get_attachment.await_args.kwargs["max_bytes"](mime_type) == (
+        RAW_CONTENT_MAX_BYTES
     )
 
 

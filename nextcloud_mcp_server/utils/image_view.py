@@ -83,11 +83,17 @@ class ImageError(ValueError):
 
 
 @dataclass(frozen=True)
-class PreparedImage:
-    """An image ready to send, and the size of what it was made from."""
+class EncodedImage:
+    """The bytes of an image and their MIME type."""
 
     data: bytes
     mime_type: str
+
+
+@dataclass(frozen=True)
+class PreparedImage(EncodedImage):
+    """An image ready to send, and the size of what it was made from."""
+
     width: int
     height: int
     source_width: int
@@ -212,9 +218,7 @@ async def prepare_image_in_thread(
     return await run_sync(prepare_image, raw, max_size, limiter=_decode_limiter)
 
 
-def image_tool_result(
-    prepared: PreparedImage, response: BaseResponse
-) -> CallToolResult:
+def image_tool_result(image: EncodedImage, response: BaseResponse) -> CallToolResult:
     """The result of an image tool: the image, then ``response`` as JSON.
 
     A tool that declares ``Annotated[CallToolResult, <Response>]`` returns this.
@@ -228,8 +232,8 @@ def image_tool_result(
         content=[
             ImageContent(
                 type="image",
-                data=base64.b64encode(prepared.data).decode("ascii"),
-                mime_type=prepared.mime_type,
+                data=base64.b64encode(image.data).decode("ascii"),
+                mime_type=image.mime_type,
             ),
             TextContent(type="text", text=compact_json_dumps(structured)),
         ],
