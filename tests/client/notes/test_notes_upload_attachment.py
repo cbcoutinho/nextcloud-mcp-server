@@ -67,9 +67,9 @@ async def test_upload_attachment_and_link_it(nc_client: NextcloudClient, upload_
         try:
             result = await upload_tool(
                 note_id,
-                "pixel.png",
-                base64.b64encode(PNG).decode(),
                 CTX,
+                filename="pixel.png",
+                content_base64=base64.b64encode(PNG).decode(),
                 insert_into_note=True,
             )
         except Exception as e:

@@ -20,7 +20,8 @@
 `nc_notes_upload_attachment` stores a file through the Notes attachment API
 (Notes 4.12.3 or later), so it lands where the Notes app keeps the note's
 attachments and shows up in the note like one added in the Notes app. The file
-is passed base64-encoded. The response gives the stored `filename` and the
+is passed base64-encoded in `content_base64`, or as `local_path`, a file on the
+MCP server's own host (see below). The response gives the stored `filename` and the
 `markdown` that shows it, and `insert_into_note=True` appends that markdown to
 the end of the note, guarded by the note's ETag:
 
@@ -34,6 +35,23 @@ await nc_notes_upload_attachment(
 # filename: ".attachments.123/whiteboard.png"
 # markdown: "![whiteboard.png](.attachments.123/whiteboard.png)"
 ```
+
+A phone photo of a few MB is too large to pass as base64 in one tool call. For
+a server that runs next to the agent (stdio), `local_path` reads the file from
+disk instead, and `filename` defaults to its name:
+
+```python
+await nc_notes_upload_attachment(
+    note_id=123, local_path="/home/me/Pictures/IMG_0042.jpg", insert_into_note=True
+)
+```
+
+`local_path` is **off by default**. The file is read with the MCP server
+process's permissions, so enable it with `NOTES_ATTACHMENT_LOCAL_PATHS=true`
+only where the agent may read that host's files anyway, typically a stdio
+server on the agent's own machine, never a shared HTTP deployment. The path
+must be absolute and name a readable regular file. Both inputs are capped at
+`WEBDAV_WRITE_MAX_MB` (default 50).
 
 A name that is taken is stored as `name (1).ext`, so uploading twice stores two
 copies. If the note changes while the link is being added, the note is left as

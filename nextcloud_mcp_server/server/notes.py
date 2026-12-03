@@ -1,11 +1,12 @@
 import base64
-import binascii
 import logging
+import stat
 from collections.abc import Callable
 from email.utils import parsedate_to_datetime
-from pathlib import PurePosixPath
+from pathlib import PurePath, PurePosixPath
 from typing import Annotated, Literal
 
+import anyio
 from httpx2 import HTTPStatusError, RequestError
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.shared.exceptions import MCPError
@@ -17,6 +18,7 @@ from pydantic import Field
 
 from nextcloud_mcp_server.auth import require_scopes
 from nextcloud_mcp_server.capabilities import require_capability
+from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.context import get_client
 from nextcloud_mcp_server.links import with_links
 from nextcloud_mcp_server.models.notes import (
@@ -597,15 +599,62 @@ async def nc_notes_get_attachment(
     )
 
 
+async def _read_local_upload(local_path: str, max_bytes: int | None) -> bytes:
+    """Read an upload from the MCP server's own filesystem, checked first.
+
+    Refused unless NOTES_ATTACHMENT_LOCAL_PATHS is on. The path must be
+    absolute (a relative one would depend on the server's working directory)
+    and name a regular file that is readable and within ``max_bytes``.
+    """
+    if not get_settings().notes_attachment_local_paths:
+        raise MCPError(
+            code=-1,
+            message=(
+                "local_path is disabled on this server. Its operator can enable "
+                "it with NOTES_ATTACHMENT_LOCAL_PATHS=true where the agent may "
+                "read the server's files (e.g. a stdio server). Otherwise pass "
+                "the file as content_base64."
+            ),
+        )
+    path = anyio.Path(local_path)
+    if not path.is_absolute():
+        raise MCPError(
+            code=-1, message=f"local_path must be an absolute path, got {local_path!r}"
+        )
+    try:
+        info = await path.stat()
+    except FileNotFoundError:
+        raise MCPError(code=-1, message=f"local_path {local_path!r} does not exist")
+    except OSError as e:
+        raise MCPError(code=-1, message=f"Cannot access local_path {local_path!r}: {e}")
+    if not stat.S_ISREG(info.st_mode):
+        raise MCPError(
+            code=-1, message=f"local_path {local_path!r} is not a regular file"
+        )
+    if max_bytes is not None and info.st_size > max_bytes:
+        raise MCPError(
+            code=-1,
+            message=(
+                f"local_path {local_path!r} is {info.st_size} bytes, over "
+                f"WEBDAV_WRITE_MAX_MB ({max_bytes // (1024 * 1024)} MB)."
+            ),
+        )
+    try:
+        return await path.read_bytes()
+    except OSError as e:
+        raise MCPError(code=-1, message=f"Cannot read local_path {local_path!r}: {e}")
+
+
 @require_scopes("notes.write")
 # The attachment API is Notes API 1.4, first shipped in Notes 4.12.3.
 @require_capability("notes", min_version="4.12.3")
 @instrument_tool
 async def nc_notes_upload_attachment(
     note_id: int,
-    filename: str,
-    content_base64: str,
     ctx: Context,
+    filename: str | None = None,
+    content_base64: str | None = None,
+    local_path: str | None = None,
     content_type: str | None = None,
     insert_into_note: bool = False,
 ) -> UploadNoteAttachmentResponse:
@@ -616,6 +665,14 @@ async def nc_notes_upload_attachment(
     the Notes app. The response gives the stored ``filename`` and the
     ``markdown`` that shows it in the note.
 
+    Give the file in exactly one of two ways. ``content_base64`` carries the
+    bytes in the call, which suits small files: a phone photo of a few MB is
+    too large to pass that way. ``local_path`` names a file on the host the
+    MCP server runs on, which suits a server running next to the agent (stdio).
+    It works only when the server's operator enabled it
+    (NOTES_ATTACHMENT_LOCAL_PATHS), because the file is read with the server's
+    own permissions. Either way the file may not exceed WEBDAV_WRITE_MAX_MB.
+
     With ``insert_into_note`` the markdown is appended to the end of the note,
     using the note's current ETag. If someone edits the note in between, the
     note is left unchanged and the error names the stored file, so you can add
@@ -624,15 +681,38 @@ async def nc_notes_upload_attachment(
 
     Args:
         note_id: The note to attach the file to.
-        filename: File name to store it under, e.g. "whiteboard.png".
+        filename: File name to store it under, e.g. "whiteboard.png". Defaults
+            to the file name of ``local_path``. Required with ``content_base64``.
         content_base64: The file's bytes, base64-encoded.
-        content_type: MIME type. Guessed from ``filename`` if omitted.
+        local_path: Absolute path of the file on the MCP server's host.
+        content_type: MIME type. Guessed from the file name if omitted.
         insert_into_note: Also append the markdown to the note.
     """
-    try:
-        content = base64.b64decode(content_base64, validate=True)
-    except (binascii.Error, ValueError):
-        raise MCPError(code=-1, message="content_base64 is not valid base64")
+    if (content_base64 is None) == (local_path is None):
+        raise MCPError(
+            code=-1, message="Give exactly one of content_base64 or local_path"
+        )
+    max_mb = get_settings().webdav_write_max_mb
+    max_bytes = int(max_mb * 1024 * 1024) if max_mb else None
+
+    if local_path is not None:
+        content = await _read_local_upload(local_path, max_bytes)
+        filename = filename or PurePath(local_path).name
+    else:
+        if not filename:
+            raise MCPError(code=-1, message="filename is required with content_base64")
+        try:
+            content = base64.b64decode(content_base64 or "", validate=True)
+        except ValueError:
+            raise MCPError(code=-1, message="content_base64 is not valid base64")
+        if max_bytes is not None and len(content) > max_bytes:
+            raise MCPError(
+                code=-1,
+                message=(
+                    f"The file is {len(content)} bytes, over WEBDAV_WRITE_MAX_MB "
+                    f"({max_mb} MB)."
+                ),
+            )
 
     client = await get_client(ctx)
     try:

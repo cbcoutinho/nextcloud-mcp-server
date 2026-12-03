@@ -2172,6 +2172,20 @@ Use Docker secrets for sensitive values in production (`TOKEN_ENCRYPTION_KEY`, `
 - [ADR-021](ADR-021-configuration-consolidation.md) - Configuration consolidation architecture decision
 - [ADR-022](ADR-022-deployment-mode-consolidation.md) - Deployment mode consolidation
 
+## Notes attachment uploads from local paths
+
+`nc_notes_upload_attachment` can read the file to upload from the MCP server's
+own filesystem (`local_path`), for files too large to pass as base64 in a tool
+call. The file is read with the server process's permissions, so this is off
+by default. Enable it only where the agent may read that host's files anyway,
+typically a stdio server on the agent's own machine.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `NOTES_ATTACHMENT_LOCAL_PATHS` | `false` | Allow `local_path` in `nc_notes_upload_attachment` |
+
+Uploads, by path or base64, are capped at `WEBDAV_WRITE_MAX_MB` (default 50).
+
 ## Transport security
 
 The MCP SDK's DNS-rebinding protection validates the `Host` and `Origin` headers.
