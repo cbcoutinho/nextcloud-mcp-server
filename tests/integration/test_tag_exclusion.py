@@ -189,3 +189,42 @@ async def test_feature_disabled_returns_empty_set_against_real_server(
     excluded = await get_excluded_file_paths(nc_client.webdav)
 
     assert excluded == set()
+
+
+async def test_document_viewer_denies_excluded_files_by_id(
+    excluded_tag_environment, nc_client: NextcloudClient, mocker
+):
+    """The document viewer looks a file up by id (SEARCH on ``oc:fileid``),
+    not by path. Checks that the paths that lookup returns match the paths
+    the tag REPORT returns, so a tagged file and a file in a tagged folder
+    are denied by id while an untagged sibling still opens.
+
+    Calls the tool function with the real client rather than going through
+    an MCP container, for the reason in the module docstring.
+    """
+    from nextcloud_mcp_server.apps.document_viewer import (  # noqa: PLC0415
+        tools as dv,
+    )
+
+    env = excluded_tag_environment
+    mocker.patch(
+        "nextcloud_mcp_server.server.tag_exclusion.get_excluded_tag_names",
+        return_value=[env["tag_name"]],
+    )
+    mocker.patch.object(dv, "get_client", mocker.AsyncMock(return_value=nc_client))
+    ctx = mocker.MagicMock()
+
+    async def file_id(path: str) -> int:
+        info = await nc_client.webdav.get_file_info(path)
+        assert info is not None
+        return int(info["id"])
+
+    for path in (env["tagged_file"], env["tagged_dir_child"]):
+        fid = await file_id(path)
+        with pytest.raises(ValueError, match="Access denied"):
+            await dv.read_document_text(ctx=ctx, file_id=fid)
+
+    res = await dv.read_document_text(
+        ctx=ctx, file_id=await file_id(env["untagged_file"])
+    )
+    assert res.structured_content["text"] == "public"

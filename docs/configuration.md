@@ -1898,6 +1898,12 @@ tag names to file paths and applies the following:
 | `nc_webdav_find_by_type` | Excluded files are filtered from results |
 | `nc_webdav_list_favorites` | Excluded files are filtered from results |
 | `nc_activity_list` | An activity naming any excluded file (in `objects`, `object_name` or its rich subject) is left out whole; `excluded_count` says how many |
+| `open_document`, `read_document_chunks`, `read_document_bytes`, `read_document_text`, `preview_changes` (document viewer) | Raise an access-denied error naming only the file id; no content, indexed passages or path are returned |
+| `detect_personal_data`, `apply_changes` (document viewer) | Return an access-denied error result; `apply_changes` shows no save prompt and writes nothing |
+
+The document viewer tools take a file id rather than a path. A file reachable
+at several paths (for example shared to the user twice) is denied when **any**
+of those paths is excluded.
 
 Tagging a **folder** hides the folder itself **and** every descendant
 recursively, via path-prefix match.

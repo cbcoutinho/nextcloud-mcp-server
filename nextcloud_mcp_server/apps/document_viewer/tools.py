@@ -46,6 +46,10 @@ from nextcloud_mcp_server.redaction.pdf import (
     select_pages,
     stage,
 )
+from nextcloud_mcp_server.server.tag_exclusion import (
+    get_excluded_file_paths,
+    is_path_excluded,
+)
 from nextcloud_mcp_server.utils.text_edit import (
     is_editable_text,
     normalize_content_type,
@@ -141,11 +145,24 @@ def _describe(counts: dict[str, int]) -> str:
 
 
 async def _resolve(ctx: Context, file_id: int) -> tuple[Any, dict[str, Any]]:
-    """The client plus the file's row; raises if the user can't reach it."""
+    """The client plus the file's row; raises if the user can't reach it.
+
+    Also refuses a file that ``EXCLUDED_TAGS`` hides from the MCP tools, as
+    ``nc_webdav_read_file`` does. A file mounted at several paths is refused
+    when any of them is excluded. The message names only the id, so a denial
+    gives away no path. It raises ``ValueError``, which the tools that report
+    errors as results already turn into one.
+    """
     client = await get_client(ctx)
     rows = await client.webdav.find_files_by_ids([file_id])
     if not rows:
         raise ValueError(f"File {file_id} not found or not accessible")
+    # No requests when EXCLUDED_TAGS is empty: the lookup returns early.
+    excluded = await get_excluded_file_paths(client.webdav)
+    if any(is_path_excluded(str(r.get("path", "")), excluded) for r in rows):
+        raise ValueError(
+            f"Access denied: file {file_id} is tagged with an excluded tag"
+        )
     return client, rows[0]
 
 
@@ -811,7 +828,13 @@ async def _confirm_save(
     if caps is None or caps.elicitation is None:
         logger.info("Saving a changed copy of file %s without a prompt", file_id)
         return SaveConfirmation(confirm=True, name=name or "")
-    _, row = await _resolve(ctx, file_id)
+    try:
+        _, row = await _resolve(ctx, file_id)
+    except ValueError:
+        # Not found or excluded: never show the prompt, which names the file.
+        # _save resolves again and reports the error as a result.
+        logger.info("Not prompting to save file %s: it cannot be opened", file_id)
+        return SaveConfirmation(confirm=True, name=name or "")
     suggested = name or _default_name(row["path"])
 
     class Ask(SaveConfirmation):  # elicitation schemas need a plain-str default

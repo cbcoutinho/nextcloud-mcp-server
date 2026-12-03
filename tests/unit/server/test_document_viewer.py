@@ -1239,3 +1239,152 @@ def test_vendored_pdfjs_reaches_the_docker_image():
     assert len(vendored) >= 4
     # shortcut: fnmatch approximates Docker's pattern matching; fine for these globs.
     assert [p for p in vendored if not any(fnmatch(p, k) for k in keep)] == []
+
+
+# --- EXCLUDED_TAGS ------------------------------------------------------------
+async def _call_open(ctx):
+    return await dv.open_document(ctx=ctx, file_id=7)
+
+
+async def _call_chunks(ctx):
+    return await dv.read_document_chunks(ctx=ctx, file_id=7)
+
+
+async def _call_bytes(ctx):
+    return await dv.read_document_bytes(ctx=ctx, file_id=7)
+
+
+async def _call_text(ctx):
+    return await dv.read_document_text(ctx=ctx, file_id=7)
+
+
+async def _call_detect(ctx):
+    return await dv.detect_personal_data(ctx=ctx, file_id=7)
+
+
+async def _call_preview(ctx):
+    return await dv.preview_changes(ctx=ctx, file_id=7, changes=[_redact()], etag="e1")
+
+
+async def _call_save(ctx):
+    return await dv.apply_changes(
+        ctx=ctx, file_id=7, changes=[_redact()], etag="e1", confirmation=_accepted()
+    )
+
+
+# Tools that raise; the others report the denial as an error result.
+_RAISING = [_call_open, _call_chunks, _call_bytes, _call_text, _call_preview]
+_RESULT = [_call_detect, _call_save]
+_ROWS = {
+    "tagged file": ["/Docs/report.pdf"],
+    "file in a tagged folder": ["/Private/sub/report.pdf"],
+    "file mounted twice, one path excluded": ["/Shared/report.pdf", "/Private/r.pdf"],
+}
+
+
+@pytest.fixture
+def excluded(stub, mocker):
+    """EXCLUDED_TAGS=no-ai, tagging Docs/report.pdf and the folder Private."""
+    mocker.patch.object(dv, "redaction_available", return_value=True)
+    mocker.patch(
+        "nextcloud_mcp_server.server.tag_exclusion.get_settings",
+        return_value=SimpleNamespace(excluded_tags="no-ai"),
+    )
+    stub.webdav.get_tag_by_name = mocker.AsyncMock(return_value={"id": 3})
+    stub.webdav.get_files_by_tag = mocker.AsyncMock(
+        return_value=[
+            {"path": "Docs/report.pdf", "is_directory": False},
+            {"path": "Private", "is_directory": True},
+        ]
+    )
+    stub.webdav.read_file_range = mocker.AsyncMock()
+    stub.webdav.write_file = mocker.AsyncMock()
+    stub.qdrant_getter = mocker.patch.object(
+        dv, "get_qdrant_client", mocker.AsyncMock()
+    )
+    return stub
+
+
+def _set_rows(stub, paths: list[str]) -> None:
+    stub.webdav.find_files_by_ids.return_value = [
+        {"path": p, "content_type": "application/pdf", "size": 10} for p in paths
+    ]
+
+
+def _assert_nothing_read(stub) -> None:
+    """No bytes, text, etag or indexed passage was fetched for the file."""
+    stub.webdav.read_file.assert_not_awaited()
+    stub.webdav.read_file_range.assert_not_awaited()
+    stub.webdav.get_file_info.assert_not_awaited()
+    stub.webdav.write_file.assert_not_awaited()
+    stub.qdrant_getter.assert_not_awaited()
+
+
+@pytest.mark.parametrize("paths", _ROWS.values(), ids=_ROWS.keys())
+@pytest.mark.parametrize("call", _RAISING, ids=lambda f: f.__name__)
+async def test_raising_viewer_tools_deny_an_excluded_file(
+    excluded, mocker, call, paths
+):
+    _set_rows(excluded, paths)
+    ctx = mocker.MagicMock()
+    with pytest.raises(ValueError, match="Access denied") as err:
+        await call(ctx)
+    assert "report" not in str(err.value) and "Private" not in str(err.value)
+    _assert_nothing_read(excluded)
+
+
+@pytest.mark.parametrize("paths", _ROWS.values(), ids=_ROWS.keys())
+@pytest.mark.parametrize("call", _RESULT, ids=lambda f: f.__name__)
+async def test_result_viewer_tools_report_an_excluded_file_as_an_error(
+    excluded, mocker, call, paths
+):
+    _set_rows(excluded, paths)
+    res = await call(mocker.MagicMock())
+    assert res.is_error and res.structured_content is None
+    text = res.content[0].text
+    assert text.startswith("Access denied") and "report" not in text
+    _assert_nothing_read(excluded)
+
+
+async def test_the_save_prompt_is_not_shown_for_an_excluded_file(excluded, mocker):
+    ctx = mocker.MagicMock()  # client_capabilities.elicitation is set: a prompting host
+    out = await dv._confirm_save(ctx, 7)
+    assert isinstance(out, dv.SaveConfirmation)
+
+
+async def test_the_save_prompt_is_shown_for_an_untagged_file(excluded, mocker):
+    _set_rows(excluded, ["/Public/report.pdf"])
+    out = await dv._confirm_save(mocker.MagicMock(), 7)
+    assert not isinstance(out, dv.SaveConfirmation)
+
+
+async def test_an_untagged_file_still_opens_with_excluded_tags_set(excluded, mocker):
+    _set_rows(excluded, ["/Public/report.pdf", "/Shared/report.pdf"])
+    excluded.webdav.read_file.return_value = (PDF, "application/pdf", "e1")
+    res = await dv.preview_changes(
+        ctx=mocker.MagicMock(), file_id=7, changes=[_redact()], etag="e1"
+    )
+    assert not res.is_error and res.structured_content["data_b64"]
+    excluded.webdav.get_tag_by_name.assert_awaited_once_with("no-ai")
+
+
+async def test_a_failed_tag_lookup_keeps_the_file_visible(excluded, mocker):
+    """The shared resolver fails open per tag; the viewer inherits that."""
+    excluded.webdav.get_tag_by_name.side_effect = RuntimeError("systemtags down")
+    res = await dv.preview_changes(
+        ctx=mocker.MagicMock(), file_id=7, changes=[_redact()], etag="e1"
+    )
+    assert not res.is_error
+
+
+async def test_no_tag_lookup_happens_without_excluded_tags(stub, mocker):
+    mocker.patch(
+        "nextcloud_mcp_server.server.tag_exclusion.get_settings",
+        return_value=SimpleNamespace(excluded_tags=""),
+    )
+    stub.webdav.get_tag_by_name = mocker.AsyncMock()
+    stub.webdav.get_files_by_tag = mocker.AsyncMock()
+    res = await dv.open_document(ctx=mocker.MagicMock(), file_id=7)
+    assert res.structured_content["path"] == "/Docs/report.pdf"
+    stub.webdav.get_tag_by_name.assert_not_awaited()
+    stub.webdav.get_files_by_tag.assert_not_awaited()
