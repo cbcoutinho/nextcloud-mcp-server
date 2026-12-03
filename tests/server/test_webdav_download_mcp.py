@@ -71,7 +71,12 @@ async def test_link_is_refused_once_the_file_changes(
     # Nextcloud usually keeps the etag of a file overwritten within the same
     # second, so the overwrite must land in a later second to get a new one.
     await anyio.sleep(2)
-    await nc_client.webdav.write_file(path, _zip(1000), "application/zip")
+    # write_file is create-only by default (If-None-Match: *) and returns a 412
+    # instead of raising, so force the overwrite and check it was accepted.
+    written = await nc_client.webdav.write_file(
+        path, _zip(1000), "application/zip", if_match="*"
+    )
+    assert written["status_code"] in (200, 201, 204), written
 
     with pytest.raises(MCPError, match="Conflict"):
         await nc_mcp_client.read_resource(uri)
