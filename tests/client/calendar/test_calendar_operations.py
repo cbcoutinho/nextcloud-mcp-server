@@ -573,10 +573,10 @@ async def test_calendar_operations_error_handling(
     # Test with non-existent calendar
     fake_calendar = f"nonexistent_calendar_{uuid.uuid4().hex}"
 
-    # caldav v3 raises NotFoundError for non-existent calendars
-    from caldav.lib.error import NotFoundError
+    # An unknown calendar is an error, not an empty listing (GH #2023).
+    from nextcloud_client.calendar import CalendarNotFoundError
 
-    with pytest.raises(NotFoundError):
+    with pytest.raises(CalendarNotFoundError, match=fake_calendar):
         await nc_client.calendar.get_calendar_events(fake_calendar)
 
     logger.info("Error handling tests completed successfully")
