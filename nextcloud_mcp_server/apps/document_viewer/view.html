@@ -159,6 +159,24 @@
   pre.text { margin: 0 auto; max-width: calc(900px * var(--zoom, 1)); padding: 16px; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: var(--radius);
     white-space: pre-wrap; overflow-wrap: anywhere; font: calc(13px * var(--zoom, 1)) / 1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
   pre.text mark { background: rgba(0,130,201,.18); color: inherit; outline: 2px solid var(--accent); border-radius: 2px; }
+  .passages { margin: 0 auto; max-width: calc(900px * var(--zoom, 1)); padding: 4px 20px; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: var(--radius); overflow-wrap: anywhere; }
+  .passages > p.note { color: var(--muted); font-size: 12px; margin: 8px 0; }
+  .passages section { cursor: pointer; border-radius: 2px; margin: 0 -8px; padding: 0 8px; }
+  .passages section:hover { background: rgba(0,130,201,.06); }
+  .passages section.sel { background: rgba(0,130,201,.12); outline: 2px solid var(--accent); }
+  .passages h1, .passages h2, .passages h3, .passages h4, .passages h5, .passages h6 { margin: 16px 0 8px; line-height: 1.25; }
+  .passages h1 { font-size: 1.5em; } .passages h2 { font-size: 1.3em; } .passages h3 { font-size: 1.15em; } .passages h4, .passages h5, .passages h6 { font-size: 1em; }
+  .passages p, .passages ul, .passages ol, .passages blockquote, .passages pre, .passages div.table { margin: 8px 0; }
+  .passages ul, .passages ol { padding-left: 24px; }
+  .passages blockquote { padding: 0 12px; border-left: 3px solid var(--border); color: var(--muted); }
+  .passages code { font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--panel); border-radius: 3px; padding: 0 3px; }
+  .passages pre { background: var(--panel); padding: 10px; border-radius: var(--radius); overflow: auto; white-space: pre-wrap; }
+  .passages pre code { padding: 0; background: none; }
+  .passages hr { border: 0; border-top: 1px solid var(--border); margin: 16px 0; }
+  .passages div.table { overflow-x: auto; }
+  .passages table { border-collapse: collapse; }
+  .passages th, .passages td { border: 1px solid var(--border); padding: 4px 8px; text-align: left; vertical-align: top; }
+  .passages em.img { color: var(--muted); }
   img.image { display: block; margin: 0 auto; max-width: calc(100% * var(--zoom, 1)); height: auto; background: #fff; box-shadow: 0 1px 8px rgba(0,0,0,.25); }
 
   /* ---- floating selection bar ---- */
@@ -280,6 +298,7 @@
 </div>
 <footer id="tray" hidden></footer>
 <script src="../_shared/bridge.js"></script>
+<script src="../_shared/markdown.js"></script>
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
@@ -496,6 +515,7 @@ async function loadOtherChunkPages() {
   if (doc !== opened) return;
   doc.chunks = [...byIndex.values()].sort((a, b) => a.index - b.index);
   document.querySelectorAll(".page").forEach((card) => buildOverlay(card, +card.dataset.page));
+  if (document.querySelector(".passages")) { const top = $("pages").scrollTop; $("pages").replaceChildren(); renderPassages($("pages")); $("pages").scrollTop = top; }
   renderList(); renderInfo(); refresh();
 }
 
@@ -596,6 +616,32 @@ async function reopenChanged() {
   if (n) toast("The file changed; " + n + " staged " + kindName("redact", n) + " cleared.");
 }
 
+// No page preview (e.g. .msg, .docx): show the indexed text, as the retired chunk viewer
+// did. Chunks overlap; each shows only what the previous one did not, by their code-point
+// offsets. Click a passage to select it, as in the passage list.
+function renderPassages(host) {
+  const box = document.createElement("div");
+  box.className = "passages";
+  const note = document.createElement("p");
+  note.className = "note";
+  note.textContent = "No page preview for " + (doc.mime_type || "this file type") + ". Showing the indexed text.";
+  box.append(note);
+  let prevEnd = null;
+  for (const c of doc.chunks) {
+    let text = c.text || "";
+    if (c.start != null && prevEnd != null && c.start < prevEnd) text = Array.from(text).slice(prevEnd - c.start).join("");
+    if (c.end != null) prevEnd = Math.max(prevEnd ?? 0, c.end);
+    if (!text.trim()) continue;
+    const sec = document.createElement("section");
+    sec.dataset.chunk = c.index;
+    mdRender.render(sec, text);
+    sec.onclick = () => toggle(c.index);
+    box.append(sec);
+  }
+  host.append(box);
+  setStatus(doc.chunks.length + (doc.chunks.length === 1 ? " passage" : " passages"));
+}
+
 const SVG = "http://www.w3.org/2000/svg";
 // preview: {pdf, pages}. Page i of preview.pdf replaces the original's page preview.pages[i-1].
 async function renderPages(preview) {
@@ -605,6 +651,7 @@ async function renderPages(preview) {
   if (doc.mode === "text" || doc.mode === "image") return renderOther(host);
   const isPdf = doc.mode === "pdf";
   if (isPdf) await pdfjsReady;
+  if (!isPdf && doc.chunks.length) return renderPassages(host);
   if (!isPdf || !window.pdfjsLib) {
     host.innerHTML = '<div class="empty"></div>';
     const where = doc.chunks.length ? " — the passages are in the drawer." : ".";
@@ -912,6 +959,8 @@ function scrollPagesTo(el, center = true) {
 }
 function scrollToChunk(i) {
   if (doc.mode === "text") { const m = markText(i); if (m) scrollPagesTo(m); return; }
+  const sec = document.querySelector('.passages section[data-chunk="' + i + '"]');
+  if (sec) { scrollPagesTo(sec, false); return; }
   const r = document.querySelector('rect.chunk[data-chunk="' + i + '"]');
   if (r) scrollPagesTo(r);
   else { const c = chunkById(i); const card = c && document.querySelector('.page[data-page="' + c.page + '"]'); if (card) scrollPagesTo(card, false); }
