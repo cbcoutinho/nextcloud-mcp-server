@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { test, expect } from 'sunpeak/test';
 import { fileId, indexed, offline } from './helpers';
 
@@ -97,6 +98,34 @@ test('a text file renders as text, with no redact controls', async ({ mcp, inspe
   const app = (await inspector.renderTool('open_document', { file_id: id })).app();
   await expect(app.locator('pre.text')).toHaveText(first.text + rest.text, { timeout: 30_000 });
   await expect(app.locator('#tools [data-tool="redact"]')).toBeHidden();
+});
+
+// A file with no page preview (.docx here, .msg in the field) shows its indexed text in
+// the main pane, as the retired chunk viewer did, rather than only in the drawer.
+test('a file without a page preview shows its indexed passages', async ({ mcp, inspector }) => {
+  const name = 'Viewer passages fixture.docx';
+  const content = readFileSync(new URL('./fixtures/passages.docx', import.meta.url)).toString('base64');
+  const w = await mcp.callTool('nc_webdav_write_file', {
+    path: name,
+    content,
+    content_type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64',
+  });
+  expect(w.isError, w.content?.[0]?.text).toBeFalsy();
+  try {
+    const id = await indexed(mcp, name);
+    const open = await mcp.callTool('open_document', { file_id: id });
+    expect((open.structuredContent as { mode: string | null }).mode).toBeNull();
+    const app = (await inspector.renderTool('open_document', { file_id: id })).app();
+    await expect(app.locator('.passages section').first()).toBeVisible({ timeout: 30_000 });
+    await expect(app.locator('.passages')).toContainText('The quarterly harvest report lists apples and pears.');
+    await expect(app.locator('.passages')).toContainText('Showing the indexed text.');
+    await expect(app.locator('#tools [data-tool="redact"]')).toBeHidden();
+    // A click selects the passage, as in the drawer's list.
+    await app.locator('.passages section').first().click();
+    await expect(app.locator('.passages section.sel')).toHaveCount(1);
+  } finally {
+    await mcp.callTool('nc_webdav_delete_resource', { path: name });
+  }
 });
 
 // ADR-043 §3, §6: the launch result says what the user may do and links to the
