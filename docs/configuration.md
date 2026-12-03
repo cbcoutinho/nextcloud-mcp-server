@@ -1930,6 +1930,8 @@ tag names to file paths and applies the following:
 |------|------------------------|
 | `nc_webdav_list_directory` | Excluded files/folders are omitted from listings |
 | `nc_webdav_read_file` | Raises `ToolError` (access denied) |
+| `nc_webdav_download_file` | Raises `ToolError` (access denied) |
+| `nc://Files/{file_id}/{etag}` resource | Refused as "not found or not accessible", checked again on every read |
 | `nc_webdav_write_file` | Raises `ToolError` (access denied) |
 | `nc_webdav_create_directory` | Blocked inside excluded paths |
 | `nc_webdav_delete_resource` | Raises `ToolError` (access denied) |

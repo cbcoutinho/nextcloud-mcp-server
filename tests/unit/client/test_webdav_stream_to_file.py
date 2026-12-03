@@ -361,8 +361,9 @@ async def test_note_attachment_cap_refuses_an_advertised_oversize():
         [],
     )
 
-    with pytest.raises(OversizeDownload, match="11 bytes"):
+    with pytest.raises(OversizeDownload, match="11 bytes") as exc:
         await client.get_note_attachment(7, "a.bin", max_bytes=10)
+    assert exc.value.size == 11
 
 
 async def test_note_attachment_cap_holds_without_content_length():
@@ -391,3 +392,48 @@ async def test_note_attachment_cap_keeps_http_errors():
 
     with pytest.raises(httpx2.HTTPStatusError):
         await client.get_note_attachment(7, "a.bin", max_bytes=10)
+
+
+# --- read_file_capped: the capped buffered read behind nc://Files reads -------
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected_etag"), [({"etag": '"abc123"'}, "abc123"), ({}, None)]
+)
+async def test_read_file_capped_returns_the_get_etag(headers, expected_etag):
+    """The etag of the GET itself, so a caller can spot a file that changed
+    after its PROPFIND."""
+    seen: list[str] = []
+    client = _attachment_client(
+        httpx2.Response(200, content=b"zip", headers=headers), seen
+    )
+
+    result = await client.read_file_capped("d/a.zip", 256)
+
+    assert result == (b"zip", "application/octet-stream", expected_etag)
+    assert seen == ["/remote.php/dav/files/u/d/a.zip"]
+
+
+async def test_read_file_capped_aborts_a_body_larger_than_its_listed_size():
+    """A file listed small that streams more than the cap is cut off mid-body.
+
+    The PROPFIND size can be stale or wrong and the GET may carry no
+    Content-Length, so only the bytes that arrive can enforce the cap. The
+    transfer stops at the first chunk over it, not after the whole body.
+    """
+    chunk = b"x" * 1024
+    chunks_read = 0
+
+    async def body():
+        nonlocal chunks_read
+        for _ in range(100):
+            chunks_read += 1
+            yield chunk
+
+    client = _attachment_client(httpx2.Response(200, content=body()), [])
+
+    with pytest.raises(OversizeDownload, match="exceeded 4096 bytes") as exc:
+        await client.read_file_capped("listed-small.zip", 4096)
+
+    assert chunks_read == 5
+    assert exc.value.size == 5 * 1024

@@ -22,8 +22,11 @@ is created with ``user_assignable=false``.
 """
 
 import logging
+from typing import Any
 
 import anyio
+from httpx2 import HTTPStatusError
+from mcp.server.mcpserver.exceptions import ToolError
 from nextcloud_client.webdav import WebDAVClient
 
 from nextcloud_mcp_server.config import get_settings
@@ -139,6 +142,35 @@ async def get_excluded_file_paths(webdav: WebDAVClient) -> set[str]:
         )
 
     return excluded
+
+
+async def resolve_tool_file_info(
+    webdav: WebDAVClient, path: str, folder_message: str
+) -> dict[str, Any]:
+    """DAV properties of the file at *path*, for a tool called by path.
+
+    Shared by the tools that take a path and need the file's id and etag.
+
+    Raises:
+        ToolError: If the path is excluded by tag, does not exist, the
+            server's answer carries no file id, or it is a folder (with the
+            caller's *folder_message*).
+    """
+    excluded = await get_excluded_file_paths(webdav)
+    if is_path_excluded(path, excluded):
+        raise ToolError(f"Access denied: {path!r} is tagged with an excluded tag")
+
+    try:
+        info = await webdav.get_file_info(path)
+    except HTTPStatusError as e:
+        if e.response.status_code == 404:
+            raise ToolError(f"File not found: {path!r}") from None
+        raise
+    if not info or info.get("id") is None:
+        raise ToolError(f"Could not resolve a file id for {path!r}")
+    if info.get("is_directory"):
+        raise ToolError(folder_message)
+    return info
 
 
 def is_path_excluded(path: str, excluded_paths: set[str]) -> bool:

@@ -64,6 +64,10 @@ from nextcloud_mcp_server.observability.metrics import instrument_tool
 from nextcloud_mcp_server.server.tag_exclusion import (
     get_excluded_file_paths,
     is_path_excluded,
+    resolve_tool_file_info,
+)
+from nextcloud_mcp_server.server.webdav_download import (
+    configure_webdav_download_tools,
 )
 from nextcloud_mcp_server.server.webdav_image import configure_webdav_image_tools
 from nextcloud_mcp_server.utils.text_edit import (
@@ -449,21 +453,9 @@ async def _resolve_file_info(client: "NextcloudClient", path: str) -> dict[str, 
         ToolError: If the path is excluded by tag, does not exist, or the
             server's answer carries no file id.
     """
-    excluded = await get_excluded_file_paths(client.webdav)
-    if is_path_excluded(path, excluded):
-        raise ToolError(f"Access denied: {path!r} is tagged with an excluded tag")
-
-    try:
-        info = await client.webdav.get_file_info(path)
-    except HTTPStatusError as e:
-        if e.response.status_code == 404:
-            raise ToolError(f"File not found: {path!r}") from None
-        raise
-    if not info or info.get("id") is None:
-        raise ToolError(f"Could not resolve a file id for {path!r}")
-    if info.get("is_directory"):
-        raise ToolError(f"{path!r} is a folder; only files have versions")
-    return info
+    return await resolve_tool_file_info(
+        client.webdav, path, f"{path!r} is a folder; only files have versions"
+    )
 
 
 def configure_webdav_tools(mcp: MCPServer):
@@ -552,6 +544,11 @@ def configure_webdav_tools(mcp: MCPServer):
         For photos, screenshots and other images, use nc_webdav_view_image
         instead: it shows you the image itself, while this tool returns it as
         base64 text or OCR output.
+
+        When the user or the client needs the original bytes of a non-text
+        file (a ZIP archive, an Office document, a PDF, an image) rather than
+        its text, use nc_webdav_download_file: it returns a resource link the
+        client reads itself, so the bytes never pass through your context.
 
         Raises ``ToolError`` when ``EXCLUDED_TAGS`` is configured and the
         file (or an ancestor folder) carries an excluded system tag.
@@ -2291,3 +2288,4 @@ def configure_webdav_tools(mcp: MCPServer):
         return TagFileResponse(path=path, tag=tag, tag_id=found["id"], assigned=False)
 
     configure_webdav_image_tools(mcp)
+    configure_webdav_download_tools(mcp)

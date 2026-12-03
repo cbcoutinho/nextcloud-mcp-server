@@ -184,6 +184,7 @@ async def create_mcp_client_session(
     elicitation_callback: Any = None,
     sampling_callback: Any = None,
     headers: dict[str, str] | None = None,
+    max_sse_event_size: int | None = None,
 ) -> AsyncIterator[ClientSession]:
     """
     Factory function to create an MCP client session with proper lifecycle management.
@@ -207,6 +208,8 @@ async def create_mcp_client_session(
             Should match signature: async def callback(context: ClientRequestContext, params: CreateMessageRequestParams) -> CreateMessageResult | ErrorData
         headers: Optional custom headers (e.g., for BasicAuth). If both headers and token are provided,
             custom headers take precedence.
+        max_sse_event_size: Raise the SDK client's limit on one server-sent
+            event (1 MiB by default). None keeps the SDK default.
 
     Yields:
         Initialized MCP ClientSession
@@ -233,7 +236,12 @@ async def create_mcp_client_session(
         follow_redirects=True,
     )
     async with http_client:
-        async with streamable_http_client(url, http_client=http_client) as (
+        transport_kwargs: dict[str, Any] = {}
+        if max_sse_event_size is not None:
+            transport_kwargs["max_sse_event_size"] = max_sse_event_size
+        async with streamable_http_client(
+            url, http_client=http_client, **transport_kwargs
+        ) as (
             read_stream,
             write_stream,
         ):

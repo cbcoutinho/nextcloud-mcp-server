@@ -344,6 +344,44 @@ server promises to keep. The server side of that promise is `effect` (§2).
   - If adopted, the resource URI is never the authorization: the server
     re-checks scopes and file access on every read, and binds the resource to
     the user and the etag.
+
+  *Status (Deck card #1946, GH #2005), model-side part only:*
+  - **URI form.** `nc://Files/{file_id}/{etag}`. It names the file by its
+    numeric id, never by path, so no file name reaches a URI, a log line or a
+    host's link text. The etag is always present (percent-encoded), so a link
+    means "this version": a read of a changed file fails with a conflict and no
+    bytes.
+  - **Issuing.** `nc_webdav_download_file(path)` (`files.read`, read-only)
+    returns a `ResourceLink` with the original file name, MIME type and size,
+    a text fallback for hosts that ignore resource links, and
+    `structuredContent` with the same metadata, the etag and the Files-app URL.
+    It never returns bytes.
+  - **Authorization on every read, nothing kept from issuing.** The read is
+    `@require_scopes("files.read")`. It resolves the id with the caller's own
+    credentials (`find_files_by_ids`, so Nextcloud's ACLs decide), refuses
+    folders and `EXCLUDED_TAGS` paths with the same "not found or not
+    accessible" error as an unknown id, and compares the etag before and after
+    the download. A URI issued to one user is "not found" for another.
+  - **No server state.** No minted ids, no signing key, no expiry. A link stays
+    readable for as long as the caller keeps access and the file is unchanged,
+    which is what "until expiry" means here. Issue and read may land on
+    different replicas, and single-user mode behaves the same.
+  - **Whole-file cap.** `WEBDAV_DOWNLOAD_MAX_MB`, 10 by default, checked on the
+    listed size before the download and again while the GET streams (aborted
+    at the cap, so a wrong listed size cannot get past it). The SDK
+    holds the whole file in memory and base64-encodes it into one JSON
+    response (about 4/3 of the file again, no streaming, no range), so the cap
+    bounds server memory per concurrent read. It does not promise that every
+    client can read a file of that size: the Python SDK client rejects a
+    server-sent event over 1 MiB by default, which is a file of about 780 KB.
+    The cap gets revisited once host limits are measured (open questions 1
+    and 6).
+  - **Read result.** One `BlobResourceContents` whose `mimeType` is always
+    `application/octet-stream`: in mcp 2.3 a template has one fixed MIME type
+    and `_meta` for all its reads. The file's own type is on the link.
+  - **Still deferred:** wiring the document viewer to `resources/read` through
+    `serverResources` (needs host measurements and Astrolabe's allowlisting
+    proxy, §7). The paged app tools stay the base for views.
 - **Size budget for a view.** A view's `resources/read` stays under **3 MB**
   (today ~2 MB). It is measured on the **serialized `resources/read` JSON
   response**, the wire payload including escaping, not the raw HTML. This

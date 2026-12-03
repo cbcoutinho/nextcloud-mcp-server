@@ -63,9 +63,13 @@ def no_excluded_tags(mocker):
     async def fake(*_, **__):
         return set()
 
-    return mocker.patch(
-        "nextcloud_mcp_server.server.webdav.get_excluded_file_paths", side_effect=fake
+    mock = mocker.AsyncMock(side_effect=fake)
+    mocker.patch("nextcloud_mcp_server.server.webdav.get_excluded_file_paths", mock)
+    # The version tools resolve their path through the shared helper there.
+    mocker.patch(
+        "nextcloud_mcp_server.server.tag_exclusion.get_excluded_file_paths", mock
     )
+    return mock
 
 
 def _writer(content: bytes, content_type: str, etag: str | None):
