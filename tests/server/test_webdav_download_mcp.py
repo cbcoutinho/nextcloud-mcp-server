@@ -12,6 +12,7 @@ import os
 import uuid
 import zipfile
 
+import anyio
 import pytest
 from mcp.shared.exceptions import MCPError
 
@@ -67,6 +68,9 @@ async def test_link_is_refused_once_the_file_changes(
     result = await nc_mcp_client.call_tool("nc_webdav_download_file", {"path": path})
     uri = str(result.content[0].uri)
 
+    # Nextcloud usually keeps the etag of a file overwritten within the same
+    # second, so the overwrite must land in a later second to get a new one.
+    await anyio.sleep(2)
     await nc_client.webdav.write_file(path, _zip(1000), "application/zip")
 
     with pytest.raises(MCPError, match="Conflict"):

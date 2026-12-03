@@ -157,7 +157,9 @@ not pass through the model.
   error, so a URI issued to one user reveals nothing to another.
 - **A link means "this version".** The etag in the URI must still match. Once
   the file changes, a read fails with a conflict and no data, and a new link
-  is needed. There is no time-based expiry: a link can be read repeatedly for
+  is needed. A file overwritten within the same second can keep its etag, so
+  a link issued in that second may return the newer content. There is no
+  time-based expiry: a link can be read repeatedly for
   as long as the user keeps access and the file is unchanged. The server keeps
   no state, so this works across stateless replicas and in single-user mode.
 - **Size.** `WEBDAV_DOWNLOAD_MAX_MB` (default 10) caps the file, checked on the
