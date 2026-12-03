@@ -7,6 +7,7 @@
 | `nc_webdav_list_directory` | List files and directories in any NextCloud path |
 | `nc_webdav_read_file` | Read file content (documents extracted to text/markdown, text decoded, other binary as base64) |
 | `nc_webdav_view_image` | Show an image to a vision model as an image, scaled to a useful size |
+| `nc_webdav_download_file` | Link the client to a file's original bytes (`resources/read`), outside the model's context |
 | `nc_webdav_write_file` | Create or update files in NextCloud |
 | `nc_webdav_edit_file` | Change part of a plain UTF-8 text file by exact text replacement, without resending the whole file |
 | `nc_webdav_create_directory` | Create new directories |
@@ -129,6 +130,46 @@ await nc_webdav_view_image("Photos/2026/whiteboard.jpg", max_size=512)
 - The structured part of the response says how large the image is, whether it
   came from the preview or the original, and how large the image it was made
   from was, so a caller can tell whether a higher `max_size` would show more.
+
+### Downloading Original Files (experimental)
+
+`nc_webdav_read_file` returns a binary file as base64 inside its JSON, which
+ends up in the model's context and is unusable long before its 5 MB cap. When
+the user or the client needs the file itself (a ZIP archive, an Office
+document, a PDF, an image), `nc_webdav_download_file(path)` returns an MCP
+`ResourceLink` instead:
+
+- the link: `uri` (`nc://Files/{file_id}/{etag}`), the original file `name`,
+  its `mimeType` (`application/octet-stream` when unknown) and `size`;
+- a short text block with the same facts, for hosts that ignore resource links;
+- `structuredContent` with the same metadata, the `etag`, the download cap and
+  the Files-app `url`.
+
+The client then calls `resources/read` on the URI and receives one
+`BlobResourceContents` with the original bytes (its `mimeType` is always
+`application/octet-stream`; the file's own type is on the link). The bytes do
+not pass through the model.
+
+- **The URI is not a credential.** It names the file by id, never by path, and
+  every read checks the reader's access again with their own Nextcloud
+  credentials. Folders, unknown ids, files the reader cannot reach and
+  `EXCLUDED_TAGS` files all fail with the same "not found or not accessible"
+  error, so a URI issued to one user reveals nothing to another.
+- **A link means "this version".** The etag in the URI must still match. Once
+  the file changes, a read fails with a conflict and no data, and a new link
+  is needed. There is no time-based expiry: a link can be read repeatedly for
+  as long as the user keeps access and the file is unchanged. The server keeps
+  no state, so this works across stateless replicas and in single-user mode.
+- **Size.** `WEBDAV_DOWNLOAD_MAX_MB` (default 10) caps the file, checked on the
+  listed size before the download and on the actual length after it. The read
+  holds the whole file in server memory and returns it base64-encoded (about
+  4/3 larger) in one response, with no range or paging.
+- **Clients have lower limits of their own.** The Python MCP SDK client rejects
+  a server-sent event over 1 MiB with its default settings, which over
+  streamable HTTP is a file of about 780 KB. Such a client must raise
+  `max_sse_event_size` to read larger files. Other hosts have limits that are
+  not measured yet. A client that hits its limit gets an error, never
+  truncated data.
 
 ### File Comments
 
