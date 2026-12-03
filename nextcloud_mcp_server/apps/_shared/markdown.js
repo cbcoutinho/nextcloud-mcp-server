@@ -5,12 +5,17 @@
 // requests), and a link is an <a> only when the caller passes onLink and the URL is
 // http(s) or mailto. Line breaks inside a paragraph are kept, as mail needs.
 // The subset: ATX headings, paragraphs, - * + and 1. lists, > quotes, ``` fences,
-// rules, pipe tables, and inline code, **strong**, *em*, ~~del~~, links and <autolinks>.
+// rules, pipe tables, and inline code, **strong** / __strong__, *em*, ~~del~~, links and
+// <autolinks>. No _em_: it needs a lookbehind (Safari 16.4+), and mail rarely means it.
+// Block regexes don't backtrack. Inline parsing can be quadratic in a line's length, so
+// a line longer than MAX_INLINE stays plain text and a hostile mail body can't stall the view. A marked passage is widened to whole lines,
+// not whole blocks: a passage inside a list, table or fence splits that block in three.
 // Its one global is mdRender; a view must not declare that name itself.
 const mdRender = (() => {
   "use strict";
   const el = (tag, cls) => { const e = document.createElement(tag); if (cls) e.className = cls; return e; };
   const SAFE_URL = /^(https?:\/\/|mailto:)/i;
+  const MAX_INLINE = 2000;
 
   // Inline: earliest match wins; each rule names the group holding its content.
   const INLINE = [
@@ -18,8 +23,8 @@ const mdRender = (() => {
     { re: /!\[([^\]\n]*)\]\([^)\s]*\)/, make: (m) => text(el("em", "img"), m[1] || "image") },
     { re: /\[([^\]\n]+)\]\(([^)\s]+)\)/, make: (m, o) => link(m[1], m[2], o) },
     { re: /<((?:https?:\/\/|mailto:)[^>\s]+)>/i, make: (m, o) => link(m[1], m[1], o) },
-    { re: /\*\*(?=\S)([^*]*?\S)\*\*|__(?=\S)([^_]*?\S)__/, make: (m, o) => nest("strong", m[1] ?? m[2], o) },
-    { re: /\*(?=[^\s*])([^*]*?[^\s*])\*|(?<![\w])_(?=[^\s_])([^_]*?[^\s_])_(?![\w])/, make: (m, o) => nest("em", m[1] ?? m[2], o) },
+    { re: /\*\*(?=\S)(.*?\S)\*\*|__(?=\S)(.*?\S)__/, make: (m, o) => nest("strong", m[1] ?? m[2], o) },
+    { re: /\*(?=[^\s*])([^*]*?[^\s*])\*/, make: (m, o) => nest("em", m[1], o) },
     { re: /~~(?=\S)([^~]*?\S)~~/, make: (m, o) => nest("del", m[1], o) },
   ];
   function text(node, s) { node.textContent = s; return node; }
@@ -31,6 +36,7 @@ const mdRender = (() => {
     return a;
   }
   function inline(s, o) {
+    if (s.length > MAX_INLINE) return [s];
     const out = [];
     while (s) {
       let best = null;
@@ -51,15 +57,16 @@ const mdRender = (() => {
     return node;
   }
 
-  const HEADING = /^ {0,3}(#{1,6})\s+(.*?)\s*#*\s*$/;
+  const HEADING = /^ {0,3}(#{1,6})[ \t]+(.*)$/;
   const FENCE = /^ {0,3}(```|~~~)/;
-  const RULE = /^ {0,3}([-*_])(\s*\1){2,}\s*$/;
+  const isRule = (l) => /^(-{3,}|\*{3,}|_{3,})$/.test(l.replace(/[ \t]/g, ""));
   const QUOTE = /^ {0,3}> ?/;
-  const ITEM = /^( {0,3})([-*+]|\d{1,9}[.)])\s+(.*)$/;
+  // Up to 3 digits, so a line opening "2024. We shipped…" stays a paragraph.
+  const ITEM = /^( {0,3})([-*+]|\d{1,3}[.)])[ \t]+(.*)$/;
   const ROW = /^\s*\|.*\|\s*$/;
   const SEP = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
   const cells = (l) => l.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
-  const starts = (l) => HEADING.test(l) || FENCE.test(l) || RULE.test(l) || QUOTE.test(l) || ITEM.test(l) || ROW.test(l);
+  const starts = (l) => HEADING.test(l) || FENCE.test(l) || isRule(l) || QUOTE.test(l) || ITEM.test(l) || ROW.test(l);
 
   function blocks(ls, o) {
     const frag = document.createDocumentFragment();
@@ -74,8 +81,12 @@ const mdRender = (() => {
         i++;
         const pre = el("pre"); pre.append(text(el("code"), body.join("\n"))); frag.append(pre);
       } else if ((m = HEADING.exec(l))) {
-        frag.append(lines(el("h" + m[1].length), [m[2]], o)); i++;
-      } else if (RULE.test(l)) {
+        // A closing run of #s is decoration; strip it without a backtracking regex.
+        let h = m[2].trimEnd();
+        const bare = h.replace(/#+$/, "");
+        if (bare !== h && (bare === "" || bare.endsWith(" "))) h = bare.trimEnd();
+        frag.append(lines(el("h" + m[1].length), [h], o)); i++;
+      } else if (isRule(l)) {
         frag.append(el("hr")); i++;
       } else if (QUOTE.test(l)) {
         const body = [];
@@ -125,7 +136,7 @@ const mdRender = (() => {
       host.append(blocks(pts.join("").split(/\r?\n/), opts));
       return null;
     }
-    // Widen to whole lines, so the passage's blocks render whole.
+    // Widen to whole lines (not blocks; see the top of the file).
     let s = m.start, e = m.end;
     while (s > 0 && pts[s - 1] !== "\n") s--;
     while (e < pts.length && pts[e] !== "\n") e++;

@@ -68,7 +68,7 @@ test('a record renders its markdown, and markup in it stays text', async ({ mcp,
     category: '',
   });
   expect(created.isError, created.content?.[0]?.text).toBeFalsy();
-  const noteId = created.structuredContent.id as number;
+  const noteId = (created.structuredContent as { id: number }).id;
   try {
     const result = await inspector.renderTool('open_record', { doc_type: 'note', doc_id: noteId });
     expect(result).not.toBeError();
