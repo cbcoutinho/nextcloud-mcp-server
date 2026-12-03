@@ -1,11 +1,14 @@
 """MCP tools for Nextcloud file/folder sharing operations."""
 
-from datetime import datetime, timedelta, timezone
+import re
+from datetime import date, datetime, timedelta, timezone
 from typing import Any
 
+from httpx2 import HTTPStatusError
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
+from nextcloud_client.ocs import parse_ocs_envelope
 from nextcloud_client.sharing import PublicLinkRecipientError
 
 from nextcloud_mcp_server.auth import require_scopes
@@ -16,13 +19,14 @@ from nextcloud_mcp_server.serialization import compact_json_dumps
 
 
 def _compute_link_expiry(expires_in_minutes: int, now: datetime) -> tuple[str, str]:
-    """Compute ``(expire_date, expires_at)`` for a short-lived public link.
+    """Compute ``(expire_date, expires_at)`` for the deprecated minutes form.
 
-    Nextcloud expires a public link at 00:00:00 on ``expireDate`` in the owner's
-    timezone (equivalently, the end of the day *before* ``expireDate``). Rounding
-    ``expireDate`` up one day therefore keeps the link valid through the end of
-    the target's day, guaranteeing it outlives the requested window for any
-    realistic server timezone.
+    Nextcloud keeps a link working through the *whole* of ``expireDate`` in the
+    owner's time zone: it stores 23:59:59 on that day (see
+    ``_resolve_link_expiry``). The date sent is the day after the target's UTC
+    date, which outlives the requested window in any time zone, but means the
+    link works until the end of that following day: up to about two days for
+    a 30-minute request.
 
     Args:
         expires_in_minutes: Requested lifetime in minutes; must be positive.
@@ -50,15 +54,58 @@ def _compute_link_expiry(expires_in_minutes: int, now: datetime) -> tuple[str, s
     return expire_date, expires_at
 
 
+#: ``YYYY-MM-DD`` exactly. ``date.fromisoformat`` alone also accepts
+#: ``20261120`` and week dates, which Nextcloud's ``new \DateTime()`` would read
+#: differently or not at all.
+_ISO_DATE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+def _resolve_link_expiry(
+    expire_date: str | None, expires_in_minutes: int | None, now: datetime
+) -> tuple[str, str | None]:
+    """The ``expireDate`` to send, and the deprecated advisory ``expires_at``.
+
+    Nextcloud (stable34) reads ``expireDate`` as that date in the share owner's
+    time zone (``ShareAPIController::parseDate``), then sets the time to
+    23:59:59 (``Share20\\Manager::validateExpirationDateLink``). The link works
+    through the whole of that day and stops at its end. A date before the
+    owner's today is refused by Nextcloud.
+
+    Raises:
+        ToolError: Both forms given, a malformed date, or a non-positive
+            minute count. An empty date would mean "never expires" to
+            Nextcloud, so it is refused like any malformed one.
+    """
+    if expire_date is not None and expires_in_minutes is not None:
+        raise ToolError("Pass expire_date or expires_in_minutes, not both")
+    if expires_in_minutes is not None:
+        return _compute_link_expiry(expires_in_minutes, now)
+    if expire_date is None:
+        # Default: tomorrow by the UTC date. Today could already be over in an
+        # owner's time zone east of UTC, and a link must never be permanent.
+        return (now.date() + timedelta(days=1)).isoformat(), None
+    try:
+        if not _ISO_DATE.fullmatch(expire_date):
+            raise ValueError(expire_date)
+        date.fromisoformat(expire_date)
+    except ValueError:
+        raise ToolError(
+            f"expire_date must be a date as YYYY-MM-DD (the last day the link "
+            f"works), got {expire_date!r}"
+        ) from None
+    return expire_date, None
+
+
 def _build_link_response(
-    path: str, share_data: dict[str, Any], expires_at: str
+    path: str, share_data: dict[str, Any], expires_at: str | None
 ) -> PublicDownloadLinkResponse:
     """Assemble the tool response from a raw OCS public-link share payload.
 
     Args:
         path: The shared file path (echoed back to the caller).
         share_data: Raw ``ocs.data`` dict from ``create_public_link``.
-        expires_at: Advisory RFC3339 expiry computed by ``_compute_link_expiry``.
+        expires_at: Advisory RFC3339 instant for the deprecated
+            ``expires_in_minutes`` form, else None.
 
     Raises:
         ToolError: If the payload carries no ``url``. OCS always returns one
@@ -82,6 +129,7 @@ def _build_link_response(
         download_url=f"{url.rstrip('/')}/download",
         token=share_data.get("token"),
         permissions=int(share_data.get("permissions", 1)),
+        expiration=share_data.get("expiration") or None,
         expires_at=expires_at,
     )
 
@@ -172,9 +220,10 @@ def configure_sharing_tools(mcp: MCPServer):
     async def nc_share_create_public_link(
         path: str,
         ctx: Context,
-        expires_in_minutes: int = 30,
+        expire_date: str | None = None,
+        expires_in_minutes: int | None = None,
     ) -> PublicDownloadLinkResponse:
-        """Create a short-lived, read-only public download link for a file.
+        """Create a read-only public download link for a file. It always expires.
 
         Use this for binary files (especially images) the client needs as bytes
         rather than as text: ``nc_webdav_read_file`` base64s anything it cannot
@@ -184,47 +233,81 @@ def configure_sharing_tools(mcp: MCPServer):
         A public link keeps the MCP response small and lets the client download
         the exact original bytes from ``download_url``.
 
-        The link is always **read-only** (``permissions=1``): a public,
-        anonymously-accessible link with write access would be a security
-        footgun, so it is intentionally not configurable. Use ``nc_share_create``
-        (shareType=3) if you genuinely need a writable public link.
+        Expiry works by day. ``expire_date`` is the last day the link works,
+        in the time zone of the Nextcloud account: the link stops at 23:59:59
+        that day. A date before today is refused. ``expiration`` in the
+        response is the expiry Nextcloud stored, as "YYYY-MM-DD HH:MM:SS" in
+        that time zone. To end the link sooner, call ``nc_share_delete`` with
+        the returned ``share_id``.
+
+        The link is read-only: nobody can change, upload or delete files
+        through it. While the Nextcloud setting "allow federation on public
+        shares" (shareapi_allow_federation_on_public_shares) is on, Nextcloud
+        also grants the share permission, so ``permissions`` reads 17, not 1:
+        the link can then be added to another Nextcloud as a federated share,
+        still read-only. Write access is intentionally not configurable here.
+        Use ``nc_share_create`` (shareType=3) if you need a writable link.
 
         Args:
             path: Path to the file to share (relative to your files, e.g.
                 "/Receipts/receipt.jpg")
-            expires_in_minutes: How long the link should remain valid, in
-                minutes (default: 30). Must be positive — this tool only
-                creates short-lived links, never a permanent one. See the
-                expiry caveat below.
-
-        Expiry caveat:
-            Nextcloud enforces public-link expiry at **date granularity**, not
-            minute precision: a link expires at 00:00:00 on ``expireDate`` in
-            the owner's timezone (i.e. the end of the day before ``expireDate``).
-            The requested window is rounded up so the link stays valid at least
-            that long. ``expires_at`` reports the precise requested instant, but
-            the link may remain valid until the end of that day server-side. To
-            revoke earlier, call ``nc_share_delete`` with the returned
-            ``share_id``.
+            expire_date: Last day the link works, as YYYY-MM-DD. Default:
+                tomorrow by the UTC date, which is the end of today or of
+                tomorrow in the account's time zone, depending on the hour.
+            expires_in_minutes: Deprecated, use expire_date. Kept so existing
+                callers keep working. Expiry is still by day: the link works
+                until the end of the day after the requested instant (UTC date
+                plus one), up to about two days for a 30-minute request.
+                ``expires_at`` then reports the requested instant. Pass one
+                of the two, not both.
 
         Returns:
-            PublicDownloadLinkResponse with the share URL, download URL, and
-            advisory expiry.
+            PublicDownloadLinkResponse with the share URL, download URL and
+            the stored ``expiration``.
 
         Raises:
-            ToolError: If ``expires_in_minutes`` is not positive, or if the OCS
-                response carries no share url.
+            ToolError: For a malformed ``expire_date``, both expiry arguments,
+                a non-positive ``expires_in_minutes``, a date Nextcloud
+                refuses (in the past, or beyond an enforced maximum), or a
+                link Nextcloud stored without an expiry (it is deleted again).
         """
-        expire_date, expires_at = _compute_link_expiry(
-            expires_in_minutes, datetime.now(timezone.utc)
+        expire, expires_at = _resolve_link_expiry(
+            expire_date, expires_in_minutes, datetime.now(timezone.utc)
         )
 
         client = await get_client(ctx)
-        share_data = await client.sharing.create_public_link(
-            path=path,
-            permissions=1,
-            expire_date=expire_date,
-        )
+        try:
+            share_data = await client.sharing.create_public_link(
+                path=path,
+                permissions=1,
+                expire_date=expire,
+            )
+        except HTTPStatusError as e:
+            if 400 <= e.response.status_code < 500:
+                try:
+                    reason = parse_ocs_envelope(e.response.json()).message
+                except ValueError:
+                    reason = f"HTTP {e.response.status_code}"
+                raise ToolError(
+                    f"Nextcloud refused a public link for {path!r} expiring on "
+                    f"{expire}: {reason}"
+                ) from e
+            raise
+
+        if not share_data.get("expiration"):
+            # Never hand back a link that does not expire. The create answer
+            # carries the stored expiration (formatShare), so this is a
+            # re-read for a server that left it out, then a refusal.
+            share_data = {
+                **share_data,
+                **await client.sharing.get_share(int(share_data["id"])),
+            }
+        if not share_data.get("expiration"):
+            await client.sharing.delete_share(int(share_data["id"]))
+            raise ToolError(
+                f"Nextcloud stored the public link for {path!r} without an "
+                "expiry, so it was deleted again."
+            )
         return _build_link_response(path, share_data, expires_at)
 
     @mcp.tool(
