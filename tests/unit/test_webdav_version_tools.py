@@ -16,7 +16,7 @@ import httpx2
 import pytest
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from nextcloud_client.webdav import VersionLabelRejected
+from nextcloud_client.webdav import OversizeDownload, VersionLabelRejected
 
 from nextcloud_mcp_server.server.webdav import configure_webdav_tools
 
@@ -325,3 +325,193 @@ async def test_set_label_on_excluded_path_is_refused(
     with pytest.raises(ToolError, match="excluded tag"):
         await set_label(path="doc.md", version_id="1700000000", label="x", ctx=_ctx())
     fake_client.webdav.set_version_label.assert_not_called()
+
+
+# --- nc_webdav_diff_versions (GH #1985) -------------------------------------
+
+_OLD, _CUR = "1700000000", "1700000100"
+
+
+@pytest.fixture
+def diff_versions(tools):
+    return tools["nc_webdav_diff_versions"].fn
+
+
+def _contents(fake_client, *, old: bytes, current: bytes, content_type="text/markdown"):
+    fake_client.webdav.stream_version_to_file.side_effect = _writer(
+        old, content_type, _OLD
+    )
+    fake_client.webdav.stream_to_file.side_effect = _writer(
+        current, content_type, "live-etag"
+    )
+
+
+async def _diff(diff_versions, from_id=_OLD, to_id=_CUR, **kw):
+    return await diff_versions(
+        path="doc.md", from_version_id=from_id, to_version_id=to_id, ctx=_ctx(), **kw
+    )
+
+
+async def test_diff_historical_to_current(diff_versions, fake_client):
+    _contents(fake_client, old=b"a\nb\n", current=b"a\nc\n")
+    result = await _diff(diff_versions)
+    assert result.result == "different"
+    assert result.file_id == "42"
+    assert "-b\n+c" in result.diff
+    assert result.diff.startswith(f"--- doc.md@{_OLD}\n+++ doc.md@{_CUR} (current)")
+    assert (result.lines_added, result.lines_removed) == (1, 1)
+    # Only the live side carries a write precondition.
+    assert result.from_version.etag is None
+    assert result.from_version.revision_etag == _OLD
+    assert result.from_version.label == "checkpoint"
+    assert result.to_version.etag == "live-etag"
+    assert result.to_version.is_current is True
+
+
+async def test_diff_reversed_direction(diff_versions, fake_client):
+    _contents(fake_client, old=b"a\nb\n", current=b"a\nc\n")
+    result = await _diff(diff_versions, _CUR, _OLD)
+    assert "-c\n+b" in result.diff
+    assert result.from_version.is_current is True
+
+
+async def test_same_version_is_equal_and_downloaded_once(diff_versions, fake_client):
+    result = await _diff(diff_versions, _OLD, _OLD)
+    assert result.result == "equal"
+    assert result.diff is None
+    fake_client.webdav.stream_version_to_file.assert_awaited_once()
+
+
+async def test_equal_bytes_are_equal(diff_versions, fake_client):
+    _contents(fake_client, old=b"same\r\n", current=b"same\r\n")
+    result = await _diff(diff_versions)
+    assert result.result == "equal"
+    assert result.from_version.line_endings == "crlf"
+
+
+async def test_line_ending_only_change_is_different(diff_versions, fake_client):
+    _contents(fake_client, old=b"same\n", current=b"same\r\n")
+    result = await _diff(diff_versions)
+    assert result.result == "different"
+    assert result.whitespace_only is True
+    assert '[trailing "\\r\\n"]' in result.diff
+
+
+async def test_binary_content_differs_without_a_diff(diff_versions, fake_client):
+    _contents(
+        fake_client,
+        old=b"\x89PNG\x00",
+        current=b"\x89PNG\x01",
+        content_type="image/png",
+    )
+    result = await _diff(diff_versions)
+    assert result.result == "different"
+    assert result.diff is None
+    assert "not UTF-8 text" in result.reason
+
+
+async def test_unclassified_version_of_a_text_file_is_still_diffed(
+    diff_versions, fake_client
+):
+    """The versions endpoint may serve a historical revision as
+    application/octet-stream while the live file is text/markdown. The path's
+    extension then decides, so both sides are still diffed as text."""
+    fake_client.webdav.stream_version_to_file.side_effect = _writer(
+        b"a\n", "application/octet-stream", _OLD
+    )
+    fake_client.webdav.stream_to_file.side_effect = _writer(
+        b"b\n", "text/markdown", "live-etag"
+    )
+    result = await _diff(diff_versions)
+    assert result.result == "different"
+    assert "-a\n+b" in result.diff
+
+
+async def test_invalid_utf8_text_differs_without_a_diff(diff_versions, fake_client):
+    _contents(fake_client, old=b"caf\xe9\n", current=b"cafe\n")
+    result = await _diff(diff_versions)
+    assert result.result == "different"
+    assert result.diff is None
+    assert result.from_version.line_count is None
+
+
+async def test_oversize_version_is_not_compared(diff_versions, fake_client):
+    fake_client.webdav.stream_version_to_file.side_effect = OversizeDownload("big")
+    result = await _diff(diff_versions)
+    assert result.result == "not_compared"
+    assert result.diff is None
+    assert _OLD in result.reason
+    assert result.from_version.size is None
+    # The other side is not downloaded once the result is decided.
+    fake_client.webdav.stream_to_file.assert_not_called()
+
+
+async def test_diff_refuses_a_current_revision_that_changed(diff_versions, fake_client):
+    fake_client.webdav.stream_to_file.side_effect = _writer(
+        b"x", "text/markdown", "newer-etag"
+    )
+    with pytest.raises(ToolError, match="changed while"):
+        await _diff(diff_versions)
+
+
+async def test_diff_never_substitutes_current_for_expired_version(
+    diff_versions, fake_client
+):
+    request = httpx2.Request("GET", "https://nc/x")
+    fake_client.webdav.stream_version_to_file.side_effect = httpx2.HTTPStatusError(
+        "404", request=request, response=httpx2.Response(404, request=request)
+    )
+    with pytest.raises(ToolError, match="no stored content"):
+        await _diff(diff_versions)
+
+
+async def test_diff_expired_to_side_is_refused_after_current_from_side(
+    diff_versions, fake_client
+):
+    """The 404 is not swallowed when the expired version is the 'to' side,
+    downloaded after the current revision."""
+    request = httpx2.Request("GET", "https://nc/x")
+    fake_client.webdav.stream_version_to_file.side_effect = httpx2.HTTPStatusError(
+        "404", request=request, response=httpx2.Response(404, request=request)
+    )
+    with pytest.raises(ToolError, match="no stored content"):
+        await _diff(diff_versions, _CUR, _OLD)
+    fake_client.webdav.stream_to_file.assert_awaited_once()
+
+
+async def test_diff_unknown_version_is_refused_before_any_download(
+    diff_versions, fake_client
+):
+    with pytest.raises(ToolError, match="no version"):
+        await _diff(diff_versions, _OLD, "999")
+    fake_client.webdav.stream_version_to_file.assert_not_called()
+    fake_client.webdav.stream_to_file.assert_not_called()
+
+
+async def test_diff_excluded_path_is_refused(
+    diff_versions, fake_client, no_excluded_tags
+):
+    async def excluded(*_, **__):
+        return {"doc.md"}
+
+    no_excluded_tags.side_effect = excluded
+    with pytest.raises(ToolError, match="excluded tag"):
+        await _diff(diff_versions)
+    fake_client.webdav.get_file_info.assert_not_called()
+
+
+@pytest.mark.parametrize("context_lines", [-1, 21])
+async def test_diff_bad_context_is_refused_before_any_request(
+    diff_versions, fake_client, context_lines
+):
+    with pytest.raises(ToolError, match="context_lines"):
+        await _diff(diff_versions, context_lines=context_lines)
+    fake_client.webdav.get_file_info.assert_not_called()
+
+
+async def test_diff_writes_nothing(diff_versions, fake_client):
+    _contents(fake_client, old=b"a\n", current=b"b\n")
+    await _diff(diff_versions)
+    fake_client.webdav.restore_version.assert_not_called()
+    fake_client.webdav.set_version_label.assert_not_called()
+    fake_client.webdav.write_file.assert_not_called()

@@ -257,3 +257,81 @@ async def test_set_label_refuses_unknown_version(
         {"path": throwaway_file, "version_id": "1", "label": "x"},
     )
     assert result.is_error is True
+
+
+async def test_diff_versions_historical_and_current(
+    nc_mcp_client: ClientSession,
+    nc_client: NextcloudClient,
+    throwaway_file: str,
+):
+    """GH #1985: diff two stored revisions and a stored one against the live
+    file, in either direction, and see a line-ending-only change."""
+    v1 = b'depends_on:\n  - "[Requirement](../Other/Requirement.md)"\n'
+    v2 = b'depends_on:\n  - "[Requirement](../Requirements/Requirement.md)"\n'
+    v3 = v2.replace(b"\n", b"\r\n")
+    await _overwrite(nc_client, throwaway_file, v1)
+    await _overwrite(nc_client, throwaway_file, v2)
+    await _overwrite(nc_client, throwaway_file, v3)
+
+    versions = _payload(
+        await nc_mcp_client.call_tool(
+            "nc_webdav_list_versions", {"path": throwaway_file}
+        )
+    )["versions"]
+    # The three contents have distinct sizes, which identifies each revision.
+    by_size = {v["size"]: v for v in versions if not v["is_current"]}
+    current = next(v for v in versions if v["is_current"])
+    old_v1, old_v2 = by_size.get(len(v1)), by_size.get(len(v2))
+    if old_v1 is None or old_v2 is None:
+        pytest.skip(f"Instance did not keep the expected versions: {versions}")
+
+    async def diff(from_id: str, to_id: str) -> dict:
+        result = await nc_mcp_client.call_tool(
+            "nc_webdav_diff_versions",
+            {
+                "path": throwaway_file,
+                "from_version_id": from_id,
+                "to_version_id": to_id,
+            },
+        )
+        assert result.is_error is False, result.content
+        return _payload(result)
+
+    # Historical -> historical: the issue's example.
+    hist = await diff(old_v1["version_id"], old_v2["version_id"])
+    assert hist["result"] == "different"
+    assert '-  - "[Requirement](../Other/Requirement.md)"' in hist["diff"]
+    assert '+  - "[Requirement](../Requirements/Requirement.md)"' in hist["diff"]
+    assert hist["from_version"]["etag"] is None
+    assert hist["to_version"]["etag"] is None
+
+    # Historical -> current: only line endings changed.
+    endings = await diff(old_v2["version_id"], current["version_id"])
+    assert endings["result"] == "different"
+    assert endings["whitespace_only"] is True
+    assert endings["to_version"]["is_current"] is True
+    assert endings["to_version"]["etag"]
+    assert endings["to_version"]["line_endings"] == "crlf"
+    assert '[trailing "\\r\\n"]' in endings["diff"]
+
+    # Reversed direction, and a revision against itself.
+    reverse = await diff(current["version_id"], old_v1["version_id"])
+    assert reverse["result"] == "different"
+    assert reverse["from_version"]["is_current"] is True
+    same = await diff(old_v1["version_id"], old_v1["version_id"])
+    assert same["result"] == "equal"
+    assert same["diff"] is None
+
+    # Comparing touched nothing.
+    content, _, _ = await nc_client.webdav.read_file(throwaway_file)
+    assert content == v3
+
+
+async def test_diff_versions_refuses_unknown_version(
+    nc_mcp_client: ClientSession, throwaway_file: str
+):
+    result = await nc_mcp_client.call_tool(
+        "nc_webdav_diff_versions",
+        {"path": throwaway_file, "from_version_id": "1", "to_version_id": "2"},
+    )
+    assert result.is_error is True
