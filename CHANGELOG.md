@@ -5,6 +5,14 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.237.4 (2026-12-03)
+
+### Fix
+
+- **markdown**: cap quote nesting at 8 levels (review)
+- **markdown**: bound inline parsing, drop lookbehind, add renderer tests (review)
+- **record-viewer**: render records as markdown instead of a monospace pre
+
 ## v0.237.3 (2026-12-03)
 
 ### Fix
