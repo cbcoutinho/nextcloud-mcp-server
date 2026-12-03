@@ -27,6 +27,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ResourceError, ToolError
 from mcp.shared.exceptions import MCPError
 from mcp.types import BlobResourceContents, ResourceLink, TextContent
+from nextcloud_client.webdav import OversizeDownload
 
 from nextcloud_mcp_server.models.webdav import DownloadFileResponse
 from nextcloud_mcp_server.server.webdav_download import (
@@ -52,7 +53,7 @@ class FakeWebDAV:
 
     def __init__(self) -> None:
         self.files: dict[str, dict] = {}
-        self.read_file = AsyncMock(side_effect=self._read_file)
+        self.read_file_capped = AsyncMock(side_effect=self._read_file_capped)
         # Bytes the GET returns, when they differ from what PROPFIND listed.
         self.served: dict[str, tuple[bytes, str]] = {}
 
@@ -92,12 +93,22 @@ class FakeWebDAV:
             "name": path.rsplit("/", 1)[-1]
         }
 
-    async def _read_file(self, path: str) -> tuple[bytes, str, str]:
+    async def _read_file_capped(
+        self, path: str, max_bytes: int
+    ) -> tuple[bytes, str, str]:
         if path in self.served:
             data, etag = self.served[path]
-            return data, "application/octet-stream", etag
-        f = self.files[path]
-        return f["data"], f["content_type"], f["etag"]
+            content_type = "application/octet-stream"
+        else:
+            f = self.files[path]
+            data, content_type, etag = f["data"], f["content_type"], f["etag"]
+        # Like the real client: the cap is enforced on what arrives.
+        if len(data) > max_bytes:
+            raise OversizeDownload(
+                f"Download of {path!r} exceeded {max_bytes} bytes",
+                size=max_bytes + 1,
+            )
+        return data, content_type, etag
 
 
 @pytest.fixture(autouse=True)
@@ -281,7 +292,7 @@ async def test_resources_read_serves_a_single_blob(mcp, state):
 async def test_unknown_or_inaccessible_id_is_not_found(mcp, state):
     with pytest.raises(ResourceError, match="not found or not accessible"):
         await _read(mcp, "nc://Files/404/e1")
-    state.webdav.read_file.assert_not_awaited()
+    state.webdav.read_file_capped.assert_not_awaited()
 
 
 async def test_folder_is_not_found(mcp, state):
@@ -289,7 +300,7 @@ async def test_folder_is_not_found(mcp, state):
 
     with pytest.raises(ResourceError, match="not found or not accessible"):
         await _read(mcp, "nc://Files/5/e5")
-    state.webdav.read_file.assert_not_awaited()
+    state.webdav.read_file_capped.assert_not_awaited()
 
 
 async def test_excluded_file_is_refused(mcp, state):
@@ -298,7 +309,7 @@ async def test_excluded_file_is_refused(mcp, state):
 
     with pytest.raises(ResourceError, match="not found or not accessible"):
         await _read(mcp, "nc://Files/6/e6")
-    state.webdav.read_file.assert_not_awaited()
+    state.webdav.read_file_capped.assert_not_awaited()
 
 
 async def test_changed_file_is_a_conflict_without_bytes(mcp, state):
@@ -306,7 +317,7 @@ async def test_changed_file_is_a_conflict_without_bytes(mcp, state):
 
     with pytest.raises(ResourceError, match="Conflict"):
         await _read(mcp, "nc://Files/8/e-old")
-    state.webdav.read_file.assert_not_awaited()
+    state.webdav.read_file_capped.assert_not_awaited()
 
 
 async def test_change_between_propfind_and_get_is_a_conflict(mcp, state):
@@ -323,7 +334,7 @@ async def test_listed_size_over_the_cap_is_refused_before_download(mcp, state):
 
     with pytest.raises(ResourceError, match=rf"{_MIB + 1} bytes.*{_MIB}-byte"):
         await _read(mcp, "nc://Files/10/e")
-    state.webdav.read_file.assert_not_awaited()
+    state.webdav.read_file_capped.assert_not_awaited()
 
 
 async def test_actual_length_over_the_cap_is_refused_after_download(mcp, state):
@@ -332,8 +343,12 @@ async def test_actual_length_over_the_cap_is_refused_after_download(mcp, state):
     state.webdav.add("big.zip", b"small", file_id=10, etag="e")
     state.webdav.served["big.zip"] = (b"x" * (_MIB + 1), "e")
 
-    with pytest.raises(ResourceError, match=rf"{_MIB + 1} bytes.*{_MIB}-byte"):
+    with pytest.raises(ResourceError, match=rf"{_MIB + 1} bytes.*{_MIB}-byte") as exc:
         await _read(mcp, "nc://Files/10/e")
+    # The download is capped while it streams, at the same cap.
+    state.webdav.read_file_capped.assert_awaited_once_with("big.zip", _MIB)
+    # A refusal names the file id, never the path.
+    assert "big.zip" not in str(exc.value)
 
 
 # ── Over streamable HTTP, with the SDK client ───────────────────────────

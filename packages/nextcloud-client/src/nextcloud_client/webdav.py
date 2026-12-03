@@ -56,7 +56,14 @@ class OversizeDownload(Exception):
     Distinct from the pre-flight size gate: that acts on the size the server
     advertised at scan time, this acts on what actually arrives, so it still
     holds when ``Content-Length`` is absent or untrue.
+
+    ``size`` is the advertised length, or the bytes received when the transfer
+    was aborted (a lower bound), when the raiser knows it.
     """
+
+    def __init__(self, message: str, size: int | None = None) -> None:
+        super().__init__(message)
+        self.size = size
 
 
 class UnexpectedContentType(Exception):
@@ -733,7 +740,7 @@ class WebDAVClient(BaseNextcloudClient):
 
         try:
             if max_bytes is not None:
-                content, mime_type = await self._read_capped(
+                content, mime_type, _ = await self._read_capped(
                     attachment_path, filename, max_bytes
                 )
                 logger.debug(
@@ -786,10 +793,11 @@ class WebDAVClient(BaseNextcloudClient):
 
     async def _read_capped(
         self, dav_path: str, label: str, max_bytes: int
-    ) -> Tuple[bytes, str]:
+    ) -> Tuple[bytes, str, Optional[str]]:
         """Stream a GET into memory, refusing more than ``max_bytes``.
 
-        Returns ``(content, content_type)``. Raises :class:`OversizeDownload`
+        Returns ``(content, content_type, etag)``; the etag is ``None`` when
+        the server sent no ``ETag``. Raises :class:`OversizeDownload`
         before reading the body when ``Content-Length`` already exceeds the
         limit, and mid-body when the bytes that arrive do (the header can be
         absent or compressed), and :class:`httpx2.RemoteProtocolError` on a
@@ -799,10 +807,12 @@ class WebDAVClient(BaseNextcloudClient):
             content_type = response.headers.get(
                 "content-type", "application/octet-stream"
             )
+            etag = normalize_etag(response.headers.get("etag"))
             declared = _expected_content_length(response)
             if declared is not None and declared > max_bytes:
                 raise OversizeDownload(
-                    f"{label!r} is {declared} bytes, over the {max_bytes} byte limit"
+                    f"{label!r} is {declared} bytes, over the {max_bytes} byte limit",
+                    size=declared,
                 )
             buffer = bytearray()
             async for chunk in response.aiter_bytes():
@@ -810,10 +820,11 @@ class WebDAVClient(BaseNextcloudClient):
                 if len(buffer) > max_bytes:
                     raise OversizeDownload(
                         f"Download of {label!r} exceeded {max_bytes} bytes "
-                        f"(aborted after {len(buffer)})"
+                        f"(aborted after {len(buffer)})",
+                        size=len(buffer),
                     )
             _verify_content_length(response, len(buffer), label)
-        return bytes(buffer), content_type
+        return bytes(buffer), content_type, etag
 
     async def list_directory(self, path: str = "") -> List[Dict[str, Any]]:
         """List files and directories in the specified path via WebDAV PROPFIND."""
@@ -1082,6 +1093,21 @@ class WebDAVClient(BaseNextcloudClient):
         except Exception as e:
             logger.error("Unexpected error reading file '%s': %s", path, e)
             raise e
+
+    async def read_file_capped(
+        self, path: str, max_bytes: int
+    ) -> Tuple[bytes, str, Optional[str]]:
+        """Read a file like :meth:`read_file`, but never more than ``max_bytes``.
+
+        The body is streamed and the transfer aborted with
+        :class:`OversizeDownload` as soon as ``Content-Length`` or the bytes
+        that arrive exceed the limit, so a wrong or missing listed size cannot
+        put the whole file in memory. Returns ``(content, content_type, etag)``
+        like :meth:`read_file`.
+        """
+        await self._ensure_principal_id()
+        logger.debug("Reading file (capped at %s bytes): %s", max_bytes, path)
+        return await self._read_capped(self._webdav_path(path), path, max_bytes)
 
     async def read_file_range(
         self, path: str, offset: int, length: int

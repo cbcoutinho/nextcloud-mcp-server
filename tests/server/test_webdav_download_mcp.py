@@ -19,6 +19,9 @@ from tests.conftest import create_mcp_client_session
 
 pytestmark = [pytest.mark.integration]
 
+#: File-name prefix for the ``uploaded`` fixture (tests/server/conftest.py).
+UPLOAD_PREFIX = "mcp_download_"
+
 
 def _zip(payload_bytes: int) -> bytes:
     """A real ZIP archive of about ``payload_bytes``, incompressible content."""
@@ -26,26 +29,6 @@ def _zip(payload_bytes: int) -> bytes:
     with zipfile.ZipFile(out, "w", zipfile.ZIP_STORED) as zf:
         zf.writestr("payload.bin", os.urandom(payload_bytes))
     return out.getvalue()
-
-
-@pytest.fixture
-async def uploaded(nc_client):
-    """Upload bytes as ``mcp_download_<uuid><suffix>``. Deleted afterwards."""
-    created: list[str] = []
-
-    async def _upload(body: bytes, suffix: str, content_type: str) -> str:
-        path = f"mcp_download_{uuid.uuid4().hex[:8]}{suffix}"
-        await nc_client.webdav.write_file(path, body, content_type)
-        created.append(path)
-        return path
-
-    yield _upload
-
-    for path in created:
-        try:
-            await nc_client.webdav.delete_resource(path)
-        except Exception:  # noqa: BLE001 - best-effort cleanup
-            pass
 
 
 async def _blob(session, uri: str) -> bytes:

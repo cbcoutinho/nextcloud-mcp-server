@@ -32,7 +32,7 @@ from mcp.server.mcpserver.exceptions import (
     ToolError,
 )
 from mcp.types import CallToolResult, ResourceLink, TextContent, ToolAnnotations
-from nextcloud_client.webdav import normalize_etag
+from nextcloud_client.webdav import OversizeDownload, normalize_etag
 
 from nextcloud_mcp_server.astrolabe_links import astrolabe_browser_base
 from nextcloud_mcp_server.auth import require_scopes
@@ -232,9 +232,19 @@ async def nc_files_get_file_resource(file_id: int, etag: str, ctx: Context) -> b
     if listed > cap:
         raise ResourceError(_too_large(f"File {file_id}", listed, cap))
 
-    data, _, read_etag = await client.webdav.read_file(path)
-    if len(data) > cap:
-        raise ResourceError(_too_large(f"File {file_id}", len(data), cap))
+    # Streamed and aborted at the cap, so a wrong or missing listed size never
+    # puts more than the cap in memory.
+    try:
+        data, _, read_etag = await client.webdav.read_file_capped(path, cap)
+    except OversizeDownload as e:
+        # Not the exception's own text: it names the path, and a refusal here
+        # names only the file id.
+        if e.size is None:
+            raise ResourceError(
+                f"File {file_id} is larger than the {cap}-byte download cap "
+                f"(WEBDAV_DOWNLOAD_MAX_MB). No data was returned."
+            ) from None
+        raise ResourceError(_too_large(f"File {file_id}", e.size, cap)) from None
     # The file may have changed between the PROPFIND and the GET.
     if read_etag is not None and read_etag != wanted:
         raise _conflict(file_id)

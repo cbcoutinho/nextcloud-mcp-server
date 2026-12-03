@@ -161,7 +161,8 @@ not pass through the model.
   as long as the user keeps access and the file is unchanged. The server keeps
   no state, so this works across stateless replicas and in single-user mode.
 - **Size.** `WEBDAV_DOWNLOAD_MAX_MB` (default 10) caps the file, checked on the
-  listed size before the download and on the actual length after it. The read
+  listed size before the download and again on the bytes as they stream in,
+  so the download is aborted at the cap even if the listed size is wrong. The read
   holds the whole file in server memory and returns it base64-encoded (about
   4/3 larger) in one response, with no range or paging.
 - **Clients have lower limits of their own.** The Python MCP SDK client rejects

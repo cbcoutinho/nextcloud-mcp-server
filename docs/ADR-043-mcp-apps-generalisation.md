@@ -367,7 +367,8 @@ server promises to keep. The server side of that promise is `effect` (§2).
     which is what "until expiry" means here. Issue and read may land on
     different replicas, and single-user mode behaves the same.
   - **Whole-file cap.** `WEBDAV_DOWNLOAD_MAX_MB`, 10 by default, checked on the
-    listed size before the download and on the actual length after it. The SDK
+    listed size before the download and again while the GET streams (aborted
+    at the cap, so a wrong listed size cannot get past it). The SDK
     holds the whole file in memory and base64-encodes it into one JSON
     response (about 4/3 of the file again, no streaming, no range), so the cap
     bounds server memory per concurrent read. It does not promise that every

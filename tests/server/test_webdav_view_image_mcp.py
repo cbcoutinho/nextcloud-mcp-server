@@ -7,38 +7,20 @@ about what a vision model would actually receive.
 
 import base64
 import io
-import uuid
 
 import pytest
 from PIL import Image
 
 pytestmark = [pytest.mark.integration]
 
+#: File-name prefix for the ``uploaded`` fixture (tests/server/conftest.py).
+UPLOAD_PREFIX = "mcp_image_"
+
 
 def _encode(image: Image.Image, fmt: str, **kwargs) -> bytes:
     out = io.BytesIO()
     image.save(out, format=fmt, **kwargs)
     return out.getvalue()
-
-
-@pytest.fixture
-async def uploaded(nc_client):
-    """Upload bytes as ``mcp_image_<uuid><suffix>``; delete them afterwards."""
-    created: list[str] = []
-
-    async def _upload(body: bytes, suffix: str, content_type: str) -> str:
-        path = f"mcp_image_{uuid.uuid4().hex[:8]}{suffix}"
-        await nc_client.webdav.write_file(path, body, content_type)
-        created.append(path)
-        return path
-
-    yield _upload
-
-    for path in created:
-        try:
-            await nc_client.webdav.delete_resource(path)
-        except Exception:  # noqa: BLE001 - best-effort cleanup
-            pass
 
 
 def _image_block(result):
