@@ -44,6 +44,7 @@ from nextcloud_mcp_server.observability.metrics import instrument_tool
 from nextcloud_mcp_server.server.tag_exclusion import (
     get_excluded_file_paths,
     is_path_excluded,
+    resolve_tool_file_info,
 )
 from nextcloud_mcp_server.utils.text_edit import normalize_content_type
 
@@ -125,20 +126,11 @@ async def nc_webdav_download_file(
         etag and a link that opens the file in Nextcloud. Never the bytes.
     """
     client = await get_client(ctx)
-    excluded = await get_excluded_file_paths(client.webdav)
-    if is_path_excluded(path, excluded):
-        raise ToolError(f"Access denied: {path!r} is tagged with an excluded tag")
-
-    try:
-        info = await client.webdav.get_file_info(path)
-    except HTTPStatusError as e:
-        if e.response.status_code == 404:
-            raise ToolError(f"File not found: {path!r}") from None
-        raise
-    if not info or info.get("id") is None:
-        raise ToolError(f"Could not resolve a file id for {path!r}")
-    if info.get("is_directory"):
-        raise ToolError(f"{path!r} is a folder. Only files can be downloaded.")
+    # Names the excluded tag, unlike the resource's uniform "not found": the
+    # caller already knows the path it asked for.
+    info = await resolve_tool_file_info(
+        client.webdav, path, f"{path!r} is a folder. Only files can be downloaded."
+    )
 
     cap = max_download_bytes()
     size = int(info.get("size") or 0)

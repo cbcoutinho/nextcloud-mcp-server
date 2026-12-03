@@ -133,6 +133,11 @@ def state(mocker):
 
     mocker.patch(f"{_MODULE}.get_client", AsyncMock(return_value=client))
     mocker.patch(f"{_MODULE}.get_excluded_file_paths", side_effect=excluded)
+    # The tool resolves its path through the shared helper in tag_exclusion.
+    mocker.patch(
+        "nextcloud_mcp_server.server.tag_exclusion.get_excluded_file_paths",
+        side_effect=excluded,
+    )
     mocker.patch(
         f"{_MODULE}.get_settings",
         side_effect=lambda: SimpleNamespace(webdav_download_max_mb=st.max_mb),
