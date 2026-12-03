@@ -708,9 +708,20 @@ class WebDAVClient(BaseNextcloudClient):
             raise e
 
     async def get_note_attachment(
-        self, note_id: int, filename: str, category: Optional[str] = None
+        self,
+        note_id: int,
+        filename: str,
+        category: Optional[str] = None,
+        *,
+        max_bytes: int | None = None,
     ) -> Tuple[bytes, str]:
-        """Fetch a specific attachment from a note via WebDAV GET."""
+        """Fetch a specific attachment from a note via WebDAV GET.
+
+        ``max_bytes`` streams the body instead of buffering it and raises
+        :class:`OversizeDownload` as soon as more than that many bytes are
+        advertised (``Content-Length``) or have arrived, so an oversized
+        attachment is never held in memory whole.
+        """
         await self._ensure_principal_id()
         category_path_part = f"{category}/" if category else ""
         attachment_dir_segment = f".attachments.{note_id}"
@@ -721,6 +732,17 @@ class WebDAVClient(BaseNextcloudClient):
         logger.debug("Fetching attachment '%s' for note %s", filename, note_id)
 
         try:
+            if max_bytes is not None:
+                content, mime_type = await self._read_capped(
+                    attachment_path, filename, max_bytes
+                )
+                logger.debug(
+                    "Successfully fetched attachment '%s' (%s bytes)",
+                    filename,
+                    len(content),
+                )
+                return content, mime_type
+
             response = await self._make_request("GET", attachment_path)
             response.raise_for_status()
 
@@ -745,6 +767,14 @@ class WebDAVClient(BaseNextcloudClient):
                     e,
                 )
             raise e
+        except OversizeDownload:
+            logger.debug(
+                "Attachment '%s' for note %s exceeds %s bytes",
+                filename,
+                note_id,
+                max_bytes,
+            )
+            raise
         except Exception as e:
             logger.error(
                 "Unexpected error fetching attachment '%s' for note %s: %s",
@@ -753,6 +783,37 @@ class WebDAVClient(BaseNextcloudClient):
                 e,
             )
             raise e
+
+    async def _read_capped(
+        self, dav_path: str, label: str, max_bytes: int
+    ) -> Tuple[bytes, str]:
+        """Stream a GET into memory, refusing more than ``max_bytes``.
+
+        Returns ``(content, content_type)``. Raises :class:`OversizeDownload`
+        before reading the body when ``Content-Length`` already exceeds the
+        limit, and mid-body when the bytes that arrive do (the header can be
+        absent or compressed), and :class:`httpx2.RemoteProtocolError` on a
+        short read (#965).
+        """
+        async with self._stream_request("GET", dav_path) as response:
+            content_type = response.headers.get(
+                "content-type", "application/octet-stream"
+            )
+            declared = _expected_content_length(response)
+            if declared is not None and declared > max_bytes:
+                raise OversizeDownload(
+                    f"{label!r} is {declared} bytes, over the {max_bytes} byte limit"
+                )
+            buffer = bytearray()
+            async for chunk in response.aiter_bytes():
+                buffer.extend(chunk)
+                if len(buffer) > max_bytes:
+                    raise OversizeDownload(
+                        f"Download of {label!r} exceeded {max_bytes} bytes "
+                        f"(aborted after {len(buffer)})"
+                    )
+            _verify_content_length(response, len(buffer), label)
+        return bytes(buffer), content_type
 
     async def list_directory(self, path: str = "") -> List[Dict[str, Any]]:
         """List files and directories in the specified path via WebDAV PROPFIND."""

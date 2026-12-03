@@ -1,13 +1,15 @@
+import base64
 import logging
 from email.utils import parsedate_to_datetime
 from pathlib import PurePosixPath
-from typing import Annotated
+from typing import Annotated, Literal
 
 from httpx2 import HTTPStatusError, RequestError
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.shared.exceptions import MCPError
 from mcp.types import ToolAnnotations
 from nextcloud_client import NextcloudClient
+from nextcloud_client.webdav import OversizeDownload
 from pydantic import Field
 
 from nextcloud_mcp_server.auth import require_scopes
@@ -19,6 +21,7 @@ from nextcloud_mcp_server.models.notes import (
     DeleteNoteResponse,
     ListNotesResponse,
     Note,
+    NoteAttachmentResponse,
     NoteSearchResult,
     NotesSettings,
     SearchNotesResponse,
@@ -26,6 +29,7 @@ from nextcloud_mcp_server.models.notes import (
 )
 from nextcloud_mcp_server.observability.metrics import instrument_tool
 from nextcloud_mcp_server.request_context import current_context
+from nextcloud_mcp_server.server.webdav import RAW_CONTENT_MAX_BYTES
 
 logger = logging.getLogger(__name__)
 
@@ -367,43 +371,106 @@ async def nc_notes_get_note(note_id: int, ctx: Context) -> Note:
             )
 
 
-@require_scopes("notes.read")
-@instrument_tool
-async def nc_notes_get_attachment(
-    note_id: int, attachment_filename: str, ctx: Context
-) -> dict[str, str]:
-    """Get a specific attachment from a note"""
-    client = await get_client(ctx)
+def _attachment_uri(note_id: int, filename: str) -> str:
+    return f"nc://Notes/{note_id}/attachments/{filename}"
+
+
+async def _fetch_attachment(
+    client: NextcloudClient, note_id: int, filename: str
+) -> tuple[bytes, str]:
+    """Download an attachment, capped at :data:`RAW_CONTENT_MAX_BYTES`.
+
+    Shared by the tool and the resource so both report a missing attachment and
+    denied access the same way. :class:`OversizeDownload` propagates: the two
+    callers answer it differently.
+    """
     try:
-        content, mime_type = await client.webdav.get_note_attachment(
-            note_id=note_id, filename=attachment_filename
+        return await client.webdav.get_note_attachment(
+            note_id=note_id, filename=filename, max_bytes=RAW_CONTENT_MAX_BYTES
         )
-        return {  # type: ignore
-            "uri": f"nc://Notes/{note_id}/attachments/{attachment_filename}",
-            "mimeType": mime_type,
-            "data": content,
-        }
     except RequestError as e:
         raise MCPError(
             code=-1,
-            message=f"Network error getting attachment {attachment_filename} for note {note_id}: {str(e)}",
+            message=f"Network error getting attachment {filename} for note {note_id}: {str(e)}",
         )
     except HTTPStatusError as e:
         if e.response.status_code == 404:
             raise MCPError(
                 code=-1,
-                message=f"Attachment {attachment_filename} not found for note {note_id}",
+                message=f"Attachment {filename} not found for note {note_id}",
             )
         elif e.response.status_code == 403:
             raise MCPError(
                 code=-1,
-                message=f"Access denied to attachment {attachment_filename} for note {note_id}",
+                message=f"Access denied to attachment {filename} for note {note_id}",
             )
         else:
             raise MCPError(
                 code=-1,
                 message=f"Failed to retrieve attachment: {e.response.reason_phrase}",
             )
+
+
+def _too_large_message(filename: str) -> str:
+    limit_mb = RAW_CONTENT_MAX_BYTES // (1024 * 1024)
+    return (
+        f"Attachment {filename} is larger than the {limit_mb} MB that can be "
+        f"returned inline; download it from Nextcloud directly."
+    )
+
+
+def _encode_attachment(
+    content: bytes, mime_type: str
+) -> tuple[str, Literal["utf-8", "base64"]]:
+    """Text for valid UTF-8 ``text/*`` content, base64 for everything else.
+
+    Both decode back to the exact original bytes: a strict UTF-8 decode is
+    lossless, and anything it rejects (binary, or text in another charset)
+    goes out as base64.
+    """
+    if mime_type.lower().startswith("text/"):
+        try:
+            return content.decode("utf-8"), "utf-8"
+        except UnicodeDecodeError:
+            pass
+    return base64.b64encode(content).decode("ascii"), "base64"
+
+
+@require_scopes("notes.read")
+@instrument_tool
+async def nc_notes_get_attachment(
+    note_id: int, attachment_filename: str, ctx: Context
+) -> NoteAttachmentResponse:
+    """Get a specific attachment from a note.
+
+    ``content`` holds the file's exact bytes, encoded as ``encoding`` says:
+    ``utf-8`` (the text itself) for a ``text/*`` file that is valid UTF-8,
+    ``base64`` for anything else. A file over 5 MB is not returned inline:
+    ``content`` and ``encoding`` are then None and ``message`` says why.
+    """
+    client = await get_client(ctx)
+    uri = _attachment_uri(note_id, attachment_filename)
+    try:
+        content, mime_type = await _fetch_attachment(
+            client, note_id, attachment_filename
+        )
+    except OversizeDownload:
+        return NoteAttachmentResponse(
+            uri=uri,
+            note_id=note_id,
+            filename=attachment_filename,
+            message=_too_large_message(attachment_filename),
+        )
+    text, encoding = _encode_attachment(content, mime_type)
+    return NoteAttachmentResponse(
+        uri=uri,
+        note_id=note_id,
+        filename=attachment_filename,
+        mime_type=mime_type,
+        size=len(content),
+        encoding=encoding,
+        content=text,
+    )
 
 
 @require_scopes("notes.write")
@@ -450,27 +517,25 @@ def configure_notes_tools(mcp: MCPServer):
         settings_data = await client.notes.get_settings()
         return NotesSettings(**settings_data)
 
-    @mcp.resource("nc://Notes/{note_id}/attachments/{attachment_filename}")
+    # The SDK gives a template one MIME type for every read, so the resource
+    # declares the generic one; the file's real type is in the tool's
+    # ``mime_type``. Returning bytes makes the SDK send a base64 ``blob``.
+    @mcp.resource(
+        "nc://Notes/{note_id}/attachments/{attachment_filename}",
+        mime_type="application/octet-stream",
+    )
     @require_scopes("notes.read")
-    async def nc_notes_get_attachment_resource(note_id: int, attachment_filename: str):
-        """Get a specific attachment from a note"""
+    async def nc_notes_get_attachment_resource(
+        note_id: int, attachment_filename: str
+    ) -> bytes:
+        """Get a specific attachment from a note, as its raw bytes"""
         ctx = current_context(mcp)
         client = await get_client(ctx)
-        # Assuming a method get_note_attachment exists in the client
-        # This method should return the raw content and determine the mime type
-        content, mime_type = await client.webdav.get_note_attachment(
-            note_id=note_id, filename=attachment_filename
-        )
-        return {
-            "contents": [
-                {
-                    # Use uppercase 'Notes' to match the decorator
-                    "uri": f"nc://Notes/{note_id}/attachments/{attachment_filename}",
-                    "mimeType": mime_type,  # Client needs to determine this
-                    "data": content,  # Return raw bytes/data
-                }
-            ]
-        }
+        try:
+            content, _ = await _fetch_attachment(client, note_id, attachment_filename)
+        except OversizeDownload:
+            raise MCPError(code=-1, message=_too_large_message(attachment_filename))
+        return content
 
     @mcp.resource("nc://Notes/{note_id}")
     @require_scopes("notes.read")
