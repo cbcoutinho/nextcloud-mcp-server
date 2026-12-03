@@ -106,6 +106,34 @@ def _read_complete_body(response: Response, label: str) -> bytes:
     return content
 
 
+async def _read_capped_body(
+    response: Response, label: str, max_bytes: int | None
+) -> bytes:
+    """Read a streamed response into memory, refusing more than ``max_bytes``.
+
+    Raises :class:`OversizeDownload` before reading the body when
+    ``Content-Length`` already exceeds the limit, and mid-body when the bytes
+    that arrive do (the header can be absent or compressed), and
+    :class:`httpx2.RemoteProtocolError` on a short read (#965). ``None`` means
+    no limit.
+    """
+    declared = _expected_content_length(response)
+    if max_bytes is not None and declared is not None and declared > max_bytes:
+        raise OversizeDownload(
+            f"{label!r} is {declared} bytes, over the {max_bytes} byte limit"
+        )
+    buffer = bytearray()
+    async for chunk in response.aiter_bytes():
+        buffer.extend(chunk)
+        if max_bytes is not None and len(buffer) > max_bytes:
+            raise OversizeDownload(
+                f"Download of {label!r} exceeded {max_bytes} bytes "
+                f"(aborted after {len(buffer)})"
+            )
+    _verify_content_length(response, len(buffer), label)
+    return bytes(buffer)
+
+
 def _expected_content_length(response: Response) -> int | None:
     """The comparable ``Content-Length``, or ``None`` when the check can't apply.
 
@@ -787,33 +815,15 @@ class WebDAVClient(BaseNextcloudClient):
     async def _read_capped(
         self, dav_path: str, label: str, max_bytes: int
     ) -> Tuple[bytes, str]:
-        """Stream a GET into memory, refusing more than ``max_bytes``.
+        """GET ``dav_path`` through :func:`_read_capped_body`.
 
-        Returns ``(content, content_type)``. Raises :class:`OversizeDownload`
-        before reading the body when ``Content-Length`` already exceeds the
-        limit, and mid-body when the bytes that arrive do (the header can be
-        absent or compressed), and :class:`httpx2.RemoteProtocolError` on a
-        short read (#965).
+        Returns ``(content, content_type)``.
         """
         async with self._stream_request("GET", dav_path) as response:
             content_type = response.headers.get(
                 "content-type", "application/octet-stream"
             )
-            declared = _expected_content_length(response)
-            if declared is not None and declared > max_bytes:
-                raise OversizeDownload(
-                    f"{label!r} is {declared} bytes, over the {max_bytes} byte limit"
-                )
-            buffer = bytearray()
-            async for chunk in response.aiter_bytes():
-                buffer.extend(chunk)
-                if len(buffer) > max_bytes:
-                    raise OversizeDownload(
-                        f"Download of {label!r} exceeded {max_bytes} bytes "
-                        f"(aborted after {len(buffer)})"
-                    )
-            _verify_content_length(response, len(buffer), label)
-        return bytes(buffer), content_type
+            return await _read_capped_body(response, label, max_bytes), content_type
 
     async def list_directory(self, path: str = "") -> List[Dict[str, Any]]:
         """List files and directories in the specified path via WebDAV PROPFIND."""
@@ -3384,4 +3394,88 @@ class WebDAVClient(BaseNextcloudClient):
                 {"id": i, "name": names.get(i, f"(unknown tag {i})")}
                 for i in sorted(set(ids))
             ],
+        }
+
+    # -- Collaborative file locks (files_lock) -------------------------------
+    #
+    # The lock state is a set of WebDAV properties the files_lock app adds to
+    # every file; releasing a lock is its OCS API (``FilesLockClient``).
+    # https://github.com/nextcloud/files_lock#fetching-lock-details
+
+    _LOCK_PROPS = (
+        ("lock", "{http://nextcloud.org/ns}lock"),
+        ("owner_type", "{http://nextcloud.org/ns}lock-owner-type"),
+        ("owner", "{http://nextcloud.org/ns}lock-owner"),
+        ("owner_display_name", "{http://nextcloud.org/ns}lock-owner-displayname"),
+        ("editor", "{http://nextcloud.org/ns}lock-owner-editor"),
+        ("lock_time", "{http://nextcloud.org/ns}lock-time"),
+        ("lock_timeout", "{http://nextcloud.org/ns}lock-timeout"),
+    )
+
+    async def get_lock(self, path: str) -> Dict[str, Any]:
+        """Read the ``files_lock`` lock state of one file.
+
+        Returns:
+            A dict with:
+
+            * ``supported`` -- False when the server did not return the
+              ``nc:lock`` property at all, i.e. ``files_lock`` is not
+              installed. Every other field is then empty.
+            * ``locked`` -- whether the file is locked.
+            * ``owner_type`` -- 0 user, 1 app (a collaborative editor such as
+              Text or Office), 2 token (native WebDAV ``LOCK``), or None.
+            * ``owner`` -- user id of a user or token lock. Empty for app locks.
+            * ``owner_display_name`` -- display name of the owner (the app's
+              name for an app lock).
+            * ``editor`` -- app id for an app lock, e.g. ``"text"``.
+            * ``lock_time`` -- Unix time the lock was taken.
+            * ``lock_timeout`` -- seconds from ``lock_time`` until it expires,
+              as the server reports it. Zero or negative means no expiry
+              (Nextcloud 34 reports ``-60`` for the default "never").
+
+        Raises:
+            HTTPStatusError: 404 when the path does not exist.
+            ValueError: When the multistatus reply carries no response element.
+        """
+        await self._ensure_principal_id()
+        response = await self._make_request(
+            "PROPFIND",
+            self._webdav_path(path),
+            content=self._propfind_body(self._LOCK_PROPS),
+            headers={"Depth": "0", "Content-Type": _XML_CONTENT_TYPE},
+        )
+
+        root = ET.fromstring(response.content)
+        response_elem = root.find("{DAV:}response")
+        if response_elem is None:
+            raise ValueError(
+                f"PROPFIND for the lock state of {path!r} returned no response"
+            )
+        raw = self._read_props(response_elem, self._LOCK_PROPS)
+
+        def _text(key: str) -> str | None:
+            # An unset property comes back as an empty element in the 200
+            # block (``<nc:lock-owner/>``), not as a 404 -- both mean "none".
+            return raw.get(key) or None
+
+        def _int(key: str) -> int | None:
+            value = _text(key)
+            try:
+                return int(value) if value is not None else None
+            except ValueError:
+                logger.warning("Ignoring non-numeric %s %r on %s", key, value, path)
+                return None
+
+        # Sabre serialises the boolean as "1" / "" -- "true" is accepted too in
+        # case a server ever sends the literal.
+        lock_flag = raw.get("lock")
+        return {
+            "supported": lock_flag is not None,
+            "locked": (lock_flag or "").lower() in ("1", "true"),
+            "owner_type": _int("owner_type"),
+            "owner": _text("owner"),
+            "owner_display_name": _text("owner_display_name"),
+            "editor": _text("editor"),
+            "lock_time": _int("lock_time"),
+            "lock_timeout": _int("lock_timeout"),
         }

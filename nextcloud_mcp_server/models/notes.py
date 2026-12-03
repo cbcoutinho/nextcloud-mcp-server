@@ -85,8 +85,9 @@ class NoteAttachmentResponse(BaseResponse):
 
     ``content`` carries the attachment's exact bytes: as text when the file is
     ``text/*`` and valid UTF-8 (``encoding="utf-8"``), as base64 otherwise
-    (``encoding="base64"``). Over the inline size limit both are None and
-    ``message`` says why.
+    (``encoding="base64"``). Both are None, and ``message`` says why, for an
+    image that travels alongside this as an MCP image block and for a file over
+    the inline size limit.
     """
 
     uri: str = Field(description="Resource URI of the attachment")
@@ -127,6 +128,29 @@ class AppendContentResponse(BaseResponse):
     category: str = Field(description="The updated note category")
     etag: str = Field(description="Current ETag for the updated note")
     url: str | None = Field(default=None, description=NOTE_URL_DESCRIPTION)
+
+
+class UploadNoteAttachmentResponse(BaseResponse):
+    """Response model for uploading an attachment to a note."""
+
+    note_id: int = Field(description="The note the file was attached to")
+    filename: str = Field(
+        description=(
+            "Where Notes stored the file, relative to the note's category "
+            "folder, e.g. '.attachments.123/photo.png'. Link to this from the "
+            "note. It differs from the uploaded name when that name was taken"
+        )
+    )
+    markdown: str = Field(
+        description="Markdown that shows the attachment in the note, as the Notes app writes it"
+    )
+    inserted: bool = Field(
+        description="Whether the markdown was appended to the note's content"
+    )
+    etag: str | None = Field(
+        default=None,
+        description="The note's ETag after the markdown was appended, else None",
+    )
 
 
 class SearchNotesResponse(BaseResponse):

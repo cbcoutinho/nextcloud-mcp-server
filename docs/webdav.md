@@ -15,6 +15,11 @@
 | `nc_webdav_copy_resource` | Copy files and directories |
 | `nc_webdav_list_comments` | Read the comments on a file |
 | `nc_webdav_create_comment` | Comment on a file, mentioning people to notify them |
+| `nc_webdav_get_file_lock` | Show whether a file is locked (files_lock), by whom, and since when |
+| `nc_webdav_unlock_file` | Release a file's lock, including one an editor left behind on your own file |
+| `nc_webdav_get_reminder` | Show when Nextcloud will remind you about a file |
+| `nc_webdav_set_reminder` | Have Nextcloud notify you about a file at a given time |
+| `nc_webdav_remove_reminder` | Remove a file's reminder |
 
 ### WebDAV File System Access
 
@@ -156,6 +161,63 @@ sends the notification itself.
 A comment is capped at **1000 characters** (measured after trimming whitespace,
 counting Unicode code points — Nextcloud's own rule). Longer content belongs in
 the file, with a short pointer comment.
+
+### File Locks
+
+The Collaborative File Locking app (`files_lock`) locks a file while a
+collaborative editor such as Text or Office has it open, or when a person or a
+WebDAV client locks it. While a file is locked, writes from anyone else fail
+with HTTP 423. Text keeps its lock until the editing session is closed, and a
+browser tab that is closed does not always close it
+([nextcloud/text#9042](https://github.com/nextcloud/text/issues/9042)), so a
+note can stay locked with nobody editing it.
+
+```python
+# Who holds the lock, and since when
+await nc_webdav_get_file_lock("Notes/Groceries.md")
+
+# Release it
+await nc_webdav_unlock_file("Notes/Groceries.md")
+```
+
+You can release a lock you hold. On a file in your own storage you can also
+release a user lock or an editor's lock that someone else holds. On group
+folders and external storage, and for a WebDAV client's token lock, only the
+lock's holder can. A file that is not locked is reported with
+`released: false`.
+
+> **Unsaved changes:** releasing an editor's lock while someone still has the
+> file open can lose what they typed since the editor last saved. Once the lock
+> is gone other writes are accepted, and the editor may reload the file without
+> asking. Only unlock when nobody has the file open.
+
+The tools need `files_lock`. Nextcloud 34 and later ship it; on Nextcloud 33 it
+is installed from the app store. Without it they refuse with an explanation.
+
+### File Reminders
+
+A reminder is your own due date on a file (Files, "Set reminder"). When it is
+due, Nextcloud sends you a notification about the file. Reminders come from
+the `files_reminders` app, which ships with Nextcloud 27 and later.
+
+```python
+# Remind me on Friday morning, my time
+await nc_webdav_set_reminder("Reports/q3.pdf", "2026-11-20T09:00:00+01:00")
+
+# When is it due? (ISO 8601, UTC, or None)
+await nc_webdav_get_reminder("Reports/q3.pdf")
+
+await nc_webdav_remove_reminder("Reports/q3.pdf")
+```
+
+`due` must carry an offset (`+01:00`, or `Z` for UTC): Nextcloud reads a time
+without one in the server's time zone. A time that is not in the future is
+refused before anything is sent.
+
+A file has one reminder per user, so setting it again moves it. Nextcloud
+34.0.5 answers that request with success, but a following read still shows
+the old time. The tool reads the reminder back, reports that case as an error,
+and says to remove the reminder and set it again, which works there.
 
 ### Safe Writes: Concurrent Edits and Locks
 

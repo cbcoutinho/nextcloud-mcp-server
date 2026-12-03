@@ -1,10 +1,12 @@
 """Client for Nextcloud Notes app operations."""
 
 import logging
-from typing import Any, AsyncIterator, Dict, Optional
+import mimetypes
+from typing import Any, AsyncIterator, Callable, Dict, Optional
+from urllib.parse import quote
 
 from .base import BaseNextcloudClient
-from .webdav import WebDAVClient
+from .webdav import WebDAVClient, _read_capped_body
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +45,20 @@ def _expect_note_object(payload: Any, *, operation: str) -> Dict[str, Any]:
         f"{operation}: Notes API returned an unexpected payload type "
         f"({type(payload).__name__}) where a single note object was expected."
     )
+
+
+def attachment_markdown(label: str, filename: str) -> str:
+    """The Markdown the Notes web app inserts for an uploaded attachment.
+
+    ``filename`` is the path the upload returned, relative to the note's
+    category folder (``.attachments.<id>/name.png``). Each segment is encoded
+    the way the web app's ``encodeURIComponent`` does, so a name with spaces
+    or brackets still links, and the web app uses image syntax for every
+    upload, images or not.
+    """
+    # encodeURIComponent leaves A-Z a-z 0-9 - _ . ! ~ * ' ( ) unescaped.
+    encoded = "/".join(quote(part, safe="!~*'()") for part in filename.split("/"))
+    return f"![{label}]({encoded})"
 
 
 class NotesClient(BaseNextcloudClient):
@@ -110,6 +126,100 @@ class NotesClient(BaseNextcloudClient):
             if "X-Notes-Chunk-Cursor" not in response.headers:
                 break
             cursor = response.headers["X-Notes-Chunk-Cursor"]
+
+    async def upload_attachment(
+        self,
+        note_id: int,
+        filename: str,
+        content: bytes,
+        mime_type: str | None = None,
+    ) -> str:
+        """Upload a file as an attachment of a note (Notes API 1.4).
+
+        ``POST /apps/notes/api/v1.4/attachment/{id}`` with the file as the
+        multipart field ``file``. Notes stores it next to the note, in the
+        note's ``.attachments.<id>`` folder since Notes 6.1, and renames it
+        ``name (1).ext`` when the name is taken -- so uploading twice stores
+        two copies.
+
+        Args:
+            note_id: The note to attach to.
+            filename: File name to store it under.
+            content: The file's bytes.
+            mime_type: Content type, guessed from ``filename`` if omitted.
+
+        Returns:
+            The stored path relative to the note's category folder, e.g.
+            ``.attachments.123/photo.png``: the target to link from the note.
+
+        Raises:
+            HTTPStatusError: 400 invalid file name, 404 note not found, 405
+                Notes older than API 1.4 (Notes 4.12.3).
+            ValueError: The response carried no ``filename``.
+        """
+        if not mime_type:
+            mime_type = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        response = await self._make_request(
+            "POST",
+            f"/apps/notes/api/v1.4/attachment/{int(note_id)}",
+            files={"file": (filename, content, mime_type)},
+        )
+        payload = response.json()
+        stored = payload.get("filename") if isinstance(payload, dict) else None
+        if not isinstance(stored, str) or not stored:
+            raise ValueError(
+                f"upload_attachment: Notes answered HTTP {response.status_code} "
+                f"without a filename for note {note_id}: {payload!r}"
+            )
+        logger.info(
+            "Uploaded attachment %r to note %s as %r", filename, note_id, stored
+        )
+        return stored
+
+    async def get_attachment(
+        self,
+        note_id: int,
+        path: str,
+        *,
+        max_bytes: int | Callable[[str], int] | None = None,
+    ) -> tuple[bytes, str]:
+        """Download one attachment of a note (Notes API 1.4).
+
+        ``GET /apps/notes/api/v1.4/attachment/{id}?path=...``. Notes resolves
+        ``path`` against the note's own category folder, so the caller needs
+        neither the category nor the notes folder setting.
+
+        Args:
+            note_id: The note the attachment belongs to.
+            path: Path relative to the note's category folder, as the note's
+                Markdown links to it (decoded, not URL-encoded), e.g.
+                ``.attachments.123/photo.png``.
+            max_bytes: Largest body to read, or a function that gives it for
+                the MIME type the server reports. An oversized attachment is
+                never held in memory whole.
+
+        Returns:
+            ``(content, mime_type)``, the type in lower case, without
+            parameters.
+
+        Raises:
+            OversizeDownload: The attachment is larger than ``max_bytes``.
+            HTTPStatusError: 404 for any failure -- Notes answers every
+                attachment error with 404, a missing note included.
+        """
+        async with self._stream_request(
+            "GET",
+            f"/apps/notes/api/v1.4/attachment/{int(note_id)}",
+            params={"path": path},
+        ) as response:
+            content_type = response.headers.get("content-type", "")
+            mime_type = (
+                content_type.split(";", 1)[0].strip().lower()
+                or "application/octet-stream"
+            )
+            if max_bytes is not None and not isinstance(max_bytes, int):
+                max_bytes = max_bytes(mime_type)
+            return await _read_capped_body(response, path, max_bytes), mime_type
 
     async def get_note(self, note_id: int) -> Dict[str, Any]:
         """Get a specific note by ID."""

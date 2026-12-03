@@ -11,7 +11,7 @@ import uuid
 
 import pytest
 from mcp import ClientSession
-from mcp.types import BlobResourceContents
+from mcp.types import BlobResourceContents, ImageContent, TextContent
 from nextcloud_client import NextcloudClient
 
 logger = logging.getLogger(__name__)
@@ -27,11 +27,7 @@ PNG_BYTES = base64.b64decode(
 
 @pytest.fixture
 async def note_with_png(nc_client: NextcloudClient):
-    """An uncategorised note with a PNG attachment; removed afterwards.
-
-    Uncategorised because the tool and the resource look attachments up in the
-    Notes folder root.
-    """
+    """An uncategorised note with a PNG attachment; removed afterwards."""
     note = await nc_client.notes.create_note(
         title=f"Attachment MCP test {uuid.uuid4().hex[:8]}",
         content="Has a binary attachment",
@@ -54,7 +50,7 @@ async def note_with_png(nc_client: NextcloudClient):
         await nc_client.notes.delete_note(note["id"])
 
 
-async def test_binary_attachment_through_tool(
+async def test_image_attachment_through_tool(
     nc_mcp_client: ClientSession, note_with_png
 ):
     note_id, filename = note_with_png
@@ -65,9 +61,13 @@ async def test_binary_attachment_through_tool(
     )
 
     assert result.is_error is False, result.content
-    payload = json.loads(result.content[0].text)
-    assert payload["encoding"] == "base64"
-    assert base64.b64decode(payload["content"]) == PNG_BYTES
+    image, text = result.content
+    assert isinstance(image, ImageContent)
+    assert image.mime_type == "image/png"
+    assert base64.b64decode(image.data) == PNG_BYTES
+    assert isinstance(text, TextContent)
+    payload = json.loads(text.text)
+    assert payload["content"] is None
     assert payload["size"] == len(PNG_BYTES)
     assert payload["mime_type"].startswith("image/png")
 

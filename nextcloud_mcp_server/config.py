@@ -438,6 +438,12 @@ _DEFAULTS: dict[str, Any] = {
     # timing out or exhausting memory rather than failing predictably. 0
     # disables the guard.
     "webdav_write_max_mb": 50.0,
+    # Lets nc_notes_upload_attachment read a file by path on the MCP server's
+    # own host (`local_path`). Off by default: the file is read with the
+    # server process's permissions, so turn it on only where the agent may
+    # read this host's files anyway -- a stdio server next to the agent, not a
+    # shared HTTP deployment.
+    "notes_attachment_local_paths": False,
     # Transport security (MCP SDK TransportSecuritySettings). Default False
     # preserves the behaviour hardcoded before these knobs existed: MCP 1.23+
     # auto-enables localhost-only host checking, which breaks k8s/Docker service
@@ -1622,6 +1628,8 @@ class Settings:
     # Pre-flight cap (MB) on nc_webdav_write_file's content (see _DEFAULTS
     # for rationale). 0 disables the guard.
     webdav_write_max_mb: float = 50.0
+    # nc_notes_upload_attachment's `local_path` (see _DEFAULTS). Off by default.
+    notes_attachment_local_paths: bool = False
     # Transport security. See _DEFAULTS for why the protection defaults off.
     mcp_dns_rebinding_protection: bool = False
     mcp_allowed_hosts: str = ""

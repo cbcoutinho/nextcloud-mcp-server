@@ -2,6 +2,7 @@ import base64
 import contextlib
 import logging
 import posixpath
+from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Optional
 
 import anyio
@@ -15,6 +16,11 @@ from nextcloud_client.comments import (
     is_blank_comment,
     measured_length,
 )
+from nextcloud_client.files_reminders import (
+    ReminderNotMovedError,
+    validate_reminder_due,
+)
+from nextcloud_client.ocs import is_unknown_ocs_route
 from nextcloud_client.webdav import (
     OversizeDownload,
     VersionLabelRejected,
@@ -43,8 +49,12 @@ from nextcloud_mcp_server.models import (
     WriteFileResponse,
 )
 from nextcloud_mcp_server.models.webdav import (
+    LOCK_OWNER_TYPES,
     EditFileResponse,
     FileEdit,
+    FileLock,
+    FileLockResponse,
+    FileReminderResponse,
     FilesByTagResponse,
     FileTagsResponse,
     FileVersion,
@@ -53,12 +63,15 @@ from nextcloud_mcp_server.models.webdav import (
     ListVersionsResponse,
     ParseStatus,
     ReadVersionResponse,
+    RemoveFileReminderResponse,
     RestoreFromTrashResponse,
     RestoreVersionResponse,
+    SetFileReminderResponse,
     SetVersionLabelResponse,
     SystemTag,
     TagFileResponse,
     TrashEntry,
+    UnlockFileResponse,
 )
 from nextcloud_mcp_server.observability.metrics import instrument_tool
 from nextcloud_mcp_server.server.tag_exclusion import (
@@ -464,6 +477,53 @@ async def _resolve_file_info(client: "NextcloudClient", path: str) -> dict[str, 
     if info.get("is_directory"):
         raise ToolError(f"{path!r} is a folder; only files have versions")
     return info
+
+
+def _file_lock(raw: dict[str, Any]) -> FileLock:
+    """Shape ``WebDAVClient.get_lock``'s dict into the response model."""
+    owner_type = raw.get("owner_type")
+    return FileLock(
+        locked=bool(raw.get("locked")),
+        # An unknown future type is reported as None rather than failing the
+        # whole call: the rest of the lock is still worth showing.
+        owner_type=LOCK_OWNER_TYPES.get(owner_type)
+        if isinstance(owner_type, int)
+        else None,
+        owner=raw.get("owner"),
+        owner_display_name=raw.get("owner_display_name"),
+        editor=raw.get("editor"),
+        locked_at=raw.get("lock_time"),
+        timeout_seconds=raw.get("lock_timeout"),
+    )
+
+
+async def _read_lock(client: "NextcloudClient", path: str) -> dict[str, Any]:
+    """The lock state of ``path``, refusing when ``files_lock`` is absent."""
+    raw = await client.webdav.get_lock(path)
+    if not raw.get("supported"):
+        raise ToolError(
+            "File locking is not available on this Nextcloud: the server does "
+            "not report lock state, so the Collaborative File Locking app "
+            "(files_lock) is not installed or not enabled."
+        )
+    return raw
+
+
+def _lock_holder(lock: FileLock) -> str:
+    """Who holds ``lock``, in words, for messages."""
+    if lock.owner_type == "app":
+        return f"the {lock.owner_display_name or lock.editor or 'unknown'} editor"
+    return repr(lock.owner_display_name or lock.owner or "an unknown owner")
+
+
+def _reminders_unavailable(e: HTTPStatusError) -> ToolError | None:
+    """A ToolError naming the disabled app, when that is what ``e`` means."""
+    if e.response.status_code == 404 and is_unknown_ocs_route(e.response):
+        return ToolError(
+            "File reminders are not available on this Nextcloud: the "
+            "files_reminders app is disabled."
+        )
+    return None
 
 
 def configure_webdav_tools(mcp: MCPServer):
@@ -2289,5 +2349,257 @@ def configure_webdav_tools(mcp: MCPServer):
             raise ToolError(f"No tag named {tag!r} exists")
         await client.webdav.remove_tag_from_file(file_id, found["id"])
         return TagFileResponse(path=path, tag=tag, tag_id=found["id"], assigned=False)
+
+    @mcp.tool(
+        title="Get File Lock",
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
+    )
+    @require_scopes("files.read")
+    @instrument_tool
+    async def nc_webdav_get_file_lock(path: str, ctx: Context) -> FileLockResponse:
+        """Show whether a file is locked, by whom, and since when.
+
+        Nextcloud's Collaborative File Locking app (files_lock) locks a file
+        while a collaborative editor such as Text or Office has it open, or
+        when a person or a WebDAV client locks it. While it is locked, writes
+        from anyone else fail with HTTP 423. Check here first to tell the user
+        who holds the lock before considering nc_webdav_unlock_file.
+
+        Raises ``ToolError`` when the file does not exist, when it carries an
+        excluded tag, or when files_lock is not installed.
+
+        Args:
+            path: Path to the file, relative to the user's files root.
+        """
+        client = await get_client(ctx)
+        file_id = await _resolve_file_id(client, path)
+        raw = await _read_lock(client, path)
+        return FileLockResponse(path=path, file_id=file_id, lock=_file_lock(raw))
+
+    @mcp.tool(
+        title="Unlock File",
+        annotations=ToolAnnotations(
+            # Releasing an editor's lock can discard that editor's unsaved
+            # changes -- see the docstring.
+            destructive_hint=True,
+            idempotent_hint=True,  # Unlocking an unlocked file = same end state
+            open_world_hint=True,
+        ),
+    )
+    @require_scopes("files.write")
+    @instrument_tool
+    async def nc_webdav_unlock_file(path: str, ctx: Context) -> UnlockFileResponse:
+        """Release the collaborative lock on a file (the files_lock app).
+
+        WARNING: if the lock is held by an editor (Text, Office) and someone
+        still has the file open, releasing it can lose that editor's unsaved
+        changes. Once the lock is gone, other writes to the file are accepted,
+        and the editor may then reload the file and drop what was typed since
+        its last save, without asking. Only unlock after the user has confirmed
+        that nobody has the file open. Use nc_webdav_get_file_lock first to see
+        who holds the lock.
+
+        A typical reason to unlock: an editor keeps its lock after its browser
+        tab is closed, so every other write to the file fails with HTTP 423
+        until the lock is released.
+
+        You can release a lock you hold. On a file in your own storage you can
+        also release a user lock or an editor's lock that someone else holds,
+        such as one an editor left behind. On group folders and external
+        storage, and for a WebDAV client's token lock, only the lock's holder
+        can. A file that is not locked is reported with ``released`` False,
+        not as an error.
+
+        Costs three requests: the file id lookup, the lock state, and the
+        release.
+
+        Raises ``ToolError`` when the file does not exist, when it carries an
+        excluded tag, when files_lock is not installed, or when the lock
+        cannot be released by this user.
+
+        Args:
+            path: Path to the file, relative to the user's files root.
+        """
+        client = await get_client(ctx)
+        file_id = await _resolve_file_id(client, path)
+        raw = await _read_lock(client, path)
+        found = _file_lock(raw)
+        if not found.locked:
+            return UnlockFileResponse(
+                path=path,
+                file_id=file_id,
+                was_locked=False,
+                released=False,
+                message=f"{path!r} is not locked. Nothing was changed.",
+            )
+
+        try:
+            released = await client.files_lock.unlock(file_id)
+        except HTTPStatusError as e:
+            if e.response.status_code == 423:
+                raise ToolError(
+                    f"{path!r} is locked by {_lock_holder(found)}, and Nextcloud "
+                    "refused to release that lock for this user."
+                ) from e
+            if e.response.status_code == 404 and is_unknown_ocs_route(e.response):
+                raise ToolError(
+                    "The Collaborative File Locking app (files_lock) does not "
+                    "answer on this Nextcloud, so the lock cannot be released "
+                    "here."
+                ) from e
+            raise
+
+        if released:
+            message = f"Released the lock {_lock_holder(found)} held on {path!r}."
+        else:
+            # 412 between our read and the release: someone else got there first.
+            message = (
+                f"{path!r} was locked by {_lock_holder(found)}, but the lock was "
+                "gone by the time it was released. Nothing was changed."
+            )
+        return UnlockFileResponse(
+            path=path,
+            file_id=file_id,
+            was_locked=True,
+            released=released,
+            previous_lock=found,
+            message=message,
+        )
+
+    @mcp.tool(
+        title="Get File Reminder",
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
+    )
+    @require_scopes("files.read")
+    @instrument_tool
+    async def nc_webdav_get_reminder(path: str, ctx: Context) -> FileReminderResponse:
+        """Show when Nextcloud will remind the user about a file, if at all.
+
+        A reminder is the user's own due date on a file (Files, "Set
+        reminder"). When it is due, Nextcloud sends the user a notification.
+
+        Raises ``ToolError`` when the file does not exist, when it carries an
+        excluded tag, or when the files_reminders app is disabled.
+
+        Args:
+            path: Path to the file, relative to the user's files root.
+        """
+        client = await get_client(ctx)
+        file_id = await _resolve_file_id(client, path)
+        try:
+            due = await client.files_reminders.get_reminder(file_id)
+        except HTTPStatusError as e:
+            unavailable = _reminders_unavailable(e)
+            if unavailable is not None:
+                raise unavailable from e
+            raise
+        return FileReminderResponse(path=path, file_id=file_id, due_date=due)
+
+    @mcp.tool(
+        title="Set File Reminder",
+        annotations=ToolAnnotations(
+            # Only the reminder's own due date changes, never the file.
+            destructive_hint=False,
+            idempotent_hint=True,  # Same time twice = same end state
+            open_world_hint=True,
+        ),
+    )
+    @require_scopes("files.write")
+    @instrument_tool
+    async def nc_webdav_set_reminder(
+        path: str, due: str, ctx: Context
+    ) -> SetFileReminderResponse:
+        """Have Nextcloud remind the user about a file at a given time.
+
+        At ``due`` the user gets a Nextcloud notification about the file. A
+        file has at most one reminder per user, so on a file that already has
+        one this asks Nextcloud to move it, and reads it back to confirm (one
+        more request). On Nextcloud 34.0.5 the move is answered as a success,
+        yet a following read still shows the old time. That is reported as an
+        error, and removing the reminder first, then setting it, works there.
+
+        Raises ``ToolError`` when ``due`` is not an ISO 8601 date-time with an
+        offset, when it is not in the future, when the file does not exist or
+        carries an excluded tag, when the files_reminders app is disabled, or
+        when Nextcloud did not move an existing reminder.
+
+        Args:
+            path: Path to the file, relative to the user's files root.
+            due: When to remind, ISO 8601 with an offset, e.g.
+                "2026-11-20T09:00:00+01:00" or "2026-11-20T08:00:00Z". A time
+                without an offset is refused, because Nextcloud would read it
+                in the server's time zone rather than the user's.
+        """
+        # Parsed and checked before any request, so a bad time costs nothing.
+        try:
+            due_at = validate_reminder_due(datetime.fromisoformat(due))
+        except ValueError as e:
+            raise ToolError(
+                f"Invalid due {due!r}: {e} Use ISO 8601 with an offset, e.g. "
+                "2026-11-20T09:00:00+01:00."
+            ) from None
+
+        client = await get_client(ctx)
+        file_id = await _resolve_file_id(client, path)
+        try:
+            created = await client.files_reminders.set_reminder(file_id, due_at)
+        except ReminderNotMovedError as e:
+            raise ToolError(
+                f"{path!r} already had a reminder, and Nextcloud kept it at "
+                f"{e.kept} although it answered that the reminder was moved. "
+                "To move it, remove it with nc_webdav_remove_reminder, then set "
+                "it again."
+            ) from e
+        except HTTPStatusError as e:
+            unavailable = _reminders_unavailable(e)
+            if unavailable is not None:
+                raise unavailable from e
+            if e.response.status_code == 400:
+                raise ToolError(
+                    f"Nextcloud refused the reminder time {due!r} for {path!r}. "
+                    "It must be in the future by the server's clock."
+                ) from e
+            raise
+        return SetFileReminderResponse(
+            path=path,
+            file_id=file_id,
+            due_date=due_at.isoformat(),
+            created=created,
+        )
+
+    @mcp.tool(
+        title="Remove File Reminder",
+        annotations=ToolAnnotations(
+            destructive_hint=True,  # The reminder is gone
+            idempotent_hint=True,  # Removing an absent reminder = same end state
+            open_world_hint=True,
+        ),
+    )
+    @require_scopes("files.write")
+    @instrument_tool
+    async def nc_webdav_remove_reminder(
+        path: str, ctx: Context
+    ) -> RemoveFileReminderResponse:
+        """Remove the reminder on a file. The file itself is not touched.
+
+        A file without a reminder is reported with ``removed`` False, not as
+        an error.
+
+        Raises ``ToolError`` when the file does not exist, when it carries an
+        excluded tag, or when the files_reminders app is disabled.
+
+        Args:
+            path: Path to the file, relative to the user's files root.
+        """
+        client = await get_client(ctx)
+        file_id = await _resolve_file_id(client, path)
+        try:
+            removed = await client.files_reminders.remove_reminder(file_id)
+        except HTTPStatusError as e:
+            unavailable = _reminders_unavailable(e)
+            if unavailable is not None:
+                raise unavailable from e
+            raise
+        return RemoveFileReminderResponse(path=path, file_id=file_id, removed=removed)
 
     configure_webdav_image_tools(mcp)
