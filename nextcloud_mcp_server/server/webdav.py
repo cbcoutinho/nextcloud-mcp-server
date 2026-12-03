@@ -65,6 +65,9 @@ from nextcloud_mcp_server.server.tag_exclusion import (
     get_excluded_file_paths,
     is_path_excluded,
 )
+from nextcloud_mcp_server.server.webdav_download import (
+    configure_webdav_download_tools,
+)
 from nextcloud_mcp_server.server.webdav_image import configure_webdav_image_tools
 from nextcloud_mcp_server.utils.text_edit import (
     EditError,
@@ -552,6 +555,11 @@ def configure_webdav_tools(mcp: MCPServer):
         For photos, screenshots and other images, use nc_webdav_view_image
         instead: it shows you the image itself, while this tool returns it as
         base64 text or OCR output.
+
+        When the user or the client needs the original bytes of a non-text
+        file (a ZIP archive, an Office document, a PDF, an image) rather than
+        its text, use nc_webdav_download_file: it returns a resource link the
+        client reads itself, so the bytes never pass through your context.
 
         Raises ``ToolError`` when ``EXCLUDED_TAGS`` is configured and the
         file (or an ancestor folder) carries an excluded system tag.
@@ -2291,3 +2299,4 @@ def configure_webdav_tools(mcp: MCPServer):
         return TagFileResponse(path=path, tag=tag, tag_id=found["id"], assigned=False)
 
     configure_webdav_image_tools(mcp)
+    configure_webdav_download_tools(mcp)

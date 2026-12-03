@@ -530,3 +530,36 @@ class ViewImageResponse(BaseResponse):
             "browser-reachable Nextcloud base URL configured."
         ),
     )
+
+
+class DownloadFileResponse(BaseResponse):
+    """Structured part of ``nc_webdav_download_file``. The file's bytes are not
+    in it: the client reads them from ``uri`` with ``resources/read``."""
+
+    uri: str = Field(
+        description=(
+            "Resource URI of this version of the file, nc://Files/{file_id}/"
+            "{etag}. Read it with resources/read to get the original bytes."
+        )
+    )
+    path: str = Field(description="Path of the file")
+    name: str = Field(description="Original file name")
+    mime_type: str = Field(
+        description="MIME type of the file, application/octet-stream when unknown"
+    )
+    size: int = Field(description="Size of the file in bytes")
+    file_id: int = Field(description="Nextcloud file id")
+    etag: str = Field(
+        description=(
+            "Version of the file the URI is bound to. A read fails with a "
+            "conflict once the file has changed."
+        )
+    )
+    max_bytes: int = Field(description="Largest file the server will return, in bytes")
+    url: str | None = Field(
+        default=None,
+        description=(
+            "Link that opens the file in Nextcloud. None when the server has no "
+            "browser-reachable Nextcloud base URL configured."
+        ),
+    )
