@@ -205,6 +205,7 @@ async def test_read_file_raises_when_path_excluded(
         ("nc_webdav_read_file", "stream_to_file", "./Private/x.txt", {}),
         ("nc_webdav_read_file", "stream_to_file", "Public//secret.txt", {}),
         ("nc_webdav_read_file", "stream_to_file", "\\Private\\x.txt", {}),
+        ("nc_webdav_grep_file", "stream_to_file", "./Private/x.txt", {"query": "x"}),
         ("nc_webdav_list_directory", "list_directory", "./Private", {}),
         ("nc_webdav_write_file", "write_file", "./Private/w.txt", {"content": "x"}),
         ("nc_webdav_delete_resource", "delete_resource", "./Private/del.txt", {}),

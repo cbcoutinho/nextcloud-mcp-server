@@ -209,3 +209,33 @@ async def test_read_line_range(nc_mcp_client, text_file):
     assert data["content"] == "     2\tl2\n     3\tl3"
     assert (data["line_start"], data["line_end"], data["total_lines"]) == (2, 3, 5)
     assert data["etag"]
+
+
+async def test_grep_file_matches_literally_and_leaves_the_file_alone(
+    nc_mcp_client, nc_client, text_file
+):
+    """The GH #1984 example, against a real Nextcloud."""
+    body = b"deck=[]\ndeck=[1]\ndeck=\\[\\]\ndeck\n"
+    path = await text_file(body)
+
+    data = _payload(
+        await nc_mcp_client.call_tool(
+            "nc_webdav_grep_file", {"path": path, "query": "deck=[]"}
+        )
+    )
+
+    assert data["matches"] == [{"line": 1, "columns": [1]}]
+    assert (data["scan_complete"], data["truncated"]) == (True, False)
+    assert data["lines_scanned"] == 4
+    assert data["etag"]
+    assert await _content(nc_client, path) == body
+
+
+async def test_grep_file_missing_file_is_an_error(nc_mcp_client):
+    text = _error_text(
+        await nc_mcp_client.call_tool(
+            "nc_webdav_grep_file",
+            {"path": f"mcp_edit_missing_{uuid.uuid4().hex[:8]}.md", "query": "x"},
+        )
+    )
+    assert "not found" in text

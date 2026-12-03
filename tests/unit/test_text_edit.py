@@ -11,6 +11,7 @@ from nextcloud_mcp_server.utils.text_edit import (
     LineRangeError,
     TextEdit,
     apply_edits,
+    grep_lines,
     is_editable_text,
     line_window,
     normalize_content_type,
@@ -591,3 +592,130 @@ def test_what_nextcloud_assigns_to_common_text_files_is_editable(directory):
         if not is_editable_text(ct, directory + n)
     ]
     assert refused == []
+
+
+# ── grep_lines ──────────────────────────────────────────────────────────
+
+
+def _grep(body: bytes, query: str, **kw):
+    kw = {
+        "context": 0,
+        "max_matches": 100,
+        "max_bytes": 1 << 20,
+        "max_line_chars": 1000,
+        "max_columns": 1000,
+        **kw,
+    }
+    return grep_lines(io.BytesIO(body), query, **kw)
+
+
+def test_grep_is_literal():
+    """The GH #1984 example: brackets and backslashes are not special."""
+    found = _grep(b"deck=[]\ndeck=[1]\ndeck=\\[\\]\ndeck\n", "deck=[]")
+    assert found.matches == [(1, [1])]
+    assert found.complete
+    assert found.content == "     1\tdeck=[]\n"
+
+
+def test_grep_is_case_and_whitespace_sensitive():
+    found = _grep(b"Key: v\nkey: v\nkey:  v\n", "key: v")
+    assert [n for n, _ in found.matches] == [2]
+
+
+def test_grep_reports_every_occurrence_including_overlapping():
+    found = _grep(b"aaa x aa\n", "aa")
+    assert found.matches == [(1, [1, 2, 7])]
+    assert found.occurrences == 3
+    assert found.matching_lines == 1
+
+
+def test_grep_ignores_line_endings_and_bom():
+    found = _grep("﻿end\r\nx end\r\n".encode(), "end")
+    assert found.matches == [(1, [1]), (2, [3])]
+    assert "\r" not in found.content
+
+
+def test_grep_keeps_a_lone_trailing_cr_as_content():
+    """Only a full CRLF or LF is a line ending; a final lone CR is text."""
+    found = _grep(b"a\r", "a\r")
+    assert found.matches == [(1, [1])]
+
+
+def test_grep_merges_context_and_separates_groups():
+    body = "".join(
+        "hit\n" if i in (3, 5, 9) else f"l{i}\n" for i in range(1, 11)
+    ).encode()
+    found = _grep(body, "hit", context=1)
+    assert [n for n, _ in found.matches] == [3, 5, 9]
+    numbers = [
+        "--" if line == "--" else int(line.split("\t")[0])
+        for line in found.content.splitlines()
+    ]
+    assert numbers == [2, 3, 4, 5, 6, "--", 8, 9, 10]
+
+
+def test_grep_counts_matches_past_max_matches():
+    found = _grep(b"x\n" * 5, "x", max_matches=2)
+    assert len(found.matches) == 2
+    assert found.matching_lines == 5
+    assert found.complete
+
+
+def test_grep_caps_content_bytes():
+    found = _grep(b"x\n" * 100, "x", max_bytes=30)
+    assert found.content_truncated
+    assert len(found.content.encode()) <= 30
+    assert len(found.matches) == 100
+
+
+def test_grep_cuts_long_lines_around_the_match():
+    line = "a" * 5000 + "NEEDLE" + "b" * 5000
+    found = _grep(line.encode(), "NEEDLE", max_line_chars=100)
+    assert found.lines_cut
+    assert "NEEDLE" in found.content
+    assert found.matches == [(1, [5001])]
+
+
+def test_grep_caps_columns_per_line_but_counts_all():
+    """A minified one-line file full of the query must not list every column."""
+    found = _grep(b"," * 100_000, ",", max_columns=3)
+    assert found.matches == [(1, [1, 2, 3])]
+    assert found.occurrences == 100_000
+    assert found.columns_cut
+
+
+def test_grep_stops_at_the_deadline_and_says_so():
+    found = _grep(b"x\n" * 3000, "x", deadline=0.0)
+    assert not found.complete
+    assert found.lines_scanned == 1023
+
+
+def test_grep_refuses_non_utf8():
+    with pytest.raises(UnicodeDecodeError):
+        _grep(b"ok\n\xff\n", "zz")
+
+
+@st.composite
+def grep_cases(draw):
+    alphabet = st.sampled_from("ab[]=\\ é")
+    query = draw(st.text(alphabet, min_size=1, max_size=3))
+    lines = draw(st.lists(st.text(alphabet, max_size=12), max_size=8))
+    expected = [
+        (n, cols)
+        for n, line in enumerate(lines, start=1)
+        if (cols := [i + 1 for i in range(len(line)) if line.startswith(query, i)])
+    ]
+    return lines, query, expected
+
+
+@given(grep_cases())
+@example((["deck=[]", "deck=[1]", "deck=\\[\\]", "deck"], "deck=[]", [(1, [1])]))
+def test_grep_matches_every_literal_occurrence(case):
+    """Against a brute-force oracle: every start position, nothing else."""
+    lines, query, expected = case
+    found = _grep("".join(line + "\n" for line in lines).encode(), query)
+    assert found.matches == expected
+    assert found.matching_lines == len(expected)
+    assert found.occurrences == sum(len(c) for _, c in expected)
+    assert found.lines_scanned == len(lines)
+    assert found.complete

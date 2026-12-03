@@ -532,3 +532,103 @@ async def test_read_line_range_stops_before_a_big_line_after_small_ones(
     assert (result.line_end, result.total_lines) == (1, 2)
     (note,) = result.parse_notes
     assert "Continue with line_start=2" in note
+
+
+# ── nc_webdav_grep_file ─────────────────────────────────────────────────
+# The matcher is covered in test_text_edit.py; these pin the tool's wiring.
+
+
+async def test_grep_returns_matches_with_the_searched_etag(tools, webdav):
+    webdav["body"] = b"deck=[]\ndeck=[1]\ndeck=\\[\\]\ndeck\n"
+
+    result = await tools["nc_webdav_grep_file"].fn(
+        path="/Notes/page.md", query="deck=[]", ctx=_ctx()
+    )
+
+    assert [(m.line, m.columns) for m in result.matches] == [(1, [1])]
+    assert result.etag == "e1"
+    assert result.scan_complete
+    assert not result.truncated
+    assert result.notes == []
+    assert result.lines_scanned == 4
+    webdav["client"].webdav.write_file.assert_not_called()
+
+
+async def test_grep_no_match_is_complete_and_empty(tools, webdav):
+    webdav["body"] = b"a\nb\n"
+
+    result = await tools["nc_webdav_grep_file"].fn(path="/f.md", query="z", ctx=_ctx())
+
+    assert (result.matching_lines, result.scan_complete) == (0, True)
+    assert result.content == ""
+
+
+async def test_grep_reports_left_out_matches(tools, webdav):
+    webdav["body"] = b"x\n" * 5
+
+    result = await tools["nc_webdav_grep_file"].fn(
+        path="/f.md", query="x", max_matches=2, ctx=_ctx()
+    )
+
+    assert len(result.matches) == 2
+    assert result.matching_lines == 5
+    assert result.truncated
+    assert any("2 of 5" in n for n in result.notes)
+
+
+@pytest.mark.parametrize("query", ["", "a\nb", "a\r"])
+async def test_grep_rejects_bad_queries_before_any_download(tools, webdav, query):
+    with pytest.raises(ToolError, match="single line"):
+        await tools["nc_webdav_grep_file"].fn(path="/f.md", query=query, ctx=_ctx())
+    webdav["client"].webdav.stream_to_file.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("body", "content_type", "match"),
+    [
+        (b"ok\n\xff\n", "text/plain", "not UTF-8"),
+        (b"%PDF-1.4\n", "application/pdf", "not a plain text"),
+    ],
+)
+async def test_grep_refuses_what_it_cannot_search(
+    tools, webdav, body, content_type, match
+):
+    """Never a successful-looking empty result for a file it did not search."""
+    webdav["body"], webdav["content_type"] = body, content_type
+    with pytest.raises(ToolError, match=match):
+        await tools["nc_webdav_grep_file"].fn(path="/f", query="zz", ctx=_ctx())
+
+
+async def test_grep_missing_file_is_not_found(tools, webdav):
+    request = httpx2.Request("GET", "http://test.local/remote.php/dav/files/u/x")
+    response = httpx2.Response(404, request=request)
+    webdav["client"].webdav.stream_to_file.side_effect = httpx2.HTTPStatusError(
+        "404", request=request, response=response
+    )
+    with pytest.raises(ToolError, match="File not found"):
+        await tools["nc_webdav_grep_file"].fn(path="/x.md", query="a", ctx=_ctx())
+
+
+async def test_grep_oversize_file_is_refused(tools, webdav, mocker):
+    mocker.patch("nextcloud_mcp_server.vector.spool.download_ceiling", return_value=4)
+    webdav["body"] = b"abcdefgh\n"
+    with pytest.raises(ToolError, match="transfer ceiling"):
+        await tools["nc_webdav_grep_file"].fn(path="/f.md", query="a", ctx=_ctx())
+
+
+async def test_grep_caps_columns_and_flags_truncation(tools, webdav):
+    webdav["body"] = b"," * 1000
+
+    result = await tools["nc_webdav_grep_file"].fn(path="/f.md", query=",", ctx=_ctx())
+
+    (match,) = result.matches
+    assert len(match.columns) == 100
+    assert result.occurrences == 1000
+    assert result.truncated
+    assert any("at most 100 columns" in n for n in result.notes)
+
+
+def test_grep_tool_registration(tools):
+    tool = tools["nc_webdav_grep_file"]
+    assert tool.annotations.read_only_hint is True
+    assert tool.annotations.open_world_hint is True

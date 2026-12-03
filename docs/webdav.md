@@ -9,6 +9,7 @@
 | `nc_webdav_view_image` | Show an image to a vision model as an image, scaled to a useful size |
 | `nc_webdav_write_file` | Create or update files in NextCloud |
 | `nc_webdav_edit_file` | Change part of a plain UTF-8 text file by exact text replacement, without resending the whole file |
+| `nc_webdav_grep_file` | Find a literal string in one text file and return the matching lines with context |
 | `nc_webdav_create_directory` | Create new directories |
 | `nc_webdav_delete_resource` | Delete files or directories |
 | `nc_webdav_move_resource` | Move or rename files and directories |
@@ -264,6 +265,31 @@ be stripped again before quoting the text in an edit. A response is capped at
 minified JSON file, say) is returned cut off at a character boundary, with
 `line_end` naming that line and `parse_notes` saying that the rest of it is
 not available. Text inside the returned part can still be edited.
+
+### Searching Within One Text File
+
+`nc_webdav_grep_file(path, query, context_lines=2, max_matches=50)` finds a
+literal string in one file and returns only the matching lines, numbered, with
+a little context. It searches the current file over WebDAV, not the search
+index, so it works on files that are not indexed yet.
+
+- **Literal.** Case, whitespace, punctuation and backslashes count, and
+  nothing is a wildcard: `deck=[]` matches `deck=[]` and not `deck=[1]` or
+  `deck=\[\]`. The query is one non-empty line.
+- **Every occurrence.** `matches` lists each matching line with the 1-based
+  column of every occurrence on it. `matching_lines` and `occurrences` count
+  all of them, including those past `max_matches` (at most 500).
+- **Complete or not, never ambiguous.** `scan_complete` is false when the
+  10-second time budget stopped the scan early, and `truncated` is true when
+  matches or context were left out. `notes` says what was left out. A missing
+  file, a file that is not plain UTF-8 text, or one over the download ceiling
+  is an error, never an empty result.
+- **Bounded.** `context_lines` is at most 10, `content` is capped at 64 KB, and
+  a shown line longer than 500 characters is cut to a window around the match.
+  A line lists at most 100 columns; `occurrences` still counts all of them.
+- **Read-only.** It needs `files.read` and honours `EXCLUDED_TAGS` like
+  `nc_webdav_read_file`. The whole file is still downloaded; only the
+  response is small.
 
 ### Write Size Limit
 
