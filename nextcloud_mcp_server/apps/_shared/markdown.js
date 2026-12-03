@@ -8,14 +8,17 @@
 // rules, pipe tables, and inline code, **strong** / __strong__, *em*, ~~del~~, links and
 // <autolinks>. No _em_: it needs a lookbehind (Safari 16.4+), and mail rarely means it.
 // Block regexes don't backtrack. Inline parsing can be quadratic in a line's length, so
-// a line longer than MAX_INLINE stays plain text and a hostile mail body can't stall the view. A marked passage is widened to whole lines,
-// not whole blocks: a passage inside a list, table or fence splits that block in three.
+// a line longer than MAX_INLINE stays plain text, and quotes nest at most MAX_DEPTH deep,
+// so a hostile mail body can't stall or crash the view.
+// A marked passage is widened to whole lines, not whole blocks: a passage inside a list,
+// table or fence splits that block in three.
 // Its one global is mdRender; a view must not declare that name itself.
 const mdRender = (() => {
   "use strict";
   const el = (tag, cls) => { const e = document.createElement(tag); if (cls) e.className = cls; return e; };
   const SAFE_URL = /^(https?:\/\/|mailto:)/i;
   const MAX_INLINE = 2000;
+  const MAX_DEPTH = 8;
 
   // Inline: earliest match wins; each rule names the group holding its content.
   const INLINE = [
@@ -68,7 +71,7 @@ const mdRender = (() => {
   const cells = (l) => l.trim().replace(/^\||\|$/g, "").split("|").map((c) => c.trim());
   const starts = (l) => HEADING.test(l) || FENCE.test(l) || isRule(l) || QUOTE.test(l) || ITEM.test(l) || ROW.test(l);
 
-  function blocks(ls, o) {
+  function blocks(ls, o, depth = 0) {
     const frag = document.createDocumentFragment();
     let i = 0;
     while (i < ls.length) {
@@ -88,10 +91,10 @@ const mdRender = (() => {
         frag.append(lines(el("h" + m[1].length), [h], o)); i++;
       } else if (isRule(l)) {
         frag.append(el("hr")); i++;
-      } else if (QUOTE.test(l)) {
+      } else if (QUOTE.test(l) && depth < MAX_DEPTH) {
         const body = [];
         for (; i < ls.length && QUOTE.test(ls[i]); i++) body.push(ls[i].replace(QUOTE, ""));
-        const q = el("blockquote"); q.append(blocks(body, o)); frag.append(q);
+        const q = el("blockquote"); q.append(blocks(body, o, depth + 1)); frag.append(q);
       } else if ((m = ITEM.exec(l))) {
         const ordered = /\d/.test(m[2]);
         const list = el(ordered ? "ol" : "ul");

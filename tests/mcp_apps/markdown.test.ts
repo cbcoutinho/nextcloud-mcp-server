@@ -68,6 +68,11 @@ test('the mark widens to whole lines; offsets count code points', async ({ page 
   expect(none.mark).toBeNull();
 });
 
+test('deep quote nesting stops at 8 levels instead of overflowing the stack', async ({ page }) => {
+  const { html } = await render(page, '>'.repeat(50_000) + ' x');
+  expect((html.match(/<blockquote>/g) || []).length).toBe(8);
+});
+
 test('a very long line renders as plain text, quickly', async ({ page }) => {
   const line = '**a '.repeat(20_000);
   const t0 = Date.now();
