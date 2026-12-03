@@ -595,3 +595,34 @@ class UnlockFileResponse(BaseResponse):
         None, description="The lock that was found, when there was one"
     )
     message: str = Field(description="What happened, in words")
+
+
+class FileReminderResponse(BaseResponse):
+    """A file's reminder (the ``files_reminders`` app)."""
+
+    path: str = Field(description="Path of the file")
+    file_id: int = Field(description="Nextcloud file id")
+    due_date: str | None = Field(
+        description=(
+            "When Nextcloud will notify the user about the file, ISO 8601 in "
+            "UTC. None when no reminder is set"
+        )
+    )
+
+
+class SetFileReminderResponse(FileReminderResponse):
+    """Outcome of setting a file's reminder."""
+
+    created: bool = Field(
+        description="True when a new reminder was created, False when one was moved"
+    )
+
+
+class RemoveFileReminderResponse(BaseResponse):
+    """Outcome of removing a file's reminder."""
+
+    path: str = Field(description="Path of the file")
+    file_id: int = Field(description="Nextcloud file id")
+    removed: bool = Field(
+        description="True when a reminder was removed, False when none was set"
+    )

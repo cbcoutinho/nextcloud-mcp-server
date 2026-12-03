@@ -2,6 +2,7 @@ import base64
 import contextlib
 import logging
 import posixpath
+from datetime import datetime
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Optional
 
 import anyio
@@ -14,6 +15,10 @@ from nextcloud_client.comments import (
     COMMENT_MAX_LENGTH,
     is_blank_comment,
     measured_length,
+)
+from nextcloud_client.files_reminders import (
+    ReminderNotMovedError,
+    validate_reminder_due,
 )
 from nextcloud_client.ocs import is_unknown_ocs_route
 from nextcloud_client.webdav import (
@@ -49,6 +54,7 @@ from nextcloud_mcp_server.models.webdav import (
     FileEdit,
     FileLock,
     FileLockResponse,
+    FileReminderResponse,
     FilesByTagResponse,
     FileTagsResponse,
     FileVersion,
@@ -57,8 +63,10 @@ from nextcloud_mcp_server.models.webdav import (
     ListVersionsResponse,
     ParseStatus,
     ReadVersionResponse,
+    RemoveFileReminderResponse,
     RestoreFromTrashResponse,
     RestoreVersionResponse,
+    SetFileReminderResponse,
     SetVersionLabelResponse,
     SystemTag,
     TagFileResponse,
@@ -506,6 +514,16 @@ def _lock_holder(lock: FileLock) -> str:
     if lock.owner_type == "app":
         return f"the {lock.owner_display_name or lock.editor or 'unknown'} editor"
     return repr(lock.owner_display_name or lock.owner or "an unknown owner")
+
+
+def _reminders_unavailable(e: HTTPStatusError) -> ToolError | None:
+    """A ToolError naming the disabled app, when that is what ``e`` means."""
+    if e.response.status_code == 404 and is_unknown_ocs_route(e.response):
+        return ToolError(
+            "File reminders are not available on this Nextcloud: the "
+            "files_reminders app is disabled."
+        )
+    return None
 
 
 def configure_webdav_tools(mcp: MCPServer):
@@ -2447,5 +2465,141 @@ def configure_webdav_tools(mcp: MCPServer):
             previous_lock=found,
             message=message,
         )
+
+    @mcp.tool(
+        title="Get File Reminder",
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
+    )
+    @require_scopes("files.read")
+    @instrument_tool
+    async def nc_webdav_get_reminder(path: str, ctx: Context) -> FileReminderResponse:
+        """Show when Nextcloud will remind the user about a file, if at all.
+
+        A reminder is the user's own due date on a file (Files, "Set
+        reminder"). When it is due, Nextcloud sends the user a notification.
+
+        Raises ``ToolError`` when the file does not exist, when it carries an
+        excluded tag, or when the files_reminders app is disabled.
+
+        Args:
+            path: Path to the file, relative to the user's files root.
+        """
+        client = await get_client(ctx)
+        file_id = await _resolve_file_id(client, path)
+        try:
+            due = await client.files_reminders.get_reminder(file_id)
+        except HTTPStatusError as e:
+            unavailable = _reminders_unavailable(e)
+            if unavailable is not None:
+                raise unavailable from e
+            raise
+        return FileReminderResponse(path=path, file_id=file_id, due_date=due)
+
+    @mcp.tool(
+        title="Set File Reminder",
+        annotations=ToolAnnotations(
+            # Only the reminder's own due date changes, never the file.
+            destructive_hint=False,
+            idempotent_hint=True,  # Same time twice = same end state
+            open_world_hint=True,
+        ),
+    )
+    @require_scopes("files.write")
+    @instrument_tool
+    async def nc_webdav_set_reminder(
+        path: str, due: str, ctx: Context
+    ) -> SetFileReminderResponse:
+        """Have Nextcloud remind the user about a file at a given time.
+
+        At ``due`` the user gets a Nextcloud notification about the file. A
+        file has at most one reminder per user, so on a file that already has
+        one this asks Nextcloud to move it, and reads it back to confirm (one
+        more request). On Nextcloud 34.0.5 the move is answered as a success,
+        yet a following read still shows the old time. That is reported as an
+        error, and removing the reminder first, then setting it, works there.
+
+        Raises ``ToolError`` when ``due`` is not an ISO 8601 date-time with an
+        offset, when it is not in the future, when the file does not exist or
+        carries an excluded tag, when the files_reminders app is disabled, or
+        when Nextcloud did not move an existing reminder.
+
+        Args:
+            path: Path to the file, relative to the user's files root.
+            due: When to remind, ISO 8601 with an offset, e.g.
+                "2026-11-20T09:00:00+01:00" or "2026-11-20T08:00:00Z". A time
+                without an offset is refused, because Nextcloud would read it
+                in the server's time zone rather than the user's.
+        """
+        # Parsed and checked before any request, so a bad time costs nothing.
+        try:
+            due_at = validate_reminder_due(datetime.fromisoformat(due))
+        except ValueError as e:
+            raise ToolError(
+                f"Invalid due {due!r}: {e} Use ISO 8601 with an offset, e.g. "
+                "2026-11-20T09:00:00+01:00."
+            ) from None
+
+        client = await get_client(ctx)
+        file_id = await _resolve_file_id(client, path)
+        try:
+            created = await client.files_reminders.set_reminder(file_id, due_at)
+        except ReminderNotMovedError as e:
+            raise ToolError(
+                f"{path!r} already had a reminder, and Nextcloud kept it at "
+                f"{e.kept} although it answered that the reminder was moved. "
+                "To move it, remove it with nc_webdav_remove_reminder, then set "
+                "it again."
+            ) from e
+        except HTTPStatusError as e:
+            unavailable = _reminders_unavailable(e)
+            if unavailable is not None:
+                raise unavailable from e
+            if e.response.status_code == 400:
+                raise ToolError(
+                    f"Nextcloud refused the reminder time {due!r} for {path!r}. "
+                    "It must be in the future by the server's clock."
+                ) from e
+            raise
+        return SetFileReminderResponse(
+            path=path,
+            file_id=file_id,
+            due_date=due_at.isoformat(),
+            created=created,
+        )
+
+    @mcp.tool(
+        title="Remove File Reminder",
+        annotations=ToolAnnotations(
+            destructive_hint=True,  # The reminder is gone
+            idempotent_hint=True,  # Removing an absent reminder = same end state
+            open_world_hint=True,
+        ),
+    )
+    @require_scopes("files.write")
+    @instrument_tool
+    async def nc_webdav_remove_reminder(
+        path: str, ctx: Context
+    ) -> RemoveFileReminderResponse:
+        """Remove the reminder on a file. The file itself is not touched.
+
+        A file without a reminder is reported with ``removed`` False, not as
+        an error.
+
+        Raises ``ToolError`` when the file does not exist, when it carries an
+        excluded tag, or when the files_reminders app is disabled.
+
+        Args:
+            path: Path to the file, relative to the user's files root.
+        """
+        client = await get_client(ctx)
+        file_id = await _resolve_file_id(client, path)
+        try:
+            removed = await client.files_reminders.remove_reminder(file_id)
+        except HTTPStatusError as e:
+            unavailable = _reminders_unavailable(e)
+            if unavailable is not None:
+                raise unavailable from e
+            raise
+        return RemoveFileReminderResponse(path=path, file_id=file_id, removed=removed)
 
     configure_webdav_image_tools(mcp)

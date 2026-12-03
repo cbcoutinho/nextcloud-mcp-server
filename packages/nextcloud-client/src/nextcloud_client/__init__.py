@@ -22,6 +22,7 @@ from .contacts import ContactsClient
 from .cookbook import CookbookClient
 from .deck import DeckClient
 from .files_lock import FilesLockClient
+from .files_reminders import FileRemindersClient
 from .groups import GroupsClient
 from .http import nextcloud_httpx_client, nextcloud_httpx_transport
 from .lucarne import LucarneClient
@@ -202,6 +203,7 @@ class NextcloudClient:
         self.notes = NotesClient(self._client, username)
         self.webdav = WebDAVClient(self._client, username)
         self.files_lock = FilesLockClient(self._client, username)
+        self.files_reminders = FileRemindersClient(self._client, username)
         self.tables = TablesClient(self._client, username)
         # CalendarClient takes raw credentials so caldav (which uses niquests as
         # its preferred backend in v3.x) builds a backend-compatible auth object
