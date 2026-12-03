@@ -61,6 +61,12 @@ OCS_SUCCESS_STATUS_CODES = frozenset({100, 200})
 #: ``OCS-APIRequest`` header.
 OCS_STATUS_UNAUTHENTICATED = 997
 
+#: "Invalid query": no OCS route matched. On an app route this means the app is
+#: not installed or not enabled for the user, which Nextcloud answers with
+#: HTTP 404 -- the same HTTP status an app uses for "object not found". Only the
+#: OCS code tells the two apart.
+OCS_STATUS_UNKNOWN_ROUTE = 998
+
 _UNAUTHENTICATED_HINT = (
     "unauthenticated — either the credentials were rejected, or the request "
     "omitted the 'OCS-APIRequest: true' header that Nextcloud's CSRF check "
@@ -138,3 +144,18 @@ def describe_ocs_failure(status_code: int, message: str) -> str:
     if status_code == OCS_STATUS_UNAUTHENTICATED:
         return f"OCS API error (code {status_code}): {_UNAUTHENTICATED_HINT}"
     return f"OCS API error (code {status_code}): {message}"
+
+
+def is_unknown_ocs_route(response: Any) -> bool:
+    """True when an OCS response says no route matched (code 998).
+
+    ``response`` is anything with a ``json()`` method, normally an
+    ``httpx2.Response`` taken from an ``HTTPStatusError``. A body that is not
+    JSON is not a 998 -- Nextcloud always answers an OCS route miss with the
+    envelope -- so it reports False rather than raising.
+    """
+    try:
+        payload = response.json()
+    except ValueError:
+        return False
+    return parse_ocs_envelope(payload).status_code == OCS_STATUS_UNKNOWN_ROUTE

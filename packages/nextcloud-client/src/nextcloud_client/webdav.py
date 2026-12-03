@@ -3385,3 +3385,87 @@ class WebDAVClient(BaseNextcloudClient):
                 for i in sorted(set(ids))
             ],
         }
+
+    # -- Collaborative file locks (files_lock) -------------------------------
+    #
+    # The lock state is a set of WebDAV properties the files_lock app adds to
+    # every file; releasing a lock is its OCS API (``FilesLockClient``).
+    # https://github.com/nextcloud/files_lock#fetching-lock-details
+
+    _LOCK_PROPS = (
+        ("lock", "{http://nextcloud.org/ns}lock"),
+        ("owner_type", "{http://nextcloud.org/ns}lock-owner-type"),
+        ("owner", "{http://nextcloud.org/ns}lock-owner"),
+        ("owner_display_name", "{http://nextcloud.org/ns}lock-owner-displayname"),
+        ("editor", "{http://nextcloud.org/ns}lock-owner-editor"),
+        ("lock_time", "{http://nextcloud.org/ns}lock-time"),
+        ("lock_timeout", "{http://nextcloud.org/ns}lock-timeout"),
+    )
+
+    async def get_lock(self, path: str) -> Dict[str, Any]:
+        """Read the ``files_lock`` lock state of one file.
+
+        Returns:
+            A dict with:
+
+            * ``supported`` -- False when the server did not return the
+              ``nc:lock`` property at all, i.e. ``files_lock`` is not
+              installed. Every other field is then empty.
+            * ``locked`` -- whether the file is locked.
+            * ``owner_type`` -- 0 user, 1 app (a collaborative editor such as
+              Text or Office), 2 token (native WebDAV ``LOCK``), or None.
+            * ``owner`` -- user id of a user or token lock. Empty for app locks.
+            * ``owner_display_name`` -- display name of the owner (the app's
+              name for an app lock).
+            * ``editor`` -- app id for an app lock, e.g. ``"text"``.
+            * ``lock_time`` -- Unix time the lock was taken.
+            * ``lock_timeout`` -- seconds from ``lock_time`` until it expires,
+              as the server reports it. Zero or negative means no expiry
+              (Nextcloud 34 reports ``-60`` for the default "never").
+
+        Raises:
+            HTTPStatusError: 404 when the path does not exist.
+            ValueError: When the multistatus reply carries no response element.
+        """
+        await self._ensure_principal_id()
+        response = await self._make_request(
+            "PROPFIND",
+            self._webdav_path(path),
+            content=self._propfind_body(self._LOCK_PROPS),
+            headers={"Depth": "0", "Content-Type": _XML_CONTENT_TYPE},
+        )
+
+        root = ET.fromstring(response.content)
+        response_elem = root.find("{DAV:}response")
+        if response_elem is None:
+            raise ValueError(
+                f"PROPFIND for the lock state of {path!r} returned no response"
+            )
+        raw = self._read_props(response_elem, self._LOCK_PROPS)
+
+        def _text(key: str) -> str | None:
+            # An unset property comes back as an empty element in the 200
+            # block (``<nc:lock-owner/>``), not as a 404 -- both mean "none".
+            return raw.get(key) or None
+
+        def _int(key: str) -> int | None:
+            value = _text(key)
+            try:
+                return int(value) if value is not None else None
+            except ValueError:
+                logger.warning("Ignoring non-numeric %s %r on %s", key, value, path)
+                return None
+
+        # Sabre serialises the boolean as "1" / "" -- "true" is accepted too in
+        # case a server ever sends the literal.
+        lock_flag = raw.get("lock")
+        return {
+            "supported": lock_flag is not None,
+            "locked": (lock_flag or "").lower() in ("1", "true"),
+            "owner_type": _int("owner_type"),
+            "owner": _text("owner"),
+            "owner_display_name": _text("owner_display_name"),
+            "editor": _text("editor"),
+            "lock_time": _int("lock_time"),
+            "lock_timeout": _int("lock_timeout"),
+        }

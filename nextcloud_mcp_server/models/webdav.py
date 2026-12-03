@@ -530,3 +530,68 @@ class ViewImageResponse(BaseResponse):
             "browser-reachable Nextcloud base URL configured."
         ),
     )
+
+
+#: files_lock's numeric lock types, by name. ``ILock::TYPE_*`` in Nextcloud.
+LOCK_OWNER_TYPES: dict[int, Literal["user", "app", "token"]] = {
+    0: "user",
+    1: "app",
+    2: "token",
+}
+
+
+class FileLock(BaseModel):
+    """A file's collaborative lock (the ``files_lock`` app), as Nextcloud reports it."""
+
+    locked: bool = Field(description="Whether the file is locked")
+    owner_type: Literal["user", "app", "token"] | None = Field(
+        None,
+        description=(
+            "Who holds it: 'user' (a person locked it by hand), 'app' (a "
+            "collaborative editor such as Text or Office has it open), or "
+            "'token' (a WebDAV client locked it)"
+        ),
+    )
+    owner: str | None = Field(
+        None, description="User id of the lock owner. Empty for app locks"
+    )
+    owner_display_name: str | None = Field(
+        None, description="Display name of the owner, or the app's name"
+    )
+    editor: str | None = Field(
+        None, description="App id holding an app lock, e.g. 'text'"
+    )
+    locked_at: int | None = Field(None, description="Unix time the lock was taken")
+    timeout_seconds: int | None = Field(
+        None,
+        description=(
+            "Seconds after locked_at until the lock expires on its own. Zero or "
+            "negative means it never expires"
+        ),
+    )
+
+
+class FileLockResponse(BaseResponse):
+    """Lock state of one file."""
+
+    path: str = Field(description="Path of the file")
+    file_id: int = Field(description="Nextcloud file id")
+    lock: FileLock = Field(description="The file's lock state")
+
+
+class UnlockFileResponse(BaseResponse):
+    """Outcome of releasing a file's lock."""
+
+    path: str = Field(description="Path of the file")
+    file_id: int = Field(description="Nextcloud file id")
+    was_locked: bool = Field(description="Whether the file was locked beforehand")
+    released: bool = Field(
+        description=(
+            "True when this call released a lock. False when there was none to "
+            "release, including one released by someone else in the meantime"
+        )
+    )
+    previous_lock: FileLock | None = Field(
+        None, description="The lock that was found, when there was one"
+    )
+    message: str = Field(description="What happened, in words")

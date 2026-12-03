@@ -15,6 +15,8 @@
 | `nc_webdav_copy_resource` | Copy files and directories |
 | `nc_webdav_list_comments` | Read the comments on a file |
 | `nc_webdav_create_comment` | Comment on a file, mentioning people to notify them |
+| `nc_webdav_get_file_lock` | Show whether a file is locked (files_lock), by whom, and since when |
+| `nc_webdav_unlock_file` | Release a file's lock, including one an editor left behind on your own file |
 
 ### WebDAV File System Access
 
@@ -156,6 +158,38 @@ sends the notification itself.
 A comment is capped at **1000 characters** (measured after trimming whitespace,
 counting Unicode code points — Nextcloud's own rule). Longer content belongs in
 the file, with a short pointer comment.
+
+### File Locks
+
+The Collaborative File Locking app (`files_lock`) locks a file while a
+collaborative editor such as Text or Office has it open, or when a person or a
+WebDAV client locks it. While a file is locked, writes from anyone else fail
+with HTTP 423. Text keeps its lock until the editing session is closed, and a
+browser tab that is closed does not always close it
+([nextcloud/text#9042](https://github.com/nextcloud/text/issues/9042)), so a
+note can stay locked with nobody editing it.
+
+```python
+# Who holds the lock, and since when
+await nc_webdav_get_file_lock("Notes/Groceries.md")
+
+# Release it
+await nc_webdav_unlock_file("Notes/Groceries.md")
+```
+
+You can release a lock you hold. On a file in your own storage you can also
+release a user lock or an editor's lock that someone else holds. On group
+folders and external storage, and for a WebDAV client's token lock, only the
+lock's holder can. A file that is not locked is reported with
+`released: false`.
+
+> **Unsaved changes:** releasing an editor's lock while someone still has the
+> file open can lose what they typed since the editor last saved. Once the lock
+> is gone other writes are accepted, and the editor may reload the file without
+> asking. Only unlock when nobody has the file open.
+
+The tools need `files_lock`. Nextcloud 34 and later ship it; on Nextcloud 33 it
+is installed from the app store. Without it they refuse with an explanation.
 
 ### Safe Writes: Concurrent Edits and Locks
 
