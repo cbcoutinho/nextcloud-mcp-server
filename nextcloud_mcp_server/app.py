@@ -132,6 +132,7 @@ from nextcloud_mcp_server.server import (
     configure_capabilities_resource,
 )
 from nextcloud_mcp_server.server.auth_tools import register_auth_tools
+from nextcloud_mcp_server.server.disabled_tools import remove_disabled_tools
 from nextcloud_mcp_server.server.oauth_tools import register_oauth_tools
 from nextcloud_mcp_server.utils.parsing import split_csv
 
@@ -2032,6 +2033,12 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
     if settings.enable_login_flow:
         logger.info("Registering Login Flow v2 auth tools")
         register_auth_tools(mcp)
+
+    # Operator-disabled tools go after the last registration (MCP App tools
+    # arrived with the constructor's extensions) and before the scope filter
+    # below wraps list_tools, so they are gone for every token and from
+    # scopes_supported.
+    remove_disabled_tools(mcp, settings.mcp_disabled_tools)
 
     # Override list_tools to filter based on user's token scopes (OAuth mode only)
     if oauth_enabled:

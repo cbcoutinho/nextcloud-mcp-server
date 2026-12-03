@@ -617,6 +617,10 @@ _DEFAULTS: dict[str, Any] = {
     # Nextcloud system tag names. Files/folders carrying any of these tags
     # are hidden from WebDAV MCP tools. Empty = feature off.
     "excluded_tags": "",
+    # Operator-level tool removal: comma-separated MCP tool names (or a TOML
+    # list) unregistered at startup on both transports. Empty = feature off.
+    # See server/disabled_tools.py.
+    "mcp_disabled_tools": "",
     # MCP decomposition hook points (design §10). Every default reproduces
     # the current monolithic behavior; self-hosters who set none are
     # unaffected. See docs/architecture/mcp-decomposition.md (sibling repo).
@@ -1791,6 +1795,10 @@ class Settings:
     # Nextcloud system tag names. Files/folders carrying any of these tags
     # are hidden from WebDAV MCP tools.
     excluded_tags: str = ""
+
+    # MCP_DISABLED_TOOLS: tool names removed at startup (server/disabled_tools.py).
+    # A string ("a, b") or, from TOML syntax, a list (["a", "b"]).
+    mcp_disabled_tools: str | list[str] = ""
 
     # MCP decomposition hook points (design §10, opt-in). All defaults
     # reproduce the current monolith; validated in __post_init__.
