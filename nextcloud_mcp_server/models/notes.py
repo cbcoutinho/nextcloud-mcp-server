@@ -1,7 +1,7 @@
 """Pydantic models for Notes app responses."""
 
 from datetime import datetime
-from typing import List, Optional
+from typing import List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -78,6 +78,45 @@ class DeleteNoteResponse(StatusResponse):
     """Response model for note deletion."""
 
     deleted_id: int = Field(description="ID of the deleted note")
+
+
+class NoteAttachmentResponse(BaseResponse):
+    """Response model for reading a note attachment.
+
+    ``content`` carries the attachment's exact bytes: as text when the file is
+    ``text/*`` and valid UTF-8 (``encoding="utf-8"``), as base64 otherwise
+    (``encoding="base64"``). Over the inline size limit both are None and
+    ``message`` says why.
+    """
+
+    uri: str = Field(description="Resource URI of the attachment")
+    note_id: int = Field(description="ID of the note the attachment belongs to")
+    filename: str = Field(description="Attachment filename")
+    mime_type: str | None = Field(
+        default=None,
+        description=(
+            "MIME type Nextcloud reports for the file; None when it was too "
+            "large to read"
+        ),
+    )
+    size: int | None = Field(
+        default=None,
+        description="Attachment size in bytes; None when it was too large to read",
+    )
+    encoding: Literal["utf-8", "base64"] | None = Field(
+        default=None,
+        description=(
+            "How `content` encodes the file's bytes: 'utf-8' (text as-is) or "
+            "'base64'. None when the content was omitted."
+        ),
+    )
+    content: str | None = Field(
+        default=None,
+        description="The attachment's content, encoded as `encoding` says",
+    )
+    message: str | None = Field(
+        default=None, description="Why the content was omitted, if it was"
+    )
 
 
 class AppendContentResponse(BaseResponse):
