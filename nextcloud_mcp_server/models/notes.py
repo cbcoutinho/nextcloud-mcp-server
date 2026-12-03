@@ -129,6 +129,29 @@ class AppendContentResponse(BaseResponse):
     url: str | None = Field(default=None, description=NOTE_URL_DESCRIPTION)
 
 
+class UploadNoteAttachmentResponse(BaseResponse):
+    """Response model for uploading an attachment to a note."""
+
+    note_id: int = Field(description="The note the file was attached to")
+    filename: str = Field(
+        description=(
+            "Where Notes stored the file, relative to the note's category "
+            "folder, e.g. '.attachments.123/photo.png'. Link to this from the "
+            "note. It differs from the uploaded name when that name was taken"
+        )
+    )
+    markdown: str = Field(
+        description="Markdown that shows the attachment in the note, as the Notes app writes it"
+    )
+    inserted: bool = Field(
+        description="Whether the markdown was appended to the note's content"
+    )
+    etag: str | None = Field(
+        default=None,
+        description="The note's ETag after the markdown was appended, else None",
+    )
+
+
 class SearchNotesResponse(BaseResponse):
     """Response model for note search."""
 

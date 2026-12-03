@@ -1,4 +1,5 @@
 import base64
+import binascii
 import logging
 from email.utils import parsedate_to_datetime
 from pathlib import PurePosixPath
@@ -9,10 +10,12 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.shared.exceptions import MCPError
 from mcp.types import ToolAnnotations
 from nextcloud_client import NextcloudClient
+from nextcloud_client.notes import attachment_markdown
 from nextcloud_client.webdav import OversizeDownload
 from pydantic import Field
 
 from nextcloud_mcp_server.auth import require_scopes
+from nextcloud_mcp_server.capabilities import require_capability
 from nextcloud_mcp_server.context import get_client
 from nextcloud_mcp_server.links import with_links
 from nextcloud_mcp_server.models.notes import (
@@ -26,6 +29,7 @@ from nextcloud_mcp_server.models.notes import (
     NotesSettings,
     SearchNotesResponse,
     UpdateNoteResponse,
+    UploadNoteAttachmentResponse,
 )
 from nextcloud_mcp_server.observability.metrics import instrument_tool
 from nextcloud_mcp_server.request_context import current_context
@@ -474,6 +478,131 @@ async def nc_notes_get_attachment(
 
 
 @require_scopes("notes.write")
+# The attachment API is Notes API 1.4, first shipped in Notes 4.12.3.
+@require_capability("notes", min_version="4.12.3")
+@instrument_tool
+async def nc_notes_upload_attachment(
+    note_id: int,
+    filename: str,
+    content_base64: str,
+    ctx: Context,
+    content_type: str | None = None,
+    insert_into_note: bool = False,
+) -> UploadNoteAttachmentResponse:
+    """Attach a file, such as an image, to a note (requires notes.write scope).
+
+    Uses the Notes attachment API, so the file is stored where the Notes app
+    keeps the note's attachments and shows up in the note like one added in
+    the Notes app. The response gives the stored ``filename`` and the
+    ``markdown`` that shows it in the note.
+
+    With ``insert_into_note`` the markdown is appended to the end of the note,
+    using the note's current ETag. If someone edits the note in between, the
+    note is left unchanged and the error names the stored file, so you can add
+    the markdown yourself. Do not upload again in that case: a second upload
+    stores a second copy.
+
+    Args:
+        note_id: The note to attach the file to.
+        filename: File name to store it under, e.g. "whiteboard.png".
+        content_base64: The file's bytes, base64-encoded.
+        content_type: MIME type. Guessed from ``filename`` if omitted.
+        insert_into_note: Also append the markdown to the note.
+    """
+    try:
+        content = base64.b64decode(content_base64, validate=True)
+    except (binascii.Error, ValueError):
+        raise MCPError(code=-1, message="content_base64 is not valid base64")
+
+    client = await get_client(ctx)
+    try:
+        stored = await client.notes.upload_attachment(
+            note_id=note_id,
+            filename=filename,
+            content=content,
+            mime_type=content_type,
+        )
+    except RequestError as e:
+        raise MCPError(
+            code=-1, message=f"Network error uploading to note {note_id}: {e}"
+        )
+    except HTTPStatusError as e:
+        status = e.response.status_code
+        if status == 404:
+            raise MCPError(code=-1, message=f"Note {note_id} not found")
+        if status == 400:
+            raise MCPError(
+                code=-1, message=f"Invalid attachment file name {filename!r}"
+            )
+        if status == 403:
+            raise MCPError(
+                code=-1,
+                message=f"Access denied: insufficient permissions to modify note {note_id}",
+            )
+        if status == 405:
+            raise MCPError(
+                code=-1,
+                message=(
+                    "This Notes app does not support attachment uploads. It "
+                    "needs Notes API 1.4 (Notes 4.12.3 or later)."
+                ),
+            )
+        raise MCPError(
+            code=-1,
+            message=f"Failed to upload attachment to note {note_id}: server error ({status})",
+        )
+
+    markdown = attachment_markdown(filename, stored)
+    if not insert_into_note:
+        return UploadNoteAttachmentResponse(
+            note_id=note_id, filename=stored, markdown=markdown, inserted=False
+        )
+
+    # From here on the file is stored: every failure must say so and name it,
+    # because retrying the whole call would upload a second copy.
+    stored_note = f"The file was uploaded as {stored!r}, but"
+    try:
+        note = await client.notes.get_note(note_id)
+        existing = note.get("content", "")
+        separator = "\n" if existing and not existing.endswith("\n") else ""
+        updated = await client.notes.update(
+            note_id=note_id,
+            etag=note["etag"],
+            content=f"{existing}{separator}{markdown}\n",
+        )
+    except RequestError as e:
+        raise MCPError(
+            code=-1,
+            message=f"{stored_note} adding it to note {note_id} failed (network error: {e}). Add {markdown} to the note yourself.",
+        )
+    except HTTPStatusError as e:
+        if e.response.status_code == 412:
+            raise MCPError(
+                code=-1,
+                message=(
+                    f"{stored_note} note {note_id} changed while the link was "
+                    f"being added, so the note was left as it was. Add {markdown} "
+                    "to the note yourself, and do not upload the file again."
+                ),
+            )
+        raise MCPError(
+            code=-1,
+            message=(
+                f"{stored_note} adding it to note {note_id} failed (server "
+                f"error {e.response.status_code}). Add {markdown} to the note "
+                "yourself."
+            ),
+        )
+    return UploadNoteAttachmentResponse(
+        note_id=note_id,
+        filename=stored,
+        markdown=markdown,
+        inserted=True,
+        etag=updated.get("etag"),
+    )
+
+
+@require_scopes("notes.write")
 @instrument_tool
 async def nc_notes_delete_note(note_id: int, ctx: Context) -> DeleteNoteResponse:
     """Delete a note permanently"""
@@ -618,6 +747,15 @@ def configure_notes_tools(mcp: MCPServer):
             open_world_hint=True,
         ),
     )(nc_notes_get_attachment)
+
+    mcp.tool(
+        title="Upload Note Attachment",
+        annotations=ToolAnnotations(
+            # Each call stores another file (a taken name gets " (1)").
+            idempotent_hint=False,
+            open_world_hint=True,
+        ),
+    )(nc_notes_upload_attachment)
 
     mcp.tool(
         title="Delete Note",

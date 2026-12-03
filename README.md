@@ -81,7 +81,7 @@ For Kubernetes, see [cbcoutinho/helm-charts](https://github.com/cbcoutinho/helm-
 
 | App | Tools | Capabilities |
 |-----|-------|--------------|
-| **Notes** | 7 | Full CRUD, keyword search, semantic search |
+| **Notes** | 8 | Full CRUD, attachment uploads, keyword search, semantic search |
 | **Calendar** | 20+ | Events, todos (tasks), recurring events, attendees, availability |
 | **Contacts** | 8 | Full CardDAV support, address books |
 | **Files (WebDAV)** | 28 | Filesystem access, in-place text edits, OCR/document processing, file comments, file locks, reminders |
