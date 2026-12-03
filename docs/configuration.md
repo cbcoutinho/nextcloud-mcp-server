@@ -1850,6 +1850,48 @@ presence gates are applied automatically from `APP_CAPABILITY_KEY` in
 `nextcloud_mcp_server/server/__init__.py`; only add an app there after confirming
 it publishes a capability block, because a missing key is what closes the gate.
 
+## Disabling Individual Tools (Optional)
+
+`--enable-app` limits tools per app, and OAuth scopes per read/write family.
+Neither removes a single tool: every mutating file tool shares `files.write`,
+and a user can re-grant a scope with `nc_auth_update_scopes`, so scopes are not
+an operator guarantee. `MCP_DISABLED_TOOLS` removes the tools you name:
+
+```bash
+MCP_DISABLED_TOOLS=nc_webdav_delete_resource,nc_notes_delete_note
+# or the TOML spelling
+MCP_DISABLED_TOOLS='["nc_webdav_delete_resource", "nc_notes_delete_note"]'
+```
+
+A disabled tool is missing from `tools/list`, and `tools/call` answers
+`Unknown tool`, for every user, token and deployment mode, on both the HTTP and
+stdio transports. This covers every tool: app tools, semantic search tools,
+plugin tools, auth/provisioning tools and MCP App tools (`open_document`,
+`read_document_bytes`, ...). Removing tools also cuts what each client pays in
+tokens for the tool list. Empty (the default) changes nothing.
+
+It works alongside the OAuth scope filter and capability gating, which still
+apply to the tools that remain. When every tool that needs a scope is
+disabled, that scope is no longer advertised in `scopes_supported`.
+
+### Things to know
+
+- **Restart to apply.** The list is read once at startup.
+- **Check the startup log after a change or an upgrade.** Removed tools are
+  logged at INFO. A name that matches no registered tool logs a WARNING and is
+  ignored, without stopping the server or the other names. The name may belong
+  to an app that is not enabled here, but it may also be a typo or a tool that
+  was renamed, and in that case the tool you meant is **still available**.
+- **List every tool with a similar effect.** Only the tools you name are
+  removed. For example, disabling `open_document` does not disable
+  `read_document_bytes`, and disabling `nc_webdav_delete_resource` leaves
+  `nc_webdav_move_resource` and `nc_webdav_write_file`, which can overwrite a
+  file's content. Review the tool list for the app before you rely on the setting.
+- **Astrolabe features depend on tools.** If the Astrolabe Nextcloud app calls
+  a tool you disable, that Astrolabe feature stops working.
+
+Wildcards, an allowlist and per-user lists are not supported.
+
 ## Tag-Based File Exclusion (Optional)
 
 Some files (contracts, medical records, credentials, private notes) should
