@@ -5,6 +5,18 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.238.0 (2026-12-03)
+
+### BREAKING CHANGE
+
+- nc_notes_get_attachment now returns NoteAttachmentResponse
+(uri, note_id, filename, mime_type, size, encoding, content, message plus
+success/timestamp) instead of {uri, mimeType, data}.
+
+### Fix
+
+- **notes**: return note attachments byte for byte through MCP
+
 ## v0.237.5 (2026-12-03)
 
 ### Fix
