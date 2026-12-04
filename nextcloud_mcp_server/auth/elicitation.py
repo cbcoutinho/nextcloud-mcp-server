@@ -16,13 +16,15 @@ from nextcloud_mcp_server.observability.metrics import record_elicitation
 
 logger = logging.getLogger(__name__)
 
-# Path of the Astrolabe Nextcloud app's settings UI. The full URL is
-# reconstructed at elicitation time from settings.nextcloud_browser_url (the
-# browser-reachable Nextcloud base URL) so the user gets a working link without
-# needing a separate config knob. If the Astrolabe app is not installed this
-# path will 404, and the user falls back to the nc_auth_provision_access tool
-# path mentioned in the same message.
-ASTROLABE_SETTINGS_PATH = "/index.php/apps/astrolabe/settings"
+# Path of the Astrolabe app's section in the user's personal settings. It is a
+# core settings route, not an app route, so it opens with pretty URLs on and off;
+# /index.php/apps/astrolabe/settings, used before, is not a page and 404s. The
+# full URL is reconstructed at elicitation time from
+# settings.nextcloud_browser_url (the browser-reachable Nextcloud base URL) so
+# the user gets a working link without needing a separate config knob. If the
+# Astrolabe app is not installed there is no such section, and the user falls
+# back to the nc_auth_provision_access tool path mentioned in the same message.
+ASTROLABE_SETTINGS_PATH = "/index.php/settings/user/astrolabe"
 
 
 class LoginFlowConfirmation(BaseModel):
