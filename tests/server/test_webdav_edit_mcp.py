@@ -1,4 +1,5 @@
-"""End-to-end tests for ``nc_webdav_edit_file`` and line-range reads.
+"""End-to-end tests for ``nc_webdav_edit_file``, ``nc_webdav_grep_file`` and
+line-range reads.
 
 Each test creates its own file directly over WebDAV, drives the MCP tools
 against it, and checks the result by reading the file back directly, so the
@@ -209,3 +210,77 @@ async def test_read_line_range(nc_mcp_client, text_file):
     assert data["content"] == "     2\tl2\n     3\tl3"
     assert (data["line_start"], data["line_end"], data["total_lines"]) == (2, 3, 5)
     assert data["etag"]
+
+
+# ── nc_webdav_grep_file ─────────────────────────────────────────────────
+
+
+async def test_grep_matches_the_literal_query_only(nc_mcp_client, nc_client, text_file):
+    path = await text_file(b"deck=[]\r\ndeck=[1]\r\ndeck=\\[\\]\r\ndeck\r\n", ".txt")
+
+    data = _payload(
+        await nc_mcp_client.call_tool(
+            "nc_webdav_grep_file", {"path": path, "query": "deck=[]"}
+        )
+    )
+
+    assert [(m["line"], m["column"]) for m in data["matches"]] == [(1, 1)]
+    assert data["matches"][0]["text"] == "deck=[]"
+    assert data["matches"][0]["after"][0]["text"] == "deck=[1]"
+    assert data["scan_complete"] is True
+    assert data["truncated"] is False
+    # The etag is that of the content searched, i.e. the file's current one.
+    _, _, etag = await nc_client.webdav.read_file(path)
+    assert data["etag"] == etag
+
+
+async def test_grep_no_match_is_a_complete_scan(nc_mcp_client, text_file):
+    path = await text_file(b"alpha\nbeta\n", ".txt")
+
+    data = _payload(
+        await nc_mcp_client.call_tool(
+            "nc_webdav_grep_file", {"path": path, "query": "Alpha"}
+        )
+    )
+
+    assert data["matches"] == []
+    assert data["scan_complete"] is True
+    assert data["lines_scanned"] == 2
+
+
+async def test_grep_match_limit_is_truncated(nc_mcp_client, text_file):
+    path = await text_file(b"x\n" * 5, ".txt")
+
+    data = _payload(
+        await nc_mcp_client.call_tool(
+            "nc_webdav_grep_file", {"path": path, "query": "x", "max_matches": 2}
+        )
+    )
+
+    assert data["match_count"] == 2
+    assert data["truncated"] is True
+    assert data["scan_complete"] is False
+    assert data["stop_reason"] == "match_limit"
+
+
+async def test_grep_refuses_a_pdf(nc_mcp_client, text_file):
+    path = await text_file(b"%PDF-1.4\n1 0 obj\n", suffix=".pdf")
+
+    text = _error_text(
+        await nc_mcp_client.call_tool(
+            "nc_webdav_grep_file", {"path": path, "query": "obj"}
+        )
+    )
+
+    assert "not a plain text file" in text
+
+
+async def test_grep_missing_file_is_an_error(nc_mcp_client):
+    text = _error_text(
+        await nc_mcp_client.call_tool(
+            "nc_webdav_grep_file",
+            {"path": f"mcp_missing_{uuid.uuid4().hex[:8]}.txt", "query": "a"},
+        )
+    )
+
+    assert "File not found" in text

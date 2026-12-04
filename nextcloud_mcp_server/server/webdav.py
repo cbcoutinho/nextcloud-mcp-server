@@ -1038,7 +1038,7 @@ def configure_webdav_tools(mcp: MCPServer):
             ``text_column``, ``clipped`` if the line is longer) and context
             lines. **Only when ``scan_complete`` is true does an empty
             ``matches`` mean the text is not in the file.** ``truncated`` means
-            more occurrences exist than were returned; ``stop_reason`` says
+            more occurrences exist than were returned. ``stop_reason`` says
             why the search stopped early. ``etag`` identifies the content
             searched.
         """

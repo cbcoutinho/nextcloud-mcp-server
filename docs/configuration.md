@@ -1931,6 +1931,7 @@ tag names to file paths and applies the following:
 | `nc_webdav_list_directory` | Excluded files/folders are omitted from listings | Omitted; navigation ancestors stay listable |
 | `nc_webdav_read_file` | Raises `ToolError` (access denied) | Raises `ToolError` ("File not found") |
 | `nc_webdav_download_file` | Raises `ToolError` (access denied) | Raises `ToolError` ("File not found") |
+| `nc_webdav_grep_file` | Raises `ToolError` (access denied) | Raises `ToolError` ("File not found") |
 | `nc://Files/{file_id}/{etag}` resource | Refused as "not found or not accessible", checked again on every read | Same |
 | `nc_webdav_view_image`, whiteboard tools | Raises `ToolError` (access denied); filtered from `nc_whiteboard_list` | "File not found"; filtered |
 | `nc_webdav_write_file`, `nc_webdav_edit_file` | Raises `ToolError` (access denied) | "File not found" |
