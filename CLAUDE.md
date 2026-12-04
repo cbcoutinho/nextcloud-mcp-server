@@ -362,10 +362,31 @@ uv run pytest tests/server/test_mcp.py -k "notes" -v
 uv run pytest tests/client/notes/test_notes_api.py -v
 ```
 
-**Important**: After code changes, rebuild the correct container:
+**Important**: With Docker available, rebuild the correct container after code
+changes before running integration tests against it:
 - Single-user tests: `docker compose up --build -d mcp`
 - Login Flow tests: `docker compose up --build -d mcp-login-flow`
 - Keycloak tests: `docker compose up --build -d mcp-keycloak`
+
+Without Docker, skip this step and follow *Working without Docker* below.
+
+### Working without Docker
+
+Coding agents and sandboxes often have no Docker daemon. There:
+
+- **Don't** try to start, build or rebuild containers, and don't run the
+  `integration`, `oauth`, `smoke` or other stack-backed tests: they need the
+  compose stack and will only error or time out.
+- **Do** run the unit tests related to your change: the test files for the
+  modules you touched (`uv run pytest -m unit <those test files> -q`), plus
+  the repository-wide guard tests at the root of `tests/`
+  (`uv run pytest -m unit tests/test_*.py tests/unit/test_*boundary*.py -q`).
+  Contract tests (`uv run pytest -m contract tests/contract/`) run without
+  Docker too; run them when you touch a pact.
+- Run the linters and the `pre-push-review` skill as usual (see *Code Quality*
+  above); none of them need Docker.
+- **Leave the full suite to CI**: the unit, integration and Pact workflows run
+  on every PR. Say in the PR which tests you ran locally and which you left to CI.
 
 ### Running the Server
 ```bash
@@ -598,8 +619,11 @@ required-changes finding (reviewers, including the Claude review bot, must flag 
 ## Testing Best Practices (MANDATORY)
 
 ### Always Run Tests
-- **Run tests to completion** before considering any task complete
-- **Rebuild the correct container** after code changes (see Development Commands above)
+- **Run tests to completion** before considering any task complete: the tests
+  your environment can run. Without Docker that is the related unit tests, and
+  CI runs the rest (see *Working without Docker* above)
+- **Rebuild the correct container** after code changes when Docker is available
+  (see Development Commands above); without Docker, skip it
 - **If tests require modifications**, ask for permission before proceeding
 
 ### End-to-end + contract coverage for API surface (MANDATORY — review gate)
