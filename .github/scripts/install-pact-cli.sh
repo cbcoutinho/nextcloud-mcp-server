@@ -16,8 +16,8 @@ set -euo pipefail
 #   curl -fsSL https://github.com/pact-foundation/pact-cli/releases/download/<ver>/pact-installer.sh | sha256sum
 
 # renovate: datasource=github-release-attachments depName=pact-foundation/pact-cli
-PACT_CLI_VERSION="v1.0.0"
-PACT_INSTALLER_SHA256="3426778ee1e1389cd91a5933b4651dc52c37ca2c73ddd586da2d827e47fe4af3"
+PACT_CLI_VERSION="v1.0.1"
+PACT_INSTALLER_SHA256="3b76ed23ce8a49f3669a955ef0202cfa41363207caf2af0223c6ca6241a4fa9d"
 
 installer="$(mktemp)"
 trap 'rm -f "$installer"' EXIT
