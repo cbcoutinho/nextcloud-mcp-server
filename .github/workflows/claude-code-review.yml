@@ -192,3 +192,25 @@ jobs:
           # (accepting that large PRs then need splitting to be reviewable).
           claude_args: '--allowed-tools "Task,Bash(gh issue view:*),Bash(gh search:*),Bash(gh issue list:*),Bash(gh pr diff:*),Bash(gh pr view:*),Bash(gh pr list:*),Bash(git diff:*),Bash(git log:*)"'
 
+      # claude-code-action exits 0 without a review when this file differs from the
+      # default branch's copy; it then sets no execution_file. Deck #1960. Keep this
+      # inline: a script from the checkout would run PR code next to this job's tokens.
+      - name: Fail if the review was skipped
+        if: steps.claude-review.outputs.execution_file == ''
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          FILE: .github/workflows/claude-code-review.yml
+        run: |
+          git fetch --quiet origin "+refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/$DEFAULT_BRANCH"
+          edited=$(git diff --name-only "origin/$DEFAULT_BRANCH...$HEAD_SHA" -- "$FILE")
+          outdated=$(git diff --name-only "origin/$DEFAULT_BRANCH" "$HEAD_SHA" -- "$FILE")
+          if [ -n "$edited" ]; then
+            echo "::notice title=Not reviewed::This PR changes $FILE, so the action cannot review it. A human must."
+          elif [ -n "$outdated" ]; then
+            echo "::error title=Not reviewed: rebase needed::$FILE changed on $DEFAULT_BRANCH after this branch was made. Rebase onto $DEFAULT_BRANCH to get a review."
+            exit 1
+          else
+            echo "::error title=Not reviewed::The action ended without a review. See the log of the review step."
+            exit 1
+          fi
