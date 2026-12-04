@@ -124,6 +124,10 @@ jobs:
               test files included, before you give a verdict. Start the review by
               saying what you read. If you could not read all of it, the verdict
               is `incomplete`, not `approve`.
+            - Read the PR body with
+              `gh pr view ${{ github.event.pull_request.number }} --json body` and
+              judge that text. The copy in your context dates from the push and
+              can be outdated.
             - A requirement that CLAUDE.md states as mandatory (for example its
               test-coverage rules) is never an optional suggestion. If the change
               does not meet it, and the PR body does not call out the gap with a
