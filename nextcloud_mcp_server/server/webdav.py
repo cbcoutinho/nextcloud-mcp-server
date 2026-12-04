@@ -1052,9 +1052,9 @@ def configure_webdav_tools(mcp: MCPServer):
 
         client = await get_client(ctx)
 
-        excluded = await get_excluded_file_paths(client.webdav)
-        if is_path_excluded(path, excluded):
-            raise ToolError(f"Access denied: {path!r} is tagged with an excluded tag")
+        # Same EXCLUDED_TAGS / ALLOWED_TAGS check as nc_webdav_read_file.
+        policy = await _access_policy(client)
+        policy.check(path)
 
         # Imported lazily for the same reason as in nc_webdav_read_file.
         from nextcloud_mcp_server.vector.spool import (  # noqa: PLC0415
