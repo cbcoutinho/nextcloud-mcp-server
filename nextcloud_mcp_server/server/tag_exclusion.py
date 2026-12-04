@@ -72,14 +72,21 @@ async def _resolve_one_tag(
         return
 
     if tag is None:
-        logger.debug("Excluded tag %r does not exist — skipping", tag_name)
+        logger.warning(
+            "Excluded tag %r was not found; files tagged with it are not "
+            "hidden and will be visible. Either the tag does not exist "
+            "(check EXCLUDED_TAGS for a typo) or it is invisible, which "
+            "hides it from non-admin accounts",
+            tag_name,
+        )
         return
 
     if tag.get("id") is None:
         # Malformed PROPFIND response: <oc:systemtag> entry without
         # <oc:id/>. Skip rather than dispatch <oc:systemtag>None</oc:systemtag>.
-        logger.debug(
-            "Excluded tag %r has no id in PROPFIND response — skipping",
+        logger.warning(
+            "Excluded tag %r has no id in the server's response; files "
+            "tagged with it are not hidden and will be visible",
             tag_name,
         )
         return
