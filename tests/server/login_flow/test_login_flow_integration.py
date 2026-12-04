@@ -485,7 +485,8 @@ class TestLoginFlowDeck:
             )
             assert detail_result.is_error is False
         finally:
-            # Clean up board via Deck REST API (no MCP delete_board tool exists)
+            # Clean up board via Deck REST API (deck_delete_board is version-gated,
+            # so it may be hidden on the Deck under test)
             if board_id is not None:
                 nc_host = os.getenv("NEXTCLOUD_HOST", "http://localhost:8080")
                 nc_user = os.getenv("NEXTCLOUD_USERNAME", "admin")

@@ -89,8 +89,14 @@ async def test_destructive_tools_have_correct_annotations(nc_mcp_client: ClientS
     destructive_keywords = ["delete", "revoke"]
 
     for tool in tools.tools:
+        operation = _operation(tool.name).lower()
+        # "undo_delete" restores what a delete removed (e.g.
+        # deck_undo_delete_board), so it is not destructive. Deck tools carry
+        # no ``nc_<app>_`` prefix, so match anywhere in the operation.
+        if "undo_delete" in operation:
+            continue
         has_destructive_keyword = any(
-            keyword in _operation(tool.name).lower() for keyword in destructive_keywords
+            keyword in operation for keyword in destructive_keywords
         )
 
         if has_destructive_keyword:

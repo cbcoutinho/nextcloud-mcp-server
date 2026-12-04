@@ -39,6 +39,7 @@ from nextcloud_mcp_server.links import with_links
 from nextcloud_mcp_server.models.deck import (
     AttachFileResponse,
     AttachmentOperationResponse,
+    BoardOperationResponse,
     BoardOverviewResponse,
     CardCommentOperationResponse,
     CardCommentResponse,
@@ -56,6 +57,7 @@ from nextcloud_mcp_server.models.deck import (
     ListStacksResponse,
     StackOperationResponse,
     StackOverview,
+    UpdateBoardResponse,
 )
 from nextcloud_mcp_server.observability.metrics import instrument_tool
 from nextcloud_mcp_server.request_context import current_context
@@ -1159,6 +1161,84 @@ async def deck_create_board(
 
 @require_scopes("deck.write")
 @instrument_tool
+async def deck_update_board(
+    ctx: Context,
+    board_id: int,
+    title: str | None = None,
+    color: str | None = None,
+    archived: bool | None = None,
+) -> UpdateBoardResponse:
+    """Rename, recolour, archive or unarchive a Nextcloud Deck board.
+
+    Omitted fields keep their current values. ``archived=True`` archives the
+    board and ``archived=False`` unarchives it. At least one field must be
+    given, otherwise an error is returned and no request is sent.
+
+    Args:
+        board_id: The ID of the board
+        title: New title for the board
+        color: New hexadecimal color for the board (e.g. FF0000)
+        archived: True to archive the board, False to unarchive it
+    """
+    if title is None and color is None and archived is None:
+        raise ToolError("Provide at least one of title, color or archived")
+    client = await get_client(ctx)
+    await client.deck.update_board(board_id, title, color, archived)
+    board = await client.deck.get_board(board_id)
+    return UpdateBoardResponse(
+        success=True,
+        message="Board updated successfully",
+        board_id=board_id,
+        title=board.title,
+        color=board.color,
+        archived=board.archived,
+    )
+
+
+@require_scopes("deck.write")
+# Deck versions before 1.18.6 (and before 1.17.8 / 1.16.9 on the older lines)
+# break file access for every board member when a board whose cards have file
+# attachments is deleted (nextcloud/deck#8433). require_capability takes a
+# single floor, so the fixed 1.16.9 and 1.17.8 releases are hidden as well.
+@require_capability("deck", min_version="1.18.6")
+@instrument_tool
+async def deck_delete_board(ctx: Context, board_id: int) -> BoardOperationResponse:
+    """Delete a Nextcloud Deck board.
+
+    This is a soft delete: deck_undo_delete_board restores the board as long
+    as Deck has not purged it yet (Deck's retention window).
+
+    Args:
+        board_id: The ID of the board
+    """
+    client = await get_client(ctx)
+    await client.deck.delete_board(board_id)
+    return BoardOperationResponse(
+        success=True,
+        message="Board deleted successfully",
+        board_id=board_id,
+    )
+
+
+@require_scopes("deck.write")
+@instrument_tool
+async def deck_undo_delete_board(ctx: Context, board_id: int) -> BoardOperationResponse:
+    """Restore a Nextcloud Deck board deleted with deck_delete_board.
+
+    Args:
+        board_id: The ID of the deleted board
+    """
+    client = await get_client(ctx)
+    await client.deck.undo_delete_board(board_id)
+    return BoardOperationResponse(
+        success=True,
+        message="Board restored successfully",
+        board_id=board_id,
+    )
+
+
+@require_scopes("deck.write")
+@instrument_tool
 async def deck_create_stack(
     ctx: Context, board_id: int, title: str, order: int
 ) -> CreateStackResponse:
@@ -2241,6 +2321,23 @@ def configure_deck_tools(mcp: MCPServer):
         title="Create Deck Board",
         annotations=ToolAnnotations(idempotent_hint=False, open_world_hint=True),
     )(deck_create_board)
+
+    mcp.tool(
+        title="Update Deck Board",
+        annotations=ToolAnnotations(idempotent_hint=False, open_world_hint=True),
+    )(deck_update_board)
+
+    mcp.tool(
+        title="Delete Deck Board",
+        annotations=ToolAnnotations(
+            destructive_hint=True, idempotent_hint=True, open_world_hint=True
+        ),
+    )(deck_delete_board)
+
+    mcp.tool(
+        title="Restore Deleted Deck Board",
+        annotations=ToolAnnotations(idempotent_hint=True, open_world_hint=True),
+    )(deck_undo_delete_board)
 
     # Stack Tools
 
