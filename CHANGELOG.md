@@ -5,6 +5,18 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.243.0 (2026-12-04)
+
+### Feat
+
+- **webdav**: add nc_webdav_grep_file for literal search in one text file
+
+### Fix
+
+- **webdav**: apply ALLOWED_TAGS policy in nc_webdav_grep_file
+- **webdav**: grep_file ends after-context at invalid UTF-8 past a limit
+- **webdav**: grep_file continuation hint and shared query check
+
 ## v0.242.2 (2026-12-04)
 
 ### Fix
