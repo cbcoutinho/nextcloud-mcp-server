@@ -1,5 +1,6 @@
 import base64
 import contextlib
+import functools
 import logging
 import posixpath
 from typing import TYPE_CHECKING, Annotated, Any, Literal, Optional
@@ -43,6 +44,7 @@ from nextcloud_mcp_server.models import (
     WriteFileResponse,
 )
 from nextcloud_mcp_server.models.webdav import (
+    DiffVersionsResponse,
     EditFileResponse,
     FileEdit,
     FilesByTagResponse,
@@ -62,6 +64,7 @@ from nextcloud_mcp_server.models.webdav import (
     SystemTag,
     TagFileResponse,
     TrashEntry,
+    VersionDiffSide,
 )
 from nextcloud_mcp_server.observability.metrics import instrument_tool
 from nextcloud_mcp_server.server.tag_exclusion import (
@@ -90,6 +93,11 @@ from nextcloud_mcp_server.utils.text_edit import (
     line_window,
     normalize_content_type,
     unified_diff,
+)
+from nextcloud_mcp_server.utils.version_diff import (
+    DIFF_MAX_CONTEXT_LINES,
+    DIFF_MAX_INPUT_BYTES,
+    compare_revisions,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle / lazy-import guard
@@ -499,6 +507,109 @@ async def _resolve_file_info(client: "NextcloudClient", path: str) -> dict[str, 
     """
     return await resolve_tool_file_info(
         client.webdav, path, f"{path!r} is a folder; only files have versions"
+    )
+
+
+_NotComparedReason = Literal["too_large", "content_missing", "changed_during_read"]
+
+_NOT_COMPARED_MESSAGES: dict[_NotComparedReason, str] = {
+    "too_large": (
+        f"Version {{vid}} is larger than the {DIFF_MAX_INPUT_BYTES} byte limit "
+        f"for a comparison. Read it, or a line range of it, with "
+        f"nc_webdav_read_version."
+    ),
+    "content_missing": (
+        "Version {vid} has no stored content (it may have expired). The current "
+        "content is never used in its place."
+    ),
+    "changed_during_read": (
+        "The file changed while version {vid} was read. List its versions again."
+    ),
+}
+
+
+async def _read_revision(
+    client: "NextcloudClient",
+    path: str,
+    file_id: Any,
+    match: dict[str, Any],
+    live_etag: str | None,
+) -> tuple[bytes | None, str | None, _NotComparedReason | None]:
+    """Download one listed revision in full for a comparison.
+
+    Returns ``(content, content_type, None)``, or ``(None, None, reason)`` when
+    the complete content cannot be had. Never substitutes the current content
+    for a missing historical one.
+    """
+    from nextcloud_mcp_server.document_source import (  # noqa: PLC0415
+        spool_target,
+    )
+
+    listed_size = _as_int(match.get("size"))
+    if listed_size is not None and listed_size > DIFF_MAX_INPUT_BYTES:
+        return None, None, "too_large"
+    try:
+        with spool_target(get_settings().document_spool_dir) as target:
+            if match["is_current"]:
+                try:
+                    _, content_type, etag = await client.webdav.stream_to_file(
+                        path, target, max_bytes=DIFF_MAX_INPUT_BYTES
+                    )
+                except HTTPStatusError as e:
+                    if e.response.status_code == 404:
+                        # Resolved a moment ago, gone now: deleted or moved
+                        # between the PROPFIND and the download.
+                        logger.debug("Current revision of %s vanished: %s", path, e)
+                        return None, None, "changed_during_read"
+                    raise
+                # As in nc_webdav_read_version: newer bytes under the listed
+                # current id would answer a different question.
+                expected = normalize_etag(live_etag)
+                if expected and normalize_etag(etag) != expected:
+                    return None, None, "changed_during_read"
+            else:
+                try:
+                    _, content_type, _ = await client.webdav.stream_version_to_file(
+                        file_id,
+                        match["version_id"],
+                        target,
+                        max_bytes=DIFF_MAX_INPUT_BYTES,
+                    )
+                except HTTPStatusError as e:
+                    if e.response.status_code == 404:
+                        logger.debug(
+                            "Version %s of %s has no stored content: %s",
+                            match["version_id"],
+                            path,
+                            e,
+                        )
+                        return None, None, "content_missing"
+                    raise
+            content = await run_sync(target.read_bytes)
+    except OversizeDownload:
+        return None, None, "too_large"
+    return content, content_type, None
+
+
+def _diff_side(
+    match: dict[str, Any],
+    content: bytes | None,
+    content_type: str | None,
+    live_etag: str | None,
+) -> VersionDiffSide:
+    is_current = bool(match["is_current"])
+    return VersionDiffSide(
+        version_id=match["version_id"],
+        is_current=is_current,
+        modified=match.get("modified"),
+        size=len(content) if content is not None else None,
+        content_type=content_type or match.get("content_type") or None,
+        revision_etag=match.get("revision_etag"),
+        # Only a verified read of the current revision may carry the live
+        # ETag, so a historical id is never mistaken for a write precondition.
+        etag=live_etag if is_current and content is not None else None,
+        label=match.get("label") or None,
+        author=match.get("author") or None,
     )
 
 
@@ -2297,6 +2408,154 @@ def configure_webdav_tools(mcp: MCPServer):
             revision_etag=match.get("revision_etag"),
             label=match.get("label") or None,
             author=match.get("author") or None,
+        )
+
+    @mcp.tool(
+        title="Compare File Versions",
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
+    )
+    @require_scopes("files.read")
+    @instrument_tool
+    async def nc_webdav_diff_versions(
+        path: str,
+        from_version_id: str,
+        to_version_id: str,
+        ctx: Context,
+        context_lines: int = 3,
+    ) -> DiffVersionsResponse:
+        """Show what changed between two versions of a text file.
+
+        Compares two revisions picked by their version_id from
+        nc_webdav_list_versions, without restoring or changing anything.
+        Either side may be the current revision, the order sets the direction
+        of the diff, and the same id on both sides is reported as equal.
+
+        result is equal or different for the complete content, byte for byte,
+        even when the diff is cut off (truncated). Line endings, trailing
+        whitespace, the final newline and a byte order mark all count, and
+        change_kinds names such changes. A side over 1 MB, a version without
+        stored content, or a file that changed during the read gives
+        result=not_compared with a not_compared_reason. Binary or non-UTF-8
+        content is compared but shown without a diff.
+
+        Args:
+            path: Path to the file, relative to the user's files root.
+            from_version_id: The version_id the diff starts from.
+            to_version_id: The version_id the diff leads to.
+            context_lines: Unchanged lines shown around each change, 0 to 20.
+        """
+        if not 0 <= context_lines <= DIFF_MAX_CONTEXT_LINES:
+            raise ToolError(
+                f"Invalid context_lines={context_lines}: use 0 to "
+                f"{DIFF_MAX_CONTEXT_LINES}."
+            )
+        client = await get_client(ctx)
+        info = await _resolve_file_info(client, path)
+        file_id = info["id"]
+        live_etag = info.get("etag")
+        data = await client.webdav.list_versions(
+            path, file_id=file_id, current_modified=info.get("last_modified")
+        )
+        listed = {v["version_id"]: v for v in data.get("versions", [])}
+        matches = []
+        for version_id in (from_version_id, to_version_id):
+            match = listed.get(version_id)
+            if match is None:
+                raise ToolError(
+                    f"{path!r} has no version {version_id!r}. List its versions "
+                    f"with nc_webdav_list_versions."
+                )
+            if match.get("is_current") is None:
+                # See nc_webdav_read_version: guessing would turn the current
+                # revision into a "no stored content" answer.
+                raise ToolError(
+                    f"Could not tell whether version {version_id!r} of {path!r} "
+                    f"is the current revision: Nextcloud reported no "
+                    f"last-modified time for the file."
+                )
+            matches.append(match)
+
+        # The same id is read once. A failed side stops the comparison, so the
+        # other is not downloaded for nothing.
+        reads: dict[str, tuple[bytes, str | None]] = {}
+        failure: tuple[str, _NotComparedReason] | None = None
+        for match in matches:
+            version_id = match["version_id"]
+            if version_id in reads:
+                continue
+            content, content_type, reason = await _read_revision(
+                client, path, file_id, match, live_etag
+            )
+            if reason is not None:
+                failure = (version_id, reason)
+                break
+            if content is None:  # pragma: no cover - _read_revision contract
+                raise ToolError(
+                    f"Internal error: no content and no reason for version "
+                    f"{version_id!r} of {path!r}."
+                )
+            reads[version_id] = (content, content_type)
+
+        def side(match: dict[str, Any]) -> VersionDiffSide:
+            content, content_type = reads.get(match["version_id"], (None, None))
+            return _diff_side(match, content, content_type, live_etag)
+
+        common: dict[str, Any] = {
+            "path": path,
+            "file_id": str(file_id),
+            "from_version": side(matches[0]),
+            "to_version": side(matches[1]),
+            "context_lines": context_lines,
+        }
+        if failure is not None:
+            failed_id, reason = failure
+            return DiffVersionsResponse(
+                **common,
+                success=False,
+                result="not_compared",
+                not_compared_reason=reason,
+                notes=[_NOT_COMPARED_MESSAGES[reason].format(vid=repr(failed_id))],
+            )
+
+        old = reads[from_version_id][0]
+        new = reads[to_version_id][0]
+        outcome = await run_sync(
+            functools.partial(
+                compare_revisions,
+                old,
+                new,
+                from_label=f"{path}@{from_version_id}",
+                to_label=f"{path}@{to_version_id}",
+                context=context_lines,
+            )
+        )
+        notes = list(outcome.notes)
+        if not live_etag and any(m["is_current"] for m in matches):
+            # Without a live ETag the current read cannot be checked against
+            # the listed revision, so say so rather than imply it was.
+            notes.append(
+                "Nextcloud reported no ETag for the file, so it could not be "
+                "verified that the current revision did not change while it "
+                "was read."
+            )
+        if outcome.undiffable is not None:
+            notes.append(
+                "The versions differ, but "
+                + (
+                    "binary content"
+                    if outcome.undiffable == "binary"
+                    else "content that is not UTF-8 text"
+                )
+                + " is not shown as a diff."
+            )
+        return DiffVersionsResponse(
+            **common,
+            result="equal" if outcome.equal else "different",
+            diff=outcome.diff,
+            diff_omitted_reason=outcome.undiffable,
+            change_kinds=list(outcome.change_kinds),
+            truncated=outcome.truncated,
+            notes=notes,
         )
 
     @mcp.tool(

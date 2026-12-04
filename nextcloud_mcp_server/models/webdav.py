@@ -527,6 +527,94 @@ class ReadVersionResponse(ReadFileResponse):
     )
 
 
+class VersionDiffSide(BaseModel):
+    """One side of a version comparison."""
+
+    version_id: str = Field(description="Version id from nc_webdav_list_versions")
+    is_current: bool = Field(
+        description="True when this side is the file's current content"
+    )
+    modified: Optional[str] = Field(None, description="Last-modified of this version")
+    size: Optional[int] = Field(
+        None, description="Bytes read and compared, None when not read"
+    )
+    content_type: Optional[str] = Field(None, description="MIME type of this version")
+    revision_etag: Optional[str] = Field(
+        None,
+        description=(
+            "Revision id of this version. Not the live file's ETag: never pass it "
+            "as nc_webdav_write_file's if_match"
+        ),
+    )
+    etag: Optional[str] = Field(
+        None,
+        description=(
+            "The live file's ETag, set only when is_current is true and the "
+            "content read matched it"
+        ),
+    )
+    label: Optional[str] = Field(None, description="Version label, when set")
+    author: Optional[str] = Field(
+        None, description="User id of whoever created this revision, when recorded"
+    )
+
+
+class DiffVersionsResponse(BaseResponse):
+    """Comparison of two versions of one file. Nothing is changed by it."""
+
+    path: str = Field(description="Path the versions belong to")
+    file_id: str = Field(description="Nextcloud file id")
+    from_version: VersionDiffSide = Field(description="The side the diff starts from")
+    to_version: VersionDiffSide = Field(description="The side the diff leads to")
+    result: Literal["equal", "different", "not_compared"] = Field(
+        description=(
+            "equal or different refers to the complete content of both sides, "
+            "byte for byte, never to the shown diff. not_compared means at least "
+            "one side could not be read in full (see not_compared_reason)"
+        )
+    )
+    not_compared_reason: Optional[
+        Literal["too_large", "content_missing", "changed_during_read"]
+    ] = Field(
+        None,
+        description=(
+            "too_large: a side exceeds the size limit. content_missing: a "
+            "historical version has no stored content (it may have expired). "
+            "changed_during_read: the file changed while it was read, list its "
+            "versions again"
+        ),
+    )
+    diff: Optional[str] = Field(
+        None,
+        description=(
+            "Unified diff from from_version to to_version. Lines keep their "
+            "endings, so CRLF, trailing whitespace and a missing final newline "
+            "show as changed lines. Empty when equal, None when no text diff "
+            "can be shown"
+        ),
+    )
+    diff_omitted_reason: Optional[Literal["binary", "not_utf8"]] = Field(
+        None,
+        description="Why the sides differ but no text diff is shown",
+    )
+    change_kinds: List[
+        Literal["bom", "line_endings", "final_newline", "whitespace_only"]
+    ] = Field(
+        default_factory=list,
+        description=(
+            "Changes that are hard to see in a rendered diff line, found on the "
+            "complete content"
+        ),
+    )
+    context_lines: int = Field(description="Unchanged lines shown around a change")
+    truncated: bool = Field(
+        False, description="True when the diff was cut off at the response limit"
+    )
+    notes: List[str] = Field(
+        default_factory=list, description="Explanations of the result, if any"
+    )
+
+
 class RestoreVersionResponse(BaseResponse):
     """Outcome of rolling a file back to an earlier version."""
 
