@@ -6,8 +6,12 @@ else about the tool changes, and it still returns the same ``BaseResponse`` mode
 
 The links live in the response body rather than in the result's ``_meta`` because
 ``_meta`` is dropped by every MCP client today, whereas MCPServer serialises the
-model into both ``content`` and ``structuredContent``. See
-``docs/ADR-035-tool-response-deep-links.md``.
+model into both ``content`` and ``structuredContent``.
+
+Links to an app's page (a note, a Deck board, a collective) carry ``/index.php``
+only when the instance does not serve pretty URLs, as its
+``core.mod-rewrite-working`` capability reports; see the route constants below.
+See ``docs/ADR-035-tool-response-deep-links.md``.
 """
 
 import functools
