@@ -66,7 +66,10 @@ if TYPE_CHECKING:
 from nextcloud_mcp_server.vector.document_path_store import DocumentPathStore
 from nextcloud_mcp_server.vector.sharing_state import (
     ACL_PRINCIPALS_KEY,
+    VERSION_CLAIMED,
+    VERSION_NEEDS_INDEX,
     claim_existing_index,
+    claim_shared_version,
     reconcile_document_path,
     user_principal,
 )
@@ -489,8 +492,11 @@ def _record_suppressed_deletions(
         record_vector_sync_deletions_suppressed(mode, suppressed)
 
 
-def _indexed_files_scroll_filter(user_id: str) -> Filter:
-    """Filter selecting a user's readable indexed file points for deletion tracking.
+def _indexed_files_scroll_filter(user_id: str, doc_type: str = "file") -> Filter:
+    """Filter selecting a user's readable indexed points for deletion tracking.
+
+    Used for files and for the shared text types (``SHARED_TEXT_DOC_TYPES``:
+    Deck cards, notes), whose point ids are user-agnostic in the same way.
 
     Keyed on ``acl_principals`` (the observed-access set), **not** the immutable
     ``user_id`` indexer stamp. Chunk point IDs are user-agnostic, so a file shared
@@ -519,7 +525,7 @@ def _indexed_files_scroll_filter(user_id: str) -> Filter:
     mirrors ``release_document_for_user``'s own legacy ``user_id`` fallback.
     """
     return Filter(
-        must=[FieldCondition(key="doc_type", match=MatchValue(value="file"))],
+        must=[FieldCondition(key="doc_type", match=MatchValue(value=doc_type))],
         should=[
             # Modern points: I am an observed reader of this shared document.
             FieldCondition(
@@ -987,12 +993,10 @@ async def scan_user_documents(
             indexed_doc_ids = await _scroll_doc_ids(
                 qdrant_client,
                 collection_name=get_settings().get_collection_name(),
-                scroll_filter=Filter(
-                    must=[
-                        FieldCondition(key="user_id", match=MatchValue(value=user_id)),
-                        FieldCondition(key="doc_type", match=MatchValue(value="note")),
-                    ]
-                ),
+                # Keyed on acl_principals, not user_id: a note in a shared
+                # folder has one user-agnostic point set (see
+                # _indexed_files_scroll_filter).
+                scroll_filter=_indexed_files_scroll_filter(user_id, "note"),
             )
 
             logger.debug("Found %s indexed documents in Qdrant", len(indexed_doc_ids))
@@ -1640,6 +1644,34 @@ async def scan_user_documents(
             logger.debug("No changes detected for %s", user_id)
 
 
+async def _shared_text_needs_indexing(
+    doc_id: str, doc_type: str, user_id: str, modified_at: int
+) -> bool:
+    """Whether this user's scan must queue a shared text document (card, note).
+
+    Wraps ``claim_shared_version``: an already-indexed version is claimed for
+    the user (their principal is added, nothing is embedded) and a version
+    another reader queued recently is left alone; only a missing, outdated or
+    stale-queued document is queued. A placeholder is stale after five scan
+    intervals, as in the per-user check this replaces.
+    """
+    outcome = await claim_shared_version(
+        doc_id,
+        doc_type,
+        user_id,
+        modified_at,
+        stale_after=get_settings().vector_sync_scan_interval * 5,
+    )
+    if outcome == VERSION_CLAIMED:
+        logger.debug(
+            "%s %s already indexed in tenant; access recorded for %s",
+            doc_type,
+            doc_id,
+            user_id,
+        )
+    return outcome == VERSION_NEEDS_INDEX
+
+
 async def scan_notes(
     user_id: str,
     send_stream: TaskProducer,
@@ -1673,91 +1705,34 @@ async def scan_notes(
         nextcloud_doc_ids.add(doc_id)
         modified_at = note.get("modified", 0)
 
-        if initial_sync:
-            # Send everything on first sync - write placeholder first
-            await write_placeholder_point(
+        if not initial_sync:
+            # If document reappeared, remove from potentially_deleted
+            _potentially_deleted.pop((user_id, doc_id, "note"), None)
+
+        # Tenant-wide check (a note in a shared folder is one point set for
+        # every reader), also on the first sync so a new user does not embed a
+        # note another user already indexed.
+        if not await _shared_text_needs_indexing(doc_id, "note", user_id, modified_at):
+            continue
+
+        # Write placeholder before queuing
+        await write_placeholder_point(
+            doc_id=doc_id,
+            doc_type="note",
+            user_id=user_id,
+            modified_at=modified_at,
+            etag=note.get("etag", ""),
+        )
+        await send_stream.send(
+            DocumentTask(
+                user_id=user_id,
                 doc_id=doc_id,
                 doc_type="note",
-                user_id=user_id,
+                operation="index",
                 modified_at=modified_at,
-                etag=note.get("etag", ""),
             )
-            await send_stream.send(
-                DocumentTask(
-                    user_id=user_id,
-                    doc_id=doc_id,
-                    doc_type="note",
-                    operation="index",
-                    modified_at=modified_at,
-                )
-            )
-            queued += 1
-        else:
-            # Incremental sync: check if document exists and compare modified_at
-            # If document reappeared, remove from potentially_deleted
-            doc_key = (user_id, doc_id, "note")
-            if doc_key in _potentially_deleted:
-                logger.debug(
-                    "Document %s reappeared, removing from deletion grace period",
-                    doc_id,
-                )
-                del _potentially_deleted[doc_key]
-
-            # Query Qdrant for existing entry (placeholder or real)
-            existing_metadata = await query_document_metadata(
-                doc_id=doc_id, doc_type="note", user_id=user_id
-            )
-
-            # Send if never indexed or modified since last index
-            # Compare against stored modified_at (not indexed_at!)
-            needs_indexing = False
-            if existing_metadata is None:
-                # Never seen before
-                needs_indexing = True
-            elif existing_metadata.get("modified_at", 0) < modified_at:
-                # Document modified since last indexing
-                needs_indexing = True
-            elif existing_metadata.get("is_placeholder", False):
-                # Placeholder exists - check if it's stale (processing may have failed)
-                # Only requeue if placeholder is older than 5x scan interval
-                # (Large PDFs can take 3-4 minutes to process)
-                queued_at = existing_metadata.get("queued_at", 0)
-                placeholder_age = time.time() - queued_at
-                stale_threshold = get_settings().vector_sync_scan_interval * 5
-                if placeholder_age > stale_threshold:
-                    logger.debug(
-                        "Found stale placeholder for note %s (age=%ss), requeuing",
-                        doc_id,
-                        format(placeholder_age, ".1f"),
-                    )
-                    needs_indexing = True
-                else:
-                    logger.debug(
-                        "Skipping note %s with recent placeholder (age=%ss < %ss)",
-                        doc_id,
-                        format(placeholder_age, ".1f"),
-                        format(stale_threshold, ".1f"),
-                    )
-
-            if needs_indexing:
-                # Write placeholder before queuing
-                await write_placeholder_point(
-                    doc_id=doc_id,
-                    doc_type="note",
-                    user_id=user_id,
-                    modified_at=modified_at,
-                    etag=note.get("etag", ""),
-                )
-                await send_stream.send(
-                    DocumentTask(
-                        user_id=user_id,
-                        doc_id=doc_id,
-                        doc_type="note",
-                        operation="index",
-                        modified_at=modified_at,
-                    )
-                )
-                queued += 1
+        )
+        queued += 1
 
     # Log and record metrics after streaming
     logger.info("[SCAN-%s] Found %s notes for %s", scan_id, note_count, user_id)
@@ -2387,12 +2362,10 @@ async def scan_deck_cards(
         indexed_card_ids = await _scroll_doc_ids(
             qdrant_client,
             collection_name=settings.get_collection_name(),
-            scroll_filter=Filter(
-                must=[
-                    FieldCondition(key="user_id", match=MatchValue(value=user_id)),
-                    FieldCondition(key="doc_type", match=MatchValue(value="deck_card")),
-                ]
-            ),
+            # Keyed on acl_principals, not user_id: a card on a shared board has
+            # one user-agnostic point set, so a reader who never embedded it
+            # must still release its access when the card leaves its view.
+            scroll_filter=_indexed_files_scroll_filter(user_id, "deck_card"),
         )
         logger.debug("Found %s indexed deck cards in Qdrant", len(indexed_card_ids))
 
@@ -2438,75 +2411,37 @@ async def scan_deck_cards(
                 # Use lastModified timestamp if available
                 modified_at = card.lastModified or 0
 
-                if initial_sync:
-                    # Send everything on first sync - write placeholder first
-                    await write_placeholder_point(
+                if not initial_sync:
+                    # If the card reappeared, end its deletion grace period
+                    _potentially_deleted.pop((user_id, doc_id, "deck_card"), None)
+
+                # Tenant-wide check: a card on a shared board is one point set
+                # for every member, so the per-user check made each member's
+                # scan re-embed it (and take over its user_id) in turn. Runs on
+                # the first sync too, so a new member claims cards that are
+                # already indexed instead of embedding them again.
+                if not await _shared_text_needs_indexing(
+                    doc_id, "deck_card", user_id, modified_at
+                ):
+                    continue
+
+                await write_placeholder_point(
+                    doc_id=doc_id,
+                    doc_type="deck_card",
+                    user_id=user_id,
+                    modified_at=modified_at,
+                )
+                await send_stream.send(
+                    DocumentTask(
+                        user_id=user_id,
                         doc_id=doc_id,
                         doc_type="deck_card",
-                        user_id=user_id,
+                        operation="index",
                         modified_at=modified_at,
+                        metadata={"board_id": board.id, "stack_id": stack.id},
                     )
-                    await send_stream.send(
-                        DocumentTask(
-                            user_id=user_id,
-                            doc_id=doc_id,
-                            doc_type="deck_card",
-                            operation="index",
-                            modified_at=modified_at,
-                            metadata={"board_id": board.id, "stack_id": stack.id},
-                        )
-                    )
-                    queued += 1
-                else:
-                    # Incremental sync: check if card exists and compare modified_at
-                    doc_key = (user_id, doc_id, "deck_card")
-                    if doc_key in _potentially_deleted:
-                        logger.debug(
-                            "Deck card %s reappeared, removing from deletion grace period",
-                            doc_id,
-                        )
-                        del _potentially_deleted[doc_key]
-
-                    # Query Qdrant for existing entry
-                    existing_metadata = await query_document_metadata(
-                        doc_id=doc_id, doc_type="deck_card", user_id=user_id
-                    )
-
-                    needs_indexing = False
-                    if existing_metadata is None:
-                        needs_indexing = True
-                    elif existing_metadata.get("modified_at", 0) < modified_at:
-                        needs_indexing = True
-                    elif existing_metadata.get("is_placeholder", False):
-                        queued_at = existing_metadata.get("queued_at", 0)
-                        placeholder_age = time.time() - queued_at
-                        stale_threshold = settings.vector_sync_scan_interval * 5
-                        if placeholder_age > stale_threshold:
-                            logger.debug(
-                                "Found stale placeholder for deck card %s (age=%ss), requeuing",
-                                doc_id,
-                                format(placeholder_age, ".1f"),
-                            )
-                            needs_indexing = True
-
-                    if needs_indexing:
-                        await write_placeholder_point(
-                            doc_id=doc_id,
-                            doc_type="deck_card",
-                            user_id=user_id,
-                            modified_at=modified_at,
-                        )
-                        await send_stream.send(
-                            DocumentTask(
-                                user_id=user_id,
-                                doc_id=doc_id,
-                                doc_type="deck_card",
-                                operation="index",
-                                modified_at=modified_at,
-                                metadata={"board_id": board.id, "stack_id": stack.id},
-                            )
-                        )
-                        queued += 1
+                )
+                queued += 1
 
     logger.info(
         "[SCAN-%s] Found %s deck cards (non-archived) for %s",
