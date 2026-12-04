@@ -30,8 +30,8 @@ from nextcloud_mcp_server.links import file_url
 from nextcloud_mcp_server.models.webdav import ViewImageResponse
 from nextcloud_mcp_server.observability.metrics import instrument_tool
 from nextcloud_mcp_server.server.tag_exclusion import (
+    file_access_policy,
     get_excluded_file_paths,
-    is_path_excluded,
 )
 from nextcloud_mcp_server.utils.image_view import (
     DEFAULT_MAX_SIZE,
@@ -160,9 +160,10 @@ async def nc_webdav_view_image(
         )
 
     client = await get_client(ctx)
-    excluded = await get_excluded_file_paths(client.webdav)
-    if is_path_excluded(path, excluded):
-        raise ToolError(f"Access denied: {path!r} is tagged with an excluded tag")
+    policy = await file_access_policy(
+        client.webdav, await get_excluded_file_paths(client.webdav)
+    )
+    policy.check(path)
 
     source: Literal["preview", "original"] = "preview"
     try:

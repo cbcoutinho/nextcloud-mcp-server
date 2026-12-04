@@ -37,8 +37,8 @@ from nextcloud_mcp_server.observability.metrics import (
 )
 from nextcloud_mcp_server.observability.tracing import trace_operation
 from nextcloud_mcp_server.server.tag_exclusion import (
+    file_access_policy,
     get_excluded_file_paths,
-    is_path_excluded,
 )
 from nextcloud_mcp_server.vector import payload_keys
 from nextcloud_mcp_server.vector.dead_letter import is_dead_lettered
@@ -1146,17 +1146,24 @@ async def scan_user_documents(
                     e,
                 )
                 excluded_paths = set()
-            if excluded_paths:
+            # ALLOWED_TAGS fails closed: if it cannot be resolved, raise into
+            # the handler below, which skips both indexing and the deletion
+            # reconcile for this pass, so a lookup outage evicts nothing.
+            policy = await file_access_policy(nc_client.webdav, excluded_paths)
+            if policy.deny_all:
+                raise RuntimeError(
+                    "ALLOWED_TAGS lookup failed; indexing no files this pass"
+                )
+            if policy.active:
                 before = len(tagged_files)
                 tagged_files = [
-                    f
-                    for f in tagged_files
-                    if not is_path_excluded(f.get("path", ""), excluded_paths)
+                    f for f in tagged_files if policy.permits(f.get("path", ""))
                 ]
                 skipped = before - len(tagged_files)
                 if skipped:
                     logger.info(
-                        "[SCAN-%s] Skipped %d tagged file(s) under EXCLUDED_TAGS paths",
+                        "[SCAN-%s] Skipped %d tagged file(s) under EXCLUDED_TAGS "
+                        "paths or outside ALLOWED_TAGS",
                         scan_id,
                         skipped,
                     )

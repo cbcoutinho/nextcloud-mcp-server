@@ -42,8 +42,8 @@ from nextcloud_mcp_server.links import file_url
 from nextcloud_mcp_server.models.webdav import DownloadFileResponse
 from nextcloud_mcp_server.observability.metrics import instrument_tool
 from nextcloud_mcp_server.server.tag_exclusion import (
+    file_access_policy,
     get_excluded_file_paths,
-    is_path_excluded,
     resolve_tool_file_info,
 )
 from nextcloud_mcp_server.utils.text_edit import normalize_content_type
@@ -198,12 +198,17 @@ async def nc_files_get_file_resource(file_id: int, etag: str, ctx: Context) -> b
     rows = await client.webdav.find_files_by_ids([file_id])
     if not rows:
         raise _not_found(file_id)
-    excluded = await get_excluded_file_paths(client.webdav)
-    # A file shared twice has a row per path. One excluded path is enough.
-    if any(is_path_excluded(str(r.get("path", "")), excluded) for r in rows):
-        logger.info("Refused a read of file %s: excluded by tag", file_id)
+    policy = await file_access_policy(
+        client.webdav, await get_excluded_file_paths(client.webdav)
+    )
+    # A file shared twice has a row per path. One excluded path is enough to
+    # refuse; with ALLOWED_TAGS set, one allowed path is needed.
+    paths = [str(r.get("path", "")) for r in rows]
+    if not policy.permits_any(paths):
+        logger.info("Refused a read of file %s: excluded or not allowed", file_id)
         raise _not_found(file_id)
-    path = str(rows[0]["path"])
+    # Read through a path the policy permits, never a denied one.
+    path = next(p for p in paths if policy.permits(p))
 
     try:
         info: dict[str, Any] | None = await client.webdav.get_file_info(path)

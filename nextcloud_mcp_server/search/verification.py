@@ -38,6 +38,10 @@ dropped+evicted when it is not tagged, not in the user's tree (deleted or
 unshared), or under an ``EXCLUDED_TAGS`` folder — not on a per-file 403/404.
 A failed tag fetch still fails open. See ``_verify_files`` for the full
 contract.
+
+``ALLOWED_TAGS`` is checked after the verifiers, and fails closed: a file
+result outside the allowlist, or every file result when the allowlist lookup
+fails, is withheld without eviction (``_allowlist_withheld_files``).
 """
 
 import logging
@@ -683,6 +687,49 @@ async def _verify_mail_messages(
     return accessible
 
 
+async def _allowlist_withheld_files(
+    client: NextcloudClientProtocol, results: list[SearchResult]
+) -> set[str]:
+    """doc_ids of the file results ``ALLOWED_TAGS`` does not permit.
+
+    Empty, with no request made, when ``ALLOWED_TAGS`` is not set. Otherwise
+    fails closed: if the allowlist or the path lookup fails, every file result
+    is withheld. A file reachable at several paths needs one allowed path and
+    no excluded one (``FileAccessPolicy.permits_any``). A malformed doc_id
+    cannot be looked up, so it is withheld too.
+    """
+    # Lazy import: same import cycle as in _verify_files.
+    from nextcloud_mcp_server.server.tag_exclusion import (  # noqa: PLC0415
+        get_allowed_tag_names,
+        get_file_access_policy,
+    )
+
+    if not get_allowed_tag_names():
+        return set()
+    file_ids = {r.id for r in results if r.doc_type == "file"}
+    if not file_ids:
+        return set()
+    valid = sorted(int(i) for i in file_ids if is_valid_nextcloud_doc_id(i))
+    try:
+        policy = await get_file_access_policy(client.webdav)
+        if policy.deny_all:
+            return file_ids
+        rows = await client.webdav.find_files_by_ids(valid) if valid else []
+    except Exception:
+        logger.warning(
+            "ALLOWED_TAGS check failed during verification; withholding all %d "
+            "file result(s) without eviction",
+            len(file_ids),
+            exc_info=True,
+        )
+        return file_ids
+    paths: dict[str, list[str]] = {}
+    for row in rows:
+        if row.get("file_id") is not None:
+            paths.setdefault(str(row["file_id"]), []).append(str(row.get("path", "")))
+    return {i for i in file_ids if not policy.permits_any(paths.get(i, []))}
+
+
 _VERIFIERS: dict[str, BatchVerifier] = {
     "note": _verify_notes,
     "file": _verify_files,
@@ -879,6 +926,14 @@ async def verify_search_results(
     # are dropped together (dedup happened before verification, but the result
     # list still contains all chunks).
     kept = [r for r in results if (r.id, r.doc_type) not in inaccessible]
+
+    # ALLOWED_TAGS: withhold file results outside the allowlist. Not added to
+    # ``inaccessible``, so nothing is evicted for it: a lookup failure must not
+    # wipe the index, and a file that left the allowlist is reconciled by the
+    # scanner's sweep.
+    withheld = await _allowlist_withheld_files(client, kept)
+    if withheld:
+        kept = [r for r in kept if not (r.doc_type == "file" and r.id in withheld)]
 
     # Lazy eviction.
     #

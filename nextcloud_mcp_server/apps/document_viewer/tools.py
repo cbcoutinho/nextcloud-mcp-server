@@ -47,6 +47,7 @@ from nextcloud_mcp_server.redaction.pdf import (
     stage,
 )
 from nextcloud_mcp_server.server.tag_exclusion import (
+    file_access_policy,
     get_excluded_file_paths,
     is_path_excluded,
 )
@@ -159,11 +160,17 @@ async def _resolve(ctx: Context, file_id: int) -> tuple[Any, dict[str, Any]]:
         raise ValueError(f"File {file_id} not found or not accessible")
     # No requests when EXCLUDED_TAGS is empty: the lookup returns early.
     excluded = await get_excluded_file_paths(client.webdav)
-    if any(is_path_excluded(str(r.get("path", "")), excluded) for r in rows):
+    paths = [str(r.get("path", "")) for r in rows]
+    if any(is_path_excluded(p, excluded) for p in paths):
         raise ValueError(
             f"Access denied: file {file_id} is tagged with an excluded tag"
         )
-    return client, rows[0]
+    # ALLOWED_TAGS: one allowed path is needed, and the answer for a file
+    # outside the allowlist is the same as for a missing one.
+    policy = await file_access_policy(client.webdav, excluded)
+    if not policy.permits_any(paths):
+        raise ValueError(f"File {file_id} not found or not accessible")
+    return client, next(r for r, p in zip(rows, paths) if policy.permits(p))
 
 
 def _result(text: str, structured: dict[str, Any]) -> CallToolResult:

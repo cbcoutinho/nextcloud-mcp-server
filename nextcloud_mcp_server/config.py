@@ -623,6 +623,10 @@ _DEFAULTS: dict[str, Any] = {
     # Nextcloud system tag names. Files/folders carrying any of these tags
     # are hidden from WebDAV MCP tools. Empty = feature off.
     "excluded_tags": "",
+    # Tag-based allowlist (GH #2051): comma-separated system tag names. When
+    # set, the file tools only show files carrying one of these tags (directly
+    # or through an ancestor folder), failing closed. Empty = feature off.
+    "allowed_tags": "",
     # Operator-level tool removal: comma-separated MCP tool names (or a TOML
     # list) unregistered at startup on both transports. Empty = feature off.
     # See server/disabled_tools.py.
@@ -1806,6 +1810,11 @@ class Settings:
     # Nextcloud system tag names. Files/folders carrying any of these tags
     # are hidden from WebDAV MCP tools.
     excluded_tags: str = ""
+
+    # Tag-based allowlist (GH #2051, server/tag_exclusion.py): comma-separated
+    # system tag names. When set, the file tools fail closed to files carrying
+    # one of these tags, directly or through an ancestor folder.
+    allowed_tags: str = ""
 
     # MCP_DISABLED_TOOLS: tool names removed at startup (server/disabled_tools.py).
     # A string ("a, b") or, from TOML syntax, a list (["a", "b"]).

@@ -134,6 +134,7 @@ from nextcloud_mcp_server.server import (
 from nextcloud_mcp_server.server.auth_tools import register_auth_tools
 from nextcloud_mcp_server.server.disabled_tools import remove_disabled_tools
 from nextcloud_mcp_server.server.oauth_tools import register_oauth_tools
+from nextcloud_mcp_server.server.tag_exclusion import log_allowlist_mode
 from nextcloud_mcp_server.utils.parsing import split_csv
 
 # The vector/semantic-search stack (vector/, search/, document_processors/,
@@ -2039,6 +2040,7 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
     # below wraps list_tools, so they are gone for every token and from
     # scopes_supported.
     remove_disabled_tools(mcp, settings.mcp_disabled_tools)
+    log_allowlist_mode()
 
     # Override list_tools to filter based on user's token scopes (OAuth mode only)
     if oauth_enabled:

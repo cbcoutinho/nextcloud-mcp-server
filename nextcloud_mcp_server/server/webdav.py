@@ -62,8 +62,10 @@ from nextcloud_mcp_server.models.webdav import (
 )
 from nextcloud_mcp_server.observability.metrics import instrument_tool
 from nextcloud_mcp_server.server.tag_exclusion import (
+    FileAccessPolicy,
+    file_access_policy,
     get_excluded_file_paths,
-    is_path_excluded,
+    protected_tag_names,
     resolve_tool_file_info,
 )
 from nextcloud_mcp_server.server.webdav_download import (
@@ -414,6 +416,30 @@ def _file_version(v: dict[str, Any]) -> FileVersion:
     )
 
 
+async def _access_policy(client: "NextcloudClient") -> FileAccessPolicy:
+    """This call's ``EXCLUDED_TAGS``/``ALLOWED_TAGS`` policy.
+
+    Resolves the excluded paths through this module's
+    ``get_excluded_file_paths``, so the request count with ``ALLOWED_TAGS``
+    empty is unchanged.
+    """
+    excluded = await get_excluded_file_paths(client.webdav)
+    return await file_access_policy(client.webdav, excluded)
+
+
+def _refuse_protected_tag(tag: str) -> None:
+    """Refuse a tag named in ``ALLOWED_TAGS`` or ``EXCLUDED_TAGS``.
+
+    Only while ``ALLOWED_TAGS`` is set: attaching an allowed tag, or removing
+    an excluded one, would let the caller widen its own access.
+    """
+    if tag.strip().casefold() in protected_tag_names():
+        raise ToolError(
+            f"Tag {tag!r} controls file access for this server and cannot be "
+            "attached or removed through it"
+        )
+
+
 async def _resolve_file_id(client: "NextcloudClient", path: str) -> int:
     """Resolve ``path`` to the numeric file ID the DAV collections are keyed by.
 
@@ -424,9 +450,8 @@ async def _resolve_file_id(client: "NextcloudClient", path: str) -> int:
         ToolError: If the path is excluded by tag, resolves to nothing, or
             resolves to something that is not a numeric file id.
     """
-    excluded = await get_excluded_file_paths(client.webdav)
-    if is_path_excluded(path, excluded):
-        raise ToolError(f"Access denied: {path!r} is tagged with an excluded tag")
+    policy = await _access_policy(client)
+    policy.check(path)
 
     file_id = await client.webdav.get_fileid(path)
     if file_id is None:
@@ -491,17 +516,17 @@ def configure_webdav_tools(mcp: MCPServer):
 
         # Resolve once and use for both the path-itself guard and the
         # children filter below.
-        excluded = await get_excluded_file_paths(client.webdav)
-        if is_path_excluded(path, excluded):
-            raise ToolError(f"Access denied: {path!r} is tagged with an excluded tag")
+        policy = await _access_policy(client)
+        # With ALLOWED_TAGS set, the folders above an allowed folder may be
+        # listed (and listed in), so a client can navigate down to it.
+        policy.check(path, navigable=True)
 
         items = await client.webdav.list_directory(path)
 
-        # Filter out child files/folders carrying an excluded tag.
-        if excluded:
-            items = [
-                i for i in items if not is_path_excluded(i.get("path", ""), excluded)
-            ]
+        # Filter out child files/folders carrying an excluded tag, and those
+        # neither allowed nor above an allowed folder.
+        if policy.active:
+            items = [i for i in items if policy.is_navigable(i.get("path", ""))]
 
         # Convert to FileInfo models
         file_infos = [FileInfo(**item) for item in items]
@@ -665,9 +690,8 @@ def configure_webdav_tools(mcp: MCPServer):
         client = await get_client(ctx)
 
         # Block reads of paths carrying an excluded tag.
-        excluded = await get_excluded_file_paths(client.webdav)
-        if is_path_excluded(path, excluded):
-            raise ToolError(f"Access denied: {path!r} is tagged with an excluded tag")
+        policy = await _access_policy(client)
+        policy.check(path)
 
         # Nextcloud's /f/ route needs the fileid, and a WebDAV GET does not
         # return one -- only a PUT sends OC-FileId -- so it costs a Depth-0
@@ -1014,9 +1038,8 @@ def configure_webdav_tools(mcp: MCPServer):
         client = await get_client(ctx)
 
         # Block writes to excluded paths.
-        excluded = await get_excluded_file_paths(client.webdav)
-        if is_path_excluded(path, excluded):
-            raise ToolError(f"Access denied: {path!r} is tagged with an excluded tag")
+        policy = await _access_policy(client)
+        policy.check(path)
 
         # Handle base64 encoded content
         if content_type and "base64" in content_type.lower():
@@ -1123,9 +1146,8 @@ def configure_webdav_tools(mcp: MCPServer):
         """
         client = await get_client(ctx)
 
-        excluded = await get_excluded_file_paths(client.webdav)
-        if is_path_excluded(path, excluded):
-            raise ToolError(f"Access denied: {path!r} is tagged with an excluded tag")
+        policy = await _access_policy(client)
+        policy.check(path)
 
         # Imported lazily for the same reason as in nc_webdav_read_file: the
         # spool helpers live in the ingest layer, which startup must not load.
@@ -1264,12 +1286,13 @@ def configure_webdav_tools(mcp: MCPServer):
         client = await get_client(ctx)
 
         # Block directory creation at or inside excluded paths.
-        excluded = await get_excluded_file_paths(client.webdav)
-        if is_path_excluded(path, excluded):
+        policy = await _access_policy(client)
+        if policy.is_excluded(path):
             raise ToolError(
                 f"Access denied: {path!r} is or is inside a path tagged "
                 "with an excluded tag"
             )
+        policy.check(path)
 
         return await client.webdav.create_directory(path)
 
@@ -1298,9 +1321,8 @@ def configure_webdav_tools(mcp: MCPServer):
         client = await get_client(ctx)
 
         # Block deletion of excluded files/directories.
-        excluded = await get_excluded_file_paths(client.webdav)
-        if is_path_excluded(path, excluded):
-            raise ToolError(f"Access denied: {path!r} is tagged with an excluded tag")
+        policy = await _access_policy(client)
+        policy.check(path)
 
         return await client.webdav.delete_resource(path)
 
@@ -1348,16 +1370,18 @@ def configure_webdav_tools(mcp: MCPServer):
         client = await get_client(ctx)
 
         # Block moves involving excluded paths on either side.
-        excluded = await get_excluded_file_paths(client.webdav)
-        if is_path_excluded(source_path, excluded):
+        policy = await _access_policy(client)
+        if policy.is_excluded(source_path):
             raise ToolError(
                 f"Access denied: source {source_path!r} is tagged with an excluded tag"
             )
-        if is_path_excluded(destination_path, excluded):
+        if policy.is_excluded(destination_path):
             raise ToolError(
                 f"Access denied: destination {destination_path!r} is or is "
                 "inside a path tagged with an excluded tag"
             )
+        policy.check(source_path)
+        policy.check(destination_path)
 
         result = await client.webdav.move_resource(
             source_path,
@@ -1419,16 +1443,18 @@ def configure_webdav_tools(mcp: MCPServer):
         client = await get_client(ctx)
 
         # Block copies involving excluded paths on either side.
-        excluded = await get_excluded_file_paths(client.webdav)
-        if is_path_excluded(source_path, excluded):
+        policy = await _access_policy(client)
+        if policy.is_excluded(source_path):
             raise ToolError(
                 f"Access denied: source {source_path!r} is tagged with an excluded tag"
             )
-        if is_path_excluded(destination_path, excluded):
+        if policy.is_excluded(destination_path):
             raise ToolError(
                 f"Access denied: destination {destination_path!r} is or is "
                 "inside a path tagged with an excluded tag"
             )
+        policy.check(source_path)
+        policy.check(destination_path)
 
         result = await client.webdav.copy_resource(
             source_path,
@@ -1482,11 +1508,13 @@ def configure_webdav_tools(mcp: MCPServer):
         client = await get_client(ctx)
 
         # Resolve once and use for both the scope guard and the result filter.
-        excluded = await get_excluded_file_paths(client.webdav)
-        if scope and is_path_excluded(scope, excluded):
+        policy = await _access_policy(client)
+        if scope and policy.is_excluded(scope):
             raise ToolError(
                 f"Access denied: scope {scope!r} is tagged with an excluded tag"
             )
+        if scope:
+            policy.check(scope, navigable=True)
 
         # Build where conditions based on filters
         conditions = []
@@ -1541,10 +1569,8 @@ def configure_webdav_tools(mcp: MCPServer):
         )
 
         # Filter out tagged-excluded paths from the result set.
-        if excluded:
-            results = [
-                r for r in results if not is_path_excluded(r.get("path", ""), excluded)
-            ]
+        if policy.active:
+            results = [r for r in results if policy.permits(r.get("path", ""))]
 
         # Convert to FileInfo models
         file_infos = [FileInfo(**result) for result in results]
@@ -1589,18 +1615,18 @@ def configure_webdav_tools(mcp: MCPServer):
             SearchFilesResponse with list of matching files
         """
         client = await get_client(ctx)
-        excluded = await get_excluded_file_paths(client.webdav)
-        if scope and is_path_excluded(scope, excluded):
+        policy = await _access_policy(client)
+        if scope and policy.is_excluded(scope):
             raise ToolError(
                 f"Access denied: scope {scope!r} is tagged with an excluded tag"
             )
+        if scope:
+            policy.check(scope, navigable=True)
         results = await client.webdav.find_by_name(
             pattern=pattern, scope=scope, limit=limit
         )
-        if excluded:
-            results = [
-                r for r in results if not is_path_excluded(r.get("path", ""), excluded)
-            ]
+        if policy.active:
+            results = [r for r in results if policy.permits(r.get("path", ""))]
         file_infos = [FileInfo(**result) for result in results]
         return SearchFilesResponse(
             results=file_infos,
@@ -1633,18 +1659,18 @@ def configure_webdav_tools(mcp: MCPServer):
             SearchFilesResponse with list of matching files
         """
         client = await get_client(ctx)
-        excluded = await get_excluded_file_paths(client.webdav)
-        if scope and is_path_excluded(scope, excluded):
+        policy = await _access_policy(client)
+        if scope and policy.is_excluded(scope):
             raise ToolError(
                 f"Access denied: scope {scope!r} is tagged with an excluded tag"
             )
+        if scope:
+            policy.check(scope, navigable=True)
         results = await client.webdav.find_by_type(
             mime_type=mime_type, scope=scope, limit=limit
         )
-        if excluded:
-            results = [
-                r for r in results if not is_path_excluded(r.get("path", ""), excluded)
-            ]
+        if policy.active:
+            results = [r for r in results if policy.permits(r.get("path", ""))]
         file_infos = [FileInfo(**result) for result in results]
         return SearchFilesResponse(
             results=file_infos,
@@ -1676,16 +1702,16 @@ def configure_webdav_tools(mcp: MCPServer):
             SearchFilesResponse with list of favorite files
         """
         client = await get_client(ctx)
-        excluded = await get_excluded_file_paths(client.webdav)
-        if scope and is_path_excluded(scope, excluded):
+        policy = await _access_policy(client)
+        if scope and policy.is_excluded(scope):
             raise ToolError(
                 f"Access denied: scope {scope!r} is tagged with an excluded tag"
             )
+        if scope:
+            policy.check(scope, navigable=True)
         results = await client.webdav.list_favorites(scope=scope, limit=limit)
-        if excluded:
-            results = [
-                r for r in results if not is_path_excluded(r.get("path", ""), excluded)
-            ]
+        if policy.active:
+            results = [r for r in results if policy.permits(r.get("path", ""))]
         file_infos = [FileInfo(**result) for result in results]
         return SearchFilesResponse(
             results=file_infos,
@@ -1820,12 +1846,14 @@ def configure_webdav_tools(mcp: MCPServer):
         # REPORT once trashed, and no DAV route exposes tags on trash items
         # (verified on NC 32), so its name still lists here. Its tag survives
         # restore, so the read/write guards still cover its content.
-        excluded = await get_excluded_file_paths(client.webdav)
-        if excluded:
+        # With ALLOWED_TAGS set, only entries deleted from an allowed folder
+        # are listed.
+        policy = await _access_policy(client)
+        if policy.active:
             items = [
                 item
                 for item in items
-                if not is_path_excluded(item.get("original_location") or "", excluded)
+                if policy.permits(item.get("original_location") or "")
             ]
 
         entries = [
@@ -1866,15 +1894,20 @@ def configure_webdav_tools(mcp: MCPServer):
         # directly-tagged caveat in nc_webdav_list_trash).
         entries = await client.webdav.list_trash()
         match = next((e for e in entries if e.get("id") == entry_id), None)
+        no_entry = ToolError(f"No trash entry with id {entry_id!r}")
         if match is None:
-            raise ToolError(f"No trash entry with id {entry_id!r}")
+            raise no_entry
 
-        excluded = await get_excluded_file_paths(client.webdav)
+        policy = await _access_policy(client)
         original = match.get("original_location") or ""
-        if is_path_excluded(original, excluded):
+        if policy.is_excluded(original):
             raise ToolError(
                 f"Access denied: {original!r} is tagged with an excluded tag"
             )
+        if not policy.permits(original):
+            # Same answer as an unknown id: nc_webdav_list_trash hides the
+            # entry, so its original location must not leak here either.
+            raise no_entry
 
         await client.webdav.restore_from_trash(entry_id)
         return RestoreFromTrashResponse(entry_id=entry_id)
@@ -2224,11 +2257,10 @@ def configure_webdav_tools(mcp: MCPServer):
 
         # A tag can be attached to an excluded file; the listing must not
         # surface it any more than a directory listing would.
-        excluded = await get_excluded_file_paths(client.webdav)
-        if excluded:
-            files = [
-                f for f in files if not is_path_excluded(f.get("path", ""), excluded)
-            ]
+        # The same goes for a file outside ALLOWED_TAGS.
+        policy = await _access_policy(client)
+        if policy.active:
+            files = [f for f in files if policy.permits(f.get("path", ""))]
 
         return FilesByTagResponse(
             tag=tag,
@@ -2254,6 +2286,7 @@ def configure_webdav_tools(mcp: MCPServer):
             path: Path to the file, relative to the user's files root.
             tag: Tag name.
         """
+        _refuse_protected_tag(tag)
         client = await get_client(ctx)
         file_id = await _resolve_file_id(client, path)
         resolved = await client.webdav.get_or_create_tag(tag)
@@ -2279,6 +2312,7 @@ def configure_webdav_tools(mcp: MCPServer):
             path: Path to the file, relative to the user's files root.
             tag: Tag name.
         """
+        _refuse_protected_tag(tag)
         client = await get_client(ctx)
         file_id = await _resolve_file_id(client, path)
         found = await client.webdav.get_tag_by_name(tag)
