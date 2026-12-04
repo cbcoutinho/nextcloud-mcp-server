@@ -9,7 +9,7 @@ import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import anyio
 from anyio.abc import TaskStatus
@@ -923,6 +923,53 @@ async def _enqueue_deletes_for_disabled_types(
     return queued
 
 
+class AllowlistUnavailable(RuntimeError):
+    """``ALLOWED_TAGS`` could not be resolved; the file scan must stop."""
+
+
+async def _filter_by_file_access(
+    nc_client: NextcloudClient, tagged_files: list[dict[str, Any]], scan_id: int
+) -> list[dict[str, Any]]:
+    """Drop the tagged files the MCP file tools would hide.
+
+    ``EXCLUDED_TAGS`` is defense-in-depth: a folder marked off-limits must not
+    be indexed even if it (or an ancestor) carries the index tag. Its lookup
+    fails open, as before. ``ALLOWED_TAGS`` fails closed: if it cannot be
+    resolved this raises :class:`AllowlistUnavailable`, so the caller indexes
+    nothing and, because the deletion reconcile is skipped too, evicts nothing.
+
+    Raises:
+        AllowlistUnavailable: If the ``ALLOWED_TAGS`` lookup failed.
+    """
+    try:
+        excluded_paths = await get_excluded_file_paths(nc_client.webdav)
+    except Exception as e:
+        logger.warning(
+            "[SCAN-%s] EXCLUDED_TAGS lookup failed (%s); "
+            "proceeding without exclusion filter",
+            scan_id,
+            e,
+        )
+        excluded_paths = set()
+    policy = await file_access_policy(nc_client.webdav, excluded_paths)
+    if policy.deny_all:
+        raise AllowlistUnavailable(
+            "ALLOWED_TAGS lookup failed; indexing no files this pass"
+        )
+    if not policy.active:
+        return tagged_files
+    kept = [f for f in tagged_files if policy.permits(f.get("path", ""))]
+    skipped = len(tagged_files) - len(kept)
+    if skipped:
+        logger.info(
+            "[SCAN-%s] Skipped %d tagged file(s) under EXCLUDED_TAGS paths or "
+            "outside ALLOWED_TAGS",
+            scan_id,
+            skipped,
+        )
+    return kept
+
+
 async def scan_user_documents(
     user_id: str,
     send_stream: TaskProducer,
@@ -1132,41 +1179,12 @@ async def scan_user_documents(
                 )
                 tagged_files = []
 
-            # Apply EXCLUDED_TAGS as defense-in-depth: a folder marked
-            # off-limits via the exclusion tag must not be indexed even if
-            # it (or an ancestor) also carries the include tag. Mirrors the
-            # "exclusion wins" contract enforced by the MCP file tools.
-            try:
-                excluded_paths = await get_excluded_file_paths(nc_client.webdav)
-            except Exception as e:
-                logger.warning(
-                    "[SCAN-%s] EXCLUDED_TAGS lookup failed (%s); "
-                    "proceeding without exclusion filter",
-                    scan_id,
-                    e,
-                )
-                excluded_paths = set()
-            # ALLOWED_TAGS fails closed: if it cannot be resolved, raise into
-            # the handler below, which skips both indexing and the deletion
-            # reconcile for this pass, so a lookup outage evicts nothing.
-            policy = await file_access_policy(nc_client.webdav, excluded_paths)
-            if policy.deny_all:
-                raise RuntimeError(
-                    "ALLOWED_TAGS lookup failed; indexing no files this pass"
-                )
-            if policy.active:
-                before = len(tagged_files)
-                tagged_files = [
-                    f for f in tagged_files if policy.permits(f.get("path", ""))
-                ]
-                skipped = before - len(tagged_files)
-                if skipped:
-                    logger.info(
-                        "[SCAN-%s] Skipped %d tagged file(s) under EXCLUDED_TAGS "
-                        "paths or outside ALLOWED_TAGS",
-                        scan_id,
-                        skipped,
-                    )
+            # EXCLUDED_TAGS / ALLOWED_TAGS: see _filter_by_file_access. An
+            # ALLOWED_TAGS lookup failure raises into the handler below, which
+            # skips both indexing and the deletion reconcile for this pass.
+            tagged_files = await _filter_by_file_access(
+                nc_client, tagged_files, scan_id
+            )
 
             # Escalation-tier fingerprint for the dead-letter skip below, computed
             # once per scan. Lazy import: document_processors.__init__ pulls the
