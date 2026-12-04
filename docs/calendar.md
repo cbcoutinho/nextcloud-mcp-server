@@ -8,8 +8,8 @@
 | `nc_calendar_create_event` | Create a comprehensive calendar event with full feature support (recurring, reminders, attendees, etc.) |
 | `nc_calendar_list_events` | **Enhanced:** List events with advanced filtering (min attendees, duration, categories, status, search across all calendars). `calendar_name` is optional when `search_all_calendars=True`. Filters run before `limit`, the earliest matches are kept, and `truncated: true` means more matched than `limit` |
 | `nc_calendar_get_event` | Get detailed information about a specific event |
-| `nc_calendar_update_event` | Update any aspect of an existing event |
-| `nc_calendar_delete_event` | Delete a calendar event |
+| `nc_calendar_update_event` | Update any aspect of an existing event, or of one occurrence of a recurring event (`recurrence_id`) |
+| `nc_calendar_delete_event` | Delete a calendar event, or cancel one occurrence of a recurring event (`recurrence_id`) |
 | `nc_calendar_create_meeting` | Quick meeting creation with smart defaults |
 | `nc_calendar_get_upcoming_events` | Get upcoming events in the next N days |
 | `nc_calendar_find_availability` | Find free time slots for meetings, from your own calendars plus any attendees' free/busy |
@@ -116,6 +116,46 @@ new_calendar = await nc_calendar_manage_calendar(
     color="#FF5722",
 )
 ```
+
+## One occurrence of a recurring event
+
+A recurring event is one stored object: the series, plus an override for each
+occurrence that differs from it. Without `recurrence_id`,
+`nc_calendar_update_event` and `nc_calendar_delete_event` act on that whole
+object, so on every occurrence. Pass `recurrence_id` to act on one occurrence
+only. Its value is the occurrence's original start, exactly as
+`nc_calendar_list_events` reports it in `recurrence_id`; an instant in another
+UTC offset matches too.
+
+```python
+# The weekly lunch on 24 November moves to the Friday, nothing else changes.
+await nc_calendar_update_event(
+    calendar_name="personal",
+    event_uid="lunch-series-uid",
+    recurrence_id="2026-11-24T12:00:00-08:00",
+    start_datetime="2026-11-27T12:00:00",
+    end_datetime="2026-11-27T13:00:00",
+)
+
+# The one on 1 December is cancelled; the series keeps the rest.
+await nc_calendar_delete_event(
+    calendar_name="personal",
+    event_uid="lunch-series-uid",
+    recurrence_id="2026-12-01T12:00:00-08:00",
+)
+```
+
+- **Update** writes an RFC 5545 override (`RECURRENCE-ID`) that starts as a
+  copy of the occurrence, so fields you leave out keep their values. Updating
+  the same occurrence again edits that override. The series fields
+  (`recurring`, `recurrence_rule`, `recurrence_end_date`) are rejected with
+  `recurrence_id`.
+- **Delete** adds an `EXDATE` to the series, in the series' own value type and
+  zone, and removes any override for that occurrence.
+- A `recurrence_id` that names no occurrence (a typo, a cancelled one, a
+  non-recurring event) is an error. Nothing is written.
+- Series-wide updates and `nc_calendar_get_event` always use the series
+  itself, never one of its overrides, whatever order they are stored in.
 
 ## Finding availability
 

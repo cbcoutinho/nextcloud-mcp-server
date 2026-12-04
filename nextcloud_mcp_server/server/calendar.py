@@ -440,6 +440,7 @@ def configure_calendar_tools(mcp: MCPServer):
         timezone: str | None = None,
         reminders: list[Reminder] | None = None,
         etag: str = "",
+        recurrence_id: str | None = None,
     ):
         """Update any aspect of an existing event.
 
@@ -458,6 +459,15 @@ def configure_calendar_tools(mcp: MCPServer):
 
         Reminders, likewise. Omit them all and the stored alarms survive. Pass
         ``reminders=[]`` to clear them, or a list to replace them wholesale.
+
+        One occurrence of a recurring event: pass ``recurrence_id``, the
+        occurrence's original start exactly as ``nc_calendar_list_events``
+        reports it in ``recurrence_id``. Only that occurrence changes (it gets
+        an RFC 5545 override that starts as a copy of it), and every other
+        occurrence keeps the series' values. Without ``recurrence_id`` the
+        update applies to the whole series. The recurrence parameters
+        (``recurring``, ``recurrence_rule``, ``recurrence_end_date``) describe the
+        series and are rejected together with ``recurrence_id``.
         """
         client = await get_client(ctx)
 
@@ -504,6 +514,13 @@ def configure_calendar_tools(mcp: MCPServer):
         if reminders is not None:
             event_data["reminders"] = _reminders_to_dicts(reminders)
 
+        if recurrence_id:
+            try:
+                return await client.calendar.update_event_occurrence(
+                    calendar_name, event_uid, recurrence_id, event_data, etag
+                )
+            except ValueError as e:
+                raise ToolError(str(e)) from e
         return await client.calendar.update_event(
             calendar_name, event_uid, event_data, etag
         )
@@ -520,8 +537,16 @@ def configure_calendar_tools(mcp: MCPServer):
         calendar_name: str,
         event_uid: str,
         ctx: Context,
+        recurrence_id: str | None = None,
     ) -> DeleteEventResponse:
-        """Delete a calendar event.
+        """Delete a calendar event, or one occurrence of a recurring event.
+
+        Without ``recurrence_id`` the whole stored event is deleted, which for a
+        recurring event is every occurrence. With ``recurrence_id`` (the
+        occurrence's original start, as ``nc_calendar_list_events`` reports it)
+        only that occurrence is cancelled: the series gains an EXDATE and loses
+        any override for it. An unknown or already-cancelled occurrence is an
+        error, never a silent no-op.
 
         A missing event is reported as success (status 404) so retries are safe.
         A server *refusal* — a scheduled/iMIP object, or a stale entry in the
@@ -529,6 +554,22 @@ def configure_calendar_tools(mcp: MCPServer):
         a message explaining the likely cause, rather than raising.
         """
         client = await get_client(ctx)
+        if recurrence_id:
+            try:
+                occurrence = await client.calendar.delete_event_occurrence(
+                    calendar_name, event_uid, recurrence_id
+                )
+            except ValueError as e:
+                raise ToolError(str(e)) from e
+            return DeleteEventResponse(
+                success=True,
+                status_code=occurrence.get("status_code"),
+                message=f"Cancelled the occurrence at {recurrence_id}; the rest "
+                "of the series is unchanged.",
+                deleted_uid=event_uid,
+                calendar_name=calendar_name,
+                recurrence_id=recurrence_id,
+            )
         result = await client.calendar.delete_event(calendar_name, event_uid)
         return DeleteEventResponse(
             success=result.get("success", True),
