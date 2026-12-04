@@ -111,7 +111,7 @@ async def test_present_provisioning_required_elicits_with_url():
     assert result == "accepted"
     ctx.elicit.assert_awaited_once()
     sent_message = ctx.elicit.await_args.kwargs["message"]
-    assert "https://nc.example.com/index.php/apps/astrolabe/settings" in sent_message
+    assert "https://nc.example.com/index.php/settings/user/astrolabe" in sent_message
     assert "nc_auth_provision_access" in sent_message
 
 
@@ -274,3 +274,12 @@ async def test_real_outcomes_record_reason_none(metric_sample, action, outcome):
     assert await _run_provisioning(ctx) == outcome
 
     assert metric_sample(_ELICITATION, labels) - before == 1
+
+
+def test_astrolabe_settings_path_is_the_personal_settings_section():
+    """The link targets core's personal-settings route for the Astrolabe section.
+
+    /index.php/apps/astrolabe/settings is not a page and 404s; the core settings
+    route opens whether pretty URLs are on or off.
+    """
+    assert ASTROLABE_SETTINGS_PATH == "/index.php/settings/user/astrolabe"

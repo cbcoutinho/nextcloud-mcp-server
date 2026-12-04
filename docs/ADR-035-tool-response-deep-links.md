@@ -77,9 +77,45 @@ pretty URLs, because Deck's `router.js` builds its history base from
 `generateUrl()` and assumes that contains `/index.php/`. The server answers the
 redirect route with `linkToRouteAbsolute()`, which leaves `index.php` out exactly
 when pretty URLs are on. The route has existed since Deck 1.6.1 (Nextcloud 23),
-so no supported Deck version lacks it. Board and stack links have no redirect route and keep the
-bug until Deck fixes its router. The decorator stays, because it is still the one
-place every tool's links are filled in.
+so no supported Deck version lacks it. Board and stack links have no redirect
+route; they follow the pretty-URL rule below instead. The decorator stays,
+because it is still the one place every tool's links are filled in.
+
+### 4. App routes follow the instance's pretty-URL setting
+
+**Amended.** A link is one of two kinds of route:
+
+- A **server route** is answered by the server itself, with a redirect or a
+  download: `/index.php/f/{fileid}`, Deck's card redirect route and Deck's
+  attachment route. `/index.php` works on these whether pretty URLs are on or
+  off, so they keep it.
+- An **app route** returns the app's page, and the app's own frontend router
+  then reads the rest of the path, assuming the form the instance uses. Links to
+  a note, a Deck board or stack, and a collective or page in Collectives are
+  app routes. With pretty URLs on, an `/index.php/apps/notes/note/{id}` link lands on
+  a doubled `/apps/notes/index.php/apps/notes/...` path: Notes opens the note
+  viewed last, and Collectives shows no page. With pretty URLs off, the bare
+  `/apps/...` form returns 404. The server answers 200 to the wrong form, so
+  only the link's path shows the bug, not a status check.
+
+Neither form can be hardcoded, so app routes take the form the instance reports:
+`capabilities.core["mod-rewrite-working"]` on the OCS capabilities endpoint,
+which Nextcloud computes with the same expression as the frontend's
+`modRewriteWorking`. Only an explicit `true` drops `/index.php`. A missing or
+non-boolean value, or a failed lookup, keeps `/index.php` (what every link used
+before), and the lookup never fails the tool call. The value comes from the
+per-user capabilities cache in `capabilities.py`, and `@with_links` reads it only
+when the response holds an item with an app route, so file-only responses cost
+no lookup. `record_url()`, which builds the record viewer's `deep_link` outside
+the walker, takes the same value. A base URL with a subdirectory keeps working:
+the prefix goes after the base.
+
+Collectives links are built from ids alone, `/apps/collectives/c-{collectiveId}`
+and `.../c-{collectiveId}/p-{pageId}`; the app opens them and then rewrites the
+address with the real slugs (checked on Collectives 4.8). A page does not carry
+its collective's id, so its builder reads `collective_id` from the response
+holding it (`GetPageResponse` gained that field). Trashed collectives and pages
+get no link, since they do not open.
 
 `with_links` returns the same model instance it received, so declared return
 annotations stay truthful, the advertised `outputSchema` is unchanged, and the
@@ -124,9 +160,10 @@ cannot silently return `None`.
   (`NEXTCLOUD_PUBLIC_URL` → `NEXTCLOUD_PUBLIC_ISSUER_URL` → `NEXTCLOUD_HOST`).
   Deployments that never set a public URL simply get no links.
 - Response schemas gain an optional field — additive and backwards compatible.
-- Browser routes hardcode `/index.php`, as `ASTROLABE_APP_PATH` does. These are
-  URLs a browser opens, so `BaseNextcloudClient._resolve_url` never sees them and
-  the "never hardcode `/index.php`" rule for API paths does not apply.
+- Server routes hardcode `/index.php`, as `ASTROLABE_APP_PATH` does, and app
+  routes add it when the instance needs it (decision 4). These are URLs a browser
+  opens, so `BaseNextcloudClient._resolve_url` never sees them and the "never
+  hardcode `/index.php`" rule for API paths does not apply.
 - `list_directory`'s PROPFIND now requests `oc:fileid`. It previously did not,
   so `FileInfo.file_id` was always `None` for directory listings even though the
   model declared it — a latent gap the file links surfaced. The search PROPFINDs
