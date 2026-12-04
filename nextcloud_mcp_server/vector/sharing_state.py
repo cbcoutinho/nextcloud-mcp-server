@@ -285,9 +285,18 @@ async def _text_unchanged(doc_id: str, doc_type: str, content_hash: str) -> bool
             doc_type,
             doc_id,
             exc,
+            exc_info=True,
         )
         return False
-    if next_offset is not None or not points:
+    if next_offset is not None:
+        logger.debug(
+            "%s_%s has more than %d chunks; embedding it again",
+            doc_type,
+            doc_id,
+            _MAX_CHUNKS_CHECKED,
+        )
+        return False
+    if not points:
         return False
     identity = build_embedding_identity(get_settings())
     payloads = [dict(p.payload or {}) for p in points]
@@ -322,6 +331,9 @@ async def _refresh_claimed(
     update = {k: v for k, v in refresh.items() if real.get(k) != v}
     if modified_at is not None:
         update["modified_at"] = modified_at
+    # Read-modify-write, as add_principal did before: two readers claiming at
+    # the same moment can drop one principal, which that reader's next scan
+    # adds back.
     readers = _recorded_readers(real)
     if user_principal(user_id) not in readers:
         update[ACL_PRINCIPALS_KEY] = sorted(set(readers) | {user_principal(user_id)})
@@ -343,6 +355,7 @@ async def _refresh_claimed(
             doc_id,
             user_id,
             exc,
+            exc_info=True,
         )
         return
     logger.debug(
