@@ -474,6 +474,9 @@ Notes:
   dedup no-downgrade rule while any user still holds `vector-index`.
 - **Provisioning:** the `keyword-index` tag is created/exposed by the Astrolabe
   Nextcloud app (or `occ tag:add` / the server's own `get_or_create_tag`).
+- **System tags only:** Collectives page tags (Collectives 3.1.0+) are separate
+  from system tags, so a Collectives tag named `vector-index` or
+  `keyword-index` does not index the page.
 
 #### BM25 languages (stemming and stopwords)
 
@@ -1974,6 +1977,13 @@ of those paths is excluded.
 
 Tagging a **folder** hides the folder itself **and** every descendant
 recursively, via path-prefix match.
+
+> **Collectives page tags are ignored.** `EXCLUDED_TAGS` and `ALLOWED_TAGS`
+> (like the indexing tags `VECTOR_SYNC_TAG` / `VECTOR_SYNC_KEYWORD_TAG`) match
+> Nextcloud **system tags only**. The page tags of the Collectives app (added in
+> Collectives 3.1.0, managed with the `collectives_*_tag` tools) are stored
+> separately by that app and never become system tags on the page's `.md`
+> file, so a Collectives tag named like an excluded tag does not hide the page.
 
 ### Security considerations
 

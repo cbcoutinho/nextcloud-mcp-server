@@ -8,6 +8,7 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.shared.exceptions import MCPError
 from mcp.types import ToolAnnotations
 from nextcloud_client.collectives import OCSError
+from pydantic import ValidationError
 
 from nextcloud_mcp_server.auth import require_scopes
 from nextcloud_mcp_server.context import get_client
@@ -185,7 +186,13 @@ def configure_collectives_tools(mcp: MCPServer):
     async def collectives_get_tags(
         ctx: Context, collective_id: int
     ) -> ListTagsResponse:
-        """List all tags in a Nextcloud Collective
+        """List all tags in a Nextcloud Collective, with their names and colours.
+
+        Use this to resolve the tag IDs in a page's ``tags`` field. Collectives
+        tags (Collectives 3.1.0+) belong to the Collectives app and are separate
+        from Nextcloud system (file) tags: they do not hide a page from
+        EXCLUDED_TAGS / ALLOWED_TAGS and do not trigger indexing
+        (vector_sync_tag / keyword-index).
 
         Args:
             collective_id: ID of the collective
@@ -195,7 +202,18 @@ def configure_collectives_tools(mcp: MCPServer):
             raw_tags = await client.collectives.get_tags(collective_id)
         except (OCSError, HTTPStatusError) as e:
             _raise_collectives_error(e)
-        tags = [CollectiveTag(**t) for t in raw_tags]
+        tags: list[CollectiveTag] = []
+        for raw_tag in raw_tags:
+            try:
+                tags.append(CollectiveTag(**raw_tag))
+            except ValidationError as e:
+                # One malformed tag must not hide the rest of the list.
+                logger.warning(
+                    "Skipping invalid tag %r in collective %s: %s",
+                    raw_tag.get("id") if isinstance(raw_tag, dict) else raw_tag,
+                    collective_id,
+                    e,
+                )
         return ListTagsResponse(tags=tags, total=len(tags), collective_id=collective_id)
 
     @mcp.tool(
@@ -569,10 +587,16 @@ def configure_collectives_tools(mcp: MCPServer):
     ) -> CreateTagResponse:
         """Create a new tag in a Nextcloud Collective
 
+        Collectives tags belong to the Collectives app and are separate from
+        Nextcloud system (file) tags: they do not hide a page from
+        EXCLUDED_TAGS / ALLOWED_TAGS and do not trigger indexing
+        (vector_sync_tag / keyword-index).
+
         Args:
             collective_id: ID of the collective
             name: Tag name
-            color: Hex color code (e.g. "FF0000")
+            color: 6-digit hex colour without '#' (e.g. "FF0000"), or "" for
+                no colour
         """
         client = await get_client(ctx)
         try:
@@ -592,6 +616,11 @@ def configure_collectives_tools(mcp: MCPServer):
         ctx: Context, collective_id: int, page_id: int, tag_id: int
     ) -> PageOperationResponse:
         """Assign a tag to a page in a Nextcloud Collective
+
+        The tag's ID then appears in the page's ``tags`` field. Collectives
+        tags are separate from Nextcloud system (file) tags: assigning one does
+        not hide the page from EXCLUDED_TAGS / ALLOWED_TAGS and does not
+        trigger indexing (vector_sync_tag / keyword-index).
 
         Args:
             collective_id: ID of the collective
