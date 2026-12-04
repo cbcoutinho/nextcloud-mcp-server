@@ -98,7 +98,11 @@ def test_delete_board_is_gated_on_the_deck_8433_fix():
 
 @pytest.mark.parametrize("name", ["deck_update_board", "deck_undo_delete_board"])
 def test_update_and_restore_are_not_version_gated(name):
-    assert get_required_capability(getattr(deck_server, name)) is None
+    # Registering the deck module stamps an unversioned app gate on every tool
+    # without its own, so depending on test order the function carries either
+    # no gate or that stamp. Neither may carry a version floor.
+    gate = get_required_capability(getattr(deck_server, name))
+    assert gate in (None, ("deck", None, None))
 
 
 def _capabilities_client(deck_version: str) -> AsyncMock:
