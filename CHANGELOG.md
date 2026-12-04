@@ -5,6 +5,16 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.242.0 (2026-12-04)
+
+### Feat
+
+- **deck**: add deck_update_board, deck_delete_board and deck_undo_delete_board tools
+
+### Fix
+
+- **deck**: carry over unset fields in DeckClient.update_board
+
 ## v0.241.0 (2026-12-04)
 
 ### Feat
