@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from qdrant_client.models import FieldCondition, Filter, MatchValue
 
@@ -248,6 +248,124 @@ async def _shared_document_state(
     return real, placeholder
 
 
+# Upper bound on the chunks read to confirm a document's text is complete. A
+# Deck card or note longer than this is re-embedded on every lastModified bump,
+# which is the behaviour before content hashes existed.
+_MAX_CHUNKS_CHECKED = 256
+
+
+async def _text_unchanged(doc_id: str, doc_type: str, content_hash: str) -> bool:
+    """Whether every chunk of the document was embedded from ``content_hash``.
+
+    One real point carrying the hash is not enough: an index run that failed
+    between upsert batches, or a prune that did not finish, leaves chunks of
+    another version (or gaps) beside it. The document counts as unchanged only
+    when chunk indexes ``0..total_chunks-1`` are all present, each with this
+    hash and the current embedding model, and nothing else is. Filters only on
+    indexed fields; the comparison runs here. Any lookup error counts as
+    "changed", so the document is embedded again.
+    """
+    try:
+        qdrant_client = await get_qdrant_client()
+        points, next_offset = await qdrant_client.scroll(
+            collection_name=get_settings().get_collection_name(),
+            scroll_filter=_document_filter(doc_id, doc_type, real_only=True),
+            limit=_MAX_CHUNKS_CHECKED,
+            with_payload=[
+                payload_keys.CONTENT_HASH,
+                payload_keys.EMBEDDING_IDENTITY,
+                "chunk_index",
+                "total_chunks",
+            ],
+            with_vectors=False,
+        )
+    except Exception as exc:  # noqa: BLE001 — degrade to "embed it again"
+        logger.warning(
+            "Chunk lookup failed for %s_%s (%s); embedding it again",
+            doc_type,
+            doc_id,
+            exc,
+            exc_info=True,
+        )
+        return False
+    if next_offset is not None:
+        logger.debug(
+            "%s_%s has more than %d chunks; embedding it again",
+            doc_type,
+            doc_id,
+            _MAX_CHUNKS_CHECKED,
+        )
+        return False
+    if not points:
+        return False
+    identity = build_embedding_identity(get_settings())
+    payloads = [dict(p.payload or {}) for p in points]
+    total = payloads[0].get("total_chunks")
+    return (
+        isinstance(total, int)
+        and all(
+            p.get(payload_keys.CONTENT_HASH) == content_hash
+            and p.get(payload_keys.EMBEDDING_IDENTITY) == identity
+            and p.get("total_chunks") == total
+            for p in payloads
+        )
+        and sorted(p.get("chunk_index", -1) for p in payloads) == list(range(total))
+    )
+
+
+async def _refresh_claimed(
+    doc_id: str,
+    doc_type: str,
+    user_id: str,
+    real: dict,
+    refresh: dict[str, Any],
+    modified_at: int | None,
+) -> None:
+    """Bring a claimed document's payload up to date without embedding it.
+
+    Writes, in one ``set_payload`` on every real chunk, the ``refresh`` fields
+    that differ from the stored payload, ``modified_at`` when given, and
+    ``user_id``'s principal when it is missing. Writes nothing in the steady
+    state. A failure is logged and left to the next scan, which retries.
+    """
+    update = {k: v for k, v in refresh.items() if real.get(k) != v}
+    if modified_at is not None:
+        update["modified_at"] = modified_at
+    # Read-modify-write, as add_principal did before: two readers claiming at
+    # the same moment can drop one principal, which that reader's next scan
+    # adds back.
+    readers = _recorded_readers(real)
+    if user_principal(user_id) not in readers:
+        update[ACL_PRINCIPALS_KEY] = sorted(set(readers) | {user_principal(user_id)})
+    if not update:
+        return
+    try:
+        qdrant_client = await get_qdrant_client()
+        await qdrant_client.set_payload(
+            collection_name=get_settings().get_collection_name(),
+            payload=update,
+            points=_document_filter(doc_id, doc_type, real_only=True),
+            wait=True,
+        )
+    except Exception as exc:  # noqa: BLE001 — non-fatal; next scan retries
+        logger.warning(
+            "Failed to update %s on %s_%s for user:%s (%s); the next scan retries",
+            sorted(update),
+            doc_type,
+            doc_id,
+            user_id,
+            exc,
+            exc_info=True,
+        )
+        return
+    logger.debug(
+        "Updated %s on %s_%s without embedding it again",
+        sorted(update),
+        doc_type,
+        doc_id,
+    )
+
+
 async def claim_shared_version(
     doc_id: str,
     doc_type: str,
@@ -256,6 +374,8 @@ async def claim_shared_version(
     *,
     stale_after: float | None = None,
     now: float | None = None,
+    content_hash: str | None = None,
+    refresh: dict[str, Any] | None = None,
 ) -> str:
     """Tenant-wide freshness check for a shared text document (Deck card, note).
 
@@ -265,11 +385,24 @@ async def claim_shared_version(
     re-queued it and took the stamp over, and the other reader then did the
     same — the document was embedded again on every scan.
 
+    ``content_hash`` is the hash of the text the caller would embed
+    (``text_content.content_hash``). Moving a Deck card gives every card in the
+    target list a new ``lastModified`` with the same text, so a newer
+    ``modified_at`` alone does not mean the document changed: when the stored
+    points carry this hash on every chunk, the document is claimed and the new
+    ``modified_at`` is stored instead of embedding it again. Points written
+    before the hash existed carry none and take the ``modified_at`` rule.
+
+    ``refresh`` holds payload fields that can change without the text changing
+    (a card's ``board_id``/``stack_id``/``stack_title``/``duedate``). On a claim,
+    those that differ from the stored payload are rewritten in place.
+
     Returns:
         ``VERSION_CLAIMED`` when a real point already covers ``modified_at``
-        under the current embedding model. ``user_id`` is added to the
-        point's ``acl_principals`` (a no-op when already present) so the
-        document stays searchable for them without embedding it again.
+        (or carries ``content_hash`` on every chunk) under the current
+        embedding model. ``user_id`` is added to the point's
+        ``acl_principals`` (a no-op when already present) so the document
+        stays searchable for them without embedding it again.
 
         ``VERSION_IN_FLIGHT`` when a placeholder for this version (or newer),
         younger than ``stale_after`` seconds, shows someone already queued it.
@@ -291,24 +424,26 @@ async def claim_shared_version(
         )
         return VERSION_NEEDS_INDEX
 
-    if (
-        real is not None
-        and real.get("modified_at", 0) >= modified_at
-        and real.get(payload_keys.EMBEDDING_IDENTITY)
-        == build_embedding_identity(get_settings())
-    ):
-        try:
-            await add_principal(doc_id, doc_type, user_id, _recorded_readers(real))
-        except Exception as exc:  # noqa: BLE001 — non-fatal; next scan retries
-            logger.warning(
-                "Failed to grant read principal user:%s on %s_%s (%s); "
-                "the next scan retries",
-                user_id,
-                doc_type,
+    if real is not None and real.get(
+        payload_keys.EMBEDDING_IDENTITY
+    ) == build_embedding_identity(get_settings()):
+        fresh = real.get("modified_at", 0) >= modified_at
+        if fresh or (
+            content_hash is not None
+            and real.get(payload_keys.CONTENT_HASH) == content_hash
+            and await _text_unchanged(doc_id, doc_type, content_hash)
+        ):
+            await _refresh_claimed(
                 doc_id,
-                exc,
+                doc_type,
+                user_id,
+                real,
+                refresh or {},
+                # Same text under a newer lastModified: record the new time so
+                # the next scan takes the cheap branch above.
+                None if fresh else modified_at,
             )
-        return VERSION_CLAIMED
+            return VERSION_CLAIMED
 
     if (
         stale_after is not None

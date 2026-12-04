@@ -70,6 +70,9 @@ ALLOWED = {
     "vector/sharing_state.py::_shared_document_state": (
         "Deck cards and notes have no image points; document-scoped state"
     ),
+    "vector/sharing_state.py::_text_unchanged": (
+        "Deck cards and notes have no image points; reads their text chunks"
+    ),
     "vector/sharing_state.py::release_document_for_user": (
         "ACL release must update the image point too"
     ),

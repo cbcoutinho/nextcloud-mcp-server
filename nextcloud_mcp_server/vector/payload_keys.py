@@ -55,6 +55,14 @@ SOURCE_BYTES = "source_bytes"
 # until an admin payload backfill populates them (no re-embed).
 FOLDER_ANCESTORS = "folder_ancestors"
 
+# SHA-256 hex digest of the text a document's chunks were embedded from (see
+# ``vector/text_content.content_hash``). Lets the freshness check tell a real
+# edit from a bare ``modified_at`` bump: moving one Deck card gives every card
+# in the target list a new ``lastModified`` with the same text. Written
+# forward-only on deck_card points; points without it fall back to the
+# ``modified_at`` comparison, so no re-index is needed on upgrade.
+CONTENT_HASH = "content_hash"
+
 # Fixed platform namespace for deterministic chunk point IDs (design §2.2).
 # Derived once from ``uuid5(NAMESPACE_DNS, "astrolabe.cloud/mcp/point-id/v1")``
 # and pinned here as a literal so neither repo recomputes it. DO NOT CHANGE —

@@ -108,6 +108,11 @@ from nextcloud_mcp_server.vector.sharing_state import (
     release_document_for_user,
 )
 from nextcloud_mcp_server.vector.spool import download_ceiling, spooled_document
+from nextcloud_mcp_server.vector.text_content import (
+    content_hash,
+    deck_card_location,
+    deck_card_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1531,21 +1536,46 @@ async def _index_document_inner(
             assert board is not None
             assert stack is not None
 
-            # Build content from card title and description
-            content_parts = [card.title]
-            if card.description:
-                content_parts.append(card.description)
-            content = "\n\n".join(content_parts)
+            # Build content from card title and description (shared with the
+            # scanner, whose unchanged-text check must hash the same string).
+            content = deck_card_text(card.title, card.description)
             title = card.title
+            location = deck_card_location(board, stack, card)
+            text_hash = content_hash(content)
+
+            # A task queued for a bare lastModified bump (a webhook, or a scan
+            # that raced the one that refreshed it) finds the same text
+            # already embedded: update the location fields and stop here.
+            if (
+                doc_task.modified_at
+                and await claim_shared_version(
+                    doc_task.doc_id,
+                    doc_task.doc_type,
+                    doc_task.user_id,
+                    doc_task.modified_at,
+                    content_hash=text_hash,
+                    refresh=location,
+                )
+                == VERSION_CLAIMED
+            ):
+                await delete_placeholder_point(
+                    doc_id=doc_task.doc_id,
+                    doc_type=doc_task.doc_type,
+                    user_id=doc_task.user_id,
+                )
+                logger.info(
+                    "deck_card %s text unchanged; metadata updated for user %s "
+                    "without reprocessing (no embedding/usage recorded)",
+                    doc_task.doc_id,
+                    doc_task.user_id,
+                )
+                return None
 
             # Store deck-specific metadata
             file_metadata = {
-                "board_id": board.id,
-                "board_title": board.title,
-                "stack_id": stack.id,
-                "stack_title": stack.title,
+                **location,
+                payload_keys.CONTENT_HASH: text_hash,
                 "card_type": card.type,
-                "duedate": (card.duedate.isoformat() if card.duedate else None),
                 "archived": card.archived,
                 "owner": (
                     card.owner.uid if hasattr(card.owner, "uid") else str(card.owner)
@@ -2603,6 +2633,9 @@ async def _index_document_inner(
                 "card_type": file_metadata.get("card_type"),
                 "duedate": file_metadata.get("duedate"),
                 "owner": file_metadata.get("owner"),
+                # Lets the scanner skip a card whose lastModified moved but
+                # whose text did not (see claim_shared_version).
+                payload_keys.CONTENT_HASH: file_metadata.get(payload_keys.CONTENT_HASH),
             }
             if doc_task.doc_type == "deck_card"
             else {}
