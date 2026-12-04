@@ -680,9 +680,18 @@ async def release_document_for_user(
             doc_id,
         )
     else:
+        update: dict = {ACL_PRINCIPALS_KEY: remaining}
+        stamped = dict(points[0].payload or {}).get("user_id")
+        if doc_type in SHARED_TEXT_DOC_TYPES and stamped == user_id:
+            # The leaver is the indexer stamp, which the search filter's
+            # ``user_id`` branch matches on its own. Hand the stamp to a reader
+            # who remains, so the card or note stops matching the leaver's
+            # searches. Files keep theirs: ``owner_id`` pins their path.
+            heir = remaining[0].removeprefix("user:")
+            update.update({"user_id": heir, "owner_id": heir})
         await qdrant_client.set_payload(
             collection_name=collection,
-            payload={ACL_PRINCIPALS_KEY: remaining},
+            payload=update,
             points=_document_filter(doc_id, doc_type, real_only=True),
             wait=True,
         )
