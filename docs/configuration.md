@@ -1926,24 +1926,30 @@ Empty (`EXCLUDED_TAGS=""`, the default) disables the feature entirely.
 When `EXCLUDED_TAGS` is set, every WebDAV MCP tool resolves the configured
 tag names to file paths and applies the following:
 
-| Tool | Effect on tagged paths |
-|------|------------------------|
-| `nc_webdav_list_directory` | Excluded files/folders are omitted from listings |
-| `nc_webdav_read_file` | Raises `ToolError` (access denied) |
-| `nc_webdav_download_file` | Raises `ToolError` (access denied) |
-| `nc://Files/{file_id}/{etag}` resource | Refused as "not found or not accessible", checked again on every read |
-| `nc_webdav_write_file` | Raises `ToolError` (access denied) |
-| `nc_webdav_create_directory` | Blocked inside excluded paths |
-| `nc_webdav_delete_resource` | Raises `ToolError` (access denied) |
-| `nc_webdav_move_resource` | Blocked when source **or** destination is excluded |
-| `nc_webdav_copy_resource` | Blocked when source **or** destination is excluded |
-| `nc_webdav_search_files` | Excluded files are filtered from results |
-| `nc_webdav_find_by_name` | Excluded files are filtered from results |
-| `nc_webdav_find_by_type` | Excluded files are filtered from results |
-| `nc_webdav_list_favorites` | Excluded files are filtered from results |
-| `nc_activity_list` | An activity naming any excluded file (in `objects`, `object_name` or its rich subject) is left out whole; `excluded_count` says how many |
-| `open_document`, `read_document_chunks`, `read_document_bytes`, `read_document_text`, `preview_changes` (document viewer) | Raise an access-denied error naming only the file id; no content, indexed passages or path are returned |
-| `detect_personal_data`, `apply_changes` (document viewer) | Return an access-denied error result; `apply_changes` shows no save prompt and writes nothing |
+| Tool | Effect on `EXCLUDED_TAGS` paths | Effect on paths outside `ALLOWED_TAGS` |
+|------|------------------------|------------------------|
+| `nc_webdav_list_directory` | Excluded files/folders are omitted from listings | Omitted; navigation ancestors stay listable |
+| `nc_webdav_read_file` | Raises `ToolError` (access denied) | Raises `ToolError` ("File not found") |
+| `nc_webdav_download_file` | Raises `ToolError` (access denied) | Raises `ToolError` ("File not found") |
+| `nc://Files/{file_id}/{etag}` resource | Refused as "not found or not accessible", checked again on every read | Same |
+| `nc_webdav_view_image`, whiteboard tools | Raises `ToolError` (access denied); filtered from `nc_whiteboard_list` | "File not found"; filtered |
+| `nc_webdav_write_file`, `nc_webdav_edit_file` | Raises `ToolError` (access denied) | "File not found" |
+| `nc_webdav_create_directory` | Blocked inside excluded paths | Blocked unless inside an allowed folder |
+| `nc_webdav_delete_resource` | Raises `ToolError` (access denied) | "File not found" |
+| `nc_webdav_move_resource` | Blocked when source **or** destination is excluded | Blocked unless both are allowed |
+| `nc_webdav_copy_resource` | Blocked when source **or** destination is excluded | Blocked unless both are allowed |
+| `nc_webdav_search_files` | Excluded files are filtered from results | Filtered; `scope` must be allowed or a navigation ancestor |
+| `nc_webdav_find_by_name` | Excluded files are filtered from results | Same |
+| `nc_webdav_find_by_type` | Excluded files are filtered from results | Same |
+| `nc_webdav_list_favorites` | Excluded files are filtered from results | Same |
+| `nc_webdav_find_by_tag_name` | Excluded files are filtered from results | Filtered |
+| Comment, version and tag tools | Raise `ToolError` (access denied) | "File not found" |
+| `nc_webdav_list_trash`, `nc_webdav_restore_from_trash` | Filtered / refused by original location | Filtered; restore answers like an unknown id |
+| `nc_share_*` | Not covered | Create and public link refused; list filtered; get, update and delete answer like an unknown share |
+| `nc_activity_list` | An activity naming any excluded file (in `objects`, `object_name` or its rich subject) is left out whole; `excluded_count` says how many | Same, for any file outside the allowlist |
+| `open_document`, `read_document_chunks`, `read_document_bytes`, `read_document_text`, `preview_changes` (document viewer) | Raise an access-denied error naming only the file id; no content, indexed passages or path are returned | Raise "not found or not accessible" |
+| `detect_personal_data`, `apply_changes` (document viewer) | Return an access-denied error result; `apply_changes` shows no save prompt and writes nothing | Same, as "not found or not accessible" |
+| Semantic search | Excluded files are not indexed and are dropped (and evicted) at read time | Not indexed; withheld at read time without eviction |
 
 The document viewer tools take a file id rather than a path. A file reachable
 at several paths (for example shared to the user twice) is denied when **any**
@@ -1976,9 +1982,80 @@ Caching may be added in a future release.
 
 ### Scope
 
-This feature only covers WebDAV file operations. Notes, Calendar,
-Contacts, Deck, etc. are not filtered, because they use ID-based APIs
-rather than file paths.
+`EXCLUDED_TAGS` covers the WebDAV file tools, download and the
+`nc://Files` resource, image and whiteboard tools, activity, the document
+viewer and semantic search. `ALLOWED_TAGS` covers the same surface plus
+the sharing tools. Neither covers Notes (including a shared note read
+through WebDAV), Deck, Mail or Collectives attachments, Talk, Calendar,
+Contacts or other ID-based app tools: they do not go through file paths.
+
+### Allowlist mode (`ALLOWED_TAGS`)
+
+`EXCLUDED_TAGS` is a denylist and fails open: a forgotten tag or a failed
+lookup exposes files. In a deployment where the LLM should only see selected
+folders, set `ALLOWED_TAGS` instead (or as well):
+
+```bash
+ALLOWED_TAGS=ai-ok
+```
+
+```bash
+docker compose exec app php occ tag:add 'ai-ok' --user-visible=true --user-assignable=false
+```
+
+Then tag the folders (or single files) the LLM may use. With `ALLOWED_TAGS`
+set, the file tools only list, read and return entries that carry an allowed
+tag themselves or through an ancestor folder. Empty (the default) turns the
+mode off: behaviour and request counts are then unchanged. At startup the
+server logs one line naming the allowed tags.
+
+- **Fail closed.** If any allowed-tag lookup fails (network error, non-2xx
+  answer, unparseable response, a tag without an id), every path is denied
+  for that call. An allowed tag that does not exist grants nothing and logs a
+  warning; with no existing allowed tag, nothing is visible.
+- **Navigation ancestors.** The folders above an allowed folder (the root
+  included) can be listed, and listing them shows only allowed entries and
+  other ancestors, so a client can walk down to the allowed folders. They are
+  never returned by search, find, favorites, find-by-tag, activity or
+  semantic search, and can never be read, written, deleted, moved, copied,
+  tagged, commented on or versioned.
+- **Precedence.** `EXCLUDED_TAGS` keeps its behaviour and wins: a path that is
+  both allowed and excluded is denied.
+- **No leaks.** A path outside the allowlist gets the same "File not found"
+  error as a missing path; the error never names a tag. Listings, results and
+  counters carry no denied names. Paths are compared in the same canonical form
+  as `EXCLUDED_TAGS` (backslashes, doubled slashes and `.` segments fold).
+- **Writes are refused** outside allowed folders: write, edit, create
+  directory, delete, move and copy (source and destination), restore from
+  trash and restore version. A new file or folder must lie inside an allowed
+  folder.
+- **Tag tools.** While `ALLOWED_TAGS` is set, `nc_webdav_tag_file` and
+  `nc_webdav_untag_file` refuse any tag named in `ALLOWED_TAGS` or
+  `EXCLUDED_TAGS` (case-insensitively) and never create such a tag, so the
+  LLM cannot widen its own access. Create allowed tags with
+  `--user-assignable=false` so the account the server uses cannot tag files
+  itself either.
+- **Files with several paths.** A file looked up by id (download resource,
+  document viewer, semantic search) is allowed when any of its paths is
+  allowed and none is excluded; it is read through an allowed path.
+- **Shared files.** System tags belong to the file, not to a user: a tag the
+  owner puts on a shared folder shows up in the recipient's lookup, at the
+  recipient's mount path (checked by
+  `tests/integration/test_allowed_tags.py`). A recipient therefore sees a
+  shared folder the owner tagged as allowed.
+- **Sharing tools.** `nc_share_create` and `nc_share_create_public_link`
+  refuse a path outside the allowlist, `nc_share_list` drops such shares, and
+  `nc_share_get`, `nc_share_update` and `nc_share_delete` answer as for an
+  unknown share.
+- **Semantic search.** The scanner indexes only allowed files. If the
+  allowlist lookup fails, that scan pass indexes no files and evicts nothing.
+  Verify-on-read withholds file results outside the allowlist, and every file
+  result when the lookup fails, without evicting them. Changing the list
+  leaves already-indexed points in place until verify-on-read hides them and
+  the scanner sweep removes them.
+- **Cost.** Each file-tool call adds 2 requests per allowed tag (1 PROPFIND +
+  1 REPORT), on top of the `EXCLUDED_TAGS` lookup.
+- **Not covered:** see *Scope* above.
 
 ---
 
