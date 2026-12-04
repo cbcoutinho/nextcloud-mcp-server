@@ -38,8 +38,9 @@ from nextcloud_mcp_server.models.webdav import FileInfo, SearchFilesResponse
 from nextcloud_mcp_server.models.whiteboard import WhiteboardResponse
 from nextcloud_mcp_server.observability.metrics import instrument_tool
 from nextcloud_mcp_server.server.tag_exclusion import (
+    FileAccessPolicy,
+    file_access_policy,
     get_excluded_file_paths,
-    is_path_excluded,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle guard, as in server/webdav.py
@@ -83,9 +84,9 @@ def _refuse_traversal(path: str) -> None:
         raise ToolError(f"Path may not contain '..' segments: {path!r}")
 
 
-def _refuse_excluded(path: str, excluded: set[str]) -> None:
-    if is_path_excluded(path, excluded):
-        raise ToolError(f"Access denied: {path!r} is tagged with an excluded tag")
+async def _access_policy(client: "NextcloudClient") -> FileAccessPolicy:
+    excluded = await get_excluded_file_paths(client.webdav)
+    return await file_access_policy(client.webdav, excluded)
 
 
 async def _read_board(
@@ -149,9 +150,11 @@ def configure_whiteboard_tools(mcp: MCPServer) -> None:
         """
         _refuse_traversal(path)
         client = await get_client(ctx)
-        excluded = await get_excluded_file_paths(client.webdav)
+        policy = await _access_policy(client)
         if path:
-            _refuse_excluded(path, excluded)
+            # A folder above an allowed folder may be searched; only allowed
+            # boards are returned.
+            policy.check(path, navigable=True)
         try:
             found = await client.webdav.find_all_by_type(
                 WHITEBOARD_MIME_TYPE, scope=path
@@ -162,11 +165,7 @@ def configure_whiteboard_tools(mcp: MCPServer) -> None:
             raise ToolError(
                 f"Failed to list whiteboards: HTTP {e.response.status_code}"
             ) from e
-        boards = [
-            FileInfo(**item)
-            for item in found
-            if not is_path_excluded(item["path"], excluded)
-        ]
+        boards = [FileInfo(**item) for item in found if policy.permits(item["path"])]
         return SearchFilesResponse(
             results=boards,
             total_found=len(boards),
@@ -211,8 +210,8 @@ def configure_whiteboard_tools(mcp: MCPServer) -> None:
         """
         _refuse_traversal(path)
         client = await get_client(ctx)
-        excluded = await get_excluded_file_paths(client.webdav)
-        _refuse_excluded(path, excluded)
+        policy = await _access_policy(client)
+        policy.check(path)
         elements, etag = await _read_board(client, path)
         page = _page(elements, offset, limit)
         end = offset + len(page)

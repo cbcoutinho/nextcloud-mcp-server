@@ -29,6 +29,7 @@ from nextcloud_mcp_server.server import (
     configure_capabilities_resource,
 )
 from nextcloud_mcp_server.server.disabled_tools import remove_disabled_tools
+from nextcloud_mcp_server.server.tag_exclusion import log_allowlist_mode
 
 logger = logging.getLogger(__name__)
 
@@ -107,6 +108,7 @@ def get_stdio_mcp(enabled_apps: list[str] | None = None) -> MCPServer:
 
     # After the last registration, as in app.py.
     remove_disabled_tools(mcp, settings.mcp_disabled_tools)
+    log_allowlist_mode()
 
     # Mirrors app.py: the per-tool-call log line, the client-fleet metrics and
     # the delivery-outcome counter all hang off this wrapper, so the stdio

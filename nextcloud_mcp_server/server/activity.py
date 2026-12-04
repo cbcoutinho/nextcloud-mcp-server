@@ -28,8 +28,8 @@ from nextcloud_mcp_server.models.activity import (
 )
 from nextcloud_mcp_server.observability.metrics import instrument_tool
 from nextcloud_mcp_server.server.tag_exclusion import (
+    file_access_policy,
     get_excluded_file_paths,
-    is_path_excluded,
 )
 
 
@@ -142,11 +142,15 @@ def configure_activity_tools(mcp: MCPServer) -> None:
                 ) from e
             raise ToolError(f"Failed to read activity: HTTP {status}") from e
 
-        excluded = await get_excluded_file_paths(client.webdav)
+        policy = await file_access_policy(
+            client.webdav, await get_excluded_file_paths(client.webdav)
+        )
+        # With ALLOWED_TAGS set, an activity naming any file outside the
+        # allowlist is dropped too.
         visible = [
             a
             for a in page.activities
-            if not any(is_path_excluded(p, excluded) for p in activity_file_paths(a))
+            if all(policy.permits(p) for p in activity_file_paths(a))
         ]
         return ListActivitiesResponse(
             activities=[Activity(**a) for a in visible],
