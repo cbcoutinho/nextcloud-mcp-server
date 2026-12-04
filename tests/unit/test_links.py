@@ -6,22 +6,38 @@ a broken link from a working one, whereas ``None`` is unambiguous.
 """
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import urlparse
 
 import pytest
+from mcp.server.mcpserver import Context
 from nextcloud_client.models.deck import (
     DeckAttachment,
+    DeckBoard,
     DeckCard,
     DeckCardSummary,
     DeckStack,
 )
 
+from nextcloud_mcp_server import capabilities
 from nextcloud_mcp_server.links import (
     _URL_BUILDERS,
     attach_urls,
     file_url,
+    record_url,
     with_links,
+)
+from nextcloud_mcp_server.models.collectives import (
+    Collective,
+    CreateCollectiveResponse,
+    CreatePageResponse,
+    GetPageResponse,
+    ListCollectivesResponse,
+    ListPagesResponse,
+    ListTrashedCollectivesResponse,
+    ListTrashedPagesResponse,
+    PageInfo,
+    SearchPagesResponse,
 )
 from nextcloud_mcp_server.models.deck import (
     BoardOverviewResponse,
@@ -52,13 +68,13 @@ def _settings(browser_url: str | None = BASE) -> SimpleNamespace:
     return SimpleNamespace(nextcloud_browser_url=browser_url)
 
 
-def _attach(result, browser_url: str | None = BASE):
+def _attach(result, browser_url: str | None = BASE, pretty_urls: bool | None = None):
     """Run the walker with a stubbed browser base URL."""
     with patch(
         "nextcloud_mcp_server.astrolabe_links.get_settings",
         return_value=_settings(browser_url),
     ):
-        attach_urls(result)
+        attach_urls(result, pretty_urls)
     return result
 
 
@@ -334,3 +350,241 @@ async def test_decorator_passes_through_a_non_model_return():
         return {"raw": "dict"}
 
     assert await tool() == {"raw": "dict"}
+
+
+# --- app routes and pretty URLs ---------------------------------------------
+#
+# A server route (/f/, Deck's card redirect) works with /index.php either way.
+# An app route is read by the app's own router, so its form must match the
+# instance: no /index.php exactly when core.mod-rewrite-working is true. The
+# server answers 200 for both forms, so only the path tells them apart.
+
+#: capability value -> the prefix app routes must carry.
+PRETTY_CASES = [(True, ""), (False, "/index.php"), (None, "/index.php")]
+
+
+def _board(board_id: int = 7) -> DeckBoard:
+    # The builder reads only the id; the full model needs owner, ACL, users...
+    return DeckBoard.model_construct(id=board_id, title="B")
+
+
+def _collective(collective_id: int = 4, **extra) -> Collective:
+    return Collective(
+        id=collective_id,
+        circleId="c",
+        name="Handbook",
+        level=1,
+        canEdit=True,
+        canShare=True,
+        pageMode=0,
+        **extra,
+    )
+
+
+def _page(page_id: int = 9, **extra) -> PageInfo:
+    return PageInfo(
+        id=page_id,
+        title="P",
+        fileName="P.md",
+        filePath="",
+        parentId=0,
+        timestamp=0,
+        size=0,
+        **extra,
+    )
+
+
+@pytest.mark.parametrize(("pretty", "prefix"), PRETTY_CASES)
+def test_note_link_follows_mod_rewrite_working(pretty, prefix):
+    note = _attach(_note(137), pretty_urls=pretty)
+    assert note.url == f"{BASE}{prefix}/apps/notes/note/137"
+
+
+@pytest.mark.parametrize(("pretty", "prefix"), PRETTY_CASES)
+def test_board_and_stack_links_follow_mod_rewrite_working(pretty, prefix):
+    board = _attach(_board(7), pretty_urls=pretty)
+    stack = _attach(
+        DeckStack(id=3, title="S", boardId=7, order=0, deletedAt=0), pretty_urls=pretty
+    )
+    assert board.url == f"{BASE}{prefix}/apps/deck/board/7"
+    assert stack.url == f"{BASE}{prefix}/apps/deck/board/7"
+
+
+@pytest.mark.parametrize("pretty", [True, False, None])
+def test_server_routes_keep_index_php_whatever_the_capability(pretty):
+    """The server redirects these itself, so /index.php is right either way."""
+    card = _attach(CreateCardResponse(id=42, title="C", stackId=3), pretty_urls=pretty)
+    listing = _attach(
+        DirectoryListing(
+            path="/",
+            files=[FileInfo(name="a", path="/a", is_directory=False, file_id=1)],
+            total_count=1,
+            directories_count=0,
+            files_count=1,
+        ),
+        pretty_urls=pretty,
+    )
+    assert card.url == f"{BASE}/index.php/apps/deck/card/42"
+    assert listing.files[0].url == f"{BASE}/index.php/f/1"
+
+
+@pytest.mark.parametrize(("pretty", "prefix"), PRETTY_CASES)
+def test_collective_links_follow_mod_rewrite_working(pretty, prefix):
+    listed = _attach(
+        ListCollectivesResponse(collectives=[_collective(4)], total=1),
+        pretty_urls=pretty,
+    )
+    created = _attach(CreateCollectiveResponse(id=5, name="N"), pretty_urls=pretty)
+    assert listed.collectives[0].url == f"{BASE}{prefix}/apps/collectives/c-4"
+    assert created.url == f"{BASE}{prefix}/apps/collectives/c-5"
+
+
+@pytest.mark.parametrize(("pretty", "prefix"), PRETTY_CASES)
+def test_page_links_follow_mod_rewrite_working(pretty, prefix):
+    """Pages take their collective id from the response that holds them."""
+    expected = f"{BASE}{prefix}/apps/collectives/c-4/p-9"
+    listed = _attach(
+        ListPagesResponse(pages=[_page(9)], total=1, collective_id=4),
+        pretty_urls=pretty,
+    )
+    found = _attach(
+        SearchPagesResponse(results=[_page(9)], total=1, query="q", collective_id=4),
+        pretty_urls=pretty,
+    )
+    got = _attach(GetPageResponse(page=_page(9), collective_id=4), pretty_urls=pretty)
+    created = _attach(
+        CreatePageResponse(id=9, title="P", collective_id=4, parent_id=0),
+        pretty_urls=pretty,
+    )
+    assert listed.pages[0].url == expected
+    assert found.results[0].url == expected
+    assert got.page.url == expected
+    assert created.url == expected
+
+
+def test_page_without_a_known_collective_gets_no_link():
+    assert _attach(GetPageResponse(page=_page(9))).page.url is None
+
+
+def test_trashed_collectives_and_pages_get_no_link():
+    trashed_collectives = _attach(
+        ListTrashedCollectivesResponse(collectives=[_collective(4)], total=1)
+    )
+    trashed_pages = _attach(
+        ListTrashedPagesResponse(pages=[_page(9)], total=1, collective_id=4)
+    )
+    stamped = _attach(
+        ListPagesResponse(
+            pages=[_page(9, trashTimestamp=1700000000)], total=1, collective_id=4
+        )
+    )
+    assert trashed_collectives.collectives[0].url is None
+    assert trashed_pages.pages[0].url is None
+    assert stamped.pages[0].url is None
+    assert _attach(_collective(4, trashTimestamp=1700000000)).url is None
+
+
+@pytest.mark.parametrize(("pretty", "prefix"), PRETTY_CASES)
+def test_a_base_url_with_a_subdirectory_is_kept(pretty, prefix):
+    sub = f"{BASE}/nextcloud"
+    note = _attach(_note(137), browser_url=sub, pretty_urls=pretty)
+    assert note.url == f"{sub}{prefix}/apps/notes/note/137"
+
+
+@pytest.mark.parametrize(("pretty", "prefix"), PRETTY_CASES)
+def test_record_url_follows_the_same_rule_for_notes(pretty, prefix):
+    assert record_url(BASE, "note", 137, pretty) == (
+        f"{BASE}{prefix}/apps/notes/note/137"
+    )
+    assert record_url(BASE, "deck_card", 3, pretty) == (
+        f"{BASE}/index.php/apps/deck/card/3"
+    )
+
+
+# --- the capability, read by the decorator -----------------------------------
+
+
+def _ocs(core: object) -> dict:
+    return {"ocs": {"data": {"capabilities": {"core": core}}}}
+
+
+@pytest.fixture
+def ctx_client():
+    """A tool context whose client answers the capabilities lookup."""
+    capabilities.clear_cache()
+    client = MagicMock(username="alice")
+    client.capabilities = AsyncMock()
+    with (
+        patch(
+            "nextcloud_mcp_server.astrolabe_links.get_settings",
+            return_value=_settings(),
+        ),
+        patch(
+            "nextcloud_mcp_server.links.get_client",
+            AsyncMock(return_value=client),
+        ),
+    ):
+        yield MagicMock(spec=Context), client
+    capabilities.clear_cache()
+
+
+@pytest.mark.parametrize(
+    ("core", "prefix"),
+    [
+        ({"mod-rewrite-working": True}, ""),
+        ({"mod-rewrite-working": False}, "/index.php"),
+        ({}, "/index.php"),
+        ({"mod-rewrite-working": "yes"}, "/index.php"),
+        ("not-a-dict", "/index.php"),
+    ],
+)
+async def test_decorator_reads_mod_rewrite_working(ctx_client, core, prefix):
+    ctx, client = ctx_client
+    client.capabilities.return_value = _ocs(core)
+
+    @with_links
+    async def tool(ctx):
+        return _note(137)
+
+    result = await tool(ctx=ctx)
+    assert result.url == f"{BASE}{prefix}/apps/notes/note/137"
+
+
+async def test_a_failed_capability_lookup_keeps_index_php(ctx_client):
+    """A link is a nicety: the tool call still succeeds."""
+    ctx, client = ctx_client
+    client.capabilities.side_effect = RuntimeError("OCS down")
+
+    @with_links
+    async def tool(ctx):
+        return _collective(4)
+
+    result = await tool(ctx)
+    assert result.url == f"{BASE}/index.php/apps/collectives/c-4"
+
+
+async def test_no_client_keeps_index_php(ctx_client):
+    ctx, _ = ctx_client
+
+    @with_links
+    async def tool(ctx):
+        return _note(137)
+
+    with patch(
+        "nextcloud_mcp_server.links.get_client",
+        AsyncMock(side_effect=ValueError("no credentials")),
+    ):
+        result = await tool(ctx=ctx)
+    assert result.url == f"{BASE}/index.php/apps/notes/note/137"
+
+
+async def test_server_route_only_responses_skip_the_lookup(ctx_client):
+    ctx, client = ctx_client
+
+    @with_links
+    async def tool(ctx):
+        return CreateCardResponse(id=42, title="C", stackId=3)
+
+    result = await tool(ctx=ctx)
+    assert result.url == f"{BASE}/index.php/apps/deck/card/42"
+    client.capabilities.assert_not_awaited()

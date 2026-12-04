@@ -8,6 +8,7 @@ from unittest.mock import patch
 import pytest
 
 from nextcloud_mcp_server import apps as apps_registry
+from nextcloud_mcp_server import capabilities
 from nextcloud_mcp_server.apps import (
     EFFECT_META_KEY,
     SCOPES_META_KEY,
@@ -192,3 +193,50 @@ def test_inline_shared_refuses_a_file_that_would_end_the_script(tmp_path, monkey
 def test_inline_shared_leaves_other_tags_alone():
     tag = '<script src="https://cdn.example/x.js"></script>'
     assert inline_shared(tag) == tag
+
+
+def _capabilities(mod_rewrite_working):
+    core = (
+        {}
+        if mod_rewrite_working is None
+        else {"mod-rewrite-working": mod_rewrite_working}
+    )
+    return {"ocs": {"data": {"capabilities": {"core": core}}}}
+
+
+@pytest.mark.parametrize(
+    ("capability", "expected"),
+    [
+        (True, "https://nc.example/apps/notes/note/5"),
+        (False, "https://nc.example/index.php/apps/notes/note/5"),
+        (None, "https://nc.example/index.php/apps/notes/note/5"),
+    ],
+)
+async def test_note_deep_link_follows_mod_rewrite_working(
+    stub, mocker, capability, expected
+):
+    """Same rule as the with_links walker: /index.php only without pretty URLs."""
+
+    capabilities.clear_cache()
+    stub.client.capabilities = mocker.AsyncMock(return_value=_capabilities(capability))
+    try:
+        sc = (await _open(mocker, doc_type="note", doc_id=5)).structured_content
+    finally:
+        capabilities.clear_cache()
+    assert sc["deep_link"] == expected
+
+
+async def test_note_deep_link_survives_a_failed_capability_lookup(stub, mocker):
+
+    capabilities.clear_cache()
+    stub.client.capabilities = mocker.AsyncMock(side_effect=RuntimeError("down"))
+    sc = (await _open(mocker, doc_type="note", doc_id=5)).structured_content
+    assert sc["deep_link"] == "https://nc.example/index.php/apps/notes/note/5"
+
+
+async def test_card_deep_link_needs_no_capability_lookup(stub, mocker):
+    """The card redirect route works either way, so nothing is fetched."""
+    stub.client.capabilities = mocker.AsyncMock()
+    sc = (await _open(mocker, doc_type="deck_card", doc_id=3)).structured_content
+    assert sc["deep_link"] == "https://nc.example/index.php/apps/deck/card/3"
+    stub.client.capabilities.assert_not_awaited()

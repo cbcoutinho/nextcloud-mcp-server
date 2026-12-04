@@ -203,3 +203,104 @@ async def test_created_card_is_linked_and_no_longer_echoes_its_description(
                 "card_id": created["id"],
             },
         )
+
+
+# --- app routes follow the instance's pretty-URL setting ----------------------
+#
+# Notes and Collectives read the path with their own frontend router, which
+# expects /index.php exactly when the instance does not serve pretty URLs. Both
+# forms answer 200, and the wrong one then opens the wrong note or nothing, so
+# only the link's path can catch it.
+
+
+async def _app_prefix(nc_client) -> str:
+    """The prefix app links must carry on this instance."""
+    payload = await nc_client.capabilities()
+    core = payload["ocs"]["data"]["capabilities"].get("core", {})
+    return "" if core.get("mod-rewrite-working") is True else "/index.php"
+
+
+def _assert_app_link(url: str | None, route: str, prefix: str) -> None:
+    _assert_openable(url, prefix + route)
+    path = urlparse(url).path
+    if prefix:
+        assert f"/index.php{route}" in path, f"{url} lacks /index.php"
+    else:
+        assert "/index.php" not in path, f"{url} keeps /index.php on pretty URLs"
+
+
+async def test_note_link_matches_the_instance_url_form(
+    nc_mcp_client, nc_client, temporary_note
+):
+    prefix = await _app_prefix(nc_client)
+    note_id = temporary_note["id"]
+
+    payload = _payload(
+        await nc_mcp_client.call_tool("nc_notes_get_note", {"note_id": note_id})
+    )
+
+    _assert_app_link(payload["url"], f"/apps/notes/note/{note_id}", prefix)
+
+
+async def test_collectives_links_match_the_instance_url_form(nc_mcp_client, nc_client):
+    """Create, list, get and search responses each link by id."""
+    prefix = await _app_prefix(nc_client)
+    unique = uuid.uuid4().hex[:8]
+    created = _payload(
+        await nc_mcp_client.call_tool(
+            "collectives_create_collective", {"name": f"Link test {unique}"}
+        )
+    )
+    cid = created["id"]
+    try:
+        collective_route = f"/apps/collectives/c-{cid}"
+        _assert_app_link(created["url"], collective_route, prefix)
+
+        listed = _payload(
+            await nc_mcp_client.call_tool("collectives_get_collectives", {})
+        )
+        mine = next(c for c in listed["collectives"] if c["id"] == cid)
+        _assert_app_link(mine["url"], collective_route, prefix)
+
+        pages = _payload(
+            await nc_mcp_client.call_tool(
+                "collectives_get_pages", {"collective_id": cid}
+            )
+        )
+        landing = next(p for p in pages["pages"] if p["parentId"] == 0)
+        landing_route = f"{collective_route}/p-{landing['id']}"
+        _assert_app_link(landing["url"], landing_route, prefix)
+
+        page = _payload(
+            await nc_mcp_client.call_tool(
+                "collectives_get_page",
+                {"collective_id": cid, "page_id": landing["id"]},
+            )
+        )
+        _assert_app_link(page["page"]["url"], landing_route, prefix)
+
+        sub = _payload(
+            await nc_mcp_client.call_tool(
+                "collectives_create_page",
+                {"collective_id": cid, "parent_id": landing["id"], "title": "Sub"},
+            )
+        )
+        _assert_app_link(sub["url"], f"{collective_route}/p-{sub['id']}", prefix)
+
+        found = _payload(
+            await nc_mcp_client.call_tool(
+                "collectives_search_pages", {"collective_id": cid, "query": "Sub"}
+            )
+        )
+        # The search index may lag behind the new page; check whatever it found.
+        for result in found["results"]:
+            _assert_app_link(
+                result["url"], f"{collective_route}/p-{result['id']}", prefix
+            )
+    finally:
+        await nc_mcp_client.call_tool(
+            "collectives_trash_collective", {"collective_id": cid}
+        )
+        await nc_mcp_client.call_tool(
+            "collectives_delete_collective", {"collective_id": cid}
+        )

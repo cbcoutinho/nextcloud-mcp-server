@@ -21,7 +21,7 @@ from nextcloud_mcp_server.auth.scope_authorization import (
     check_scopes,
 )
 from nextcloud_mcp_server.context import get_client
-from nextcloud_mcp_server.links import browser_base, record_url
+from nextcloud_mcp_server.links import browser_base, pretty_urls, record_url
 from nextcloud_mcp_server.search.context import fetch_document_text
 
 logger = logging.getLogger(__name__)
@@ -105,7 +105,7 @@ async def open_record(
         "focus": focus,
         # ADR-035 link to the item in Nextcloud; None for news and mail, or
         # without a browser base URL.
-        "deep_link": record_url(browser_base(), doc_type, doc_id),
+        "deep_link": await _deep_link(client, doc_type, doc_id),
     }
     lines = [f"{title} ({doc_type} {doc_id}, {size} characters)"]
     if truncated:
@@ -125,6 +125,14 @@ async def open_record(
         content=[TextContent(type="text", text="\n".join(lines))],
         structured_content=structured,
     )
+
+
+async def _deep_link(client, doc_type: str, doc_id: int) -> str | None:
+    base = browser_base()
+    # Only a note link is an app route whose form depends on pretty URLs (see
+    # links.app_base); skip the capability lookup for the others.
+    pretty = await pretty_urls(client) if base and doc_type == "note" else None
+    return record_url(base, doc_type, doc_id, pretty)
 
 
 def _view_html() -> str:

@@ -19,6 +19,7 @@ from mcp.server.mcpserver import MCPServer
 from pydantic import BaseModel
 
 from nextcloud_mcp_server.links import _URL_BUILDERS
+from nextcloud_mcp_server.server.collectives import configure_collectives_tools
 from nextcloud_mcp_server.server.deck import configure_deck_tools
 from nextcloud_mcp_server.server.notes import configure_notes_tools
 from nextcloud_mcp_server.server.webdav import configure_webdav_tools
@@ -30,6 +31,8 @@ pytestmark = pytest.mark.unit
 #: Anything added here needs a matching comment at the tool itself.
 EXEMPT: dict[str, str] = {
     "deck_delete_card": "the card no longer exists, so a link would 404",
+    "collectives_get_trashed_pages": "a trashed page does not open",
+    "collectives_get_trashed_collectives": "a trashed collective does not open",
 }
 
 
@@ -62,6 +65,7 @@ def _linkable_models(annotation: object, seen: set[type] | None = None) -> set[t
 def _all_tools() -> dict:
     """Register the link-carrying tool modules and return them by name."""
     mcp = MCPServer(name="test-link-coverage")
+    configure_collectives_tools(mcp)
     configure_deck_tools(mcp)
     configure_notes_tools(mcp)
     configure_webdav_tools(mcp)
