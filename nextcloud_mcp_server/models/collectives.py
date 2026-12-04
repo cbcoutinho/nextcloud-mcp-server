@@ -19,6 +19,20 @@ PAGE_URL_DESCRIPTION = (
     "for a trashed page, or when the server has no browser-reachable Nextcloud "
     "base URL configured."
 )
+#: Shared wording for how Collectives tags relate to Nextcloud system tags.
+COLLECTIVES_TAGS_NOTE = (
+    "Collectives tags belong to the Collectives app and are separate from "
+    "Nextcloud system (file) tags: they do not hide a page from EXCLUDED_TAGS / "
+    "ALLOWED_TAGS and do not trigger indexing (vector_sync_tag / keyword-index)."
+)
+PAGE_TAGS_DESCRIPTION = (
+    "IDs of the Collectives tags on this page. Resolve them to names and colours "
+    "with collectives_get_tags; the list may include IDs of tags that have since "
+    "been deleted. Empty on Collectives older than 3.1.0. " + COLLECTIVES_TAGS_NOTE
+)
+TAG_COLOR_DESCRIPTION = (
+    "Hex colour without '#' (e.g. 'FF0000'), or null when the tag has no colour"
+)
 
 # Domain Models
 
@@ -65,20 +79,24 @@ class PageInfo(BaseModel):
     trashTimestamp: int | None = Field(
         default=None, description="Timestamp when the page was trashed"
     )
+    tags: list[int] = Field(default_factory=list, description=PAGE_TAGS_DESCRIPTION)
     url: str | None = Field(default=None, description=PAGE_URL_DESCRIPTION)
 
 
 class CollectiveTag(BaseModel):
-    """A tag within a Collective."""
+    """A tag within a Collective (separate from Nextcloud system tags)."""
 
     id: int = Field(description="Tag ID")
     collectiveId: int = Field(description="Parent collective ID")
     name: str = Field(description="Tag name")
-    color: str = Field(description="Hex color code (e.g. 'FF0000')")
+    color: str | None = Field(default=None, description=TAG_COLOR_DESCRIPTION)
 
     @field_validator("color")
     @classmethod
-    def validate_hex_color(cls, v: str) -> str:
+    def validate_hex_color(cls, v: str | None) -> str | None:
+        # Collectives stores "no colour" as an empty string.
+        if not v:
+            return None
         if not re.fullmatch(r"[0-9A-Fa-f]{3}(?:[0-9A-Fa-f]{3})?", v):
             raise ValueError(f"Invalid hex color: {v!r}")
         return v
@@ -178,4 +196,4 @@ class CreateTagResponse(BaseResponse):
 
     id: int = Field(description="Created tag ID")
     name: str = Field(description="Tag name")
-    color: str = Field(description="Tag color")
+    color: str | None = Field(default=None, description=TAG_COLOR_DESCRIPTION)

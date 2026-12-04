@@ -322,7 +322,11 @@ async def test_collectives_move_page(
 async def test_collectives_tag_workflow(
     nc_mcp_client: ClientSession, temporary_collective: dict
 ):
-    """Test tag lifecycle: create tag, assign to page, remove from page."""
+    """Test tag lifecycle: create tag, assign to page, remove from page.
+
+    Also checks that the page tools report the page's tag ids, and that a tag
+    without a colour can be created and listed.
+    """
     cid = temporary_collective["id"]
     landing_id = temporary_collective["landing_page_id"]
 
@@ -350,6 +354,24 @@ async def test_collectives_tag_workflow(
     assert tag_id in tag_ids
     logger.info("Tag found in list (%s tags)", tags_data["total"])
 
+    # 2b. A tag without a colour is created and listed too
+    plain_name = f"plain-tag-{uuid.uuid4().hex[:6]}"
+    plain_result = await nc_mcp_client.call_tool(
+        "collectives_create_tag",
+        {"collective_id": cid, "name": plain_name, "color": ""},
+    )
+    assert plain_result.is_error is False, plain_result.content
+    plain_data = json.loads(plain_result.content[0].text)
+    assert plain_data["color"] is None
+    plain_list_result = await nc_mcp_client.call_tool(
+        "collectives_get_tags",
+        {"collective_id": cid},
+    )
+    assert plain_list_result.is_error is False, plain_list_result.content
+    listed = {t["id"]: t for t in json.loads(plain_list_result.content[0].text)["tags"]}
+    assert listed[plain_data["id"]]["color"] is None
+    assert listed[tag_id]["color"] == "FF5733"
+
     # 3. Create a page to tag
     page_result = await nc_mcp_client.call_tool(
         "collectives_create_page",
@@ -370,6 +392,30 @@ async def test_collectives_tag_workflow(
     assert assign_result.is_error is False
     logger.info("Tag %s assigned to page %s", tag_id, page_id)
 
+    async def page_tags() -> tuple[list[int], list[int]]:
+        """The page's tags as reported by get_page and by get_pages."""
+        page_result = await nc_mcp_client.call_tool(
+            "collectives_get_page",
+            {"collective_id": cid, "page_id": page_id},
+        )
+        assert page_result.is_error is False
+        pages_result = await nc_mcp_client.call_tool(
+            "collectives_get_pages",
+            {"collective_id": cid},
+        )
+        assert pages_result.is_error is False
+        single = json.loads(page_result.content[0].text)["page"]["tags"]
+        listed = next(
+            p["tags"]
+            for p in json.loads(pages_result.content[0].text)["pages"]
+            if p["id"] == page_id
+        )
+        return single, listed
+
+    single, listed = await page_tags()
+    assert tag_id in single
+    assert tag_id in listed
+
     # 5. Remove tag from page
     remove_result = await nc_mcp_client.call_tool(
         "collectives_remove_tag",
@@ -377,6 +423,10 @@ async def test_collectives_tag_workflow(
     )
     assert remove_result.is_error is False
     logger.info("Tag %s removed from page %s", tag_id, page_id)
+
+    single, listed = await page_tags()
+    assert tag_id not in single
+    assert tag_id not in listed
 
     # Cleanup
     await nc_mcp_client.call_tool(
