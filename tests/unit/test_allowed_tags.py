@@ -439,6 +439,7 @@ async def test_find_by_tag_name_filters(settings, client, webdav_tools):
             "write_file",
         ),
         ("nc_webdav_edit_file", {"path": DENIED, "edits": []}, "stream_to_file"),
+        ("nc_webdav_grep_file", {"path": DENIED, "query": "x"}, "stream_to_file"),
         ("nc_webdav_create_directory", {"path": "Projects/New"}, "create_directory"),
         ("nc_webdav_delete_resource", {"path": DENIED}, "delete_resource"),
         ("nc_webdav_delete_resource", {"path": "Projects"}, "delete_resource"),

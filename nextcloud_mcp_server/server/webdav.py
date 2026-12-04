@@ -48,6 +48,9 @@ from nextcloud_mcp_server.models.webdav import (
     FilesByTagResponse,
     FileTagsResponse,
     FileVersion,
+    GrepContextLine,
+    GrepFileMatch,
+    GrepFileResponse,
     ListTagsResponse,
     ListTrashResponse,
     ListVersionsResponse,
@@ -74,10 +77,15 @@ from nextcloud_mcp_server.server.webdav_download import (
 from nextcloud_mcp_server.server.webdav_image import configure_webdav_image_tools
 from nextcloud_mcp_server.utils.text_edit import (
     EditError,
+    GrepQueryError,
+    GrepResult,
     LineRangeError,
     LineWindow,
+    NotUtf8Error,
     TextEdit,
     apply_edits,
+    check_grep_query,
+    grep_lines,
     is_editable_text,
     line_window,
     normalize_content_type,
@@ -124,6 +132,17 @@ _WEBDAV_CONFLICT_STATUSES = frozenset({404, 409, 412})
 #: content is absent. A constant rather than a setting: the useful bound is the
 #: client's context, not anything an operator knows better.
 RAW_CONTENT_MAX_BYTES = 5 * 1024 * 1024
+
+#: Bounds for nc_webdav_grep_file. The file is downloaded whole before it is
+#: searched, so its size bounds the transfer; the time limit bounds the scan
+#: (the matcher checks it per line and per occurrence, since a worker thread
+#: cannot be cancelled); the response limit keeps many long excerpts from
+#: filling a model's context. Constants, like RAW_CONTENT_MAX_BYTES: the useful
+#: bounds are the client's, not anything an operator knows better.
+GREP_MAX_FILE_BYTES = 20 * 1024 * 1024
+GREP_TIME_LIMIT_SECONDS = 10.0
+GREP_MAX_RESPONSE_BYTES = 64 * 1024
+GREP_MAX_QUERY_CHARS = 500
 
 
 def _stamp_url(response: ReadFileResponse, url: str | None) -> ReadFileResponse:
@@ -973,6 +992,179 @@ def configure_webdav_tools(mcp: MCPServer):
                 f"transfer ceiling for a single read (twice "
                 f"DOCUMENT_MAX_PDF_SIZE_MB). {e}"
             ) from e
+
+    @mcp.tool(
+        title="Search Text in File",
+        annotations=ToolAnnotations(
+            read_only_hint=True,
+            open_world_hint=True,
+        ),
+    )
+    @require_scopes("files.read")
+    @instrument_tool
+    async def nc_webdav_grep_file(
+        path: str,
+        query: Annotated[str, Field(min_length=1, max_length=GREP_MAX_QUERY_CHARS)],
+        ctx: Context,
+        context_lines: Annotated[int, Field(ge=0, le=5)] = 2,
+        max_matches: Annotated[int, Field(ge=1, le=200)] = 50,
+    ) -> GrepFileResponse:
+        """Find an exact string in one text file and return only the matching lines.
+
+        Use this when you already know which file holds a value and need to
+        find it without reading the whole file, then read around a match with
+        nc_webdav_read_file's line_start/line_end. It searches the file's
+        current content, not the search index. To find which files contain
+        something, use nc_webdav_search_files or the semantic search instead.
+
+        The query is a literal, case-sensitive string on a single line: no
+        regex, no wildcards. Punctuation, whitespace and backslashes must
+        match exactly. Overlapping occurrences are all reported. Plain UTF-8
+        text files only (Markdown, text, JSON, YAML, CSV, source code, ...).
+        Line endings and a byte-order mark are not part of any line.
+
+        Raises ``ToolError`` when the file does not exist, is not a plain
+        UTF-8 text file, is larger than the search limit, or carries an
+        excluded tag (``EXCLUDED_TAGS``), and for a query with a line break.
+
+        Args:
+            path: Full path of the file to search
+            query: The exact text to find, at most one line
+            context_lines: Lines of context to return before and after each
+                match (0-5)
+            max_matches: Most occurrences to return (1-200)
+
+        Returns:
+            ``GrepFileResponse``. Each match has its 1-based ``line`` and
+            ``column``, the part of the line around it (``text``, starting at
+            ``text_column``, ``clipped`` if the line is longer) and context
+            lines. **Only when ``scan_complete`` is true does an empty
+            ``matches`` mean the text is not in the file.** ``truncated`` means
+            more occurrences exist than were returned. ``stop_reason`` says
+            why the search stopped early. ``etag`` identifies the content
+            searched.
+        """
+        # Checked before the download; grep_lines checks again.
+        try:
+            check_grep_query(query)
+        except GrepQueryError as e:
+            raise ToolError(str(e)) from e
+
+        client = await get_client(ctx)
+
+        # Same EXCLUDED_TAGS / ALLOWED_TAGS check as nc_webdav_read_file.
+        policy = await _access_policy(client)
+        policy.check(path)
+
+        # Imported lazily for the same reason as in nc_webdav_read_file.
+        from nextcloud_mcp_server.vector.spool import (  # noqa: PLC0415
+            download_ceiling,
+            spooled_document,
+        )
+
+        settings = get_settings()
+        ceiling = download_ceiling(settings)
+        max_bytes = min(GREP_MAX_FILE_BYTES, ceiling or GREP_MAX_FILE_BYTES)
+
+        try:
+            async with spooled_document(
+                client,
+                path,
+                spool_dir=settings.document_spool_dir,
+                max_bytes=max_bytes,
+            ) as source:
+                # An all-ASCII PDF decodes as UTF-8 too, so the type decides,
+                # with the same allow-list as nc_webdav_edit_file.
+                if not is_editable_text(source.content_type, path):
+                    raise ToolError(
+                        f"{path!r} is {source.content_type or 'of unknown type'!r}, "
+                        "not a plain text file, so it cannot be searched line by "
+                        "line. Read it with nc_webdav_read_file instead."
+                    )
+
+                def _search() -> GrepResult:
+                    with source.open() as fh:
+                        return grep_lines(
+                            fh,
+                            query,
+                            context=context_lines,
+                            max_matches=max_matches,
+                            max_bytes=GREP_MAX_RESPONSE_BYTES,
+                            time_limit=GREP_TIME_LIMIT_SECONDS,
+                        )
+
+                try:
+                    result = await run_sync(_search)
+                except NotUtf8Error as e:
+                    raise ToolError(
+                        f"{path!r} is not UTF-8 text ({e}), so it cannot be "
+                        "searched. Nothing was searched past that line."
+                    ) from e
+                etag = source.etag
+                size = source.size
+        except OversizeDownload as e:
+            raise ToolError(
+                f"{path!r} is too large to search: it exceeds {max_bytes} bytes. "
+                "Read it in parts with nc_webdav_read_file's line_start/line_end."
+            ) from e
+        except HTTPStatusError as e:
+            if e.response.status_code == 404:
+                raise ToolError(f"File not found: {path!r}") from e
+            raise ToolError(
+                f"Failed to read {path!r} for searching: HTTP {e.response.status_code}"
+            ) from e
+
+        notes = []
+        if result.stop_reason == "time_limit":
+            notes.append(
+                f"The search stopped after {GREP_TIME_LIMIT_SECONDS}s at line "
+                f"{result.lines_scanned}; the rest of the file was not searched."
+            )
+        elif result.truncated:
+            limit = (
+                f"max_matches={max_matches}"
+                if result.stop_reason == "match_limit"
+                else "the response size limit"
+            )
+            # The first occurrence left out is on the line the search stopped
+            # at, which can be the line of the last returned match.
+            notes.append(
+                f"More occurrences exist than {limit} allows. The next one is on "
+                f"line {result.lines_scanned}, after the last returned match; "
+                f"read on from line {result.lines_scanned} with "
+                "nc_webdav_read_file, or search for a more specific string."
+            )
+
+        return GrepFileResponse(
+            path=path,
+            query=query,
+            etag=etag,
+            size=size,
+            matches=[
+                GrepFileMatch(
+                    line=m.line,
+                    column=m.column,
+                    text=m.text,
+                    text_column=m.text_column,
+                    clipped=m.clipped,
+                    before=[
+                        GrepContextLine(line=c.line, text=c.text, clipped=c.clipped)
+                        for c in m.before
+                    ],
+                    after=[
+                        GrepContextLine(line=c.line, text=c.text, clipped=c.clipped)
+                        for c in m.after
+                    ],
+                )
+                for m in result.matches
+            ],
+            match_count=len(result.matches),
+            lines_scanned=result.lines_scanned,
+            scan_complete=result.scan_complete,
+            truncated=result.truncated,
+            stop_reason=result.stop_reason,
+            notes=notes,
+        )
 
     @mcp.tool(
         title="Write File",

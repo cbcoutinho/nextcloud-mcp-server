@@ -10,6 +10,7 @@
 | `nc_webdav_download_file` | Link the client to a file's original bytes (`resources/read`), outside the model's context |
 | `nc_webdav_write_file` | Create or update files in NextCloud |
 | `nc_webdav_edit_file` | Change part of a plain UTF-8 text file by exact text replacement, without resending the whole file |
+| `nc_webdav_grep_file` | Find a literal string in one plain UTF-8 text file; returns line/column positions with a little context, and says whether the scan was complete |
 | `nc_webdav_create_directory` | Create new directories |
 | `nc_webdav_delete_resource` | Delete files or directories |
 | `nc_webdav_move_resource` | Move or rename files and directories |
@@ -61,6 +62,12 @@ result = await nc_webdav_read_file(
     "Logs/import.log", line_start=200, line_end=260, line_numbers=True
 )
 # result.total_lines says how long the file is
+
+# Find an exact string in one text file, then read around a match
+result = await nc_webdav_grep_file("Config/app.ini", query="timeout=")
+result.matches  # each with a 1-based line and column, an excerpt and context
+result.scan_complete  # only then does an empty matches list mean "not in the file"
+result.truncated  # more occurrences than were returned; see result.notes
 
 # Create a new directory
 await nc_webdav_create_directory("NewProject/docs")
