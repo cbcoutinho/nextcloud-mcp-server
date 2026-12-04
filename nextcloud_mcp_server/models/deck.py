@@ -37,6 +37,14 @@ class BoardOperationResponse(StatusResponse):
     board_id: int = Field(description="ID of the affected board")
 
 
+class UpdateBoardResponse(BoardOperationResponse):
+    """Response model for a board update, reporting the resulting state."""
+
+    title: str = Field(description="The board title after the update")
+    color: str = Field(description="The board color after the update")
+    archived: bool = Field(description="Whether the board is archived after the update")
+
+
 # Stack Response Models
 
 
