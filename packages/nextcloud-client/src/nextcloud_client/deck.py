@@ -227,13 +227,28 @@ class DeckClient(BaseNextcloudClient):
         color: Optional[str] = None,
         archived: Optional[bool] = None,
     ) -> None:
-        json_data = {}
-        if title is not None:
-            json_data["title"] = title
-        if color is not None:
-            json_data["color"] = color
-        if archived is not None:
-            json_data["archived"] = archived
+        """Update a board's title, colour and/or archived state.
+
+        Deck's board update replaces the whole board: ``title`` and ``color``
+        are required and ``archived`` defaults to ``false``. Fields left as
+        ``None`` are therefore read from the current board (one extra GET) so
+        that archiving keeps the title and colour, and renaming an archived
+        board keeps it archived. ``archived`` is always sent as a JSON boolean.
+
+        Raises:
+            ValueError: If ``title``, ``color`` and ``archived`` are all
+                ``None``. No request is sent in that case.
+        """
+        if title is None and color is None and archived is None:
+            raise ValueError(
+                "update_board needs at least one of title, color or archived"
+            )
+        if title is None or color is None or archived is None:
+            current = await self.get_board(board_id)
+            title = current.title if title is None else title
+            color = current.color if color is None else color
+            archived = current.archived if archived is None else archived
+        json_data = {"title": title, "color": color, "archived": bool(archived)}
         headers = self._get_deck_headers()
         await self._make_request(
             "PUT",
