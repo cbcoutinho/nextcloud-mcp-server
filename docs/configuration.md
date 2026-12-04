@@ -1549,18 +1549,21 @@ aware of:
   slot. A deployment with a long `EXCLUDED_TAGS` list may want to **lower
   `VERIFICATION_CONCURRENCY`** so that fan-out does not overwhelm the backend.
 - **Shared files**: a file an owner tagged and shared with the searcher only
-  survives verification if the owner's **`userVisible`** tag surfaces in the
-  *searcher's* tag REPORT. The MCP server's own tag-creation path
-  (`WebDAVClient.get_or_create_tag`) defaults to `user_visible=True`, so tags it
-  creates are fine. **Migration caveat**: if the `vector-index` tag was created
-  some other way — manually via `occ tag:add … --user-visible=false`, or in a
-  deployment predating this release — it may be `user_visible=False` (the
-  Nextcloud default for system-managed tags). In that case an owner's tag will
-  **not** surface in a recipient's systemtag REPORT, so every shared-file result
-  is *silently dropped* for recipients after upgrading — no error, just a
-  narrower result set. Verify the tag's visibility (Administration → *Collaborative
-  tags*, or `occ tag:list`) and, if it is not user-visible, recreate it as
-  user-visible so shared search keeps working.
+  survives verification if the owner's tag is user-visible (access level
+  `public` or `restricted`) and so surfaces in the *searcher's* tag REPORT.
+  The MCP server's own tag-creation path (`WebDAVClient.get_or_create_tag`)
+  defaults to `user_visible=True`, so tags it creates are fine. **Migration
+  caveat**: if the `vector-index` tag was created some other way — manually
+  via `occ tag:add vector-index invisible`, or in a deployment predating this
+  release — it may be `invisible` (the Nextcloud default for system-managed
+  tags). In that case an owner's tag will **not** surface in a recipient's
+  systemtag REPORT, so every shared-file result is *silently dropped* for
+  recipients after upgrading — no error, just a narrower result set. Check the
+  tag's access level (Administration → *Collaborative tags*, or
+  `occ tag:list`) and, if it is `invisible`, change it with
+  `occ tag:edit --access=public --color="" <id>` so shared search keeps
+  working (`--color=""` works around a known `tag:edit` issue and clears the
+  tag's color).
 - **Eviction**: when verification finds a definitive miss (a 404 / 403, or — for
   files — absence from the tag set), the corresponding Qdrant points are deleted
   in the background on a lifespan-owned task group — fire-and-forget, does
@@ -1911,13 +1914,26 @@ EXCLUDED_TAGS=confidential,no-ai,private
 Then create the tags in Nextcloud (one-time, as admin):
 
 ```bash
-docker compose exec app php occ tag:add 'no-ai' --user-visible=true --user-assignable=false
+docker compose exec app php occ tag:add no-ai restricted
 ```
 
-`--user-assignable=false` is **strongly recommended** for the threat model
-this feature is designed to address — see *Security considerations* below.
-Tag any file or folder with one of these tags from the Nextcloud UI to
-hide it from the MCP tools.
+`tag:add` takes the tag name and its access level, which is required:
+
+| Access level | Users see it | Users can assign it |
+|--------------|--------------|---------------------|
+| `public`     | yes          | yes                 |
+| `restricted` | yes          | no (only admins and members of the tag's groups) |
+| `invisible`  | no (only admins) | no (only admins) |
+
+`occ tag:list` shows the tags with their ids. To change a tag's access level
+later, run `occ tag:edit --access=restricted --color="" <id>`
+(`--color=""` works around a known `tag:edit` issue and clears the tag's
+color).
+
+The `restricted` level is **strongly recommended** for the threat model this
+feature is designed to address — see *Security considerations* below. Do not
+use `invisible`. Tag any file or folder with one of these tags from the
+Nextcloud UI to hide it from the MCP tools.
 
 Empty (`EXCLUDED_TAGS=""`, the default) disables the feature entirely.
 
@@ -1964,12 +1980,17 @@ recursively, via path-prefix match.
 The threat model is **preventing accidental data exfiltration via the LLM
 tool surface**, not hiding files from a determined operator. Specifically:
 
-- Create exclusion tags with `user_assignable=false` so the credentials
-  the MCP server uses cannot remove the tag from a file (and thereby
-  bypass the exclusion). With `user_assignable=true`, any user — including
-  the one whose credentials the MCP server uses — can untag a file.
-- Optionally set `user_visible=false` if the exclusion tag itself is
-  sensitive metadata.
+- Create exclusion tags as `restricted` so the credentials the MCP server
+  uses cannot remove the tag from a file (and thereby bypass the exclusion),
+  unless that account is an admin or in one of the tag's groups. With a
+  `public` tag, any user — including the one whose credentials the MCP server
+  uses — can untag a file.
+- **Do not use `invisible` tags for `EXCLUDED_TAGS` or `ALLOWED_TAGS`.**
+  Nextcloud shows an invisible tag only to admins. For any other account the
+  server's tag lookup does not find the tag, so an invisible `EXCLUDED_TAGS`
+  tag silently excludes nothing, and an invisible `ALLOWED_TAGS` tag grants
+  nothing. If the tag name itself is sensitive, choose a neutral name
+  instead of hiding the tag.
 - The exclusion is enforced at the MCP tool layer only. Direct WebDAV /
   Nextcloud client access still sees the files; this feature does not
   alter Nextcloud's underlying access control.
@@ -2001,8 +2022,24 @@ ALLOWED_TAGS=ai-ok
 ```
 
 ```bash
-docker compose exec app php occ tag:add 'ai-ok' --user-visible=true --user-assignable=false
+docker compose exec app php occ tag:add ai-ok restricted
 ```
+
+Choose the tag's access level (see the table under *Setup* above) by who
+should decide which folders the LLM may see:
+
+- **`restricted`**: only admins (and members of the tag's groups) can assign
+  the tag, so they pick the folders. An admin can only tag files and folders
+  they can access themselves, which suits group folders or folders shared
+  with the admin, but not users' personal folders.
+- **`public`**: every user can tag their own folders, so each user chooses
+  what the LLM may see in their account. The account the server uses can then
+  assign the tag too, outside the MCP tools.
+- **Never `invisible`**: for any non-admin account the lookup does not find
+  the tag, so it grants nothing (see *Security considerations* above).
+
+Either way, the MCP tag tools refuse to set or remove an allowed tag (see
+*Tag tools* below), so the LLM cannot widen its own access.
 
 Then tag the folders (or single files) the LLM may use. With `ALLOWED_TAGS`
 set, the file tools only list, read and return entries that carry an allowed
@@ -2033,9 +2070,9 @@ server logs one line naming the allowed tags.
 - **Tag tools.** While `ALLOWED_TAGS` is set, `nc_webdav_tag_file` and
   `nc_webdav_untag_file` refuse any tag named in `ALLOWED_TAGS` or
   `EXCLUDED_TAGS` (case-insensitively) and never create such a tag, so the
-  LLM cannot widen its own access. Create allowed tags with
-  `--user-assignable=false` so the account the server uses cannot tag files
-  itself either.
+  LLM cannot widen its own access. With a `restricted` allowed tag, the
+  account the server uses cannot tag files itself either, unless it is an
+  admin or in one of the tag's groups.
 - **Files with several paths.** A file looked up by id (download resource,
   document viewer, semantic search) is allowed when any of its paths is
   allowed and none is excluded; it is read through an allowed path.
