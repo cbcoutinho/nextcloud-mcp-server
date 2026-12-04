@@ -28,6 +28,7 @@ one user untagging a shared file would evict it for everyone still reading it.
 from __future__ import annotations
 
 import logging
+import time
 from typing import TYPE_CHECKING
 
 from qdrant_client.models import FieldCondition, Filter, MatchValue
@@ -179,7 +180,146 @@ async def existing_principals(doc_id: str, doc_type: str) -> list[str]:
     )
     if not points:
         return []
-    return list(dict(points[0].payload or {}).get(ACL_PRINCIPALS_KEY) or [])
+    return _recorded_readers(dict(points[0].payload or {}))
+
+
+def _recorded_readers(payload: dict) -> list[str]:
+    """The readers a real point records: its ``acl_principals``.
+
+    Points written before ``acl_principals`` existed carry only the indexer's
+    ``user_id``; that user is their one reader, so a re-index or a claim keeps
+    them instead of silently dropping them from the set.
+    """
+    principals = list(payload.get(ACL_PRINCIPALS_KEY) or [])
+    if not principals and payload.get("user_id"):
+        principals = [user_principal(str(payload["user_id"]))]
+    return principals
+
+
+# Text doc types whose ids are instance-global AND can be visible to more than
+# one user: a Deck card on a shared board, a note in a shared folder mounted
+# inside a user's Notes folder (its id is the Nextcloud fileid). Their chunk and
+# placeholder point ids are user-agnostic, so they take the tenant-wide version
+# check below instead of the per-user one. News items and mail messages are not
+# listed: their ids are per-user database rows (each user's feed subscription
+# and mail account stores its own copy), so two users never share one.
+SHARED_TEXT_DOC_TYPES = frozenset({"deck_card", "note"})
+
+# Outcomes of ``claim_shared_version``.
+VERSION_CLAIMED = "claimed"
+VERSION_IN_FLIGHT = "in_flight"
+VERSION_NEEDS_INDEX = "needs_index"
+
+
+async def _shared_document_state(
+    doc_id: str, doc_type: str
+) -> tuple[dict | None, dict | None]:
+    """Tenant-wide ``(real point payload, placeholder payload)`` for a document.
+
+    No ``user_id`` filter: the points are shared by every reader, so whoever
+    indexed or queued the document last is irrelevant to whether it is current.
+    """
+    qdrant_client = await get_qdrant_client()
+    collection = get_settings().get_collection_name()
+    real_points, _ = await qdrant_client.scroll(
+        collection_name=collection,
+        scroll_filter=_document_filter(doc_id, doc_type, real_only=True),
+        limit=1,
+        with_payload=True,
+        with_vectors=False,
+    )
+    placeholder_points, _ = await qdrant_client.scroll(
+        collection_name=collection,
+        scroll_filter=Filter(
+            must=[
+                FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
+                FieldCondition(key="doc_type", match=MatchValue(value=doc_type)),
+                FieldCondition(key="is_placeholder", match=MatchValue(value=True)),
+            ]
+        ),
+        limit=1,
+        with_payload=True,
+        with_vectors=False,
+    )
+    real = dict(real_points[0].payload or {}) if real_points else None
+    placeholder = (
+        dict(placeholder_points[0].payload or {}) if placeholder_points else None
+    )
+    return real, placeholder
+
+
+async def claim_shared_version(
+    doc_id: str,
+    doc_type: str,
+    user_id: str,
+    modified_at: int,
+    *,
+    stale_after: float | None = None,
+    now: float | None = None,
+) -> str:
+    """Tenant-wide freshness check for a shared text document (Deck card, note).
+
+    The per-user check (``query_document_metadata`` filtered on ``user_id``)
+    cannot work for these types: their points are user-agnostic, so a reader
+    whose scan finds the document indexed under another user's ``user_id``
+    re-queued it and took the stamp over, and the other reader then did the
+    same — the document was embedded again on every scan.
+
+    Returns:
+        ``VERSION_CLAIMED`` when a real point already covers ``modified_at``
+        under the current embedding model. ``user_id`` is added to the
+        point's ``acl_principals`` (a no-op when already present) so the
+        document stays searchable for them without embedding it again.
+
+        ``VERSION_IN_FLIGHT`` when a placeholder for this version (or newer),
+        younger than ``stale_after`` seconds, shows someone already queued it.
+
+        ``VERSION_NEEDS_INDEX`` otherwise, including when the lookup fails
+        (same fail-open behaviour as the per-user check).
+
+    ``stale_after=None`` ignores placeholders (the processor's race guard
+    only claims).
+    """
+    try:
+        real, placeholder = await _shared_document_state(doc_id, doc_type)
+    except Exception as exc:  # noqa: BLE001 — degrade to "index it"
+        logger.warning(
+            "Shared version lookup failed for %s_%s (%s); queuing for indexing",
+            doc_type,
+            doc_id,
+            exc,
+        )
+        return VERSION_NEEDS_INDEX
+
+    if (
+        real is not None
+        and real.get("modified_at", 0) >= modified_at
+        and real.get(payload_keys.EMBEDDING_IDENTITY)
+        == build_embedding_identity(get_settings())
+    ):
+        try:
+            await add_principal(doc_id, doc_type, user_id, _recorded_readers(real))
+        except Exception as exc:  # noqa: BLE001 — non-fatal; next scan retries
+            logger.warning(
+                "Failed to grant read principal user:%s on %s_%s (%s); "
+                "the next scan retries",
+                user_id,
+                doc_type,
+                doc_id,
+                exc,
+            )
+        return VERSION_CLAIMED
+
+    if (
+        stale_after is not None
+        and placeholder is not None
+        and placeholder.get("modified_at", 0) >= modified_at
+    ):
+        current = time.time() if now is None else now
+        if current - placeholder.get("queued_at", 0) <= stale_after:
+            return VERSION_IN_FLIGHT
+        logger.debug("Stale placeholder for %s_%s; requeuing", doc_type, doc_id)
+    return VERSION_NEEDS_INDEX
 
 
 async def add_principal(
@@ -540,9 +680,18 @@ async def release_document_for_user(
             doc_id,
         )
     else:
+        update: dict = {ACL_PRINCIPALS_KEY: remaining}
+        stamped = dict(points[0].payload or {}).get("user_id")
+        if doc_type in SHARED_TEXT_DOC_TYPES and stamped == user_id:
+            # The leaver is the indexer stamp, which the search filter's
+            # ``user_id`` branch matches on its own. Hand the stamp to a reader
+            # who remains, so the card or note stops matching the leaver's
+            # searches. Files keep theirs: ``owner_id`` pins their path.
+            heir = remaining[0].removeprefix("user:")
+            update.update({"user_id": heir, "owner_id": heir})
         await qdrant_client.set_payload(
             collection_name=collection,
-            payload={ACL_PRINCIPALS_KEY: remaining},
+            payload=update,
             points=_document_filter(doc_id, doc_type, real_only=True),
             wait=True,
         )

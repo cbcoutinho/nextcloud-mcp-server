@@ -99,7 +99,10 @@ from nextcloud_mcp_server.vector.qdrant_client import (
 )
 from nextcloud_mcp_server.vector.scanner import DocumentTask, _discover_tagged_files
 from nextcloud_mcp_server.vector.sharing_state import (
+    SHARED_TEXT_DOC_TYPES,
+    VERSION_CLAIMED,
     claim_existing_index,
+    claim_shared_version,
     existing_principals,
     file_title_from_path,
     release_document_for_user,
@@ -1327,6 +1330,36 @@ async def _index_document_inner(
     image_vector: list[float] | None = None
     image_skip: str | None = None
 
+    # Cross-worker race guard for shared text documents (Deck cards, notes):
+    # two readers' scans can both queue the same card before either task runs.
+    # Whichever runs second finds this version already indexed, records its
+    # reader's access and skips the fetch and the embedding. A task without a
+    # modification time (0) is never claimed here, so it always indexes.
+    if (
+        doc_task.doc_type in SHARED_TEXT_DOC_TYPES
+        and doc_task.modified_at
+        and await claim_shared_version(
+            doc_task.doc_id,
+            doc_task.doc_type,
+            doc_task.user_id,
+            doc_task.modified_at,
+        )
+        == VERSION_CLAIMED
+    ):
+        await delete_placeholder_point(
+            doc_id=doc_task.doc_id,
+            doc_type=doc_task.doc_type,
+            user_id=doc_task.user_id,
+        )
+        logger.info(
+            "%s %s already indexed at this version; claimed for user %s "
+            "without reprocessing (no embedding/usage recorded)",
+            doc_task.doc_type,
+            doc_task.doc_id,
+            doc_task.user_id,
+        )
+        return None
+
     # Fetch document content
     with trace_operation(
         "vector_sync.fetch_content",
@@ -2396,17 +2429,16 @@ async def _index_document_inner(
     _acl_hash = compute_acl_hash([("user", doc_task.user_id)])
 
     # Observed-access ACL principals (computed once per document, not per chunk).
-    # Seed with the indexer (and owner, if distinct). For files — the only type
-    # with cross-user dedup and globally-unique IDs (Nextcloud fileid) — union in
-    # any principals already recorded so re-indexing after a content change
-    # preserves visibility for readers who had previously claimed the file. For
-    # note/news_item/deck_card, IDs are per-user (not globally unique) and point
-    # IDs are user-agnostic, so merging another user's principals on an ID
-    # collision would wrongly cross-surface their content; those types are
-    # seeded with the indexer only.
+    # Seed with the indexer (and owner, if distinct). For the types more than one
+    # user can see — files (Nextcloud fileid), Deck cards on a shared board and
+    # notes in a shared folder (SHARED_TEXT_DOC_TYPES) — union in the principals
+    # already recorded, so re-indexing after a content change keeps the document
+    # visible to every reader who had claimed it. Their ids are instance-global,
+    # so the same id is the same document. News items and mail messages are
+    # per-user rows that no second user can see; they keep the indexer only.
     _prior_principals = (
         await existing_principals(doc_task.doc_id, doc_task.doc_type)
-        if doc_task.doc_type == "file"
+        if doc_task.doc_type == "file" or doc_task.doc_type in SHARED_TEXT_DOC_TYPES
         else []
     )
     _acl_principals = sorted(
