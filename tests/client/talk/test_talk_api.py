@@ -1,15 +1,19 @@
 """Unit tests for the Nextcloud Talk (spreed) HTTP client."""
 
 import logging
+from typing import Any
 
 import httpx2
 import pytest
-from hypothesis import example, given
+from hypothesis import event, example, given
 from hypothesis import strategies as st
 from nextcloud_client.http import nextcloud_httpx_client
 from nextcloud_client.models.talk import (
     TalkConversation,
+    TalkDeletedMessage,
+    TalkLastMessage,
     TalkMessage,
+    TalkParentMessage,
     TalkParticipant,
 )
 from nextcloud_client.talk import TalkClient, _validate_token
@@ -565,6 +569,30 @@ async def test_talk_send_message_with_reference_id_and_reply(mocker):
     }
 
 
+async def test_talk_send_message_parses_parent_from_reply_response(
+    mocker: Any,
+) -> None:
+    """send_message with reply_to parses the embedded parent from spreed's POST response."""
+    parent_data = _base_message_dict(id=999, message="Original message")
+    mock_response = create_mock_talk_message_response(
+        message_id=1001,
+        token="abc",
+        text="My reply",
+        parent=parent_data,
+    )
+    mock_make_request = mocker.patch.object(
+        TalkClient, "_make_request", return_value=mock_response
+    )
+
+    client = TalkClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    posted = await client.send_message("abc", "My reply", reply_to=999)
+
+    assert mock_make_request.call_args[1]["json"]["replyTo"] == 999
+    assert isinstance(posted.parent, TalkParentMessage)
+    assert posted.parent.id == 999
+    assert posted.parent.message == "Original message"
+
+
 async def test_talk_send_message_with_thread_title_starts_new_thread(mocker):
     """send_message forwards thread_title, which starts a real new thread."""
     mock_response = create_mock_talk_message_response(
@@ -927,6 +955,184 @@ def _ocs_list(data, headers=None) -> httpx2.Response:
 
 _ints = st.integers(min_value=-(2**53), max_value=2**53)
 
+
+def _base_message_dict(**overrides: Any) -> dict[str, Any]:
+    """Minimal valid spreed chat message payload, with optional field overrides."""
+    return {
+        "id": 100,
+        "token": "abc",
+        "actorType": "users",
+        "actorId": "alice",
+        "actorDisplayName": "Alice",
+        "timestamp": 1700000000,
+        "messageType": "comment",
+        "message": "Hello",
+        **overrides,
+    }
+
+
+def test_talk_message_reply_and_reaction_defaults() -> None:
+    """Absent parent, reactions, and reactionsSelf take their empty defaults."""
+    msg = TalkMessage.model_validate(_base_message_dict())
+    assert msg.parent is None
+    assert msg.reactions == {}
+    assert msg.reactions_self == []
+
+
+def test_talk_message_parses_reactions_and_reactions_self() -> None:
+    """reactions and reactionsSelf parse via both wire alias and Python kwarg."""
+    from_wire = TalkMessage.model_validate(
+        _base_message_dict(reactions={"🎉": 2, "👍": 1}, reactionsSelf=["🎉"])
+    )
+    assert from_wire.reactions == {"🎉": 2, "👍": 1}
+    assert from_wire.reactions_self == ["🎉"]
+
+    from_kwarg = TalkMessage(
+        **_base_message_dict(),
+        reactions={"🎉": 2},
+        reactions_self=["🎉"],
+    )
+    assert from_kwarg.reactions == {"🎉": 2}
+    assert from_kwarg.reactions_self == ["🎉"]
+    assert from_kwarg.model_dump(by_alias=True)["reactionsSelf"] == ["🎉"]
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_reactions", "expected_self", "expected_parent"),
+    [
+        ({"reactions": [], "reactionsSelf": None, "parent": []}, {}, [], None),
+        ({"reactions": None, "parent": None}, {}, [], None),
+    ],
+    ids=["php-empty-lists-and-null-self", "null-reactions-and-parent"],
+)
+def test_talk_message_normalizes_php_quirks(
+    overrides: dict[str, Any],
+    expected_reactions: dict[str, int],
+    expected_self: list[str],
+    expected_parent: Any,
+) -> None:
+    """PHP empty-list and null wire quirks normalize to empty defaults."""
+    msg = TalkMessage.model_validate(_base_message_dict(**overrides))
+    assert msg.reactions == expected_reactions
+    assert msg.reactions_self == expected_self
+    assert msg.parent == expected_parent
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"reactions": ["👍"]},
+        {"reactions": 0},
+        {"reactions": ""},
+        {"reactions": False},
+        {"reactionsSelf": {}},
+        {"reactionsSelf": 0},
+        {"reactionsSelf": ""},
+        {"reactionsSelf": False},
+        {"parent": [1]},
+        {"parent": {}},
+        {"parent": 0},
+        {"parent": ""},
+        {"parent": False},
+        {"parent": {"id": 10}},
+        {"parent": {"id": 10, "deleted": False}},
+    ],
+    ids=[
+        "reactions-nonempty-list",
+        "reactions-zero",
+        "reactions-empty-str",
+        "reactions-false",
+        "reactions-self-dict",
+        "reactions-self-zero",
+        "reactions-self-empty-str",
+        "reactions-self-false",
+        "parent-nonempty-list",
+        "parent-empty-dict",
+        "parent-zero",
+        "parent-empty-str",
+        "parent-false",
+        "parent-deleted-missing-flag",
+        "parent-deleted-false",
+    ],
+)
+def test_talk_message_rejects_invalid_reply_and_reaction_shapes(
+    override: dict[str, Any],
+) -> None:
+    """Invalid reaction or parent shapes fail validation instead of coercing."""
+    payload = _base_message_dict(**override)
+    with pytest.raises(ValidationError):
+        TalkMessage.model_validate(payload)
+
+
+def test_talk_message_parses_full_parent_and_drops_nested_parent() -> None:
+    """A full reply parent parses as TalkParentMessage and drops any nested parent."""
+    parent_payload = _base_message_dict(
+        id=10,
+        message="Original",
+        reactions={"❤️": 3},
+        reactionsSelf=["❤️"],
+        parent={"id": 999, "deleted": True},
+    )
+    msg = TalkMessage.model_validate(_base_message_dict(id=11, parent=parent_payload))
+    assert isinstance(msg.parent, TalkParentMessage)
+    assert not isinstance(msg.parent, TalkMessage)
+    assert msg.parent.id == 10
+    assert msg.parent.message == "Original"
+    assert msg.parent.reactions == {"❤️": 3}
+    assert msg.parent.reactions_self == ["❤️"]
+    assert not hasattr(msg.parent, "parent")
+    assert "parent" not in msg.parent.model_dump(by_alias=True)
+
+
+def test_talk_message_parses_deleted_parent() -> None:
+    """A deleted parent placeholder parses as TalkDeletedMessage."""
+    msg = TalkMessage.model_validate(
+        _base_message_dict(parent={"id": 42, "deleted": True})
+    )
+    assert isinstance(msg.parent, TalkDeletedMessage)
+    assert msg.parent.id == 42
+    assert msg.parent.deleted is True
+
+
+@pytest.mark.parametrize("model_cls", [TalkMessage, TalkLastMessage])
+def test_talk_message_soft_deleted_full_parent_prefers_parent_message(
+    model_cls: type[TalkMessage] | type[TalkLastMessage],
+) -> None:
+    """A soft-deleted full parent carrying deleted=True matches TalkParentMessage.
+
+    Even when a field like ``timestamp`` requires lax coercion, the full
+    message must not collapse to the minimal ``TalkDeletedMessage`` stub.
+    """
+    soft_deleted_parent = _base_message_dict(
+        id=10,
+        timestamp="1700000000",
+        messageType="comment_deleted",
+        message="You deleted this message",
+        deleted=True,
+    )
+    msg = model_cls.model_validate(
+        _base_message_dict(id=11, parent=soft_deleted_parent)
+    )
+    assert isinstance(msg.parent, TalkParentMessage)
+    assert not isinstance(msg.parent, TalkDeletedMessage)
+    assert msg.parent.messageType == "comment_deleted"
+    assert msg.parent.timestamp == 1700000000
+
+
+def test_talk_message_top_level_soft_deleted_parses_cleanly() -> None:
+    """A top-level soft-deleted message carrying deleted=True parses as TalkMessage."""
+    msg = TalkMessage.model_validate(
+        _base_message_dict(
+            messageType="comment_deleted",
+            message="You deleted this message",
+            deleted=True,
+        )
+    )
+    assert isinstance(msg, TalkMessage)
+    assert msg.messageType == "comment_deleted"
+    assert "deleted" not in msg.model_dump()
+
+
 #: The optional message fields, each with its default when spreed omits it.
 _MESSAGE_DEFAULTS = {
     "systemMessage": "",
@@ -936,6 +1142,9 @@ _MESSAGE_DEFAULTS = {
     "markdown": None,
     "threadId": None,
     "isThread": None,
+    "reactions": {},
+    "reactions_self": [],
+    "parent": None,
 }
 _message_optionals = {
     "systemMessage": st.text(),
@@ -947,8 +1156,69 @@ _message_optionals = {
 }
 
 
+def _draw_reactions(draw: Any, sent: dict[str, Any], expected: dict[str, Any]) -> str:
+    """Populate ``reactions`` on ``sent``/``expected`` and return the drawn shape."""
+    shape: str = draw(st.sampled_from(["absent", "empty_list", "null", "map"]))
+    if shape == "empty_list":
+        sent["reactions"] = []
+        expected["reactions"] = {}
+    elif shape == "null":
+        sent["reactions"] = None
+        expected["reactions"] = {}
+    elif shape == "map":
+        counts = draw(st.dictionaries(st.text(min_size=1), _ints, max_size=3))
+        sent["reactions"] = counts
+        expected["reactions"] = counts
+    return shape
+
+
+def _draw_reactions_self(
+    draw: Any, sent: dict[str, Any], expected: dict[str, Any]
+) -> str:
+    """Populate ``reactionsSelf`` on ``sent``/``expected`` and return the drawn shape."""
+    shape: str = draw(st.sampled_from(["absent", "null", "empty_list", "list"]))
+    if shape == "null":
+        sent["reactionsSelf"] = None
+        expected["reactions_self"] = []
+    elif shape == "empty_list":
+        sent["reactionsSelf"] = []
+        expected["reactions_self"] = []
+    elif shape == "list":
+        self_emojis = draw(st.lists(st.text(min_size=1), min_size=1, max_size=3))
+        sent["reactionsSelf"] = self_emojis
+        expected["reactions_self"] = self_emojis
+    return shape
+
+
+def _draw_parent(draw: Any, sent: dict[str, Any], expected: dict[str, Any]) -> str:
+    """Populate ``parent`` on ``sent``/``expected`` and return the drawn shape."""
+    shape: str = draw(
+        st.sampled_from(["absent", "empty_list", "null", "deleted", "message"])
+    )
+    if shape == "empty_list":
+        sent["parent"] = []
+        expected["parent"] = None
+    elif shape == "null":
+        sent["parent"] = None
+        expected["parent"] = None
+    elif shape == "deleted":
+        pid = draw(_ints)
+        sent["parent"] = {"id": pid, "deleted": True}
+        expected["parent"] = {"id": pid, "deleted": True}
+    elif shape == "message":
+        p_sent, p_expected = draw(
+            message_payloads(with_identity=True, allow_parent=False)
+        )
+        if draw(st.booleans()):
+            # Verify TalkParentMessage drops any stray nested parent.
+            p_sent["parent"] = {"id": draw(_ints), "deleted": True}
+        sent["parent"] = p_sent
+        expected["parent"] = p_expected
+    return shape
+
+
 @st.composite
-def message_payloads(draw, *, with_identity: bool = True):
+def message_payloads(draw, *, with_identity: bool = True, allow_parent: bool = True):
     """``(message as spreed sends it, the model fields it should parse to)``."""
     sent = draw(
         st.fixed_dictionaries(
@@ -968,14 +1238,28 @@ def message_payloads(draw, *, with_identity: bool = True):
     params = draw(
         st.none()
         | st.just([])
-        | st.dictionaries(st.text(), st.dictionaries(st.text(), st.text()))
+        | st.dictionaries(
+            st.text(), st.dictionaries(st.text(), st.text(), max_size=2), max_size=2
+        )
     )
     if params is not None:
         # PHP serialises an empty parameter map as [].
         sent["messageParameters"] = params
         expected["messageParameters"] = params or {}
+
+    reactions_shape = _draw_reactions(draw, sent, expected)
+    reactions_self_shape = _draw_reactions_self(draw, sent, expected)
+
+    if allow_parent:
+        parent_shape = _draw_parent(draw, sent, expected)
+        event(f"reactions={reactions_shape}")
+        event(f"reactionsSelf={reactions_self_shape}")
+        event(f"parent={parent_shape}")
+    else:
+        expected.pop("parent", None)
+
     # spreed sends many fields the model does not map; they are dropped.
-    sent["reactions"] = draw(st.dictionaries(st.text(), st.integers(), max_size=2))
+    sent["isReplyable"] = draw(st.booleans())
     return sent, expected
 
 
@@ -991,8 +1275,20 @@ def last_given_headers(draw):
     return draw(header_text.filter(lambda t: not any(c.isdigit() for c in t))), None
 
 
+_EXAMPLE_PHP_EMPTY_SENT = _base_message_dict(
+    reactions=[], reactionsSelf=None, parent=[]
+)
+_EXAMPLE_PHP_EMPTY_WANT = _MESSAGE_DEFAULTS | _base_message_dict()
+_EXAMPLE_DELETED_PARENT_SENT = _base_message_dict(parent={"id": 42, "deleted": True})
+_EXAMPLE_DELETED_PARENT_WANT = (
+    _MESSAGE_DEFAULTS | _base_message_dict() | {"parent": {"id": 42, "deleted": True}}
+)
+
+
 @given(st.lists(message_payloads(), max_size=3), last_given_headers())
 @example([], ("not-a-number", None))
+@example([(_EXAMPLE_PHP_EMPTY_SENT, _EXAMPLE_PHP_EMPTY_WANT)], (None, None))
+@example([(_EXAMPLE_DELETED_PARENT_SENT, _EXAMPLE_DELETED_PARENT_WANT)], (None, None))
 async def test_messages_parse_to_exactly_the_sent_fields(messages, header):
     sent_header, cursor = header
     response = _ocs_list(
