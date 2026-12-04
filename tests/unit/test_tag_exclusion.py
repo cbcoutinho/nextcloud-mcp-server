@@ -191,26 +191,47 @@ class TestGetExcludedFilePaths:
         webdav.get_tag_by_name.assert_not_called()
 
     @pytest.mark.unit
-    async def test_skips_unknown_tag(self, mocker):
+    async def test_skips_unknown_tag(self, mocker, caplog):
+        """A tag that cannot be found adds no paths, and logs a warning that
+        its files are not hidden, naming both causes: the tag does not
+        exist, or it is invisible to the non-admin account."""
         mocker.patch(
             "nextcloud_mcp_server.server.tag_exclusion.get_excluded_tag_names",
-            return_value=["does-not-exist"],
+            return_value=["no-such-tag"],
         )
         webdav = AsyncMock()
         webdav.get_tag_by_name = AsyncMock(return_value=None)
 
+        caplog.set_level(
+            logging.WARNING, logger="nextcloud_mcp_server.server.tag_exclusion"
+        )
         result = await get_excluded_file_paths(webdav)
 
         assert result == set()
-        webdav.get_tag_by_name.assert_awaited_once_with("does-not-exist")
+        webdav.get_tag_by_name.assert_awaited_once_with("no-such-tag")
         webdav.get_files_by_tag.assert_not_called()
 
+        records = [
+            r
+            for r in caplog.records
+            if r.name == "nextcloud_mcp_server.server.tag_exclusion"
+            and r.levelno == logging.WARNING
+        ]
+        assert len(records) == 1
+        message = records[0].getMessage()
+        assert "'no-such-tag'" in message
+        assert "not hidden" in message
+        assert "does not exist" in message
+        assert "typo" in message
+        assert "invisible" in message
+
     @pytest.mark.unit
-    async def test_skips_tag_with_missing_id(self, mocker):
+    async def test_skips_tag_with_missing_id(self, mocker, caplog):
         """If get_tag_by_name returns a dict with id=None (malformed
         PROPFIND response — <oc:systemtag> entry without <oc:id/>), skip
         the tag rather than dispatching <oc:systemtag>None</oc:systemtag>
-        to get_files_by_tag (PR #764 review round 4)."""
+        to get_files_by_tag (PR #764 review round 4), and warn that its
+        files are not hidden."""
         mocker.patch(
             "nextcloud_mcp_server.server.tag_exclusion.get_excluded_tag_names",
             return_value=["malformed"],
@@ -225,11 +246,53 @@ class TestGetExcludedFilePaths:
             }
         )
 
+        caplog.set_level(
+            logging.WARNING, logger="nextcloud_mcp_server.server.tag_exclusion"
+        )
         result = await get_excluded_file_paths(webdav)
 
         assert result == set()
         webdav.get_tag_by_name.assert_awaited_once_with("malformed")
         webdav.get_files_by_tag.assert_not_called()
+
+        records = [
+            r
+            for r in caplog.records
+            if r.name == "nextcloud_mcp_server.server.tag_exclusion"
+            and r.levelno == logging.WARNING
+        ]
+        assert len(records) == 1
+        message = records[0].getMessage()
+        assert "'malformed'" in message
+        assert "not hidden" in message
+
+    @pytest.mark.unit
+    async def test_unresolved_tag_does_not_block_valid_tag(self, mocker, caplog):
+        """One tag that cannot be found and one valid tag: the valid tag's
+        paths are still returned, and only the missing tag is warned about."""
+        mocker.patch(
+            "nextcloud_mcp_server.server.tag_exclusion.get_excluded_tag_names",
+            return_value=["no-such-tag", "secret"],
+        )
+        webdav = AsyncMock()
+        webdav.get_tag_by_name = AsyncMock(
+            side_effect=lambda name: (
+                None if name == "no-such-tag" else {"id": 11, "name": name}
+            )
+        )
+        webdav.get_files_by_tag = AsyncMock(
+            return_value=[{"path": "/Private/plan.txt", "is_directory": False}]
+        )
+
+        caplog.set_level(
+            logging.WARNING, logger="nextcloud_mcp_server.server.tag_exclusion"
+        )
+        result = await get_excluded_file_paths(webdav)
+
+        assert result == {"Private/plan.txt"}
+        webdav.get_files_by_tag.assert_awaited_once_with(11)
+        assert "'no-such-tag'" in caplog.text
+        assert "'secret'" not in caplog.text
 
     @pytest.mark.unit
     async def test_fail_open_when_tag_lookup_raises(self, mocker, caplog):
