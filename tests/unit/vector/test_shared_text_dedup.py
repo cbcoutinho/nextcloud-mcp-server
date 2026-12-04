@@ -28,6 +28,11 @@ from nextcloud_mcp_server.vector import placeholder as placeholder_mod
 from nextcloud_mcp_server.vector import scanner as scanner_mod
 from nextcloud_mcp_server.vector import sharing_state as ss
 from nextcloud_mcp_server.vector.scanner import DocumentTask, scan_deck_cards
+from nextcloud_mcp_server.vector.text_content import (
+    content_hash,
+    deck_card_location,
+    deck_card_text,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -72,14 +77,42 @@ class _Env:
         self.queue = _Producer()
         self.embeddings = 0
         self.card_modified = 1_000
+        self.card_title = "Order spare fans"
+        self.card_description = "Two 120 mm fans for the rack."
+        self.stack_id = 7
+        self.stack_title = "Backlog"
         self.visible = {ALICE: True, BOB: True}
+        # Chunks the stand-in worker writes per embedding.
+        self.chunks = 1
+        self.write_content_hash = True
+
+    def edit(self, description: str) -> None:
+        """A real edit: new text and, as Deck does, a new lastModified."""
+        self.card_description = description
+        self.card_modified += 50
+
+    def board(self) -> SimpleNamespace:
+        return SimpleNamespace(id=3, title="Homelab", archived=False, deletedAt=0)
+
+    def stack(self, cards: list) -> SimpleNamespace:
+        return SimpleNamespace(id=self.stack_id, title=self.stack_title, cards=cards)
+
+    def card(self) -> SimpleNamespace:
+        return SimpleNamespace(
+            id=int(CARD_ID),
+            title=self.card_title,
+            description=self.card_description,
+            duedate=None,
+            archived=False,
+            lastModified=self.card_modified,
+        )
+
+    def text_hash(self) -> str:
+        return content_hash(deck_card_text(self.card_title, self.card_description))
 
     def nc_client(self, user_id: str) -> SimpleNamespace:
-        card = SimpleNamespace(
-            id=int(CARD_ID), archived=False, lastModified=self.card_modified
-        )
-        stack = SimpleNamespace(id=7, cards=[card] if self.visible[user_id] else [])
-        board = SimpleNamespace(id=3, archived=False, deletedAt=0)
+        stack = self.stack([self.card()] if self.visible[user_id] else [])
+        board = self.board()
         deck = SimpleNamespace(
             get_boards=AsyncMock(return_value=[board]),
             get_stacks=AsyncMock(return_value=[stack]),
@@ -114,12 +147,36 @@ class _Env:
                     task.doc_id, task.doc_type, task.user_id
                 )
                 continue
+            location = deck_card_location(self.board(), self.stack([]), self.card())
+            text_hash = self.text_hash()
+            # The processor's second check, once it has fetched the card.
+            if (
+                task.doc_type == "deck_card"
+                and await ss.claim_shared_version(
+                    task.doc_id,
+                    task.doc_type,
+                    task.user_id,
+                    task.modified_at,
+                    content_hash=text_hash,
+                    refresh=location,
+                )
+                == ss.VERSION_CLAIMED
+            ):
+                await placeholder_mod.delete_placeholder_point(
+                    task.doc_id, task.doc_type, task.user_id
+                )
+                continue
             prior = await ss.existing_principals(task.doc_id, task.doc_type)
             principals = sorted(set(prior) | {ss.user_principal(task.user_id)})
             await placeholder_mod.delete_placeholder_point(
                 task.doc_id, task.doc_type, task.user_id
             )
             self.embeddings += 1
+            extra: dict = {}
+            if task.doc_type == "deck_card":
+                extra = dict(location)
+                if self.write_content_hash:
+                    extra[payload_keys.CONTENT_HASH] = text_hash
             await self.client.upsert(
                 _COLLECTION,
                 points=[
@@ -127,7 +184,7 @@ class _Env:
                         id=str(
                             uuid.uuid5(
                                 uuid.NAMESPACE_DNS,
-                                f"{task.doc_type}:{task.doc_id}:chunk:0",
+                                f"{task.doc_type}:{task.doc_id}:chunk:{i}",
                             )
                         ),
                         vector={"dense": [0.1] * _DIM},
@@ -139,9 +196,13 @@ class _Env:
                             "doc_type": task.doc_type,
                             "is_placeholder": False,
                             "modified_at": task.modified_at,
+                            "chunk_index": i,
+                            "total_chunks": self.chunks,
                             payload_keys.EMBEDDING_IDENTITY: self.settings.model,
+                            **extra,
                         },
                     )
+                    for i in range(self.chunks)
                 ],
             )
 
@@ -293,7 +354,7 @@ async def test_edited_card_is_embedded_again_once_and_keeps_both_readers(
     await env.round(ALICE, BOB)
     assert env.embeddings == 1
 
-    env.card_modified += 50
+    env.edit("Three 140 mm fans instead.")
     for _ in range(3):
         await env.round(BOB, ALICE)
 
@@ -301,6 +362,11 @@ async def test_edited_card_is_embedded_again_once_and_keeps_both_readers(
     assert env.embeddings == 2
     assert await env.visible_to(ALICE)
     assert await env.visible_to(BOB)
+    assert await ss.existing_principals(CARD_ID, "deck_card") == [
+        "user:alice",
+        "user:bob",
+    ]
+    assert (await _stored(env))[payload_keys.CONTENT_HASH] == env.text_hash()
 
 
 async def test_model_change_re_embeds_once(env: _Env) -> None:
@@ -308,6 +374,153 @@ async def test_model_change_re_embeds_once(env: _Env) -> None:
     env.settings.model = "model-b"
     for _ in range(3):
         await env.round(ALICE, BOB)
+
+    assert env.embeddings == 2
+
+
+async def _stored(env: _Env) -> dict:
+    """Payload of the card's first real point."""
+    points, _ = await env.client.scroll(
+        _COLLECTION,
+        scroll_filter=models.Filter(
+            must=[
+                models.FieldCondition(
+                    key="doc_id", match=models.MatchValue(value=CARD_ID)
+                ),
+                models.FieldCondition(
+                    key="is_placeholder", match=models.MatchValue(value=False)
+                ),
+            ]
+        ),
+        limit=1,
+    )
+    return dict(points[0].payload or {})
+
+
+async def test_new_lastmodified_with_same_text_is_not_embedded_again(
+    env: _Env,
+) -> None:
+    """Moving a card into a list bumps lastModified on every card in it."""
+    await env.round(ALICE, BOB)
+    assert env.queue.index_tasks_sent == 1
+
+    env.card_modified += 50
+    await env.scan(ALICE)
+    assert env.queue.tasks == []
+    # The new lastModified is stored, so the next scans take the cheap path.
+    assert (await _stored(env))["modified_at"] == env.card_modified
+    for _ in range(2):
+        await env.round(BOB, ALICE)
+
+    assert env.queue.index_tasks_sent == 1
+    assert env.embeddings == 1
+    assert await env.visible_to(ALICE)
+    assert await env.visible_to(BOB)
+
+
+async def test_moved_card_gets_its_new_list_without_embedding(env: _Env) -> None:
+    await env.round(ALICE, BOB)
+    env.stack_id = 9
+    env.stack_title = "Done"
+    env.card_modified += 50
+    await env.round(BOB, ALICE)
+
+    stored = await _stored(env)
+    assert stored["stack_id"] == 9
+    assert stored["stack_title"] == "Done"
+    assert stored["board_id"] == 3
+    assert stored["modified_at"] == env.card_modified
+    assert env.embeddings == 1
+    assert await ss.existing_principals(CARD_ID, "deck_card") == [
+        "user:alice",
+        "user:bob",
+    ]
+
+
+async def test_queued_task_for_unchanged_text_is_not_embedded(env: _Env) -> None:
+    """A webhook queues the bumped card before any scan refreshed it."""
+    await env.round(ALICE)
+    env.card_modified += 50
+    env.stack_title = "Doing"
+    env.queue.tasks.append(
+        DocumentTask(
+            user_id=BOB,
+            doc_id=CARD_ID,
+            doc_type="deck_card",
+            operation="index",
+            modified_at=env.card_modified,
+        )
+    )
+    await env.work()
+
+    assert env.embeddings == 1
+    assert (await _stored(env))["stack_title"] == "Doing"
+    assert await env.visible_to(BOB)
+
+
+async def test_model_change_re_embeds_same_text_under_new_lastmodified(
+    env: _Env,
+) -> None:
+    await env.round(ALICE, BOB)
+    env.settings.model = "model-b"
+    env.card_modified += 50
+    for _ in range(3):
+        await env.round(ALICE, BOB)
+
+    assert env.embeddings == 2
+    assert (await _stored(env))[payload_keys.EMBEDDING_IDENTITY] == "model-b"
+
+
+async def test_points_without_content_hash_are_kept_until_lastmodified_moves(
+    env: _Env,
+) -> None:
+    """Points written before content hashes existed are not re-indexed on upgrade.
+
+    They stay as they are until lastModified moves; that one bump embeds the
+    card again (the old rule) and writes the hash, after which bumps with the
+    same text are skipped.
+    """
+    env.write_content_hash = False
+    await env.round(ALICE, BOB)
+    assert payload_keys.CONTENT_HASH not in await _stored(env)
+
+    env.write_content_hash = True
+    for _ in range(2):
+        await env.round(ALICE, BOB)
+    assert env.embeddings == 1
+
+    env.card_modified += 50
+    await env.round(ALICE, BOB)
+    assert env.embeddings == 2
+    assert (await _stored(env))[payload_keys.CONTENT_HASH] == env.text_hash()
+
+    env.card_modified += 50
+    for _ in range(2):
+        await env.round(ALICE, BOB)
+    assert env.embeddings == 2
+
+
+@pytest.mark.parametrize("damage", ["missing-chunk", "chunk-of-older-text"])
+async def test_partly_indexed_card_is_embedded_again(env: _Env, damage: str) -> None:
+    env.chunks = 3
+    await env.round(ALICE)
+    last_chunk = models.Filter(
+        must=[
+            models.FieldCondition(key="doc_id", match=models.MatchValue(value=CARD_ID)),
+            models.FieldCondition(key="chunk_index", match=models.MatchValue(value=2)),
+        ]
+    )
+    if damage == "missing-chunk":
+        await env.client.delete(_COLLECTION, points_selector=last_chunk)
+    else:
+        await env.client.set_payload(
+            _COLLECTION,
+            payload={payload_keys.CONTENT_HASH: content_hash("older text")},
+            points=last_chunk,
+        )
+
+    env.card_modified += 50
+    await env.round(ALICE)
 
     assert env.embeddings == 2
 
@@ -348,7 +561,7 @@ async def test_leftover_placeholder_of_other_user_does_not_requeue(
 
 async def test_stale_placeholder_for_newer_version_requeues_once(env: _Env) -> None:
     await env.round(ALICE)
-    env.card_modified += 50
+    env.edit("Edited while the worker was down.")
     # Bob queued the edit but the task was lost; the placeholder went stale.
     await placeholder_mod.write_placeholder_point(
         CARD_ID, "deck_card", BOB, modified_at=env.card_modified
@@ -483,3 +696,53 @@ async def test_processor_race_guard_skips_fetch_for_claimed_card(monkeypatch) ->
     claim.assert_awaited_once_with(CARD_ID, "deck_card", BOB, 1_000)
     drop_placeholder.assert_awaited_once()
     nc_client.deck.get_card.assert_not_awaited()
+
+
+async def test_processor_skips_embedding_when_fetched_text_is_unchanged(
+    monkeypatch,
+) -> None:
+    """After the fetch, the processor checks the card's text hash too."""
+    from nextcloud_mcp_server.vector import processor
+
+    claim = AsyncMock(side_effect=[ss.VERSION_NEEDS_INDEX, ss.VERSION_CLAIMED])
+    drop_placeholder = AsyncMock()
+    monkeypatch.setattr(processor, "claim_shared_version", claim)
+    monkeypatch.setattr(processor, "delete_placeholder_point", drop_placeholder)
+    card = SimpleNamespace(
+        id=int(CARD_ID),
+        title="Order spare fans",
+        description="Two 120 mm fans for the rack.",
+        duedate=None,
+    )
+    board = SimpleNamespace(id=3, title="Homelab")
+    stack = SimpleNamespace(id=9, title="Done")
+    nc_client = SimpleNamespace(
+        deck=SimpleNamespace(
+            get_card=AsyncMock(return_value=card),
+            get_boards=AsyncMock(return_value=[board]),
+            get_stacks=AsyncMock(return_value=[stack]),
+        )
+    )
+    task = DocumentTask(
+        user_id=BOB,
+        doc_id=CARD_ID,
+        doc_type="deck_card",
+        operation="index",
+        modified_at=1_050,
+        metadata={"board_id": 3, "stack_id": 9},
+    )
+
+    result = await processor._index_document_inner(
+        task, nc_client, AsyncMock(), tier=None, exit_stack=AsyncMock()
+    )
+
+    assert result is None
+    assert claim.await_count == 2
+    second = claim.await_args_list[1]
+    assert second.args == (CARD_ID, "deck_card", BOB, 1_050)
+    assert second.kwargs["content_hash"] == content_hash(
+        deck_card_text(card.title, card.description)
+    )
+    assert second.kwargs["refresh"]["stack_id"] == 9
+    assert second.kwargs["refresh"]["stack_title"] == "Done"
+    drop_placeholder.assert_awaited_once()

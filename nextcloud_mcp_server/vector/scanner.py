@@ -73,6 +73,11 @@ from nextcloud_mcp_server.vector.sharing_state import (
     reconcile_document_path,
     user_principal,
 )
+from nextcloud_mcp_server.vector.text_content import (
+    content_hash,
+    deck_card_location,
+    deck_card_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1670,7 +1675,13 @@ async def scan_user_documents(
 
 
 async def _shared_text_needs_indexing(
-    doc_id: str, doc_type: str, user_id: str, modified_at: int
+    doc_id: str,
+    doc_type: str,
+    user_id: str,
+    modified_at: int,
+    *,
+    text_hash: str | None = None,
+    refresh: dict[str, Any] | None = None,
 ) -> bool:
     """Whether this user's scan must queue a shared text document (card, note).
 
@@ -1679,6 +1690,10 @@ async def _shared_text_needs_indexing(
     another reader queued recently is left alone; only a missing, outdated or
     stale-queued document is queued. A placeholder is stale after five scan
     intervals, as in the per-user check this replaces.
+
+    ``text_hash`` and ``refresh`` go to ``claim_shared_version``: a document
+    whose embedded text is unchanged is claimed even under a newer
+    ``modified_at``, and the ``refresh`` fields are updated in place.
     """
     outcome = await claim_shared_version(
         doc_id,
@@ -1686,6 +1701,8 @@ async def _shared_text_needs_indexing(
         user_id,
         modified_at,
         stale_after=get_settings().vector_sync_scan_interval * 5,
+        content_hash=text_hash,
+        refresh=refresh,
     )
     if outcome == VERSION_CLAIMED:
         logger.debug(
@@ -2444,9 +2461,19 @@ async def scan_deck_cards(
                 # for every member, so the per-user check made each member's
                 # scan re-embed it (and take over its user_id) in turn. Runs on
                 # the first sync too, so a new member claims cards that are
-                # already indexed instead of embedding them again.
+                # already indexed instead of embedding them again. The text
+                # hash keeps a bare lastModified bump (moving one card touches
+                # every card in the target list) from re-embedding the card;
+                # its board/list fields are updated in place instead.
                 if not await _shared_text_needs_indexing(
-                    doc_id, "deck_card", user_id, modified_at
+                    doc_id,
+                    "deck_card",
+                    user_id,
+                    modified_at,
+                    text_hash=content_hash(
+                        deck_card_text(card.title, card.description)
+                    ),
+                    refresh=deck_card_location(board, stack, card),
                 ):
                     continue
 
