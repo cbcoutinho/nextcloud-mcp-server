@@ -31,7 +31,8 @@ PAGE_TAGS_DESCRIPTION = (
     "been deleted. Empty on Collectives older than 3.1.0. " + COLLECTIVES_TAGS_NOTE
 )
 TAG_COLOR_DESCRIPTION = (
-    "Hex colour without '#' (e.g. 'FF0000'), or null when the tag has no colour"
+    "Hex colour without '#' (e.g. 'FF0000'), or an empty string when the tag "
+    "has no colour (the same value collectives_create_tag takes for no colour)"
 )
 
 # Domain Models
@@ -89,14 +90,15 @@ class CollectiveTag(BaseModel):
     id: int = Field(description="Tag ID")
     collectiveId: int = Field(description="Parent collective ID")
     name: str = Field(description="Tag name")
-    color: str | None = Field(default=None, description=TAG_COLOR_DESCRIPTION)
+    color: str = Field(default="", description=TAG_COLOR_DESCRIPTION)
 
-    @field_validator("color")
+    @field_validator("color", mode="before")
     @classmethod
-    def validate_hex_color(cls, v: str | None) -> str | None:
-        # Collectives stores "no colour" as an empty string.
-        if not v:
-            return None
+    def validate_hex_color(cls, v: str | None) -> str:
+        # Collectives stores "no colour" as an empty string. Keep it as "" so
+        # the value can be passed back to collectives_create_tag.
+        if v is None or v == "":
+            return ""
         if not re.fullmatch(r"[0-9A-Fa-f]{3}(?:[0-9A-Fa-f]{3})?", v):
             raise ValueError(f"Invalid hex color: {v!r}")
         return v
@@ -196,4 +198,4 @@ class CreateTagResponse(BaseResponse):
 
     id: int = Field(description="Created tag ID")
     name: str = Field(description="Tag name")
-    color: str | None = Field(default=None, description=TAG_COLOR_DESCRIPTION)
+    color: str = Field(default="", description=TAG_COLOR_DESCRIPTION)

@@ -362,15 +362,25 @@ async def test_collectives_tag_workflow(
     )
     assert plain_result.is_error is False, plain_result.content
     plain_data = json.loads(plain_result.content[0].text)
-    assert plain_data["color"] is None
+    assert plain_data["color"] == ""
     plain_list_result = await nc_mcp_client.call_tool(
         "collectives_get_tags",
         {"collective_id": cid},
     )
     assert plain_list_result.is_error is False, plain_list_result.content
     listed = {t["id"]: t for t in json.loads(plain_list_result.content[0].text)["tags"]}
-    assert listed[plain_data["id"]]["color"] is None
+    listed_colour = listed[plain_data["id"]]["color"]
+    assert listed_colour == ""
     assert listed[tag_id]["color"] == "FF5733"
+
+    # 2c. The colour read back from a tag can be passed to create_tag again
+    copy_name = f"plain-copy-{uuid.uuid4().hex[:6]}"
+    copy_result = await nc_mcp_client.call_tool(
+        "collectives_create_tag",
+        {"collective_id": cid, "name": copy_name, "color": listed_colour},
+    )
+    assert copy_result.is_error is False, copy_result.content
+    assert json.loads(copy_result.content[0].text)["color"] == ""
 
     # 3. Create a page to tag
     page_result = await nc_mcp_client.call_tool(

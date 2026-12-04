@@ -41,9 +41,14 @@ def _page(**extra) -> dict:
 # --- Models ---
 
 
-def test_tag_with_empty_colour_has_no_colour():
+def test_tag_with_empty_colour_keeps_empty_string():
     tag = CollectiveTag(id=1, collectiveId=4, name="Draft ideas", color="")
-    assert tag.color is None
+    assert tag.color == ""
+
+
+def test_tag_with_null_or_missing_colour_returns_empty_string():
+    assert CollectiveTag(id=1, collectiveId=4, name="Draft", color=None).color == ""
+    assert CollectiveTag(id=1, collectiveId=4, name="Draft").color == ""
 
 
 def test_tag_with_hex_colour_still_validates():
@@ -57,7 +62,8 @@ def test_tag_with_bad_colour_still_fails():
 
 
 def test_create_tag_response_accepts_no_colour():
-    assert CreateTagResponse(id=1, name="Draft ideas", color=None).color is None
+    assert CreateTagResponse(id=1, name="Draft ideas", color="").color == ""
+    assert CreateTagResponse(id=1, name="Draft ideas").color == ""
 
 
 def test_page_info_keeps_tag_ids():
@@ -138,7 +144,7 @@ async def test_get_tags_lists_tags_with_and_without_colour(fake_client, ctx):
     result = await _tools()["collectives_get_tags"].fn(ctx=ctx, collective_id=4)
 
     assert result.total == 2
-    assert [t.color for t in result.tags] == ["1A2B3C", None]
+    assert [t.color for t in result.tags] == ["1A2B3C", ""]
 
 
 async def test_get_tags_skips_a_malformed_tag(fake_client, ctx):
@@ -167,7 +173,7 @@ async def test_create_tag_without_colour_succeeds(fake_client, ctx):
 
     fake_client.collectives.create_tag.assert_awaited_once_with(4, "Draft ideas", "")
     assert result.id == 9
-    assert result.color is None
+    assert result.color == ""
 
 
 async def test_page_tools_return_page_tags(fake_client, ctx):
