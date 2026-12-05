@@ -301,13 +301,15 @@ async def test_missing_excluded_tag_warns_and_fails_open(
 
     # At least one "not found" warning names the tag, quoted as %r renders
     # it. A tool call may resolve the tags more than once, so more than one
-    # record is fine. The "lookup failed" warning does not say "not hidden",
-    # so it cannot satisfy this check.
+    # record is fine. Matching "was not found" pins the ``tag is None``
+    # branch: the "lookup failed" warning does not say "not hidden", and the
+    # "has no id" warning does not say "was not found".
     warnings = [
         r.getMessage()
         for r in caplog.records
         if r.name == TE and r.levelno == logging.WARNING
     ]
-    assert any(repr(env.tag_name) in m and "not hidden" in m for m in warnings), (
-        warnings
-    )
+    assert any(
+        repr(env.tag_name) in m and "was not found" in m and "not hidden" in m
+        for m in warnings
+    ), warnings
