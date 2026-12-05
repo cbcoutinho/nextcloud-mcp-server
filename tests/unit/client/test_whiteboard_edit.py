@@ -667,15 +667,29 @@ def test_a_lone_surrogate_survives_saving():
     assert json.loads(content)["elements"][0]["text"] == "\ud800"
 
 
+def _only_breaks_added(text: str, wrapped: str) -> bool:
+    """Whether ``wrapped`` is ``text`` with line breaks inserted and some
+    spaces left out: no other character is added, lost or moved. A break may
+    take the place of a space."""
+    i = 0
+    for char in wrapped:
+        while i < len(text) and text[i] == " " and char != " ":
+            i += 1
+        if i < len(text) and char == text[i]:
+            i += 1
+        elif char != "\n":
+            return False
+    return text[i:].strip(" ") == ""
+
+
 @given(
     text=st.text(alphabet=st.characters(blacklist_categories=["Cs"]), max_size=200),
     width=st.floats(40, 600),
 )
+@example(text="0000 ", width=40.0)
 def test_wrapping_keeps_the_text_and_fits_where_it_can(text: str, width: float):
     """Only line breaks are added, and only a single character is ever too wide."""
     wrapped = wrap_text(text, width, 20)
-    assert wrapped.replace("\n", "") == text.replace("\n", "").replace(" ", "") or (
-        wrapped.replace("\n", " ").split() == text.replace("\n", " ").split()
-    )
+    assert _only_breaks_added(text, wrapped)
     for line in wrapped.split("\n"):
         assert len(line) <= 1 or measure_text(line, 20)[0] <= math.ceil(width)
