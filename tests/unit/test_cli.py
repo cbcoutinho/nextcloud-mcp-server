@@ -1,12 +1,22 @@
-"""Tests for CLI options using Click's testing utilities."""
+"""Tests for CLI options using Click's testing utilities.
 
-import os
+Lives under ``tests/unit/`` so it gets the ``unit`` marker and the autouse
+settings-isolation fixture: ``run`` calls the real ``set_override``, and those
+overrides must not leak into later tests on the same worker.
+"""
+
 from types import SimpleNamespace
 
 import pytest
 from click.testing import CliRunner
 
-from nextcloud_mcp_server.cli import _init_worker_observability, run, worker
+from nextcloud_mcp_server.cli import (
+    DEFAULT_OIDC_SCOPES,
+    _init_worker_observability,
+    run,
+    worker,
+)
+from nextcloud_mcp_server.config import _reload_config, cfg
 
 
 @pytest.fixture
@@ -17,7 +27,7 @@ def runner():
 
 @pytest.fixture
 def clean_env(monkeypatch):
-    """Clean environment variables before each test."""
+    """Remove the CLI's env vars and reload dynaconf so none of them apply."""
     env_vars = [
         "NEXTCLOUD_HOST",
         "NEXTCLOUD_USERNAME",
@@ -31,6 +41,7 @@ def clean_env(monkeypatch):
     ]
     for var in env_vars:
         monkeypatch.delenv(var, raising=False)
+    _reload_config()
 
 
 def test_help_message_displays_all_options(runner):
@@ -77,36 +88,38 @@ def test_token_type_rejects_invalid_values(runner, clean_env):
     assert "Invalid value" in result.output
 
 
-def test_cli_options_set_environment_variables(runner, clean_env, monkeypatch):
-    """Test that CLI options set environment variables correctly."""
-    # We need to mock the actual server startup to avoid connection errors
-    # Store the env vars that get set
-    captured_env = {}
+_RESOLVED_KEYS = (
+    "NEXTCLOUD_HOST",
+    "NEXTCLOUD_USERNAME",
+    "NEXTCLOUD_PASSWORD",
+    "NEXTCLOUD_OIDC_SCOPES",
+    "NEXTCLOUD_OIDC_TOKEN_TYPE",
+    "NEXTCLOUD_PUBLIC_ISSUER_URL",
+    "NEXTCLOUD_MCP_SERVER_URL",
+)
+
+
+@pytest.fixture
+def captured_config(monkeypatch):
+    """Replace ``get_app`` with a fake that records the effective config.
+
+    ``run`` feeds its options into dynaconf through ``set_override`` rather
+    than ``os.environ``, so the fake reads what the server would see via
+    ``cfg()`` and then stops before uvicorn starts.
+    """
+    captured: dict = {}
 
     def mock_get_app(*args, **kwargs):
-        # Capture environment variables after they're set by CLI
-        captured_env.update(
-            {
-                "NEXTCLOUD_HOST": os.environ.get("NEXTCLOUD_HOST"),
-                "NEXTCLOUD_USERNAME": os.environ.get("NEXTCLOUD_USERNAME"),
-                "NEXTCLOUD_PASSWORD": os.environ.get("NEXTCLOUD_PASSWORD"),
-                "NEXTCLOUD_OIDC_SCOPES": os.environ.get("NEXTCLOUD_OIDC_SCOPES"),
-                "NEXTCLOUD_OIDC_TOKEN_TYPE": os.environ.get(
-                    "NEXTCLOUD_OIDC_TOKEN_TYPE"
-                ),
-                "NEXTCLOUD_PUBLIC_ISSUER_URL": os.environ.get(
-                    "NEXTCLOUD_PUBLIC_ISSUER_URL"
-                ),
-                "NEXTCLOUD_MCP_SERVER_URL": os.environ.get("NEXTCLOUD_MCP_SERVER_URL"),
-            }
-        )
-        # Raise an exception to stop execution before uvicorn.run
+        captured.update({key: cfg(key) for key in _RESOLVED_KEYS})
         raise SystemExit(0)
 
-    # Patch get_app to capture env vars
     monkeypatch.setattr("nextcloud_mcp_server.cli.get_app", mock_get_app)
+    return captured
 
-    _ = runner.invoke(
+
+def test_cli_options_set_config_overrides(runner, clean_env, captured_config):
+    """CLI options land in the effective config."""
+    result = runner.invoke(
         run,
         [
             "--nextcloud-host",
@@ -125,44 +138,30 @@ def test_cli_options_set_environment_variables(runner, clean_env, monkeypatch):
             "http://test:8000",
         ],
     )
+    assert result.exit_code == 0, result.output
 
-    # Verify environment variables were set
-    assert captured_env["NEXTCLOUD_HOST"] == "https://test.example.com"
-    assert captured_env["NEXTCLOUD_USERNAME"] == "testuser"
-    assert captured_env["NEXTCLOUD_PASSWORD"] == "testpass"
-    assert captured_env["NEXTCLOUD_OIDC_SCOPES"] == "openid nc:read"
-    assert captured_env["NEXTCLOUD_OIDC_TOKEN_TYPE"] == "jwt"
-    assert captured_env["NEXTCLOUD_PUBLIC_ISSUER_URL"] == "https://public.example.com"
-    assert captured_env["NEXTCLOUD_MCP_SERVER_URL"] == "http://test:8000"
+    assert captured_config["NEXTCLOUD_HOST"] == "https://test.example.com"
+    assert captured_config["NEXTCLOUD_USERNAME"] == "testuser"
+    assert captured_config["NEXTCLOUD_PASSWORD"] == "testpass"
+    assert captured_config["NEXTCLOUD_OIDC_SCOPES"] == "openid nc:read"
+    assert captured_config["NEXTCLOUD_OIDC_TOKEN_TYPE"] == "jwt"
+    assert captured_config["NEXTCLOUD_PUBLIC_ISSUER_URL"] == (
+        "https://public.example.com"
+    )
+    assert captured_config["NEXTCLOUD_MCP_SERVER_URL"] == "http://test:8000"
 
 
-def test_cli_options_override_environment_variables(runner, monkeypatch):
-    """Test that CLI options override environment variables."""
-    # Set environment variables
+def test_cli_options_override_env_config(runner, monkeypatch, captured_config):
+    """CLI options take precedence over values loaded from the environment."""
     monkeypatch.setenv("NEXTCLOUD_HOST", "https://from-env.example.com")
     monkeypatch.setenv("NEXTCLOUD_USERNAME", "envuser")
     monkeypatch.setenv("NEXTCLOUD_OIDC_SCOPES", "openid")
     monkeypatch.setenv("NEXTCLOUD_OIDC_TOKEN_TYPE", "bearer")
+    _reload_config()
+    # The env values are in the effective config before the CLI runs.
+    assert cfg("NEXTCLOUD_HOST") == "https://from-env.example.com"
 
-    captured_env = {}
-
-    def mock_get_app(*args, **kwargs):
-        captured_env.update(
-            {
-                "NEXTCLOUD_HOST": os.environ.get("NEXTCLOUD_HOST"),
-                "NEXTCLOUD_USERNAME": os.environ.get("NEXTCLOUD_USERNAME"),
-                "NEXTCLOUD_OIDC_SCOPES": os.environ.get("NEXTCLOUD_OIDC_SCOPES"),
-                "NEXTCLOUD_OIDC_TOKEN_TYPE": os.environ.get(
-                    "NEXTCLOUD_OIDC_TOKEN_TYPE"
-                ),
-            }
-        )
-        raise SystemExit(0)
-
-    monkeypatch.setattr("nextcloud_mcp_server.cli.get_app", mock_get_app)
-
-    # Provide CLI options that should override env vars
-    _ = runner.invoke(
+    result = runner.invoke(
         run,
         [
             "--nextcloud-host",
@@ -175,117 +174,57 @@ def test_cli_options_override_environment_variables(runner, monkeypatch):
             "jwt",
         ],
     )
+    assert result.exit_code == 0, result.output
 
-    # Verify CLI options overrode env vars
-    assert captured_env["NEXTCLOUD_HOST"] == "https://from-cli.example.com"
-    assert captured_env["NEXTCLOUD_USERNAME"] == "cliuser"
-    assert captured_env["NEXTCLOUD_OIDC_SCOPES"] == "openid nc:write"
-    assert captured_env["NEXTCLOUD_OIDC_TOKEN_TYPE"] == "jwt"
+    assert captured_config["NEXTCLOUD_HOST"] == "https://from-cli.example.com"
+    assert captured_config["NEXTCLOUD_USERNAME"] == "cliuser"
+    assert captured_config["NEXTCLOUD_OIDC_SCOPES"] == "openid nc:write"
+    assert captured_config["NEXTCLOUD_OIDC_TOKEN_TYPE"] == "jwt"
 
 
-def test_environment_variables_used_when_cli_not_provided(runner, monkeypatch):
-    """Test that environment variables are used when CLI options not provided."""
-    # Set environment variables
+def test_env_config_used_when_cli_not_provided(runner, monkeypatch, captured_config):
+    """Environment values reach the effective config when no option is given."""
     monkeypatch.setenv("NEXTCLOUD_HOST", "https://from-env.example.com")
     monkeypatch.setenv("NEXTCLOUD_USERNAME", "envuser")
     monkeypatch.setenv("NEXTCLOUD_PASSWORD", "envpass")
     monkeypatch.setenv("NEXTCLOUD_OIDC_SCOPES", "openid email")
     monkeypatch.setenv("NEXTCLOUD_OIDC_TOKEN_TYPE", "jwt")
     monkeypatch.setenv("NEXTCLOUD_PUBLIC_ISSUER_URL", "https://public-env.example.com")
+    _reload_config()
 
-    captured_env = {}
+    result = runner.invoke(run, [])
+    assert result.exit_code == 0, result.output
 
-    def mock_get_app(*args, **kwargs):
-        captured_env.update(
-            {
-                "NEXTCLOUD_HOST": os.environ.get("NEXTCLOUD_HOST"),
-                "NEXTCLOUD_USERNAME": os.environ.get("NEXTCLOUD_USERNAME"),
-                "NEXTCLOUD_PASSWORD": os.environ.get("NEXTCLOUD_PASSWORD"),
-                "NEXTCLOUD_OIDC_SCOPES": os.environ.get("NEXTCLOUD_OIDC_SCOPES"),
-                "NEXTCLOUD_OIDC_TOKEN_TYPE": os.environ.get(
-                    "NEXTCLOUD_OIDC_TOKEN_TYPE"
-                ),
-                "NEXTCLOUD_PUBLIC_ISSUER_URL": os.environ.get(
-                    "NEXTCLOUD_PUBLIC_ISSUER_URL"
-                ),
-            }
-        )
-        raise SystemExit(0)
-
-    monkeypatch.setattr("nextcloud_mcp_server.cli.get_app", mock_get_app)
-
-    # Don't provide any CLI options - should use env vars
-    _ = runner.invoke(run, [])
-
-    # Verify env vars were used
-    assert captured_env["NEXTCLOUD_HOST"] == "https://from-env.example.com"
-    assert captured_env["NEXTCLOUD_USERNAME"] == "envuser"
-    assert captured_env["NEXTCLOUD_PASSWORD"] == "envpass"
-    assert captured_env["NEXTCLOUD_OIDC_SCOPES"] == "openid email"
-    assert captured_env["NEXTCLOUD_OIDC_TOKEN_TYPE"] == "jwt"
-    assert (
-        captured_env["NEXTCLOUD_PUBLIC_ISSUER_URL"] == "https://public-env.example.com"
+    assert captured_config["NEXTCLOUD_HOST"] == "https://from-env.example.com"
+    assert captured_config["NEXTCLOUD_USERNAME"] == "envuser"
+    assert captured_config["NEXTCLOUD_PASSWORD"] == "envpass"
+    assert captured_config["NEXTCLOUD_OIDC_SCOPES"] == "openid email"
+    assert captured_config["NEXTCLOUD_OIDC_TOKEN_TYPE"] == "jwt"
+    assert captured_config["NEXTCLOUD_PUBLIC_ISSUER_URL"] == (
+        "https://public-env.example.com"
     )
 
 
-def test_default_values(runner, clean_env, monkeypatch):
-    """Test that default values are used when neither CLI nor env vars provided."""
-    captured_env = {}
+def test_default_values(runner, clean_env, captured_config):
+    """Option defaults are used when neither CLI nor env provide a value."""
+    result = runner.invoke(run, [])
+    assert result.exit_code == 0, result.output
 
-    def mock_get_app(*args, **kwargs):
-        captured_env.update(
-            {
-                "NEXTCLOUD_OIDC_SCOPES": os.environ.get("NEXTCLOUD_OIDC_SCOPES"),
-                "NEXTCLOUD_OIDC_TOKEN_TYPE": os.environ.get(
-                    "NEXTCLOUD_OIDC_TOKEN_TYPE"
-                ),
-                "NEXTCLOUD_MCP_SERVER_URL": os.environ.get("NEXTCLOUD_MCP_SERVER_URL"),
-            }
-        )
-        raise SystemExit(0)
-
-    monkeypatch.setattr("nextcloud_mcp_server.cli.get_app", mock_get_app)
-
-    # Don't provide CLI options or env vars - should use defaults
-    _ = runner.invoke(run, [])
-
-    # Verify default values
-    assert captured_env["NEXTCLOUD_OIDC_SCOPES"] == (
-        "openid profile email "
-        "notes.read notes.write "
-        "calendar.read calendar.write "
-        "todo.read todo.write "
-        "contacts.read contacts.write "
-        "cookbook.read cookbook.write "
-        "deck.read deck.write "
-        "tables.read tables.write "
-        "files.read files.write "
-        "sharing.read sharing.write"
-    )
-    assert captured_env["NEXTCLOUD_OIDC_TOKEN_TYPE"] == "bearer"
-    assert captured_env["NEXTCLOUD_MCP_SERVER_URL"] == "http://localhost:8000"
+    assert captured_config["NEXTCLOUD_OIDC_SCOPES"] == DEFAULT_OIDC_SCOPES
+    assert captured_config["NEXTCLOUD_OIDC_TOKEN_TYPE"] == "bearer"
+    assert captured_config["NEXTCLOUD_MCP_SERVER_URL"] == "http://localhost:8000"
 
 
-def test_oauth_token_type_case_normalization(runner, clean_env, monkeypatch):
-    """Test that token type is normalized correctly regardless of input case."""
-    captured_env = {}
+def test_oauth_token_type_case_normalization(runner, clean_env, captured_config):
+    """Token type is normalized to lower case regardless of input case."""
+    result = runner.invoke(run, ["--oauth-token-type", "JWT"])
+    assert result.exit_code == 0, result.output
+    assert captured_config["NEXTCLOUD_OIDC_TOKEN_TYPE"] == "jwt"
 
-    def mock_get_app(*args, **kwargs):
-        captured_env["NEXTCLOUD_OIDC_TOKEN_TYPE"] = os.environ.get(
-            "NEXTCLOUD_OIDC_TOKEN_TYPE"
-        )
-        raise SystemExit(0)
-
-    monkeypatch.setattr("nextcloud_mcp_server.cli.get_app", mock_get_app)
-
-    # Test uppercase JWT
-    runner.invoke(run, ["--oauth-token-type", "JWT"])
-    assert captured_env["NEXTCLOUD_OIDC_TOKEN_TYPE"] in ["JWT", "jwt"]
-
-    # Test mixed case Bearer
-    captured_env.clear()
-    runner.invoke(run, ["--oauth-token-type", "Bearer"])
-    assert captured_env["NEXTCLOUD_OIDC_TOKEN_TYPE"] in ["Bearer", "bearer"]
+    captured_config.clear()
+    result = runner.invoke(run, ["--oauth-token-type", "Bearer"])
+    assert result.exit_code == 0, result.output
+    assert captured_config["NEXTCLOUD_OIDC_TOKEN_TYPE"] == "bearer"
 
 
 def test_help_includes_stdio_transport(runner):
