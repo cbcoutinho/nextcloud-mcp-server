@@ -5,6 +5,12 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.246.3 (2026-12-06)
+
+### Perf
+
+- **auth**: hash scopes in background token cache key
+
 ## v0.246.2 (2026-12-05)
 
 ### Fix
