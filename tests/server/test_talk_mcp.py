@@ -583,3 +583,60 @@ async def test_client_validation_surfaces_through_mcp(
 
     assert result.is_error is True
     assert expected in result.content[0].text.lower()
+
+
+async def test_talk_get_messages_exposes_reply_parent_and_reactions(
+    nc_mcp_client: ClientSession, temporary_conversation: dict
+) -> None:
+    """talk_get_messages exposes reply parents alongside reaction counts and self.
+
+    Responses serialize ``reactions_self`` by its wire alias ``reactionsSelf``,
+    matching how ``TalkConversation.room_type`` serializes as ``type`` in
+    ``test_talk_create_one_to_one_conversation_without_a_name``.
+    """
+    token = temporary_conversation["token"]
+    emoji = "\N{PARTY POPPER}"
+    original_text = "Original message for reply and reaction test"
+
+    orig_send = await nc_mcp_client.call_tool(
+        "talk_send_message", {"token": token, "message": original_text}
+    )
+    assert orig_send.is_error is False, orig_send.content[0].text
+    parent_id = json.loads(orig_send.content[0].text)["message"]["id"]
+
+    react = await nc_mcp_client.call_tool(
+        "talk_react",
+        {"token": token, "message_id": parent_id, "reaction": emoji},
+    )
+    assert react.is_error is False, react.content[0].text
+
+    reply_send = await nc_mcp_client.call_tool(
+        "talk_send_message",
+        {"token": token, "message": "Replying to original", "reply_to": parent_id},
+    )
+    assert reply_send.is_error is False, reply_send.content[0].text
+    reply_id = json.loads(reply_send.content[0].text)["message"]["id"]
+
+    fetched = await nc_mcp_client.call_tool(
+        "talk_get_messages", {"token": token, "limit": 10}
+    )
+    assert fetched.is_error is False, fetched.content[0].text
+    by_id = {m["id"]: m for m in json.loads(fetched.content[0].text)["results"]}
+
+    assert parent_id in by_id
+    assert reply_id in by_id
+
+    # The wire key is "reactionsSelf", not the model's "reactions_self": the
+    # field carries alias="reactionsSelf" and responses serialise by alias.
+    original = by_id[parent_id]
+    assert original["reactions"] == {emoji: 1}
+    assert original["reactionsSelf"] == [emoji]
+    assert original["parent"] is None
+
+    reply = by_id[reply_id]
+    assert reply["parent"] is not None
+    assert reply["parent"]["id"] == parent_id
+    assert reply["parent"]["message"] == original_text
+    assert "parent" not in reply["parent"]
+    assert reply["reactions"] == {}
+    assert reply["reactionsSelf"] == []
