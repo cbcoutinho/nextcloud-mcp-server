@@ -573,7 +573,8 @@ def configure_collectives_tools(mcp: MCPServer):
         - ``content``: replace the whole page.
 
         Pass ``etag`` from collectives_get_page so the write fails, rather
-        than overwriting, if the page changed since you read it. Edits are
+        than overwriting, if the page changed since you read it. Without it,
+        ``content`` overwrites the page whatever it holds now. Edits are
         always guarded against a change made while they are applied.
 
         Args:
@@ -586,6 +587,9 @@ def configure_collectives_tools(mcp: MCPServer):
         """
         if (content is None) == (edits is None):
             raise ToolError("Give exactly one of content or edits.")
+        if etag is not None and not etag.strip():
+            # A blank etag must not quietly become the unguarded force-overwrite.
+            raise ToolError("etag is empty. Pass the etag from collectives_get_page.")
         client = await get_client(ctx)
         try:
             raw = await client.collectives.get_page(collective_id, page_id)

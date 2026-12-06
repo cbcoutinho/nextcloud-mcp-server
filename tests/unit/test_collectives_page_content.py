@@ -264,6 +264,16 @@ async def test_update_needs_exactly_one_of_content_or_edits(tools, client, ctx, 
     client.collectives.get_page.assert_not_awaited()
 
 
+@pytest.mark.parametrize("etag", ["", "  "])
+async def test_update_refuses_blank_etag(tools, client, ctx, etag):
+    """A blank etag must not fall through to the unguarded overwrite."""
+    with pytest.raises(ToolError, match="etag is empty"):
+        await tools["collectives_update_page_content"](
+            ctx=ctx, collective_id=4, page_id=12, content="New", etag=etag
+        )
+    client.webdav.write_file.assert_not_awaited()
+
+
 async def test_update_respects_excluded_tags(tools, client, ctx, mocker):
     mocker.patch(
         "nextcloud_mcp_server.server.collectives.get_excluded_file_paths",
