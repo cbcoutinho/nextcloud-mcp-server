@@ -94,10 +94,17 @@ class SharingClient(BaseNextcloudClient):
     every other app client: that is what feeds the tracing spans and the
     ``mcp_nextcloud_api_requests_total`` metric, and it raises for status on
     the caller's behalf. It is also already decorated with ``@retry_on_429``,
-    which is why these methods no longer carry their own copy: a second,
-    outer copy is dead weight. It cannot extend the budget -- the inner loop
-    signals exhaustion with ``RuntimeError``, which ``retry_on_429`` does not
-    catch -- so it would only read as protection that is not there.
+    which is why these methods no longer carry their own copy. A second,
+    outer copy would not be harmless:
+
+    * for **429** it is dead weight -- the inner loop signals exhaustion with
+      ``RuntimeError``, which ``retry_on_429`` does not catch, so the budget
+      stays at ``MAX_RETRIES`` attempts;
+    * for **423** it would multiply the budget -- the inner loop re-raises the
+      original 423 ``HTTPStatusError`` once its lock retries run out, the outer
+      copy catches that and starts its own lock retries, so a persistently
+      locked call would cost ``(LOCK_MAX_RETRIES + 1) ** 2`` attempts instead
+      of ``LOCK_MAX_RETRIES + 1``.
     """
 
     app_name = "sharing"
