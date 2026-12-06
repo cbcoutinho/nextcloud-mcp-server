@@ -122,18 +122,21 @@ the way:
 - pytest rewrites `PYTEST_CURRENT_TEST` for every test phase, so the env
   comparison ignores it.
 - A key added with `config.set_override()` survives `reload()`. One test's
-  probe key once made ~2,700 later tests reload. The fixture now removes keys
-  that are absent from the baseline. It does not re-set changed keys, because
-  a pinned override would beat a later test's `monkeypatch.setenv`.
+  probe key once made ~2,700 later tests reload, and an override of a declared
+  key (the CLI tests set `NEXTCLOUD_HOST` and others) leaked its value into
+  later tests on the same worker. The fixture now unsets every key that is
+  new or still differs from the baseline after the reload (dropping new keys
+  from dynaconf's defaults too, where `set()` records them), then reloads
+  again so declared keys come back from the defaults and the env. It does not
+  re-set changed keys to their baseline value, because a pinned override would
+  beat a later test's `monkeypatch.setenv`.
 
 The decision lives in `restore_settings()` (`tests/unit/_settings_isolation.py`),
 and `tests/unit/test_settings_isolation.py` pins it: an untouched config is not
-reloaded, a patched env is reloaded back to the baseline, and a leaked
-override key is removed. The baseline is deep-copied, so a test that mutates a
-nested setting in place still shows up as drift (today every setting is a
-scalar). A *changed* key set through `set_override()` also survives the
-reload. It is deliberately left alone (see above), so later tests keep
-reloading until a test resets it.
+reloaded, a patched env is reloaded back to the baseline, a leaked override
+key is removed, and an overridden declared key is reset without being pinned.
+The baseline is deep-copied, so a test that mutates a nested setting in place
+still shows up as drift (today every setting is a scalar).
 
 Change settings in tests only through `monkeypatch.setenv(...)` followed by
 `config._reload_config()`. `monkeypatch` undoes the env change, and the fixture

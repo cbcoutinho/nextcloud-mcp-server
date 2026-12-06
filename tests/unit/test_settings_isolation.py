@@ -36,3 +36,19 @@ def test_a_leaked_override_key_is_removed(_dynaconf_baseline):
 
     assert restore_settings(env_without_pytest_bookkeeping(), _dynaconf_baseline)
     assert config._dynaconf.as_dict() == _dynaconf_baseline
+
+
+def test_an_overridden_declared_key_is_reset_to_the_baseline(
+    _dynaconf_baseline, monkeypatch
+):
+    """A set_override() of a key declared in _DEFAULTS (as the CLI does) is
+    already in the baseline, so it must be reset by value, not only by name,
+    and must not stay pinned against a later env change."""
+    config.set_override("METRICS_PORT", "1234")
+
+    assert restore_settings(env_without_pytest_bookkeeping(), _dynaconf_baseline)
+    assert config._dynaconf.as_dict() == _dynaconf_baseline
+
+    monkeypatch.setenv("METRICS_PORT", "4321")
+    config._dynaconf.reload()
+    assert config.cfg("METRICS_PORT") == 4321

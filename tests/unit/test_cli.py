@@ -217,11 +217,13 @@ def test_default_values(runner, clean_env, captured_config):
 
 def test_oauth_token_type_case_normalization(runner, clean_env, captured_config):
     """Token type is normalized to lower case regardless of input case."""
-    runner.invoke(run, ["--oauth-token-type", "JWT"])
+    result = runner.invoke(run, ["--oauth-token-type", "JWT"])
+    assert result.exit_code == 0, result.output
     assert captured_config["NEXTCLOUD_OIDC_TOKEN_TYPE"] == "jwt"
 
     captured_config.clear()
-    runner.invoke(run, ["--oauth-token-type", "Bearer"])
+    result = runner.invoke(run, ["--oauth-token-type", "Bearer"])
+    assert result.exit_code == 0, result.output
     assert captured_config["NEXTCLOUD_OIDC_TOKEN_TYPE"] == "bearer"
 
 
