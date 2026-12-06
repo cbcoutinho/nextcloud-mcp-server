@@ -87,13 +87,8 @@ async def _check_page_access(client: "NextcloudClient", path: str) -> None:
     policy.check(path)
 
 
-async def _write_page(
-    client: "NextcloudClient", path: str, content: str, if_match: str
-) -> tuple[str | None, int]:
-    """PUT ``content`` to a page file guarded by ``if_match``; return (etag, size).
-
-    The caller has already run :func:`_check_page_access` on ``path``.
-    """
+def _encode_page(content: str) -> bytes:
+    """UTF-8 bytes of ``content``, refused above ``WEBDAV_WRITE_MAX_MB``."""
     data = content.encode("utf-8")
     max_mb = get_settings().webdav_write_max_mb
     if max_mb and len(data) > max_mb * 1024 * 1024:
@@ -101,6 +96,17 @@ async def _write_page(
             f"The page content would exceed WEBDAV_WRITE_MAX_MB ({max_mb} MB). "
             "Nothing was saved."
         )
+    return data
+
+
+async def _write_page(
+    client: "NextcloudClient", path: str, content: str, if_match: str
+) -> tuple[str | None, int]:
+    """PUT ``content`` to a page file guarded by ``if_match``; return (etag, size).
+
+    The caller has already run :func:`_check_page_access` on ``path``.
+    """
+    data = _encode_page(content)
     write = await client.webdav.write_file(
         path, data, "text/markdown", if_match=if_match
     )
@@ -487,8 +493,8 @@ def configure_collectives_tools(mcp: MCPServer):
     ) -> CreatePageResponse:
         """Create a new page in a Nextcloud Collective, optionally with content.
 
-        Without ``content`` the page is an empty markdown file. To change it
-        later, use collectives_update_page_content.
+        Without ``content`` (or with an empty string) the page is an empty
+        markdown file. To change it later, use collectives_update_page_content.
 
         Args:
             collective_id: ID of the collective
@@ -497,6 +503,8 @@ def configure_collectives_tools(mcp: MCPServer):
             content: Markdown body of the page. The title is the page name and
                 need not be repeated as a heading.
         """
+        if content:
+            _encode_page(content)  # refuse oversize content before creating anything
         client = await get_client(ctx)
         try:
             raw = await client.collectives.create_page(collective_id, parent_id, title)
@@ -505,16 +513,24 @@ def configure_collectives_tools(mcp: MCPServer):
         page = PageInfo(**raw)
         etag = None
         if content:
+            # The page exists from here on: every failure must name it, or a
+            # retry creates a duplicate.
+            not_written = f"Page {page.id} was created, but its content was not written"
             path = _page_path(page)
             if path is None:
                 raise ToolError(
-                    f"Page {page.id} was created, but Nextcloud did not report "
-                    "where its file is, so the content was not written. Call "
-                    "collectives_update_page_content to add it."
+                    f"{not_written}: Nextcloud did not report where its file "
+                    "is. Call collectives_update_page_content to add it."
                 )
-            await _check_page_access(client, path)
-            # The new file exists (empty), so overwrite it unconditionally.
-            etag, _ = await _write_page(client, path, content, if_match="*")
+            try:
+                await _check_page_access(client, path)
+                # The new file exists (empty), so overwrite it unconditionally.
+                etag, _ = await _write_page(client, path, content, if_match="*")
+            except (ToolError, HTTPStatusError) as e:
+                raise ToolError(
+                    f"{not_written}: {e}. Call collectives_update_page_content "
+                    "to add it."
+                ) from e
         return CreatePageResponse(
             id=page.id,
             title=page.title,
@@ -585,11 +601,18 @@ def configure_collectives_tools(mcp: MCPServer):
 
         replacements = None
         if edits is None:
-            # shortcut: without an etag a full replace overwrites whatever is there; pass etag to guard it.
+            # shortcut: no etag means force-overwrite, the caller opts into the guard.
             if_match = etag or "*"
-            new_text = content or ""
+            assert content is not None  # exactly one of content/edits, checked above
+            new_text = content
         else:
-            file_bytes, _, current = await client.webdav.read_file(path)
+            try:
+                file_bytes, _, current = await client.webdav.read_file(path)
+            except HTTPStatusError as e:
+                raise ToolError(
+                    f"Could not read page {page_id}'s file to edit it: HTTP "
+                    f"{e.response.status_code}. Nothing was changed."
+                ) from e
             if current is None:
                 raise ToolError(
                     "Nextcloud returned no etag for the page file, so the edit "
