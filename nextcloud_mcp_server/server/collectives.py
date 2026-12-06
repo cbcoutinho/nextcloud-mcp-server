@@ -112,6 +112,11 @@ async def _write_page(
     )
     status_code = write.get("status_code")
     if status_code == 412:
+        if if_match == "*":
+            # A force-overwrite fails only when the file is gone.
+            raise ToolError(
+                f"The page file {path!r} no longer exists. Nothing was saved."
+            )
         raise ToolError(
             "The page was changed by someone else since it was read, so nothing "
             "was saved. Read it again with collectives_get_page and retry with "
@@ -528,7 +533,8 @@ def configure_collectives_tools(mcp: MCPServer):
                 etag, _ = await _write_page(client, path, content, if_match="*")
             except (ToolError, HTTPStatusError) as e:
                 raise ToolError(
-                    f"{not_written}: {e}. Call collectives_update_page_content "
+                    f"{not_written}: {str(e).rstrip('.')}. Call "
+                    "collectives_update_page_content "
                     "to add it."
                 ) from e
         return CreatePageResponse(

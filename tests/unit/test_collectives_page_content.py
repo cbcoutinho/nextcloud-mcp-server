@@ -151,6 +151,23 @@ async def test_create_page_names_the_page_when_content_write_fails(tools, client
             content="x",
         )
     assert "collectives_update_page_content" in str(exc.value)
+    assert ".." not in str(exc.value)
+
+
+async def test_create_page_412_on_force_write_says_file_is_gone(tools, client, ctx):
+    """With if_match='*' a 412 means the file vanished, not a concurrent edit."""
+    client.collectives.create_page.return_value = _page()
+    client.webdav.write_file.return_value = {"status_code": 412, "message": "x"}
+
+    with pytest.raises(ToolError, match="no longer exists") as exc:
+        await tools["collectives_create_page"](
+            ctx=ctx,
+            collective_id=4,
+            parent_id=1,
+            title="Release checklist",
+            content="x",
+        )
+    assert "changed by someone else" not in str(exc.value)
 
 
 async def test_create_page_refuses_oversize_content_before_creating(

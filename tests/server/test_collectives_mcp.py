@@ -291,14 +291,17 @@ async def test_collectives_page_content_workflow(
     )
     assert edited["replacements"] == 1
 
-    # The etag from before the edit is now stale, so a guarded write must fail.
+    # A guarded write with a non-matching etag must fail and change nothing.
+    # The etag is fabricated rather than the pre-edit one: Nextcloud does not
+    # reliably change a file's etag between quick writes (seen on nc33 here, and
+    # see test_webdav_operations.py), so a "superseded" etag can still match.
     stale = await nc_mcp_client.call_tool(
         "collectives_update_page_content",
         {
             "collective_id": cid,
             "page_id": page_id,
             "content": "lost update",
-            "etag": read["etag"],
+            "etag": "deadbeef-not-the-real-etag",
         },
     )
     assert stale.is_error is True
