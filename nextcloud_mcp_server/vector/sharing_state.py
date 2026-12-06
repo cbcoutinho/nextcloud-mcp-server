@@ -198,12 +198,13 @@ def _recorded_readers(payload: dict) -> list[str]:
 
 # Text doc types whose ids are instance-global AND can be visible to more than
 # one user: a Deck card on a shared board, a note in a shared folder mounted
-# inside a user's Notes folder (its id is the Nextcloud fileid). Their chunk and
+# inside a user's Notes folder (its id is the Nextcloud fileid), a Collectives
+# page (also a fileid, readable by every member of the collective). Their chunk and
 # placeholder point ids are user-agnostic, so they take the tenant-wide version
 # check below instead of the per-user one. News items and mail messages are not
 # listed: their ids are per-user database rows (each user's feed subscription
 # and mail account stores its own copy), so two users never share one.
-SHARED_TEXT_DOC_TYPES = frozenset({"deck_card", "note"})
+SHARED_TEXT_DOC_TYPES = frozenset({"deck_card", "note", "collective_page"})
 
 # Outcomes of ``claim_shared_version``.
 VERSION_CLAIMED = "claimed"
