@@ -3,14 +3,31 @@
 import logging
 from typing import List
 
-from .base import BaseNextcloudClient, retry_on_429
+from .base import BaseNextcloudClient
 from .ocs import OCS_REQUEST_HEADERS
 
 logger = logging.getLogger(__name__)
 
 
 class GroupsClient(BaseNextcloudClient):
-    """Client for Nextcloud Groups API operations."""
+    """Client for Nextcloud Groups API operations.
+
+    Requests go through :meth:`BaseNextcloudClient._make_request`, matching
+    every other app client: that is what feeds the tracing spans and the
+    ``mcp_nextcloud_api_requests_total`` metric, and it raises for status on
+    the caller's behalf. ``_make_request`` is already decorated with
+    ``@retry_on_429``, which is why these methods carry no copy of their own.
+    An outer copy would not be harmless:
+
+    * for **429** it is dead weight -- the inner loop reports exhaustion as
+      ``RuntimeError``, which ``retry_on_429`` does not catch, so the budget
+      stays at ``MAX_RETRIES`` attempts;
+    * for **423** it would multiply the budget -- the inner loop re-raises the
+      original 423 ``HTTPStatusError`` once its lock retries run out, the outer
+      copy catches that and starts its own lock retries, so a persistently
+      locked call would cost ``(LOCK_MAX_RETRIES + 1) ** 2`` attempts instead
+      of ``LOCK_MAX_RETRIES + 1``.
+    """
 
     app_name = "groups"
 
@@ -24,7 +41,6 @@ class GroupsClient(BaseNextcloudClient):
     # later call -- build `{**self._OCS_HEADERS, ...}` instead.
     _OCS_HEADERS: dict[str, str] = dict(OCS_REQUEST_HEADERS)
 
-    @retry_on_429
     async def search_groups(
         self,
         search: str | None = None,
@@ -50,18 +66,17 @@ class GroupsClient(BaseNextcloudClient):
         if offset is not None:
             params["offset"] = offset
 
-        response = await self._client.get(
+        response = await self._make_request(
+            "GET",
             "/ocs/v2.php/cloud/groups",
             params=params,
             headers=self._OCS_HEADERS,
         )
-        response.raise_for_status()
         data = response.json()
 
         groups = data["ocs"]["data"].get("groups", [])
         return groups
 
-    @retry_on_429
     async def create_group(self, groupid: str) -> None:
         """
         Create a new group.
@@ -72,15 +87,14 @@ class GroupsClient(BaseNextcloudClient):
         Raises:
             HTTPStatusError: If the request fails (e.g., group already exists)
         """
-        response = await self._client.post(
+        await self._make_request(
+            "POST",
             "/ocs/v2.php/cloud/groups",
             data={"groupid": groupid},
             headers=self._OCS_HEADERS,
         )
-        response.raise_for_status()
         logger.info("Created group: %s", groupid)
 
-    @retry_on_429
     async def delete_group(self, groupid: str) -> None:
         """
         Delete a group.
@@ -91,14 +105,13 @@ class GroupsClient(BaseNextcloudClient):
         Raises:
             HTTPStatusError: If the request fails (e.g., group doesn't exist)
         """
-        response = await self._client.delete(
+        await self._make_request(
+            "DELETE",
             f"/ocs/v2.php/cloud/groups/{groupid}",
             headers=self._OCS_HEADERS,
         )
-        response.raise_for_status()
         logger.info("Deleted group: %s", groupid)
 
-    @retry_on_429
     async def get_group_members(self, groupid: str) -> List[str]:
         """
         Get members of a group.
@@ -109,17 +122,16 @@ class GroupsClient(BaseNextcloudClient):
         Returns:
             List of usernames in the group
         """
-        response = await self._client.get(
+        response = await self._make_request(
+            "GET",
             f"/ocs/v2.php/cloud/groups/{groupid}",
             headers=self._OCS_HEADERS,
         )
-        response.raise_for_status()
         data = response.json()
 
         users = data["ocs"]["data"].get("users", [])
         return users
 
-    @retry_on_429
     async def get_group_subadmins(self, groupid: str) -> List[str]:
         """
         Get subadmins of a group.
@@ -130,11 +142,11 @@ class GroupsClient(BaseNextcloudClient):
         Returns:
             List of usernames who are subadmins of the group
         """
-        response = await self._client.get(
+        response = await self._make_request(
+            "GET",
             f"/ocs/v2.php/cloud/groups/{groupid}/subadmins",
             headers=self._OCS_HEADERS,
         )
-        response.raise_for_status()
         data = response.json()
 
         # The API returns data as a list or dict depending on results
@@ -143,7 +155,6 @@ class GroupsClient(BaseNextcloudClient):
             return subadmins_data
         return []
 
-    @retry_on_429
     async def update_group_displayname(self, groupid: str, displayname: str) -> None:
         """
         Update a group's display name.
@@ -155,10 +166,10 @@ class GroupsClient(BaseNextcloudClient):
         Raises:
             HTTPStatusError: If the request fails
         """
-        response = await self._client.put(
+        await self._make_request(
+            "PUT",
             f"/ocs/v2.php/cloud/groups/{groupid}",
             data={"key": "displayname", "value": displayname},
             headers=self._OCS_HEADERS,
         )
-        response.raise_for_status()
         logger.info("Updated group %s displayname to: %s", groupid, displayname)

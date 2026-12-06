@@ -280,10 +280,11 @@ async def test_rate_limit_retry_budget_survives_the_migration(sharing_client, mo
 
     These methods each carried their own ``@retry_on_429`` before routing
     through ``_make_request``; the decorator on ``_make_request`` is now the
-    only one. That is a behaviour-preserving swap rather than a fix: nesting
-    the two could never have multiplied the budget, because the inner loop
-    reports exhaustion as ``RuntimeError`` and ``retry_on_429`` only catches
-    ``HTTPStatusError``. What this pins is that dropping the per-method copy
+    only one. For 429 that is a behaviour-preserving swap rather than a fix:
+    nesting the two could not have multiplied this budget, because the inner
+    loop reports exhaustion as ``RuntimeError`` and ``retry_on_429`` only
+    catches ``HTTPStatusError`` (for 423 nesting *would* multiply attempts; see
+    the ``SharingClient`` docstring). What this pins is that dropping the per-method copy
     did not leave the calls with no retry at all. The mocked sleep keeps it
     fast.
     """
