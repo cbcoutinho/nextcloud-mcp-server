@@ -77,6 +77,7 @@ async def test_collectives_tools_available(nc_mcp_client: ClientSession):
         "collectives_get_pages",
         "collectives_get_page",
         "collectives_create_page",
+        "collectives_update_page_content",
         "collectives_move_page",
         "collectives_trash_page",
         "collectives_restore_page",
@@ -248,6 +249,78 @@ async def test_collectives_page_workflow(
     page_ids2 = [p["id"] for p in list_data2["pages"]]
     assert page_id in page_ids2
     logger.info("Page verified restored to pages list")
+
+
+async def test_collectives_page_content_workflow(
+    nc_mcp_client: ClientSession, temporary_collective: dict
+):
+    """Create a page with content, edit it, replace it, and read it back."""
+    cid = temporary_collective["id"]
+    landing_id = temporary_collective["landing_page_id"]
+
+    async def call(tool: str, args: dict) -> dict:
+        result = await nc_mcp_client.call_tool(tool, args)
+        assert result.is_error is False, result.content
+        return json.loads(result.content[0].text)
+
+    created = await call(
+        "collectives_create_page",
+        {
+            "collective_id": cid,
+            "parent_id": landing_id,
+            "title": f"Content Page {uuid.uuid4().hex[:8]}",
+            "content": "## Steps\n\n- one\n",
+        },
+    )
+    page_id = created["id"]
+    assert created["etag"]
+
+    read = await call(
+        "collectives_get_page", {"collective_id": cid, "page_id": page_id}
+    )
+    assert read["content"] == "## Steps\n\n- one\n"
+
+    edited = await call(
+        "collectives_update_page_content",
+        {
+            "collective_id": cid,
+            "page_id": page_id,
+            "edits": [{"old_string": "- one", "new_string": "- one\n- two"}],
+            "etag": read["etag"],
+        },
+    )
+    assert edited["replacements"] == 1
+
+    # The etag from before the edit is now stale, so a guarded write must fail.
+    stale = await nc_mcp_client.call_tool(
+        "collectives_update_page_content",
+        {
+            "collective_id": cid,
+            "page_id": page_id,
+            "content": "lost update",
+            "etag": read["etag"],
+        },
+    )
+    assert stale.is_error is True
+
+    reread = await call(
+        "collectives_get_page", {"collective_id": cid, "page_id": page_id}
+    )
+    assert reread["content"] == "## Steps\n\n- one\n- two\n"
+
+    await call(
+        "collectives_update_page_content",
+        {
+            "collective_id": cid,
+            "page_id": page_id,
+            "content": "Replaced",
+            "etag": reread["etag"],
+        },
+    )
+    final = await call(
+        "collectives_get_page", {"collective_id": cid, "page_id": page_id}
+    )
+    assert final["content"] == "Replaced"
 
 
 async def test_collectives_get_landing_page_content(

@@ -1,16 +1,19 @@
 """MCP tool definitions for Nextcloud Collectives app."""
 
 import logging
-from typing import NoReturn
+from typing import TYPE_CHECKING, Annotated, NoReturn
 
 from httpx2 import HTTPStatusError
 from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import MCPError
 from mcp.types import ToolAnnotations
 from nextcloud_client.collectives import OCSError
-from pydantic import ValidationError
+from nextcloud_client.webdav import normalize_etag
+from pydantic import Field, ValidationError
 
 from nextcloud_mcp_server.auth import require_scopes
+from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.context import get_client
 from nextcloud_mcp_server.links import with_links
 from nextcloud_mcp_server.models.collectives import (
@@ -29,8 +32,18 @@ from nextcloud_mcp_server.models.collectives import (
     PageInfo,
     PageOperationResponse,
     SearchPagesResponse,
+    UpdatePageContentResponse,
 )
+from nextcloud_mcp_server.models.webdav import FileEdit
 from nextcloud_mcp_server.observability.metrics import instrument_tool
+from nextcloud_mcp_server.server.tag_exclusion import (
+    file_access_policy,
+    get_excluded_file_paths,
+)
+from nextcloud_mcp_server.utils.text_edit import EditError, TextEdit, apply_edits
+
+if TYPE_CHECKING:
+    from nextcloud_client import NextcloudClient
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +60,60 @@ def _raise_collectives_error(e: OCSError | HTTPStatusError) -> NoReturn:
     if isinstance(e, OCSError):
         raise MCPError(code=-32603, message=e.message) from e
     raise e
+
+
+def _page_path(page: PageInfo) -> str | None:
+    """WebDAV path of a page's markdown file: collectivePath/filePath/fileName.
+
+    ``filePath`` is empty for a root-level page. ``None`` when the page record
+    carries no ``collectivePath`` (the file cannot be located).
+    """
+    if not (page.collectivePath and page.fileName):
+        return None
+    parts = [page.collectivePath, page.filePath, page.fileName]
+    return "/".join(p.strip("/") for p in parts if p)
+
+
+async def _check_page_access(client: "NextcloudClient", path: str) -> None:
+    """Apply the WebDAV tools' ``EXCLUDED_TAGS``/``ALLOWED_TAGS`` policy.
+
+    Writing a page file here must not reach a file the WebDAV write tools
+    would refuse. Call it before reading the file, so an edit error cannot
+    reveal anything about an excluded file's content.
+    """
+    policy = await file_access_policy(
+        client.webdav, await get_excluded_file_paths(client.webdav)
+    )
+    policy.check(path)
+
+
+async def _write_page(
+    client: "NextcloudClient", path: str, content: str, if_match: str
+) -> tuple[str | None, int]:
+    """PUT ``content`` to a page file guarded by ``if_match``; return (etag, size).
+
+    The caller has already run :func:`_check_page_access` on ``path``.
+    """
+    data = content.encode("utf-8")
+    max_mb = get_settings().webdav_write_max_mb
+    if max_mb and len(data) > max_mb * 1024 * 1024:
+        raise ToolError(
+            f"The page content would exceed WEBDAV_WRITE_MAX_MB ({max_mb} MB). "
+            "Nothing was saved."
+        )
+    write = await client.webdav.write_file(
+        path, data, "text/markdown", if_match=if_match
+    )
+    status_code = write.get("status_code")
+    if status_code == 412:
+        raise ToolError(
+            "The page was changed by someone else since it was read, so nothing "
+            "was saved. Read it again with collectives_get_page and retry with "
+            "its etag."
+        )
+    if status_code == 423:
+        raise ToolError(f"{write['message']} (page file {path!r})")
+    return write.get("etag"), len(data)
 
 
 def configure_collectives_tools(mcp: MCPServer):
@@ -110,10 +177,8 @@ def configure_collectives_tools(mcp: MCPServer):
     ) -> GetPageResponse:
         """Get a page's metadata and markdown content from a Nextcloud Collective.
 
-        Content is fetched via WebDAV using the page's file path. To update
-        page content, use nc_webdav_edit_file for a partial change, or
-        nc_webdav_write_file to replace it all, with the path
-        collectivePath/filePath/fileName (omit filePath for root-level pages).
+        To change the content, use collectives_update_page_content and pass
+        it the ``etag`` returned here.
 
         Args:
             collective_id: ID of the collective
@@ -126,18 +191,12 @@ def configure_collectives_tools(mcp: MCPServer):
             _raise_collectives_error(e)
         page = PageInfo(**raw_page)
 
-        # Fetch content via WebDAV
-        # Path structure: collectivePath/filePath/fileName
-        # filePath is empty for root-level pages, contains subdirectory for nested pages
         content = None
-        if page.collectivePath and page.fileName:
-            parts = [page.collectivePath]
-            if page.filePath:
-                parts.append(page.filePath)
-            parts.append(page.fileName)
-            webdav_path = "/".join(p.strip("/") for p in parts)
+        etag = None
+        webdav_path = _page_path(page)
+        if webdav_path:
             try:
-                file_bytes, _, _ = await client.webdav.read_file(webdav_path)
+                file_bytes, _, etag = await client.webdav.read_file(webdav_path)
                 content = file_bytes.decode("utf-8")
             except (HTTPStatusError, OSError, UnicodeDecodeError) as e:
                 logger.warning(
@@ -146,7 +205,9 @@ def configure_collectives_tools(mcp: MCPServer):
                     e,
                 )
 
-        return GetPageResponse(page=page, content=content, collective_id=collective_id)
+        return GetPageResponse(
+            page=page, content=content, etag=etag, collective_id=collective_id
+        )
 
     @mcp.tool(
         title="Search Collective Pages",
@@ -418,18 +479,23 @@ def configure_collectives_tools(mcp: MCPServer):
     @with_links
     @instrument_tool
     async def collectives_create_page(
-        ctx: Context, collective_id: int, parent_id: int, title: str
+        ctx: Context,
+        collective_id: int,
+        parent_id: int,
+        title: str,
+        content: str | None = None,
     ) -> CreatePageResponse:
-        """Create a new page in a Nextcloud Collective.
+        """Create a new page in a Nextcloud Collective, optionally with content.
 
-        Pages are created as empty markdown files. Use nc_webdav_write_file
-        with the path collectivePath/filePath/fileName to add content after
-        creation (omit filePath for root-level pages).
+        Without ``content`` the page is an empty markdown file. To change it
+        later, use collectives_update_page_content.
 
         Args:
             collective_id: ID of the collective
             parent_id: ID of the parent page (use 0 for top-level pages)
             title: Title of the new page
+            content: Markdown body of the page. The title is the page name and
+                need not be repeated as a heading.
         """
         client = await get_client(ctx)
         try:
@@ -437,11 +503,128 @@ def configure_collectives_tools(mcp: MCPServer):
         except (OCSError, HTTPStatusError) as e:
             _raise_collectives_error(e)
         page = PageInfo(**raw)
+        etag = None
+        if content:
+            path = _page_path(page)
+            if path is None:
+                raise ToolError(
+                    f"Page {page.id} was created, but Nextcloud did not report "
+                    "where its file is, so the content was not written. Call "
+                    "collectives_update_page_content to add it."
+                )
+            await _check_page_access(client, path)
+            # The new file exists (empty), so overwrite it unconditionally.
+            etag, _ = await _write_page(client, path, content, if_match="*")
         return CreatePageResponse(
             id=page.id,
             title=page.title,
             collective_id=collective_id,
             parent_id=page.parentId,
+            etag=etag,
+        )
+
+    @mcp.tool(
+        title="Update Collective Page Content",
+        annotations=ToolAnnotations(
+            # ADR-017 update: each write changes the etag, and a repeated edit
+            # no longer finds its old_string.
+            idempotent_hint=False,
+            open_world_hint=True,
+        ),
+    )
+    @require_scopes("collectives.write")
+    @with_links
+    @instrument_tool
+    async def collectives_update_page_content(
+        ctx: Context,
+        collective_id: int,
+        page_id: int,
+        content: str | None = None,
+        edits: Annotated[
+            list[FileEdit] | None, Field(min_length=1, max_length=100)
+        ] = None,
+        etag: str | None = None,
+    ) -> UpdatePageContentResponse:
+        """Write the markdown content of a Collectives page.
+
+        Give exactly one of:
+
+        - ``edits``: change part of the page by exact text replacement. Each
+          edit replaces ``old_string`` (which must match exactly and occur
+          once, unless ``replace_all``) with ``new_string``. Edits apply in
+          order and are saved together. If any cannot be applied, nothing is
+          saved. Prefer this for changing an existing page.
+        - ``content``: replace the whole page.
+
+        Pass ``etag`` from collectives_get_page so the write fails, rather
+        than overwriting, if the page changed since you read it. Edits are
+        always guarded against a change made while they are applied.
+
+        Args:
+            collective_id: ID of the collective
+            page_id: ID of the page
+            content: New full markdown content
+            edits: Replacements, each with ``old_string``, ``new_string`` and
+                optionally ``replace_all``
+            etag: Etag from collectives_get_page
+        """
+        if (content is None) == (edits is None):
+            raise ToolError("Give exactly one of content or edits.")
+        client = await get_client(ctx)
+        try:
+            raw = await client.collectives.get_page(collective_id, page_id)
+        except (OCSError, HTTPStatusError) as e:
+            _raise_collectives_error(e)
+        path = _page_path(PageInfo(**raw))
+        if path is None:
+            raise ToolError(
+                f"Nextcloud did not report where page {page_id}'s file is, so "
+                "its content cannot be written."
+            )
+        await _check_page_access(client, path)
+
+        replacements = None
+        if edits is None:
+            # shortcut: without an etag a full replace overwrites whatever is there; pass etag to guard it.
+            if_match = etag or "*"
+            new_text = content or ""
+        else:
+            file_bytes, _, current = await client.webdav.read_file(path)
+            if current is None:
+                raise ToolError(
+                    "Nextcloud returned no etag for the page file, so the edit "
+                    "cannot be protected against concurrent changes. Read the "
+                    "page and replace it with content instead."
+                )
+            if etag is not None and normalize_etag(etag) != current:
+                raise ToolError(
+                    "The page has changed since you read it. Read it again and "
+                    "base the edit on the current content."
+                )
+            try:
+                result = apply_edits(
+                    file_bytes.decode("utf-8"),
+                    [
+                        TextEdit(e.old_string, e.new_string, e.replace_all)
+                        for e in edits
+                    ],
+                )
+            except UnicodeDecodeError as e:
+                raise ToolError(
+                    "The page file is not UTF-8 text, so it cannot be edited by "
+                    "text replacement. Replace it with content instead."
+                ) from e
+            except EditError as e:
+                raise ToolError(f"{e} Nothing was changed.") from e
+            if_match, new_text, replacements = current, result.text, result.replacements
+
+        new_etag, size = await _write_page(client, path, new_text, if_match)
+        return UpdatePageContentResponse(
+            id=page_id,
+            collective_id=collective_id,
+            etag=new_etag,
+            replacements=replacements,
+            size=size,
         )
 
     @mcp.tool(
