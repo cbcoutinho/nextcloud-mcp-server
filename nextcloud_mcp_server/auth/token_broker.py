@@ -14,6 +14,7 @@ The Token Broker provides:
 - Background token management
 """
 
+import hashlib
 import logging
 import weakref
 from datetime import datetime, timedelta, timezone
@@ -325,7 +326,13 @@ class TokenBrokerService:
             Nextcloud access token for background operations or None if not provisioned
         """
         # Check cache first (background tokens can be cached)
-        cache_key = f"{user_id}:background:{','.join(sorted(required_scopes))}"
+        # Hash the sorted scopes so the key has a fixed length however many
+        # scopes are requested (GH #409). Sorting first makes the order of
+        # required_scopes irrelevant.
+        scope_hash = hashlib.sha256(
+            ",".join(sorted(required_scopes)).encode()
+        ).hexdigest()[:16]
+        cache_key = f"{user_id}:background:{scope_hash}"
         refresh_in_progress_key = f"{user_id}:refresh_in_progress"
 
         cached_token = await self.cache.get(cache_key)

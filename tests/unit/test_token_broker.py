@@ -7,6 +7,7 @@ requiring real network calls or database connections.
 
 import asyncio
 import gc
+import re
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -519,3 +520,40 @@ class TestUserRefreshLocks:
 
         gc.collect()
         assert "alice" not in token_broker._user_refresh_locks
+
+
+class TestBackgroundTokenCacheKey:
+    """Background tokens are cached under a hash of the sorted scopes (GH #409)."""
+
+    async def test_scope_order_shares_entry_and_scope_sets_do_not(
+        self, token_broker, mock_storage
+    ):
+        """The same scopes in any order hit one cache entry; other scopes miss it."""
+        mock_storage.get_refresh_token.return_value = {"refresh_token": "rt"}
+        fake_refresh = AsyncMock(
+            side_effect=[("token-read-write", 300), ("token-read", 300)]
+        )
+
+        with patch.object(
+            token_broker, "_refresh_access_token_with_scopes", fake_refresh
+        ):
+            first = await token_broker.get_background_token(
+                "alice", ["notes.read", "notes.write"]
+            )
+            reordered = await token_broker.get_background_token(
+                "alice", ["notes.write", "notes.read"]
+            )
+            other = await token_broker.get_background_token("alice", ["notes.read"])
+
+        assert first == reordered == "token-read-write"
+        assert other == "token-read"
+        assert fake_refresh.await_count == 2
+
+        background_keys = [
+            key for key in token_broker.cache._cache if ":background:" in key
+        ]
+        assert len(background_keys) == 2
+        for key in background_keys:
+            user, _, scope_hash = key.split(":")
+            assert user == "alice"
+            assert re.fullmatch(r"[0-9a-f]{16}", scope_hash)
