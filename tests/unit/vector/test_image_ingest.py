@@ -252,7 +252,7 @@ class TestIndexDocument:
             processor, "existing_principals", AsyncMock(return_value=[])
         )
         mocker.patch.object(processor, "delete_placeholder_point", AsyncMock())
-        mocker.patch.object(processor, "clear_dead_letter", AsyncMock())
+        clear = mocker.patch.object(processor, "clear_dead_letter", AsyncMock())
         mocker.patch.object(processor, "image_vector_ready", lambda: True)
         mocker.patch.object(
             processor, "in_image_scope", lambda _ct, mode: mode == "hybrid"
@@ -270,6 +270,7 @@ class TestIndexDocument:
             nc=nc,
             qdrant=SimpleNamespace(upsert=AsyncMock(), delete=AsyncMock()),
             mark=mocker.patch.object(processor, "mark_dead_letter", AsyncMock()),
+            clear=clear,
             embed=mocker.patch.object(
                 processor,
                 "embed_document_image",
@@ -277,7 +278,7 @@ class TestIndexDocument:
             ),
         )
 
-    def _task(self, mode: str = "hybrid") -> DocumentTask:
+    def _task(self, mode: str = "hybrid", etag: str = "e1") -> DocumentTask:
         return DocumentTask(
             user_id="alice",
             doc_id="7",
@@ -285,7 +286,7 @@ class TestIndexDocument:
             operation="index",
             modified_at=1,
             file_path="/Photos/p.png",
-            etag="e1",
+            etag=etag,
             index_mode=mode,
         )
 
@@ -307,6 +308,43 @@ class TestIndexDocument:
         assert "chunk_index" not in payload and "excerpt" not in payload
         env.mark.assert_not_awaited()
         env.qdrant.delete.assert_not_awaited()  # nothing stale to drop
+
+    # A successful (re-)index clears the file's dead-letter marker, so a file
+    # that was fixed, replaced (new etag) or is now parsed by a newer tier is
+    # retried normally. The clear must run after the upsert (GH #1345): the
+    # marker also counts consecutive index failures, and clearing before a
+    # failing upsert would reset that count so the file never parks.
+
+    async def test_successful_index_clears_the_dead_letter_marker(self, env):
+        await processor._index_document(self._task(), env.nc, env.qdrant, tier=None)
+
+        env.clear.assert_awaited_once_with("7", "file")
+
+    async def test_dead_letter_clear_runs_after_the_upsert(self, env):
+        order: list[str] = []
+        env.qdrant.upsert.side_effect = lambda *a, **k: order.append("upsert")
+        env.clear.side_effect = lambda *a, **k: order.append("clear")
+
+        await processor._index_document(self._task(), env.nc, env.qdrant, tier=None)
+
+        assert order == ["upsert", "clear"]
+
+    async def test_failed_upsert_keeps_the_dead_letter_marker(self, env):
+        env.qdrant.upsert.side_effect = RuntimeError("qdrant down")
+        task = self._task()
+
+        with pytest.raises(RuntimeError, match="qdrant down"):
+            await processor._index_document(task, env.nc, env.qdrant, tier=None)
+
+        env.clear.assert_not_awaited()
+
+    async def test_file_without_etag_does_not_clear_the_dead_letter_marker(self, env):
+        await processor._index_document(
+            self._task(etag=""), env.nc, env.qdrant, tier=None
+        )
+
+        env.qdrant.upsert.assert_awaited_once()
+        env.clear.assert_not_awaited()
 
     async def test_failed_text_processor_still_indexes_the_image(self, env, mocker):
         """OCR finding no words in a photo must not cost it its image point."""
