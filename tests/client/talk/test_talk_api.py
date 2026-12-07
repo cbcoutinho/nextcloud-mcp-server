@@ -9,7 +9,9 @@ from hypothesis import strategies as st
 from nextcloud_client.http import nextcloud_httpx_client
 from nextcloud_client.models.talk import (
     TalkConversation,
+    TalkDeletedParent,
     TalkMessage,
+    TalkParentMessage,
     TalkParticipant,
 )
 from nextcloud_client.talk import TalkClient, _validate_token
@@ -433,6 +435,154 @@ async def test_talk_get_messages_invalid_last_given_header(mocker, caplog):
     assert any(
         "Invalid X-Chat-Last-Given" in record.message for record in caplog.records
     ), "Expected a warning log for the malformed header"
+
+
+async def test_talk_get_messages_parses_parent_and_reactions(mocker):
+    """Replies carry their parent; every message carries its reactions.
+
+    Shapes as spreed sends them (docs/chat.md, ResponseDefinitions.php): a
+    reply embeds the full parent message, minus the parent's own ``parent``;
+    a reply to a deleted or hidden message gets only ``{id, deleted: true}``;
+    an empty reaction map can arrive as PHP's ``[]``; ``reactionsSelf`` is
+    absent unless the user reacted.
+    """
+    root = {
+        "id": 10,
+        "token": "abc",
+        "actorType": "users",
+        "actorId": "alice",
+        "actorDisplayName": "Alice",
+        "timestamp": 1700000000,
+        "messageType": "comment",
+        "message": "Lunch?",
+        "messageParameters": [],
+        "reactions": {"👍": 2, "🎉": 1},
+        "reactionsSelf": ["👍"],
+    }
+    reply = {
+        "id": 11,
+        "token": "abc",
+        "actorType": "users",
+        "actorId": "bob",
+        "actorDisplayName": "Bob",
+        "timestamp": 1700000060,
+        "messageType": "comment",
+        "message": "Yes!",
+        "messageParameters": [],
+        "reactions": [],
+        # spreed never nests parents; one that did is not followed.
+        "parent": root | {"parent": {"id": 1, "deleted": True}},
+    }
+    orphan = {
+        "id": 12,
+        "token": "abc",
+        "actorType": "users",
+        "actorId": "carol",
+        "actorDisplayName": "Carol",
+        "timestamp": 1700000120,
+        "messageType": "comment",
+        "message": "Re: that",
+        "messageParameters": [],
+        "reactions": {},
+        "parent": {"id": 5, "deleted": True},
+    }
+    mock_response = create_mock_response(
+        status_code=200,
+        json_data={"ocs": {"meta": {"status": "ok"}, "data": [orphan, reply, root]}},
+    )
+    mocker.patch.object(TalkClient, "_make_request", return_value=mock_response)
+
+    client = TalkClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    (got_orphan, got_reply, got_root), _ = await client.get_messages("abc")
+
+    assert got_root.parent is None
+    assert got_root.reactions == {"👍": 2, "🎉": 1}
+    assert got_root.reactionsSelf == ["👍"]
+
+    assert isinstance(got_reply.parent, TalkParentMessage)
+    assert got_reply.parent.id == 10
+    assert got_reply.parent.message == "Lunch?"
+    assert got_reply.parent.reactions == {"👍": 2, "🎉": 1}
+    assert got_reply.parent.reactionsSelf == ["👍"]
+    assert "parent" not in got_reply.parent.model_dump()
+    assert got_reply.reactions == {}
+    assert got_reply.reactionsSelf is None
+
+    assert got_orphan.parent == TalkDeletedParent(id=5, deleted=True)
+
+
+def test_talk_message_without_parent_or_reactions():
+    """A message with none of the fields parses with empty defaults."""
+    message = TalkMessage.model_validate(
+        {
+            "id": 1,
+            "token": "abc",
+            "actorType": "users",
+            "actorId": "alice",
+            "actorDisplayName": "Alice",
+            "timestamp": 1,
+            "messageType": "comment",
+            "message": "x",
+        }
+    )
+
+    assert message.parent is None
+    assert message.reactions == {}
+    assert message.reactionsSelf is None
+
+
+def test_talk_message_parent_deleted_by_its_author_keeps_its_content():
+    """A parent its author deleted still arrives in full, with deleted: true.
+
+    It fits both parent shapes; the full one wins, so the replacement text
+    and the comment_deleted type are not reduced to a bare id.
+    """
+    message = TalkMessage.model_validate(
+        {
+            "id": 2,
+            "token": "abc",
+            "actorType": "users",
+            "actorId": "bob",
+            "actorDisplayName": "Bob",
+            "timestamp": 2,
+            "messageType": "comment",
+            "message": "reply",
+            "parent": {
+                "id": 1,
+                "token": "abc",
+                "actorType": "users",
+                "actorId": "alice",
+                "actorDisplayName": "Alice",
+                "timestamp": 1,
+                "messageType": "comment_deleted",
+                "message": "Message deleted by author",
+                "reactions": {},
+                "deleted": True,
+            },
+        }
+    )
+
+    assert isinstance(message.parent, TalkParentMessage)
+    assert message.parent.messageType == "comment_deleted"
+
+
+def test_talk_message_rejects_a_parent_of_neither_shape():
+    """A parent that is neither a message nor the deleted stub is an error,
+    not silently read as deleted."""
+    with pytest.raises(ValidationError):
+        TalkMessage.model_validate(
+            {
+                "id": 2,
+                "token": "abc",
+                "actorType": "users",
+                "actorId": "bob",
+                "actorDisplayName": "Bob",
+                "timestamp": 2,
+                "messageType": "comment",
+                "message": "reply",
+                "parent": {"id": 1},
+            }
+        )
 
 
 def _chat_message(message_id: int, thread_id: int) -> dict:
@@ -936,6 +1086,8 @@ _MESSAGE_DEFAULTS = {
     "markdown": None,
     "threadId": None,
     "isThread": None,
+    "reactions": {},
+    "reactionsSelf": None,
 }
 _message_optionals = {
     "systemMessage": st.text(),
@@ -944,6 +1096,7 @@ _message_optionals = {
     "markdown": st.none() | st.booleans(),
     "threadId": st.none() | _ints,
     "isThread": st.none() | st.booleans(),
+    "reactionsSelf": st.none() | st.lists(st.text(), max_size=2),
 }
 
 
@@ -974,8 +1127,32 @@ def message_payloads(draw, *, with_identity: bool = True):
         # PHP serialises an empty parameter map as [].
         sent["messageParameters"] = params
         expected["messageParameters"] = params or {}
+    reactions = draw(
+        st.none() | st.just([]) | st.dictionaries(st.text(), _ints, max_size=2)
+    )
+    if reactions is not None:
+        # Current spreed sends an empty reaction map as {}; PHP's [] is
+        # accepted as well, like messageParameters.
+        sent["reactions"] = reactions
+        expected["reactions"] = reactions or {}
     # spreed sends many fields the model does not map; they are dropped.
-    sent["reactions"] = draw(st.dictionaries(st.text(), st.integers(), max_size=2))
+    sent["isReplyable"] = draw(st.booleans())
+    return sent, expected
+
+
+@st.composite
+def chat_message_payloads(draw):
+    """``(chat message as spreed sends it, fields it should parse to)``, with
+    the ``parent`` a reply carries: none, the full parent message (which never
+    has a parent of its own), or the stub for a deleted or hidden parent."""
+    sent, expected = draw(message_payloads())
+    shape = draw(st.sampled_from(["none", "full", "deleted"]))
+    expected["parent"] = None
+    if shape == "full":
+        sent["parent"], expected["parent"] = draw(message_payloads())
+    elif shape == "deleted":
+        stub = {"id": draw(_ints), "deleted": True}
+        sent["parent"], expected["parent"] = stub, dict(stub)
     return sent, expected
 
 
@@ -991,7 +1168,7 @@ def last_given_headers(draw):
     return draw(header_text.filter(lambda t: not any(c.isdigit() for c in t))), None
 
 
-@given(st.lists(message_payloads(), max_size=3), last_given_headers())
+@given(st.lists(chat_message_payloads(), max_size=3), last_given_headers())
 @example([], ("not-a-number", None))
 async def test_messages_parse_to_exactly_the_sent_fields(messages, header):
     sent_header, cursor = header
