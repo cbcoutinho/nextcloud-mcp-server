@@ -41,6 +41,7 @@ from nextcloud_mcp_server.models.collectives import (
     ListTrashedCollectivesResponse,
     ListTrashedPagesResponse,
     PageInfo,
+    UpdatePageContentResponse,
 )
 from nextcloud_mcp_server.models.deck import CardOperationResponse, CreateCardResponse
 from nextcloud_mcp_server.models.notes import (
@@ -232,6 +233,7 @@ _URL_BUILDERS: dict[type[BaseModel], Callable[[_Bases, Any], str | None]] = {
     CreateCollectiveResponse: _collective_url,
     PageInfo: _page_url,
     CreatePageResponse: _created_page_url,
+    UpdatePageContentResponse: _created_page_url,
 }
 
 #: Builders that append an app route, so need ``core.mod-rewrite-working``. A
