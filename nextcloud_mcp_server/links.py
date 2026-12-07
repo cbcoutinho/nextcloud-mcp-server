@@ -151,6 +151,24 @@ def record_url(
     return None
 
 
+def page_url(
+    base: str | None,
+    collective_id: int | str | None,
+    page_id: int,
+    pretty_urls: bool | None = None,
+) -> str | None:
+    """Link that opens a Collectives page, or None without a base or collective.
+
+    For callers outside the response walk (semantic search results), which know
+    the page's collective from the index rather than from a parent model.
+    """
+    if not base or collective_id is None:
+        return None
+    return app_base(base, pretty_urls) + _PAGE_ROUTE.format(
+        collective_id=collective_id, page_id=page_id
+    )
+
+
 def _file_url(bases: _Bases, item: Any) -> str | None:
     return file_url(bases.base, item.file_id)
 

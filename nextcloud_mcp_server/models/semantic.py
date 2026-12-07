@@ -128,6 +128,16 @@ class SemanticSearchResult(BaseModel):
             "Nextcloud base URL configured."
         ),
     )
+    app_url: str | None = Field(
+        default=None,
+        description=(
+            "Link that opens the item itself in its Nextcloud app, for results "
+            "whose `doc_type` is `collective_page` (the page in Collectives). "
+            "Offer it when the user wants the page rather than the quotation. "
+            "None for every other doc_type, and when the server has no "
+            "browser-reachable Nextcloud base URL configured."
+        ),
+    )
     # Context expansion fields (optional, populated when include_context=True)
     has_context_expansion: bool = Field(
         default=False, description="Whether context expansion was performed"

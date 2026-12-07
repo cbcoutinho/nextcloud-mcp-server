@@ -118,6 +118,11 @@ class NextcloudClientProtocol(Protocol):
         """Mail client for accessing mail message documents."""
         ...
 
+    @property
+    def collectives(self) -> Any:
+        """Collectives client for accessing collective page documents."""
+        ...
+
     # Top-level client helper (not a sub-client) used by verify-on-read to
     # gate file results on current vector-index tag membership.
     async def find_files_by_tag(
@@ -328,6 +333,13 @@ def build_search_result_from_point(
             metadata["board_id"] = board_id
         if stack_id := point.payload.get("stack_id"):
             metadata["stack_id"] = stack_id
+
+    # The collective a page belongs to: the Collectives API needs it for the
+    # verify-on-read check, and the page link is built from it.
+    if doc_type == "collective_page" and (
+        collective_id := point.payload.get("collective_id")
+    ):
+        metadata["collective_id"] = collective_id
 
     return SearchResult(
         id=doc_id,

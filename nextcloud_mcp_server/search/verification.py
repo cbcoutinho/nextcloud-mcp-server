@@ -557,6 +557,79 @@ async def _verify_news_items(
     return accessible
 
 
+async def _verify_collective_pages(
+    client: NextcloudClientProtocol,
+    results: list[SearchResult],
+    semaphore: anyio.Semaphore,
+) -> set[str]:
+    """Verify Collectives pages with one page listing per collective.
+
+    Results are grouped by the ``collective_id`` carried in their metadata, and
+    each collective's live page ids are listed once. Failure policy mirrors
+    ``_verify_news_items``: a definitive 403/404 for a collective (deleted, or
+    the user left it) drops its pages, any other error keeps them. A result
+    without a usable ``collective_id`` cannot be checked and is kept, as the
+    other verifiers keep a malformed id.
+    """
+    accessible: set[str] = set()
+    by_collective: dict[int, list[str]] = {}
+    for r in results:
+        raw = (r.metadata or {}).get("collective_id")
+        if not is_valid_nextcloud_doc_id(r.id) or not is_valid_nextcloud_doc_id(
+            str(raw)
+        ):
+            logger.warning(
+                "collective_page %r has no usable collective_id (%r); keeping",
+                r.id,
+                raw,
+            )
+            accessible.add(r.id)
+            continue
+        by_collective.setdefault(int(str(raw)), []).append(r.id)
+
+    async def check(collective_id: int, doc_ids: list[str]) -> None:
+        async with semaphore:
+            try:
+                pages = await client.collectives.get_pages(collective_id)
+            except HTTPStatusError as e:
+                if _is_definitive_404_or_403(e):
+                    logger.debug(
+                        "Collective %s returned %s for %s; dropping %d page(s)",
+                        collective_id,
+                        e.response.status_code,
+                        client.username,
+                        len(doc_ids),
+                    )
+                    return
+                logger.warning(
+                    "Transient error listing collective %s for verification: "
+                    "%s; keeping its pages",
+                    collective_id,
+                    e,
+                )
+                accessible.update(doc_ids)
+                return
+            except Exception as e:
+                logger.warning(
+                    "Unexpected error listing collective %s for verification: "
+                    "%s; keeping its pages",
+                    collective_id,
+                    e,
+                    exc_info=True,
+                )
+                accessible.update(doc_ids)
+                return
+        live = {str(p.get("id")) for p in pages if not p.get("trashTimestamp")}
+        accessible.update(d for d in doc_ids if d in live)
+
+    # Distinct keys per task, and anyio tasks only interleave at awaits, so the
+    # shared set needs no lock.
+    async with anyio.create_task_group() as tg:
+        for collective_id, doc_ids in by_collective.items():
+            tg.start_soon(check, collective_id, doc_ids)
+    return accessible
+
+
 async def _verify_mail_messages(
     client: NextcloudClientProtocol,
     results: list[SearchResult],
@@ -736,6 +809,7 @@ _VERIFIERS: dict[str, BatchVerifier] = {
     "deck_card": _verify_deck_cards,
     "news_item": _verify_news_items,
     "mail_message": _verify_mail_messages,
+    "collective_page": _verify_collective_pages,
 }
 
 

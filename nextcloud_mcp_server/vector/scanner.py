@@ -63,6 +63,7 @@ from nextcloud_mcp_server.vector.scan_snapshot import (
 if TYPE_CHECKING:
     from nextcloud_mcp_server.search.algorithms import NextcloudClientProtocol
 
+from nextcloud_mcp_server.vector.collective_content import COLLECTIVE_ID_KEY
 from nextcloud_mcp_server.vector.document_path_store import DocumentPathStore
 from nextcloud_mcp_server.vector.sharing_state import (
     ACL_PRINCIPALS_KEY,
@@ -88,7 +89,7 @@ logger = logging.getLogger(__name__)
 # same PR that adds a new indexed doc_type, or accept ghost-record exposure for
 # that type (see ADR-019).
 INDEXED_DOC_TYPES: frozenset[str] = frozenset(
-    {"note", "file", "deck_card", "news_item", "mail_message"}
+    {"note", "file", "deck_card", "news_item", "mail_message", "collective_page"}
 )
 
 
@@ -1638,6 +1639,32 @@ async def scan_user_documents(
                 user_id,
             )
 
+        # Scan Collectives pages
+        collectives_queued = 0
+        if _should_scan("collectives", "collective_page", enabled_apps, allowed):
+            try:
+                collectives_queued = await scan_collective_pages(
+                    user_id=user_id,
+                    send_stream=send_stream,
+                    nc_client=nc_client,
+                    initial_sync=initial_sync,
+                    scan_id=scan_id,
+                )
+                queued += collectives_queued
+            except Exception as e:
+                logger.warning(
+                    "Failed to scan collectives pages for %s: %s",
+                    user_id,
+                    e,
+                    exc_info=True,
+                )
+        else:
+            logger.debug(
+                "[SCAN-%s] Collectives app not enabled for %s; skipping pages",
+                scan_id,
+                user_id,
+            )
+
         # Scan Mail messages (newest per mailbox)
         mail_queued = 0
         if _should_scan("mail", "mail_message", enabled_apps, allowed):
@@ -1662,11 +1689,12 @@ async def scan_user_documents(
         if queued > 0:
             logger.info(
                 "Sent %s documents (%s files, %s news items, %s deck cards, "
-                "%s mail messages) for incremental sync: %s",
+                "%s collectives pages, %s mail messages) for incremental sync: %s",
                 queued,
                 file_queued,
                 news_queued,
                 deck_queued,
+                collectives_queued,
                 mail_queued,
                 user_id,
             )
@@ -2010,6 +2038,144 @@ async def scan_news_items(
                         doc_id,
                     )
                     _potentially_deleted[doc_key] = current_time
+
+    return queued
+
+
+async def scan_collective_pages(
+    user_id: str,
+    send_stream: TaskProducer,
+    nc_client: NextcloudClient,
+    initial_sync: bool,
+    scan_id: int,
+) -> int:
+    """Scan the pages of every collective the user belongs to and queue changes.
+
+    A page id is the fileid of its markdown file, global to the instance and
+    visible to every member, so pages take the tenant-wide shared-version check
+    (``SHARED_TEXT_DOC_TYPES``) as Deck cards do: the first member's scan embeds
+    a page and the others only record their access.
+
+    The scanner has no page text without fetching the file, so a page is
+    re-queued whenever its ``timestamp`` moves; there is no unchanged-text skip.
+
+    Returns:
+        Number of pages queued for processing
+    """
+    settings = get_settings()
+    queued = 0
+
+    indexed_page_ids: set[str] = set()
+    if not initial_sync:
+        qdrant_client = await get_qdrant_client()
+        indexed_page_ids = await _scroll_doc_ids(
+            qdrant_client,
+            collection_name=settings.get_collection_name(),
+            # Keyed on acl_principals, like Deck cards: a page has one
+            # user-agnostic point set shared by every member who can read it.
+            scroll_filter=_indexed_files_scroll_filter(user_id, "collective_page"),
+        )
+
+    collectives = await nc_client.collectives.get_collectives()
+    page_count = 0
+    nextcloud_page_ids: set[str] = set()
+    # A collective whose pages could not be listed hides them from this scan.
+    # Running deletion tracking anyway would start the grace period for every
+    # one of them on a transient error, so it is skipped for the whole scan.
+    listing_complete = True
+
+    for collective in collectives:
+        collective_id = collective["id"]
+        try:
+            pages = await nc_client.collectives.get_pages(collective_id)
+        except Exception as e:
+            listing_complete = False
+            logger.warning(
+                "[SCAN-%s] Could not list pages of collective %s for %s: %s",
+                scan_id,
+                collective_id,
+                user_id,
+                e,
+                exc_info=True,
+            )
+            continue
+
+        for page in pages:
+            if page.get("trashTimestamp"):
+                continue
+            page_count += 1
+            doc_id = str(page["id"])
+            nextcloud_page_ids.add(doc_id)
+            modified_at = int(page.get("timestamp") or 0)
+
+            if not initial_sync:
+                _potentially_deleted.pop((user_id, doc_id, "collective_page"), None)
+
+            if not await _shared_text_needs_indexing(
+                doc_id, "collective_page", user_id, modified_at
+            ):
+                continue
+
+            await write_placeholder_point(
+                doc_id=doc_id,
+                doc_type="collective_page",
+                user_id=user_id,
+                modified_at=modified_at,
+            )
+            await send_stream.send(
+                DocumentTask(
+                    user_id=user_id,
+                    doc_id=doc_id,
+                    doc_type="collective_page",
+                    operation="index",
+                    modified_at=modified_at,
+                    metadata={COLLECTIVE_ID_KEY: collective_id},
+                )
+            )
+            queued += 1
+
+    logger.info(
+        "[SCAN-%s] Found %s collectives pages in %s collectives for %s",
+        scan_id,
+        page_count,
+        len(collectives),
+        user_id,
+    )
+    record_vector_sync_scan(page_count)
+
+    if initial_sync or not listing_complete:
+        return queued
+
+    grace_period = settings.vector_sync_scan_interval * 1.5
+    current_time = time.time()
+    for doc_id in indexed_page_ids - nextcloud_page_ids:
+        doc_key = (user_id, doc_id, "collective_page")
+        first_missing = _potentially_deleted.get(doc_key)
+        if first_missing is None:
+            logger.debug(
+                "Collectives page %s missing for first time, starting grace period",
+                doc_id,
+            )
+            _potentially_deleted[doc_key] = current_time
+            continue
+        if current_time - first_missing < grace_period:
+            continue
+        logger.info(
+            "Collectives page %s missing beyond %ss grace period, sending deletion",
+            doc_id,
+            format(grace_period, ".1f"),
+        )
+        await send_stream.send(
+            DocumentTask(
+                user_id=user_id,
+                doc_id=doc_id,
+                doc_type="collective_page",
+                operation="delete",
+                modified_at=0,
+            )
+        )
+        queued += 1
+        del _potentially_deleted[doc_key]
 
     return queued
 

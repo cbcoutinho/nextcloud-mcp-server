@@ -12,12 +12,9 @@ import pytest
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from nextcloud_mcp_server.models.collectives import PageInfo
+from nextcloud_mcp_server.models.collectives import PageInfo, page_file_path
 from nextcloud_mcp_server.models.webdav import FileEdit
-from nextcloud_mcp_server.server.collectives import (
-    _page_path,
-    configure_collectives_tools,
-)
+from nextcloud_mcp_server.server.collectives import configure_collectives_tools
 
 pytestmark = pytest.mark.unit
 
@@ -95,13 +92,13 @@ def ctx() -> SimpleNamespace:
         ("/Parent/Child/", "Readme.md", "Collectives/Example/Parent/Child/Readme.md"),
     ],
 )
-def test_page_path(file_path, file_name, expected):
+def test_page_file_path(file_path, file_name, expected):
     page = PageInfo(**_page(filePath=file_path, fileName=file_name))
-    assert _page_path(page) == expected
+    assert page_file_path(page) == expected
 
 
 def test_page_path_without_collective_path_is_none():
-    assert _page_path(PageInfo(**_page(collectivePath=None))) is None
+    assert page_file_path(PageInfo(**_page(collectivePath=None))) is None
 
 
 async def test_get_page_returns_etag(tools, client, ctx):

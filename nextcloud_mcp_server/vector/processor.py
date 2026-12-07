@@ -66,6 +66,10 @@ from nextcloud_mcp_server.utils.validation import is_valid_nextcloud_doc_id
 from nextcloud_mcp_server.vector import payload_keys
 from nextcloud_mcp_server.vector._errors import format_exception_group
 from nextcloud_mcp_server.vector.collection_metadata import build_embedding_identity
+from nextcloud_mcp_server.vector.collective_content import (
+    COLLECTIVE_ID_KEY,
+    fetch_collective_page,
+)
 from nextcloud_mcp_server.vector.dead_letter import (
     clear_dead_letter,
     mark_dead_letter,
@@ -1457,6 +1461,30 @@ async def _index_document_inner(
             file_path = None
             content_bytes = None
             content_type = None
+        elif doc_task.doc_type == "collective_page":
+            # The Collectives API addresses a page by (collective_id, page_id);
+            # the scanner puts the collective id in the task metadata. Validate
+            # both before the network call so a malformed queue record fails
+            # with a specific error.
+            raw_collective_id = (doc_task.metadata or {}).get(COLLECTIVE_ID_KEY)
+            if not is_valid_nextcloud_doc_id(doc_task.doc_id) or not (
+                is_valid_nextcloud_doc_id(str(raw_collective_id))
+            ):
+                raise ValueError(
+                    f"Invalid collective_page task: page {doc_task.doc_id!r}, "
+                    f"collective {raw_collective_id!r}"
+                )
+            collective_id = int(str(raw_collective_id))
+            page, content = await fetch_collective_page(
+                nc_client, collective_id, int(doc_task.doc_id)
+            )
+            title = page.title
+            # Collectives moves the page timestamp on every save, as the scanner assumes.
+            etag = str(page.timestamp)
+            file_metadata = {COLLECTIVE_ID_KEY: collective_id}
+            file_path = None
+            content_bytes = None
+            content_type = None
         elif doc_task.doc_type == "deck_card":
             # Fetch card from Deck API
             # Use metadata from scanner if available (O(1) lookup)
@@ -2638,6 +2666,13 @@ async def _index_document_inner(
                 payload_keys.CONTENT_HASH: file_metadata.get(payload_keys.CONTENT_HASH),
             }
             if doc_task.doc_type == "deck_card"
+            else {}
+        ),
+        # Collectives page: the collective id backs the search-time access
+        # check, chunk-context expansion and the link to the page.
+        **(
+            {COLLECTIVE_ID_KEY: file_metadata.get(COLLECTIVE_ID_KEY)}
+            if doc_task.doc_type == "collective_page"
             else {}
         ),
         # Mail message-specific metadata

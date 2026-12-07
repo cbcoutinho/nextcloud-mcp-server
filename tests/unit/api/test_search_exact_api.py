@@ -114,3 +114,20 @@ def test_rerank_is_rejected():
 
     assert resp.status_code == 400
     assert "exact" in resp.json()["error"]
+
+
+def test_collective_id_is_flattened_for_astrolabe():
+    """Astrolabe's unified-search provider reads it at the top level."""
+    page = SearchResult(
+        id="12",
+        doc_type="collective_page",
+        title="Plan",
+        excerpt="x",
+        score=1.0,
+        metadata={"collective_id": 9},
+    )
+
+    resp = _post({"query": "Plan"}, AsyncMock(return_value=[page]))
+
+    [result] = resp.json()["results"]
+    assert result["collective_id"] == 9

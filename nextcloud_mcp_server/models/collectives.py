@@ -84,6 +84,19 @@ class PageInfo(BaseModel):
     url: str | None = Field(default=None, description=PAGE_URL_DESCRIPTION)
 
 
+def page_file_path(page: PageInfo) -> str | None:
+    """WebDAV path of a page's markdown file: collectivePath/filePath/fileName.
+
+    ``filePath`` is empty for a root-level page. ``None`` when the page record
+    carries no ``collectivePath`` (the file cannot be located). Shared by the
+    Collectives tools and the indexer, so both read the same file.
+    """
+    if not (page.collectivePath and page.fileName):
+        return None
+    parts = [page.collectivePath, page.filePath, page.fileName]
+    return "/".join(p.strip("/") for p in parts if p)
+
+
 class CollectiveTag(BaseModel):
     """A tag within a Collective (separate from Nextcloud system tags)."""
 

@@ -16,6 +16,10 @@ from qdrant_client.models import FieldCondition, Filter, MatchValue
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.search.access_filter import build_ownership_filter
 from nextcloud_mcp_server.utils.validation import is_valid_nextcloud_doc_id
+from nextcloud_mcp_server.vector.collective_content import (
+    COLLECTIVE_ID_KEY,
+    fetch_collective_page,
+)
 from nextcloud_mcp_server.vector.html_processor import html_to_markdown
 from nextcloud_mcp_server.vector.mail_content import build_mail_content
 from nextcloud_mcp_server.vector.placeholder import (
@@ -242,6 +246,43 @@ async def _get_deck_metadata_from_qdrant(
     except Exception as e:
         logger.debug("Error querying Qdrant for deck metadata: %s", e)
         return None
+
+
+async def _get_collective_id_from_qdrant(page_id: str) -> int | None:
+    """The collective a page was indexed under, from any of its points.
+
+    Not filtered by user: a page's points are shared by every member, so the
+    indexer stamp may be another member. The id only addresses the page; the
+    fetch that follows runs with the caller's credentials, which is the access
+    check.
+    """
+    try:
+        qdrant_client = await get_qdrant_client()
+        points, _ = await qdrant_client.scroll(
+            collection_name=get_settings().get_collection_name(),
+            scroll_filter=Filter(
+                must=[
+                    exclude_image_points(),
+                    FieldCondition(key="doc_id", match=MatchValue(value=page_id)),
+                    FieldCondition(
+                        key="doc_type", match=MatchValue(value="collective_page")
+                    ),
+                ]
+            ),
+            limit=1,
+            with_payload=[COLLECTIVE_ID_KEY],
+            with_vectors=False,
+        )
+    except Exception as e:
+        logger.warning(
+            "Error querying Qdrant for collective of page %s: %s",
+            page_id,
+            e,
+            exc_info=True,
+        )
+        return None
+    raw = (points[0].payload or {}).get(COLLECTIVE_ID_KEY) if points else None
+    return int(raw) if raw is not None else None
 
 
 async def get_chunk_bbox_and_page_from_qdrant(
@@ -838,6 +879,21 @@ async def fetch_document_text(
             if card.description:
                 content_parts.append(card.description)
             return "\n\n".join(content_parts)
+        elif doc_type == "collective_page":
+            if not is_valid_nextcloud_doc_id(doc_id):
+                logger.warning(
+                    "Expected numeric collective_page doc_id, got %r — skipping "
+                    "document fetch",
+                    doc_id,
+                )
+                return None
+            collective_id = await _get_collective_id_from_qdrant(doc_id)
+            if collective_id is None:
+                logger.debug("No collective_id indexed for page %s", doc_id)
+                return None
+            # Same helper as the processor, so chunk offsets line up.
+            _, text = await fetch_collective_page(nc_client, collective_id, int(doc_id))
+            return text
         elif doc_type == "mail_message":
             # Mail message IDs are positive ASCII integers (MySQL AUTO_INCREMENT).
             if not is_valid_nextcloud_doc_id(doc_id):

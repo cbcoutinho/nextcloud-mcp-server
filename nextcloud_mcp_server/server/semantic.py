@@ -17,7 +17,7 @@ from nextcloud_mcp_server.auth import require_scopes
 from nextcloud_mcp_server.capabilities import allowed_doc_types
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.context import get_client
-from nextcloud_mcp_server.links import file_url
+from nextcloud_mcp_server.links import file_url, page_url
 from nextcloud_mcp_server.models.semantic import (
     SemanticSearchResponse,
     SemanticSearchResult,
@@ -284,6 +284,9 @@ def _to_semantic_results(
         # are 1-based, so this is consistency, not a live bug.
         board_id = metadata.get("board_id")
         link_extra = None if board_id is None else {"board_id": str(board_id)}
+        collective_id = metadata.get("collective_id")
+        if r.doc_type == "collective_page" and collective_id is not None:
+            link_extra = {"collective_id": str(collective_id)}
         results.append(
             SemanticSearchResult(
                 id=narrowed_id,
@@ -326,6 +329,11 @@ def _to_semantic_results(
                 file_url=(
                     file_url(browser_base, narrowed_id)
                     if r.doc_type == "file"
+                    else None
+                ),
+                app_url=(
+                    page_url(browser_base, collective_id, narrowed_id)
+                    if r.doc_type == "collective_page"
                     else None
                 ),
             )
@@ -434,6 +442,7 @@ async def _expand_results_with_context(
                         page_end=result.page_end,
                         url=result.url,
                         file_url=result.file_url,
+                        app_url=result.app_url,
                         # Context expansion fields
                         has_context_expansion=True,
                         marked_text=chunk_context.marked_text,
@@ -736,7 +745,7 @@ async def nc_semantic_search(  # NOSONAR(S107)
     Args:
         query: Natural language or keyword search query
         limit: Maximum number of results to return (default: 10)
-        doc_types: Document types to search (e.g., ["note", "file", "deck_card", "news_item", "mail_message"]). None = search all indexed types (default)
+        doc_types: Document types to search (e.g., ["note", "file", "deck_card", "news_item", "mail_message", "collective_page"]). None = search all indexed types (default)
         score_threshold: Minimum fusion score. NOT a relevance percentage —
             the fused score is a rank artifact, not a calibrated measure.
             With RRF the top result scores about 2/VECTOR_SEARCH_RRF_K

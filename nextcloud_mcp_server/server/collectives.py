@@ -33,6 +33,7 @@ from nextcloud_mcp_server.models.collectives import (
     PageOperationResponse,
     SearchPagesResponse,
     UpdatePageContentResponse,
+    page_file_path,
 )
 from nextcloud_mcp_server.models.webdav import FileEdit
 from nextcloud_mcp_server.observability.metrics import instrument_tool
@@ -60,18 +61,6 @@ def _raise_collectives_error(e: OCSError | HTTPStatusError) -> NoReturn:
     if isinstance(e, OCSError):
         raise MCPError(code=-32603, message=e.message) from e
     raise e
-
-
-def _page_path(page: PageInfo) -> str | None:
-    """WebDAV path of a page's markdown file: collectivePath/filePath/fileName.
-
-    ``filePath`` is empty for a root-level page. ``None`` when the page record
-    carries no ``collectivePath`` (the file cannot be located).
-    """
-    if not (page.collectivePath and page.fileName):
-        return None
-    parts = [page.collectivePath, page.filePath, page.fileName]
-    return "/".join(p.strip("/") for p in parts if p)
 
 
 async def _check_page_access(client: "NextcloudClient", path: str) -> None:
@@ -204,7 +193,7 @@ def configure_collectives_tools(mcp: MCPServer):
 
         content = None
         etag = None
-        webdav_path = _page_path(page)
+        webdav_path = page_file_path(page)
         if webdav_path:
             try:
                 file_bytes, _, etag = await client.webdav.read_file(webdav_path)
@@ -521,7 +510,7 @@ def configure_collectives_tools(mcp: MCPServer):
             # The page exists from here on: every failure must name it, or a
             # retry creates a duplicate.
             not_written = f"Page {page.id} was created, but its content was not written"
-            path = _page_path(page)
+            path = page_file_path(page)
             if path is None:
                 raise ToolError(
                     f"{not_written}: Nextcloud did not report where its file "
@@ -601,7 +590,7 @@ def configure_collectives_tools(mcp: MCPServer):
             raw = await client.collectives.get_page(collective_id, page_id)
         except (OCSError, HTTPStatusError) as e:
             _raise_collectives_error(e)
-        path = _page_path(PageInfo(**raw))
+        path = page_file_path(PageInfo(**raw))
         if path is None:
             raise ToolError(
                 f"Nextcloud did not report where page {page_id}'s file is, so "

@@ -396,7 +396,8 @@ async def unified_search(request: Request) -> JSONResponse:
             "score": 0.85,
             "path": "/path/to/file.txt",  // for files
             "board_id": 1,  // for deck cards
-            "card_id": 42
+            "card_id": 42,
+            "collective_id": 9  // for Collectives pages
         }],
         "total_found": 150,
         "algorithm_used": "hybrid"
@@ -793,6 +794,9 @@ async def unified_search(request: Request) -> JSONResponse:
                     result_data["board_id"] = result.metadata["board_id"]
                 if "card_id" in result.metadata:
                     result_data["card_id"] = result.metadata["card_id"]
+                # Collectives page navigation
+                if "collective_id" in result.metadata:
+                    result_data["collective_id"] = result.metadata["collective_id"]
 
                 # Calendar event metadata
                 if "calendar_id" in result.metadata:
