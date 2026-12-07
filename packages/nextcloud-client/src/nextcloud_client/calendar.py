@@ -112,6 +112,22 @@ def _refuse_cookies(session: Any) -> None:
     getattr(cookies, "jar", cookies).set_policy(DefaultCookiePolicy(allowed_domains=[]))
 
 
+def _todo_order(todo: dict[str, Any]) -> tuple[str, int]:
+    """Sort key for parsed todos: due, then priority.
+
+    The order caldav's ``todos()`` gave by default (``sort_keys=("due",
+    "priority")``), with its defaults: no due date sorts as 2050-01-01, no
+    priority as 0, and dates and date-times compare on ``%F%H%M%S`` text so a
+    date and a timestamp on the same day do not raise.
+    """
+    due = todo.get("due")
+    if due:
+        due = (
+            dt.datetime.fromisoformat(due) if "T" in due else dt.date.fromisoformat(due)
+        ).strftime("%F%H%M%S")
+    return (due or "2050-01-01", todo.get("priority", 0))
+
+
 async def _maybe_await(result: Any) -> Any:
     """Await a result if it's a coroutine, otherwise return it directly.
 
@@ -1838,9 +1854,13 @@ class CalendarClient:
         await self._ensure_calendar_home()
         calendar = await self._get_calendar(calendar_name)
 
-        # Get all todos including completed ones (filtering is done client-side)
+        # Get all todos including completed ones (filtering is done client-side).
+        # No caldav sort: sorting parses every object into an icalendar
+        # instance, and ``.data`` then serialises it back for
+        # _parse_ical_todo to parse again -- two parses and a serialisation per
+        # todo. The parsed dicts are ordered below by the same keys instead.
         try:
-            todos = await calendar.todos(include_completed=True)  # type: ignore[misc]  # ty: ignore[invalid-await]  # dual-mode
+            todos = await calendar.todos(include_completed=True, sort_keys=())  # type: ignore[misc]  # ty: ignore[invalid-await]  # dual-mode
         except caldav_error.NotFoundError as e:
             raise CalendarNotFoundError(calendar_name) from e
 
@@ -1870,6 +1890,7 @@ class CalendarClient:
                 if not filters or self._todo_matches_filters(todo_dict, filters):
                     result.append(todo_dict)
 
+        result.sort(key=_todo_order)
         logger.debug("Found %s todos", len(result))
         return result
 
