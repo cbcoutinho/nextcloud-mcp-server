@@ -6,9 +6,11 @@ fills them from its configuration (``NEXTCLOUD_VERIFY_SSL``,
 ``nextcloud_mcp_server.http``.
 """
 
-from collections.abc import Mapping
+import asyncio
+from collections.abc import Callable, Hashable, Mapping
 from types import MappingProxyType
-from typing import Any
+from typing import Any, TypeVar
+from weakref import WeakKeyDictionary
 
 import httpx2
 
@@ -67,3 +69,58 @@ def nextcloud_httpx_transport(
     if not keepalive:
         kwargs.setdefault("limits", httpx2.Limits(max_keepalive_connections=0))
     return httpx2.AsyncHTTPTransport(**kwargs)
+
+
+T = TypeVar("T")
+
+#: Connection pools shared by every Nextcloud client built on one event loop.
+#: Keyed by loop because pooled connections belong to the loop that opened
+#: them; a loop that goes away takes its pools with it.
+_POOLS: "WeakKeyDictionary[asyncio.AbstractEventLoop, dict[Hashable, Any]]" = (
+    WeakKeyDictionary()
+)
+
+
+def loop_shared(key: Hashable, make: Callable[[], T]) -> T:
+    """Return the pool stored under *key* for the running loop, making it once.
+
+    The multi-user modes build a client per request; sharing the pool keeps
+    the TLS handshake and SSL context off every call. Only connections are
+    shared -- credentials, headers and cookies stay with each client and
+    request. The key carries every setting the pool was built with. Without
+    a running loop (a client built in sync code) there is nothing to share
+    with, so the caller gets a fresh one.
+    """
+    # asyncio, not anyio: pooled connections belong to an asyncio loop, and
+    # anyio exposes no loop object to key on. Under another anyio backend no
+    # asyncio loop runs, so each client keeps its own pool, as before.
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return make()
+    pools = _POOLS.setdefault(loop, {})
+    if key not in pools:
+        pools[key] = make()
+    return pools[key]
+
+
+class Unclosable:
+    """A shared session that a client's ``close()`` must not close.
+
+    Delegates everything to *session* except ``close``/``aclose``: the pool
+    outlives each per-request client, and one client closing it -- caldav
+    also does so on its own when it retries a 401 -- would break every other
+    user's requests.
+    """
+
+    def __init__(self, session: Any) -> None:
+        self._session = session
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._session, name)
+
+    async def close(self) -> None:
+        pass
+
+    async def aclose(self) -> None:
+        pass

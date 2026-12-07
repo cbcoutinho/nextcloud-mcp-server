@@ -35,6 +35,7 @@ from .availability import (
 )
 from .dav_errors import DavPreconditionFailed, dav_error_from_response
 from .dav_urls import encode_dav_url
+from .http import Unclosable, loop_shared
 
 logger = logging.getLogger(__name__)
 
@@ -595,11 +596,29 @@ class CalendarClient:
             headers={"X-NC-CalDAV-Webcal-Caching": "On"},
             **auth_kwargs,
         )
+        # Auth and headers go on each request, so one caldav session per event
+        # loop serves every client (see http.loop_shared). Its httpx backend
+        # builds TLS settings and the timeout into the session, so the key
+        # carries every setting the session was built with.
+        own = self._dav_client.session
+        dav = self._dav_client
+        self._dav_client.session = loop_shared(
+            (
+                "caldav",
+                type(own),
+                bool(dav._http2),
+                dav._ssl_verify_cert,
+                dav._ssl_cert,
+                repr(dav._timeout),
+            ),
+            lambda: Unclosable(own),
+        )
         # Same rule as AsyncDisableCookieTransport on the httpx2 client: every
         # request already authenticates, and a Nextcloud session cookie makes
         # the server answer this client's requests one at a time (PHP holds the
         # session lock for the whole request), which serialises the per-calendar
-        # REPORT fan-out. caldav builds its own session, so refuse cookies there.
+        # REPORT fan-out. On a shared session it would also carry one user's
+        # session into another user's requests.
         _refuse_cookies(self._dav_client.session)
         self._calendar_home_url = f"{base_url}/remote.php/dav/calendars/{username}/"
         self._principal_resolved = False

@@ -22,7 +22,7 @@ from .contacts import ContactsClient
 from .cookbook import CookbookClient
 from .deck import DeckClient
 from .groups import GroupsClient
-from .http import nextcloud_httpx_client, nextcloud_httpx_transport
+from .http import loop_shared, nextcloud_httpx_client, nextcloud_httpx_transport
 from .lucarne import LucarneClient
 from .mail import MailClient
 from .news import NewsClient
@@ -190,8 +190,15 @@ class NextcloudClient:
             base_url=base_url,
             auth=auth,
             verify=verify,
-            transport=AsyncDisableCookieTransport(
-                nextcloud_httpx_transport(verify=verify, keepalive=keepalive)
+            # One pool per event loop and TLS/keep-alive setting for every
+            # client: the multi-user modes build a client per request.
+            # AsyncDisableCookieTransport has no aclose(), so closing this
+            # client leaves the pool to the next one.
+            transport=loop_shared(
+                ("httpx", verify, keepalive),
+                lambda: AsyncDisableCookieTransport(
+                    nextcloud_httpx_transport(verify=verify, keepalive=keepalive)
+                ),
             ),
             event_hooks={"request": [log_request], "response": [log_response]},
             timeout=Timeout(timeout=30, connect=5),
