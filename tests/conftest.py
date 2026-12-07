@@ -3357,3 +3357,13 @@ async def configure_astrolabe_for_mcp_server(nc_client):
         return {"client_id": client_id, "client_secret": client_secret}
 
     return _configure
+
+
+@pytest.fixture(autouse=True)
+def _forget_discovered_calendar_homes():
+    """The calendar home is kept per process (nextcloud_client.calendar): each test discovers its own."""
+    from nextcloud_client import calendar
+
+    calendar._CALENDAR_HOMES.clear()
+    yield
+    calendar._CALENDAR_HOMES.clear()

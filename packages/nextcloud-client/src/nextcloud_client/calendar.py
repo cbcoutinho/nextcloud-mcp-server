@@ -43,6 +43,13 @@ logger = logging.getLogger(__name__)
 # the win is already had after a handful run in parallel.
 CALENDAR_FANOUT = 8
 
+# Calendar home per (base URL, credential identity), discovered once per process.
+# A client is built per request in the multi-user modes, so without this every
+# tool call repeated the two sequential principal PROPFINDs before its own
+# requests. The home of an account does not move; a discovery that falls back
+# to the username path is not kept, so it is tried again on the next client.
+_CALENDAR_HOMES: dict[tuple[str, str], str] = {}
+
 # Per-calendar event cap when computing availability. The default listing cap
 # of 50 is fine for "show me what's on", but availability has to see *every*
 # busy event in the window: a dropped event becomes free time that is not free.
@@ -563,6 +570,7 @@ class CalendarClient:
         )
         self._calendar_home_url = f"{base_url}/remote.php/dav/calendars/{username}/"
         self._principal_resolved = False
+        self._home_key = (base_url, auth_username or "")
 
     def _calendar_home_url_from_home_set(self, home_set: Any) -> str | None:
         """Normalize a caldav CalendarSet or URL into an absolute home URL."""
@@ -622,6 +630,10 @@ class CalendarClient:
         """Discover and cache the authenticated user's CalDAV calendar home."""
         if self._principal_resolved:
             return
+        if (known := _CALENDAR_HOMES.get(self._home_key)) is not None:
+            self._calendar_home_url = known
+            self._principal_resolved = True
+            return
 
         try:
             get_principal = getattr(self._dav_client, "get_principal", None)
@@ -634,6 +646,7 @@ class CalendarClient:
             if calendar_home_url:
                 self._calendar_home_url = calendar_home_url
                 self._principal_resolved = True
+                _CALENDAR_HOMES[self._home_key] = calendar_home_url
                 return
 
             principal_url = getattr(principal, "url", None)
@@ -645,6 +658,7 @@ class CalendarClient:
                     f"{self.base_url}/remote.php/dav/calendars/{principal_id}/"
                 )
                 self._principal_resolved = True
+                _CALENDAR_HOMES[self._home_key] = self._calendar_home_url
         except (caldav_error.DAVError, httpx2.HTTPError, ValueError) as e:
             logger.warning(
                 "CalDAV principal discovery failed; using username path: %s", e
