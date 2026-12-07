@@ -274,7 +274,7 @@ async def _get_collective_id_from_qdrant(page_id: str) -> int | None:
             with_vectors=False,
         )
     except Exception as e:
-        logger.debug(
+        logger.warning(
             "Error querying Qdrant for collective of page %s: %s",
             page_id,
             e,
