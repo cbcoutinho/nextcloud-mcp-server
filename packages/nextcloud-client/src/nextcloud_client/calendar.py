@@ -7,6 +7,7 @@ import logging
 import re
 import ssl
 import uuid
+from http.cookiejar import DefaultCookiePolicy
 from typing import Any
 from urllib.parse import unquote, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -99,6 +100,16 @@ def _address_key(address: Any) -> str:
     if text.lower().startswith(_MAILTO):
         text = text[len(_MAILTO) :]
     return text.lower()
+
+
+def _refuse_cookies(session: Any) -> None:
+    """Make *session* drop every cookie a server sets.
+
+    Works for both caldav backends: niquests keeps a ``CookieJar`` on
+    ``session.cookies``, httpx wraps one in ``session.cookies.jar``.
+    """
+    cookies = session.cookies
+    getattr(cookies, "jar", cookies).set_policy(DefaultCookiePolicy(allowed_domains=[]))
 
 
 async def _maybe_await(result: Any) -> Any:
@@ -568,6 +579,12 @@ class CalendarClient:
             headers={"X-NC-CalDAV-Webcal-Caching": "On"},
             **auth_kwargs,
         )
+        # Same rule as AsyncDisableCookieTransport on the httpx2 client: every
+        # request already authenticates, and a Nextcloud session cookie makes
+        # the server answer this client's requests one at a time (PHP holds the
+        # session lock for the whole request), which serialises the per-calendar
+        # REPORT fan-out. caldav builds its own session, so refuse cookies there.
+        _refuse_cookies(self._dav_client.session)
         self._calendar_home_url = f"{base_url}/remote.php/dav/calendars/{username}/"
         self._principal_resolved = False
         self._home_key = (base_url, auth_username or "")
