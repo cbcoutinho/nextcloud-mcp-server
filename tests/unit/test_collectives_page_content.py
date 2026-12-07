@@ -92,7 +92,7 @@ def ctx() -> SimpleNamespace:
         ("/Parent/Child/", "Readme.md", "Collectives/Example/Parent/Child/Readme.md"),
     ],
 )
-def testpage_file_path(file_path, file_name, expected):
+def test_page_file_path(file_path, file_name, expected):
     page = PageInfo(**_page(filePath=file_path, fileName=file_name))
     assert page_file_path(page) == expected
 

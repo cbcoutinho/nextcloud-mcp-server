@@ -1479,6 +1479,7 @@ async def _index_document_inner(
                 nc_client, collective_id, int(doc_task.doc_id)
             )
             title = page.title
+            # Collectives moves the page timestamp on every save, as the scanner assumes.
             etag = str(page.timestamp)
             file_metadata = {COLLECTIVE_ID_KEY: collective_id}
             file_path = None
