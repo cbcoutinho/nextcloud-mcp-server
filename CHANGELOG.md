@@ -5,6 +5,16 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.248.0 (2026-12-07)
+
+### Feat
+
+- **vector**: index Collectives pages for semantic search
+
+### Fix
+
+- **search**: warn when a page's collective lookup fails
+
 ## v0.247.0 (2026-12-07)
 
 ### Feat
