@@ -267,7 +267,7 @@ def _create_poll_session(provision_id: str) -> dict:
 def _granting_account(uid: str | None):
     """Patch the OCS lookup that resolves who completed the Login Flow."""
     return patch(
-        "nextcloud_mcp_server.auth.grant_ownership._ocs_whoami",
+        "nextcloud_mcp_server.auth.grant_ownership.ocs_whoami",
         new_callable=AsyncMock,
         return_value=uid,
     )

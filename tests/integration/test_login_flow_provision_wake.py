@@ -130,7 +130,7 @@ async def test_login_flow_provision_wakes_user_manager(temp_storage, mocker):
     # alice completed her own flow — the grant-ownership check resolves the
     # loginName to her UID via OCS (GHSA-84qv-22q6-x82r).
     mocker.patch(
-        "nextcloud_mcp_server.auth.grant_ownership._ocs_whoami",
+        "nextcloud_mcp_server.auth.grant_ownership.ocs_whoami",
         AsyncMock(return_value="alice"),
     )
 

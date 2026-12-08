@@ -41,7 +41,7 @@ def _grant_completed_by(mocker, uid: str | None):
         return_value=None,
     )
     return mocker.patch(
-        "nextcloud_mcp_server.auth.grant_ownership._ocs_whoami",
+        "nextcloud_mcp_server.auth.grant_ownership.ocs_whoami",
         AsyncMock(return_value=uid),
     )
 

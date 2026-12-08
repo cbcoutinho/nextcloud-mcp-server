@@ -192,12 +192,11 @@ php occ user_oidc:provider keycloak-realm \
     --bearer-provisioning=1
 ```
 
-`--check-bearer=1` is not just a Keycloak-side setting: the MCP server's own canonical-UID
-resolution (#1326, `UnifiedTokenVerifier._resolve_canonical_uid`) depends on `user_oidc`
-actually validating the bearer token against this provider. Without it, the OCS `/cloud/user`
-lookup this server makes still runs, but Nextcloud has nothing to map the token to, and the
-resolution silently falls back to the raw OIDC claim, i.e. the exact bug #1326 fixes stays
-unfixed with no error anywhere.
+The MCP server also relies on `--check-bearer=1` to learn each caller's Nextcloud UID, which
+`user_oidc` usually derives from (but does not set equal to) the Keycloak `sub`. Without it the
+server falls back to the `sub`, and search silently finds nothing (#1326). See
+[Mapping IdP users to Nextcloud accounts](login-flow-v2.md#mapping-idp-users-to-nextcloud-accounts-user_oidc)
+for the supported UID mappings and the symptoms of a broken setup.
 
 **Step 2: MCP Server Registers with Keycloak (DCR)**
 ```python

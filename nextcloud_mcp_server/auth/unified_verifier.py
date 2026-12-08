@@ -33,6 +33,7 @@ from nextcloud_mcp_server.observability.metrics import (
 from nextcloud_mcp_server.utils.parsing import split_csv
 
 from ..http import nextcloud_httpx_client
+from .grant_ownership import ocs_whoami
 
 logger = logging.getLogger(__name__)
 
@@ -194,7 +195,9 @@ class UnifiedTokenVerifier(TokenVerifier):
              per-user authorization (step 2) remains the security gate.
 
         2. **Authorization layer** (management API endpoints):
-           - EVERY endpoint verifies: token.sub == requested_resource_owner
+           - EVERY endpoint verifies: token user == requested_resource_owner,
+             where the token user is Nextcloud's UID for it, not its raw `sub`
+             (#1326)
            - Example: GET /users/{user_id}/session checks token_user_id == path_user_id
            - Users can ONLY access their own resources, never another user's
 
@@ -360,15 +363,9 @@ class UnifiedTokenVerifier(TokenVerifier):
                 "(Nextcloud will validate its own audience)"
             )
 
-            # Resolve the raw identity claim to Nextcloud's own account UID
-            # before it becomes AccessToken.resource (#1326): everything
-            # downstream keys storage on that field.
-            raw_username = payload.get("sub") or payload.get("preferred_username")
-            resolved_username = (
-                await self._resolve_canonical_uid(token, raw_username)
-                if raw_username
-                else None
-            )
+            # Nextcloud's own UID, not the raw claim, becomes
+            # AccessToken.resource (#1326): everything downstream keys on it.
+            resolved_username = await self._resolve_canonical_uid(token, payload)
 
             # Recorded only once the AccessToken actually exists — not at each
             # validation stage, and not merely once the audience check passes.
@@ -377,7 +374,10 @@ class UnifiedTokenVerifier(TokenVerifier):
             # earlier means a token that is about to be refused is counted as
             # accepted. "valid" has to mean the caller got a token.
             access_token = self._create_access_token(
-                token, payload, resolved_username=resolved_username
+                token,
+                payload,
+                resolved_username=resolved_username,
+                uid_resolved=resolved_username is not None,
             )
             if access_token is None:
                 return self._reject(
@@ -489,15 +489,8 @@ class UnifiedTokenVerifier(TokenVerifier):
                 payload.get("sub"),
             )
 
-            # Resolve the raw identity claim to Nextcloud's own account UID
-            # before it becomes AccessToken.resource (#1326), same as the
-            # MCP-audience path.
-            raw_username = payload.get("sub") or payload.get("preferred_username")
-            resolved_username = (
-                await self._resolve_canonical_uid(token, raw_username)
-                if raw_username
-                else None
-            )
+            # Same canonical-UID resolution as the MCP-audience path (#1326).
+            resolved_username = await self._resolve_canonical_uid(token, payload)
 
             # Cache and return the token. via_userinfo is derived from how we
             # actually validated — never from a payload claim (see
@@ -508,6 +501,7 @@ class UnifiedTokenVerifier(TokenVerifier):
                 cache_key,
                 via_userinfo=(validation_method == "userinfo"),
                 resolved_username=resolved_username,
+                uid_resolved=resolved_username is not None,
             )
             # Creation still returns None (without raising) for a payload with
             # no `sub`/`preferred_username`, and a stage passing is not the same
@@ -1046,101 +1040,30 @@ class UnifiedTokenVerifier(TokenVerifier):
         logger.debug("Token validated via userinfo for user: %s", data.get("sub"))
         return data
 
-    async def _resolve_canonical_uid(self, token: str, claimed_uid: str) -> str:
-        """Resolve an OIDC identity claim to the Nextcloud account UID.
+    async def _resolve_canonical_uid(
+        self, token: str, payload: Mapping[str, Any]
+    ) -> str | None:
+        """Nextcloud's own UID for the account this bearer token maps to.
 
-        ``user_oidc`` maps an external IdP's ``sub`` to its own account UID;
-        the two are equal only under the non-default
-        ``--mapping-uid=sub --unique-uid=0``. Trusting the raw claim keys
-        every downstream store (Qdrant filters, app-password lookups) on an
-        identity Nextcloud itself does not use, and the failure is silent: a
-        lookup under the wrong key returns zero results, not an error (#1326).
+        ``user_oidc`` maps an external IdP's ``sub`` to its own account UID,
+        and the two are equal only under ``--mapping-uid=sub --unique-uid=0``.
+        Keying storage on the raw claim makes every lookup (Qdrant filters,
+        app passwords, refresh tokens) miss silently (#1326), so Nextcloud is
+        asked directly, the same way ``grant_ownership`` asks it.
 
-        Mirrors ``_validate_nextcloud_credentials``'s OCS v2 canonical-UID
-        lookup in ``api/passwords.py``, but authenticates with the bearer
-        token itself rather than a login/password pair: this module's own
-        docstring establishes that token reuse against Nextcloud is safe
-        (RFC 8707), and ``context_helper.py`` already reuses this exact
-        token the same way once verification succeeds.
-
-        Falls back to ``claimed_uid`` on any lookup failure, so an OCS
-        outage degrades to the behavior before this method existed rather
-        than rejecting an otherwise-valid token.
-
-        Args:
-            token: The bearer token to present to Nextcloud.
-            claimed_uid: The unverified ``sub``/``preferred_username`` claim.
-
-        Returns:
-            The canonical Nextcloud UID, or ``claimed_uid`` if it could not
-            be resolved.
+        Returns ``None`` when Nextcloud cannot answer. The caller then falls
+        back to the raw claim, as before #1326, and caches it only briefly.
         """
-        nextcloud_host = getattr(self.settings, "nextcloud_host", None)
-        if not nextcloud_host:
-            return claimed_uid
-
-        try:
-            async with nextcloud_httpx_client(timeout=10.0) as client:
-                response = await client.get(
-                    f"{nextcloud_host.rstrip('/')}/ocs/v2.php/cloud/user",
-                    headers={"Authorization": f"Bearer {token}"},
-                    params={"format": "json"},
-                )
-        except Exception as e:
-            # A dedicated, short-lived client (never self.http_client, which
-            # is shared across every user's verification): Nextcloud sets a
-            # session cookie on every OCS response, including failures, and a
-            # long-lived client would replay user A's session on user B's
-            # lookup. Broad except (not just httpx.RequestError): the
-            # fallback to claimed_uid is safe by construction, so an
-            # unexpected error here (a malformed NEXTCLOUD_HOST, a client
-            # already closed, ...) should degrade the same way a network
-            # error does rather than reject a token JWT/introspection
-            # already validated.
+        if not (payload.get("sub") or payload.get("preferred_username")):
+            return None  # rejected by the caller anyway; don't ask Nextcloud
+        uid = await ocs_whoami(bearer=token)
+        if uid is None:
             logger.warning(
-                "Canonical-UID lookup failed for %s, using claimed value: %s",
-                claimed_uid,
-                e,
+                "Could not resolve the Nextcloud UID for a validated token; "
+                "using its sub/preferred_username claim for now (#1326). "
+                "Behind an external IdP this needs user_oidc --check-bearer=1."
             )
-            return claimed_uid
-
-        if response.status_code != 200:
-            logger.warning(
-                "Canonical-UID lookup returned HTTP %s for %s, using claimed value",
-                response.status_code,
-                claimed_uid,
-            )
-            return claimed_uid
-
-        try:
-            payload = response.json()
-        except ValueError:
-            logger.warning(
-                "Canonical-UID lookup returned a non-JSON body for %s, using "
-                "claimed value",
-                claimed_uid,
-            )
-            return claimed_uid
-
-        # Parsed defensively, same shape as _validate_nextcloud_credentials:
-        # a malformed OCS body must degrade, never raise.
-        ocs = payload.get("ocs") if isinstance(payload, dict) else None
-        ocs_data = ocs.get("data") if isinstance(ocs, dict) else None
-        canonical_uid = ocs_data.get("id") if isinstance(ocs_data, dict) else None
-        if not canonical_uid:
-            logger.warning(
-                "Canonical-UID lookup returned no id for %s, using claimed value",
-                claimed_uid,
-            )
-            return claimed_uid
-
-        if canonical_uid != claimed_uid:
-            logger.info(
-                "Resolved OIDC claim %s to canonical Nextcloud UID %s",
-                claimed_uid,
-                canonical_uid,
-            )
-        return canonical_uid
+        return uid
 
     def _create_access_token(
         self,
@@ -1148,6 +1071,7 @@ class UnifiedTokenVerifier(TokenVerifier):
         payload: dict[str, Any],
         *,
         resolved_username: str | None = None,
+        uid_resolved: bool = True,
     ) -> AccessToken | None:
         """
         Create AccessToken object from validated token payload.
@@ -1158,6 +1082,9 @@ class UnifiedTokenVerifier(TokenVerifier):
             resolved_username: Canonical Nextcloud UID from
                 :meth:`_resolve_canonical_uid`, when the caller already ran
                 that (async) lookup. Falls back to the raw claim when omitted.
+            uid_resolved: False when the UID lookup failed. The fallback
+                identity is then cached for ``userinfo_cache_ttl`` at most, so
+                a Nextcloud blip cannot pin it for the token's lifetime.
 
         Returns:
             AccessToken object or None if required fields missing
@@ -1165,7 +1092,11 @@ class UnifiedTokenVerifier(TokenVerifier):
         # Use default cache key (hash of token)
         cache_key = hashlib.sha256(token.encode()).hexdigest()
         return self._create_access_token_with_cache_key(
-            token, payload, cache_key, resolved_username=resolved_username
+            token,
+            payload,
+            cache_key,
+            resolved_username=resolved_username,
+            uid_resolved=uid_resolved,
         )
 
     def _create_access_token_with_cache_key(
@@ -1176,6 +1107,7 @@ class UnifiedTokenVerifier(TokenVerifier):
         *,
         via_userinfo: bool = False,
         resolved_username: str | None = None,
+        uid_resolved: bool = True,
     ) -> AccessToken | None:
         """
         Create AccessToken object from validated token payload with custom cache key.
@@ -1193,6 +1125,9 @@ class UnifiedTokenVerifier(TokenVerifier):
                 that (async) lookup. Falls back to the raw claim when omitted,
                 so this stays sync and callers that never resolve (tests,
                 cache reconstruction) are unaffected.
+            uid_resolved: False when the UID lookup failed. The fallback
+                identity is then cached for ``userinfo_cache_ttl`` at most, so
+                a Nextcloud blip cannot pin it for the token's lifetime.
 
         Returns:
             AccessToken object or None if required fields missing
@@ -1253,7 +1188,12 @@ class UnifiedTokenVerifier(TokenVerifier):
         }
         if via_userinfo:
             userinfo["_auth_via_userinfo"] = True
-        self._token_cache[cache_key] = (userinfo, exp)
+        cache_exp = (
+            exp
+            if uid_resolved
+            else min(exp, int(time.time()) + self.userinfo_cache_ttl)
+        )
+        self._token_cache[cache_key] = (userinfo, cache_exp)
 
         return AccessToken(
             token=token,
