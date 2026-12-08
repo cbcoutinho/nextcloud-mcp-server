@@ -20,6 +20,8 @@ from nextcloud_mcp_server.models.collectives import (
     Collective,
     CollectiveOperationResponse,
     CollectiveTag,
+    CollectiveTagNames,
+    CollectiveTagsUnavailable,
     CreateCollectiveResponse,
     CreatePageResponse,
     CreateTagResponse,
@@ -35,6 +37,7 @@ from nextcloud_mcp_server.models.collectives import (
     UpdatePageContentResponse,
     page_file_path,
     page_record_path,
+    page_tag_ids,
 )
 from nextcloud_mcp_server.models.webdav import FileEdit
 from nextcloud_mcp_server.observability.metrics import instrument_tool
@@ -64,15 +67,92 @@ def _raise_collectives_error(e: OCSError | HTTPStatusError) -> NoReturn:
     raise e
 
 
-async def _page_policy(client: "NextcloudClient") -> FileAccessPolicy | None:
-    """The call's ``EXCLUDED_TAGS``/``ALLOWED_TAGS`` policy for page files.
+class _PageGuard:
+    """The call's ``EXCLUDED_TAGS``/``ALLOWED_TAGS`` check for Collectives pages.
 
-    The same :class:`FileAccessPolicy` the WebDAV tools build. ``None``, with no
-    request made, when neither setting is set. Fails closed: a policy that
-    cannot be built refuses the call.
+    A page's effective tags come from two sources: the system tags on its
+    ``.md`` file and the folders above it (the same :class:`FileAccessPolicy`
+    the WebDAV tools build), and the names of its Collectives tags (resolved
+    through the collective's tag list once per collective per call). A name
+    from either source counts the same way.
+    """
+
+    def __init__(self, client: "NextcloudClient", policy: FileAccessPolicy) -> None:
+        self.client = client
+        self.policy = policy
+        self.tag_names = CollectiveTagNames(client)
+
+    async def denial(
+        self,
+        collective_id: int,
+        page_id: int,
+        path: str | None,
+        tag_ids: list[int],
+    ) -> ToolError | None:
+        """The error refusing the page, or ``None`` if it is allowed.
+
+        An excluded page gets ``Access denied ... excluded tag``, a page outside
+        ``ALLOWED_TAGS`` (or every page after a failed allowlist lookup) ``File
+        not found``. A page whose file Nextcloud does not report cannot be
+        checked, so it is refused too.
+
+        Raises:
+            ToolError: If the collective's tag list cannot be fetched: the
+                whole call is refused (fail closed).
+        """
+        if path is None:
+            return ToolError(
+                f"Nextcloud did not report where page {page_id}'s file is, so "
+                "EXCLUDED_TAGS / ALLOWED_TAGS cannot be checked. The call was "
+                "refused."
+            )
+        try:
+            names = await self.tag_names.names(collective_id, tag_ids)
+        except CollectiveTagsUnavailable as e:
+            raise ToolError(
+                f"The Collectives tags of collective {collective_id} could not be "
+                "listed, so EXCLUDED_TAGS / ALLOWED_TAGS cannot be checked. The "
+                "call was refused. Nothing was changed."
+            ) from e
+        return self.policy.page_denial(path, names)
+
+    async def check(
+        self,
+        collective_id: int,
+        page_id: int,
+        path: str | None,
+        tag_ids: list[int],
+    ) -> None:
+        """Raise :meth:`denial`'s error, if any."""
+        error = await self.denial(collective_id, page_id, path, tag_ids)
+        if error is not None:
+            raise error
+
+    async def check_record(
+        self, collective_id: int, page_id: int, raw_page: object
+    ) -> None:
+        """:meth:`check` on a raw page record."""
+        await self.check(
+            collective_id, page_id, page_record_path(raw_page), page_tag_ids(raw_page)
+        )
+
+    async def check_by_id(self, collective_id: int, page_id: int) -> None:
+        """Fetch page ``page_id``'s record and :meth:`check` it."""
+        try:
+            raw = await self.client.collectives.get_page(collective_id, page_id)
+        except (OCSError, HTTPStatusError) as e:
+            _raise_collectives_error(e)
+        await self.check_record(collective_id, page_id, raw)
+
+
+async def _page_guard(client: "NextcloudClient") -> _PageGuard | None:
+    """The call's :class:`_PageGuard`.
+
+    ``None``, with no request made, when neither setting is set. Fails closed:
+    a policy that cannot be built refuses the call.
     """
     try:
-        return await configured_file_access_policy(client.webdav)
+        policy = await configured_file_access_policy(client.webdav)
     except Exception as e:
         logger.warning(
             "EXCLUDED_TAGS / ALLOWED_TAGS lookup failed: %s", e, exc_info=True
@@ -81,65 +161,29 @@ async def _page_policy(client: "NextcloudClient") -> FileAccessPolicy | None:
             "EXCLUDED_TAGS / ALLOWED_TAGS could not be checked, so the call was "
             "refused. Nothing was changed."
         ) from e
-
-
-def _page_denial(
-    policy: FileAccessPolicy, path: str | None, page_id: int
-) -> ToolError | None:
-    """The error refusing page ``page_id`` at ``path``, or ``None`` if allowed.
-
-    An excluded page gets ``Access denied ... excluded tag``, a page outside
-    ``ALLOWED_TAGS`` (or every page after a failed allowlist lookup) ``File not
-    found``. A page whose file Nextcloud does not report cannot be checked, so
-    it is refused too.
-    """
-    if path is None:
-        return ToolError(
-            f"Nextcloud did not report where page {page_id}'s file is, so "
-            "EXCLUDED_TAGS / ALLOWED_TAGS cannot be checked. The call was refused."
-        )
-    return policy.denial(path)
+    return None if policy is None else _PageGuard(client, policy)
 
 
 async def _check_page_access(
-    client: "NextcloudClient", path: str | None, page_id: int
+    client: "NextcloudClient", collective_id: int, page: PageInfo
 ) -> None:
-    """Apply the WebDAV tools' ``EXCLUDED_TAGS``/``ALLOWED_TAGS`` policy to a page.
+    """Apply the ``EXCLUDED_TAGS``/``ALLOWED_TAGS`` policy to a page.
 
-    Every Collectives page check goes through here (or :func:`_page_denial`
-    with one policy for several pages), so a page cannot be read, written or
-    changed where the WebDAV tools would refuse its file. Call it before
-    reading the file, so an error cannot reveal anything about the content.
-    With neither setting set it does nothing and makes no request.
+    Every Collectives page check goes through :class:`_PageGuard` (this is
+    the one-page shortcut), so a page cannot be read, written or changed
+    where the WebDAV tools would refuse its file, or where its Collectives
+    tags deny it. Call it before reading the file, so an error cannot reveal
+    anything about the content. With neither setting set it does nothing and
+    makes no request.
     """
-    policy = await _page_policy(client)
-    if policy is None:
-        return
-    error = _page_denial(policy, path, page_id)
-    if error is not None:
-        raise error
+    guard = await _page_guard(client)
+    if guard is not None:
+        await guard.check(collective_id, page.id, page_file_path(page), page.tags)
 
 
-async def _check_page_by_id(
-    client: "NextcloudClient",
-    policy: FileAccessPolicy,
-    collective_id: int,
-    page_id: int,
-) -> None:
-    """Fetch page ``page_id``'s record and check its file against ``policy``."""
-    try:
-        raw = await client.collectives.get_page(collective_id, page_id)
-    except (OCSError, HTTPStatusError) as e:
-        _raise_collectives_error(e)
-    error = _page_denial(policy, page_record_path(raw), page_id)
-    if error is not None:
-        raise error
-
-
-async def _check_collective_pages(
-    client: "NextcloudClient", policy: FileAccessPolicy, collective_id: int
-) -> None:
-    """Refuse unless every page file of the collective (trash included) is allowed."""
+async def _check_collective_pages(guard: _PageGuard, collective_id: int) -> None:
+    """Refuse unless every page of the collective (trash included) is allowed."""
+    client = guard.client
     try:
         raw_pages = [
             *await client.collectives.get_pages(collective_id),
@@ -157,8 +201,11 @@ async def _check_collective_pages(
             "EXCLUDED_TAGS / ALLOWED_TAGS cannot be checked. Nothing was deleted."
         ) from e
     for raw in raw_pages:
-        path = page_record_path(raw)
-        if path is None or not policy.permits(path):
+        page_id = raw.get("id", 0) if isinstance(raw, dict) else 0
+        denial = await guard.denial(
+            collective_id, page_id, page_record_path(raw), page_tag_ids(raw)
+        )
+        if denial is not None:
             raise ToolError(
                 f"Collective {collective_id} holds pages that EXCLUDED_TAGS / "
                 "ALLOWED_TAGS keep from this tool. Nothing was deleted."
@@ -269,10 +316,11 @@ def configure_collectives_tools(mcp: MCPServer):
         To change the content, use collectives_update_page_content and pass
         it the ``etag`` returned here.
 
-        A page whose file (or a folder above it) carries a system tag from
-        EXCLUDED_TAGS is refused with "Access denied", and with ALLOWED_TAGS
-        set a page outside it is refused with "File not found". A refusal
-        returns no metadata or content.
+        A page tagged with a name from EXCLUDED_TAGS is refused with "Access
+        denied", and with ALLOWED_TAGS set a page carrying none of its names
+        is refused with "File not found". Both kinds of tag count: system tags
+        on the page's file or a folder above it, and the page's Collectives
+        tags. A refusal returns no metadata or content.
 
         Args:
             collective_id: ID of the collective
@@ -284,8 +332,8 @@ def configure_collectives_tools(mcp: MCPServer):
         except (OCSError, HTTPStatusError) as e:
             _raise_collectives_error(e)
         page = PageInfo(**raw_page)
+        await _check_page_access(client, collective_id, page)
         webdav_path = page_file_path(page)
-        await _check_page_access(client, webdav_path, page_id)
 
         content = None
         etag = None
@@ -316,26 +364,28 @@ def configure_collectives_tools(mcp: MCPServer):
     ) -> SearchPagesResponse:
         """Full-text search within a Nextcloud Collective
 
-        Pages that EXCLUDED_TAGS or ALLOWED_TAGS keep from the file tools are
-        left out of the results and of ``total``.
+        Pages that EXCLUDED_TAGS or ALLOWED_TAGS deny (by a system tag on the
+        page's file or folders, or by a Collectives tag) are left out of the
+        results and of ``total``.
 
         Args:
             collective_id: ID of the collective
             query: Search query string
         """
         client = await get_client(ctx)
-        policy = await _page_policy(client)
+        guard = await _page_guard(client)
         try:
             raw_pages = await client.collectives.search_pages(collective_id, query)
         except (OCSError, HTTPStatusError) as e:
             _raise_collectives_error(e)
         pages = [PageInfo(**p) for p in raw_pages]
-        if policy is not None:
+        if guard is not None:
             # A match reveals what a page contains, so a denied page is dropped.
             pages = [
                 p
                 for p in pages
-                if _page_denial(policy, page_file_path(p), p.id) is None
+                if await guard.denial(collective_id, p.id, page_file_path(p), p.tags)
+                is None
             ]
         return SearchPagesResponse(
             results=pages,
@@ -357,8 +407,9 @@ def configure_collectives_tools(mcp: MCPServer):
 
         Use this to resolve the tag IDs in a page's ``tags`` field. Collectives
         tags (Collectives 3.1.0+) belong to the Collectives app and are separate
-        from Nextcloud system (file) tags: they do not hide a page from
-        EXCLUDED_TAGS / ALLOWED_TAGS and do not trigger indexing
+        from Nextcloud system (file) tags, but EXCLUDED_TAGS / ALLOWED_TAGS
+        count both: a Collectives tag with an excluded name hides its pages,
+        one with an allowed name admits them. They do not trigger indexing
         (vector_sync_tag / keyword-index).
 
         Args:
@@ -537,17 +588,17 @@ def configure_collectives_tools(mcp: MCPServer):
         first (use collectives_trash_collective). All pages and content
         will be permanently destroyed.
 
-        With EXCLUDED_TAGS or ALLOWED_TAGS set, the call is refused when any
-        page file of the collective is kept from the file tools by them, or
-        when its pages cannot be listed.
+        With EXCLUDED_TAGS or ALLOWED_TAGS set, the call is refused when they
+        deny any page of the collective (by system tags or Collectives tags),
+        or when its pages or tags cannot be listed.
 
         Args:
             collective_id: ID of the trashed collective to permanently delete
         """
         client = await get_client(ctx)
-        policy = await _page_policy(client)
-        if policy is not None:
-            await _check_collective_pages(client, policy, collective_id)
+        guard = await _page_guard(client)
+        if guard is not None:
+            await _check_collective_pages(guard, collective_id)
         try:
             await client.collectives.delete_collective(collective_id)
         except (OCSError, HTTPStatusError) as e:
@@ -630,7 +681,7 @@ def configure_collectives_tools(mcp: MCPServer):
                     "is. Call collectives_update_page_content to add it."
                 )
             try:
-                await _check_page_access(client, path, page.id)
+                await _check_page_access(client, collective_id, page)
                 # The new file exists (empty), so overwrite it unconditionally.
                 etag, _ = await _write_page(client, path, content, if_match="*")
             except (ToolError, HTTPStatusError) as e:
@@ -703,13 +754,14 @@ def configure_collectives_tools(mcp: MCPServer):
             raw = await client.collectives.get_page(collective_id, page_id)
         except (OCSError, HTTPStatusError) as e:
             _raise_collectives_error(e)
-        path = page_file_path(PageInfo(**raw))
+        page = PageInfo(**raw)
+        path = page_file_path(page)
         if path is None:
             raise ToolError(
                 f"Nextcloud did not report where page {page_id}'s file is, so "
                 "its content cannot be written."
             )
-        await _check_page_access(client, path, page_id)
+        await _check_page_access(client, collective_id, page)
 
         replacements = None
         if edits is None:
@@ -779,8 +831,9 @@ def configure_collectives_tools(mcp: MCPServer):
     ) -> PageOperationResponse:
         """Move or copy a page within a Nextcloud Collective
 
-        Refused, with nothing changed, when EXCLUDED_TAGS or ALLOWED_TAGS keep
-        the page's file, or the target parent page's file, from the file tools.
+        Refused, with nothing changed, when EXCLUDED_TAGS or ALLOWED_TAGS deny
+        the page or the target parent page (by a system tag on its file or
+        folders, or by a Collectives tag).
 
         Args:
             collective_id: ID of the collective
@@ -791,11 +844,11 @@ def configure_collectives_tools(mcp: MCPServer):
             copy: If true, copy instead of move
         """
         client = await get_client(ctx)
-        policy = await _page_policy(client)
-        if policy is not None:
-            await _check_page_by_id(client, policy, collective_id, page_id)
+        guard = await _page_guard(client)
+        if guard is not None:
+            await guard.check_by_id(collective_id, page_id)
             if parent_id:
-                await _check_page_by_id(client, policy, collective_id, parent_id)
+                await guard.check_by_id(collective_id, parent_id)
         try:
             raw = await client.collectives.move_page(
                 collective_id, page_id, parent_id, title, index, copy
@@ -826,17 +879,18 @@ def configure_collectives_tools(mcp: MCPServer):
         Collectives API does not support permanent page deletion. Trashed
         pages are cleaned up by Nextcloud's retention policy.
 
-        Refused, with nothing changed, when EXCLUDED_TAGS or ALLOWED_TAGS keep
-        the page's file from the file tools.
+        Refused, with nothing changed, when EXCLUDED_TAGS or ALLOWED_TAGS deny
+        the page (by a system tag on its file or folders, or by a Collectives
+        tag).
 
         Args:
             collective_id: ID of the collective
             page_id: ID of the page to trash
         """
         client = await get_client(ctx)
-        policy = await _page_policy(client)
-        if policy is not None:
-            await _check_page_by_id(client, policy, collective_id, page_id)
+        guard = await _page_guard(client)
+        if guard is not None:
+            await guard.check_by_id(collective_id, page_id)
         try:
             await client.collectives.trash_page(collective_id, page_id)
         except (OCSError, HTTPStatusError) as e:
@@ -859,8 +913,9 @@ def configure_collectives_tools(mcp: MCPServer):
     ) -> PageOperationResponse:
         """Restore a page from trash in a Nextcloud Collective
 
-        With EXCLUDED_TAGS or ALLOWED_TAGS set, the page's original path (as
-        collectives_get_trashed_pages reports it) is checked first. A page the
+        With EXCLUDED_TAGS or ALLOWED_TAGS set, the page's original path and
+        Collectives tags (as collectives_get_trashed_pages reports them) are
+        checked first. A page the
         file tools would refuse, or one not found in the trash listing, is
         not restored.
 
@@ -869,8 +924,8 @@ def configure_collectives_tools(mcp: MCPServer):
             page_id: ID of the page to restore
         """
         client = await get_client(ctx)
-        policy = await _page_policy(client)
-        if policy is not None:
+        guard = await _page_guard(client)
+        if guard is not None:
             try:
                 trashed = await client.collectives.get_trashed_pages(collective_id)
             except (OCSError, HTTPStatusError) as e:
@@ -889,9 +944,7 @@ def configure_collectives_tools(mcp: MCPServer):
                     f"{collective_id}, so EXCLUDED_TAGS / ALLOWED_TAGS cannot be "
                     "checked. Nothing was restored."
                 )
-            error = _page_denial(policy, page_record_path(match), page_id)
-            if error is not None:
-                raise error
+            await guard.check_record(collective_id, page_id, match)
         try:
             raw = await client.collectives.restore_page(collective_id, page_id)
         except (OCSError, HTTPStatusError) as e:
@@ -918,12 +971,18 @@ def configure_collectives_tools(mcp: MCPServer):
     ) -> PageOperationResponse:
         """Set or clear the emoji on a Nextcloud Collective page
 
+        Refused, with nothing changed, on a page EXCLUDED_TAGS / ALLOWED_TAGS
+        deny.
+
         Args:
             collective_id: ID of the collective
             page_id: ID of the page
             emoji: Emoji to set, or null to clear
         """
         client = await get_client(ctx)
+        guard = await _page_guard(client)
+        if guard is not None:
+            await guard.check_by_id(collective_id, page_id)
         try:
             raw = await client.collectives.set_page_emoji(collective_id, page_id, emoji)
         except (OCSError, HTTPStatusError) as e:
@@ -948,8 +1007,8 @@ def configure_collectives_tools(mcp: MCPServer):
         """Create a new tag in a Nextcloud Collective
 
         Collectives tags belong to the Collectives app and are separate from
-        Nextcloud system (file) tags: they do not hide a page from
-        EXCLUDED_TAGS / ALLOWED_TAGS and do not trigger indexing
+        Nextcloud system (file) tags, but EXCLUDED_TAGS / ALLOWED_TAGS count
+        both (see collectives_assign_tag). They do not trigger indexing
         (vector_sync_tag / keyword-index).
 
         Args:
@@ -978,9 +1037,11 @@ def configure_collectives_tools(mcp: MCPServer):
         """Assign a tag to a page in a Nextcloud Collective
 
         The tag's ID then appears in the page's ``tags`` field. Collectives
-        tags are separate from Nextcloud system (file) tags: assigning one does
-        not hide the page from EXCLUDED_TAGS / ALLOWED_TAGS and does not
-        trigger indexing (vector_sync_tag / keyword-index).
+        tags are separate from Nextcloud system (file) tags, but EXCLUDED_TAGS
+        / ALLOWED_TAGS count both: assigning a tag with an excluded name hides
+        the page. Assigning does not trigger indexing (vector_sync_tag /
+        keyword-index). Refused, with nothing changed, on a page those
+        settings already deny.
 
         Args:
             collective_id: ID of the collective
@@ -988,6 +1049,9 @@ def configure_collectives_tools(mcp: MCPServer):
             tag_id: ID of the tag to assign
         """
         client = await get_client(ctx)
+        guard = await _page_guard(client)
+        if guard is not None:
+            await guard.check_by_id(collective_id, page_id)
         try:
             await client.collectives.assign_tag(collective_id, page_id, tag_id)
         except (OCSError, HTTPStatusError) as e:
@@ -1011,7 +1075,9 @@ def configure_collectives_tools(mcp: MCPServer):
         """Remove a tag from a page in a Nextcloud Collective.
 
         This is a reversible operation — the tag still exists and can be
-        reassigned with collectives_assign_tag.
+        reassigned with collectives_assign_tag. Refused, with nothing changed,
+        on a page EXCLUDED_TAGS / ALLOWED_TAGS deny, so removing the tag that
+        hides a page cannot un-hide it.
 
         Args:
             collective_id: ID of the collective
@@ -1019,6 +1085,9 @@ def configure_collectives_tools(mcp: MCPServer):
             tag_id: ID of the tag to remove
         """
         client = await get_client(ctx)
+        guard = await _page_guard(client)
+        if guard is not None:
+            await guard.check_by_id(collective_id, page_id)
         try:
             await client.collectives.remove_tag(collective_id, page_id, tag_id)
         except (OCSError, HTTPStatusError) as e:

@@ -398,3 +398,292 @@ async def test_search_returns_nothing_when_the_allowlist_lookup_fails(
 
     assert result.results == []
     assert result.total == 0
+
+
+# --- Collectives page tags: the second source of a page's tags ---
+
+EXCLUDED_TAG_ID, ALLOWED_TAG_ID, OTHER_TAG_ID, DELETED_TAG_ID = 7, 8, 9, 99
+COLLECTIVE_TAGS = [
+    {"id": EXCLUDED_TAG_ID, "collectiveId": 4, "name": EXCLUDED, "color": ""},
+    {"id": ALLOWED_TAG_ID, "collectiveId": 4, "name": ALLOWED, "color": "FF0000"},
+    {"id": OTHER_TAG_ID, "collectiveId": 4, "name": "misc", "color": ""},
+]
+
+
+@pytest.fixture
+def page_tags(client):
+    """Give page ``PAGE_ID`` the Collectives tag IDs a test passes."""
+    client.collectives.get_tags.return_value = COLLECTIVE_TAGS
+
+    def _set(*tag_ids: int, page_id: int = PAGE_ID) -> dict:
+        page = {**PAGES[page_id], "tags": list(tag_ids)}
+        pages = {**PAGES, page_id: page}
+        client.collectives.get_page.side_effect = lambda _c, pid: pages[pid]
+        return page
+
+    return _set
+
+
+async def test_get_page_refuses_a_page_with_an_excluded_collectives_tag(
+    tools, client, excluded, page_tags
+):
+    page_tags(OTHER_TAG_ID, EXCLUDED_TAG_ID)
+
+    with pytest.raises(ToolError, match="Access denied.*excluded tag") as info:
+        await tools["collectives_get_page"](ctx=CTX, collective_id=4, page_id=PAGE_ID)
+
+    assert "Secret title" not in str(info.value)
+    client.webdav.read_file.assert_not_awaited()
+
+
+async def test_get_page_reads_a_page_with_an_allowed_collectives_tag_only(
+    tools, client, settings, tags, page_tags
+):
+    settings(allowed=ALLOWED)
+    tags.tagged[ALLOWED] = [f"{COLLECTIVE}/Public"]
+    page_tags(ALLOWED_TAG_ID)
+
+    result = await tools["collectives_get_page"](
+        ctx=CTX, collective_id=4, page_id=PAGE_ID
+    )
+
+    assert result.content == "# Runbook\n"
+
+
+async def test_get_page_reads_a_page_with_an_allowed_system_tag_only(
+    tools, client, settings, tags, page_tags
+):
+    settings(allowed=ALLOWED)
+    tags.tagged[ALLOWED] = [f"{COLLECTIVE}/Ops"]
+    page_tags(OTHER_TAG_ID)
+
+    result = await tools["collectives_get_page"](
+        ctx=CTX, collective_id=4, page_id=PAGE_ID
+    )
+
+    assert result.content == "# Runbook\n"
+
+
+async def test_an_excluded_system_tag_wins_over_an_allowed_collectives_tag(
+    tools, client, settings, tags, page_tags
+):
+    settings(excluded=EXCLUDED, allowed=ALLOWED)
+    tags.tagged[EXCLUDED] = [PAGE_PATH]
+    page_tags(ALLOWED_TAG_ID)
+
+    with pytest.raises(ToolError, match="Access denied.*excluded tag"):
+        await tools["collectives_get_page"](ctx=CTX, collective_id=4, page_id=PAGE_ID)
+
+
+async def test_an_excluded_collectives_tag_wins_over_an_allowed_system_tag(
+    tools, client, settings, tags, page_tags
+):
+    settings(excluded=EXCLUDED, allowed=ALLOWED)
+    tags.tagged[ALLOWED] = [COLLECTIVE]
+    page_tags(EXCLUDED_TAG_ID)
+
+    with pytest.raises(ToolError, match="Access denied.*excluded tag"):
+        await tools["collectives_get_page"](ctx=CTX, collective_id=4, page_id=PAGE_ID)
+
+    client.webdav.read_file.assert_not_awaited()
+
+
+async def test_a_deleted_collectives_tag_id_is_ignored(
+    tools, client, settings, tags, page_tags
+):
+    settings(allowed=ALLOWED)
+    tags.tagged[ALLOWED] = [f"{COLLECTIVE}/Public"]
+    page_tags(DELETED_TAG_ID)
+
+    with pytest.raises(ToolError, match="File not found"):
+        await tools["collectives_get_page"](ctx=CTX, collective_id=4, page_id=PAGE_ID)
+
+
+async def test_an_allowed_collectives_tag_does_not_survive_a_failed_allowlist_lookup(
+    tools, client, settings, tags, page_tags
+):
+    settings(allowed=ALLOWED)
+    tags.tagged[ALLOWED] = [COLLECTIVE]
+    tags.fails = True
+    page_tags(ALLOWED_TAG_ID)
+
+    with pytest.raises(ToolError, match="File not found"):
+        await tools["collectives_get_page"](ctx=CTX, collective_id=4, page_id=PAGE_ID)
+
+
+async def test_get_page_refuses_when_the_collectives_tag_list_cannot_be_fetched(
+    tools, client, excluded, page_tags
+):
+    page_tags(OTHER_TAG_ID)
+    client.collectives.get_tags.side_effect = RuntimeError("tags unavailable")
+
+    with pytest.raises(ToolError, match="tags of collective 4 could not be listed"):
+        await tools["collectives_get_page"](ctx=CTX, collective_id=4, page_id=PAGE_ID)
+
+    client.webdav.read_file.assert_not_awaited()
+
+
+async def test_without_tag_settings_no_collectives_tag_list_is_fetched(
+    tools, client, settings, page_tags
+):
+    page_tags(EXCLUDED_TAG_ID)
+
+    result = await tools["collectives_get_page"](
+        ctx=CTX, collective_id=4, page_id=PAGE_ID
+    )
+
+    assert result.content == "# Runbook\n"
+    client.collectives.get_tags.assert_not_awaited()
+    client.webdav.get_tag_by_name.assert_not_awaited()
+
+
+async def test_an_untagged_page_needs_no_collectives_tag_list(
+    tools, client, excluded, page_tags
+):
+    page_tags()
+
+    await tools["collectives_get_page"](ctx=CTX, collective_id=4, page_id=PAGE_ID)
+
+    client.collectives.get_tags.assert_not_awaited()
+
+
+async def test_search_fetches_the_tag_list_once_and_drops_a_collectives_tagged_page(
+    tools, client, excluded, page_tags
+):
+    client.collectives.search_pages.return_value = [
+        {**PAGES[PAGE_ID], "tags": [EXCLUDED_TAG_ID]},
+        {**PAGES[OTHER_ID], "tags": [OTHER_TAG_ID]},
+        {**PAGES[PARENT_ID], "tags": [DELETED_TAG_ID]},
+    ]
+    page_tags()
+
+    result = await tools["collectives_search_pages"](
+        ctx=CTX, collective_id=4, query="runbook"
+    )
+
+    assert [p.id for p in result.results] == [OTHER_ID, PARENT_ID]
+    assert result.total == 2
+    client.collectives.get_tags.assert_awaited_once_with(4)
+
+
+async def test_search_refuses_when_the_collectives_tag_list_cannot_be_fetched(
+    tools, client, excluded, page_tags
+):
+    client.collectives.search_pages.return_value = [
+        {**PAGES[OTHER_ID], "tags": [OTHER_TAG_ID]}
+    ]
+    client.collectives.get_tags.side_effect = RuntimeError("tags unavailable")
+
+    with pytest.raises(ToolError, match="could not be listed"):
+        await tools["collectives_search_pages"](
+            ctx=CTX, collective_id=4, query="runbook"
+        )
+
+
+@pytest.mark.parametrize(
+    ("tool", "api", "extra"),
+    [
+        ("collectives_trash_page", "trash_page", {}),
+        ("collectives_set_page_emoji", "set_page_emoji", {"emoji": "x"}),
+        ("collectives_assign_tag", "assign_tag", {"tag_id": OTHER_TAG_ID}),
+        # A client must not un-hide a page by removing the tag that hides it.
+        ("collectives_remove_tag", "remove_tag", {"tag_id": EXCLUDED_TAG_ID}),
+        ("collectives_move_page", "move_page", {}),
+    ],
+)
+async def test_mutations_refuse_a_page_with_an_excluded_collectives_tag(
+    tools, client, excluded, page_tags, tool, api, extra
+):
+    page_tags(EXCLUDED_TAG_ID)
+
+    with pytest.raises(ToolError, match="excluded tag"):
+        await tools[tool](ctx=CTX, collective_id=4, page_id=PAGE_ID, **extra)
+
+    getattr(client.collectives, api).assert_not_awaited()
+
+
+@pytest.mark.parametrize("tool", ["collectives_assign_tag", "collectives_remove_tag"])
+async def test_tag_changes_refuse_a_page_outside_the_allowlist(
+    tools, client, settings, tags, page_tags, tool
+):
+    settings(allowed=ALLOWED)
+    tags.tagged[ALLOWED] = [f"{COLLECTIVE}/Public"]
+    page_tags()
+
+    with pytest.raises(ToolError, match="File not found"):
+        await tools[tool](
+            ctx=CTX, collective_id=4, page_id=PAGE_ID, tag_id=ALLOWED_TAG_ID
+        )
+
+    client.collectives.assign_tag.assert_not_awaited()
+    client.collectives.remove_tag.assert_not_awaited()
+
+
+async def test_remove_tag_on_a_permitted_page_removes(
+    tools, client, excluded, page_tags
+):
+    page_tags(OTHER_TAG_ID)
+
+    await tools["collectives_remove_tag"](
+        ctx=CTX, collective_id=4, page_id=PAGE_ID, tag_id=OTHER_TAG_ID
+    )
+
+    client.collectives.remove_tag.assert_awaited_once_with(4, PAGE_ID, OTHER_TAG_ID)
+
+
+async def test_move_page_refuses_a_target_parent_with_an_excluded_collectives_tag(
+    tools, client, excluded, page_tags
+):
+    page_tags(EXCLUDED_TAG_ID, page_id=PARENT_ID)
+
+    with pytest.raises(ToolError, match="excluded tag"):
+        await tools["collectives_move_page"](
+            ctx=CTX, collective_id=4, page_id=PAGE_ID, parent_id=PARENT_ID
+        )
+
+    client.collectives.move_page.assert_not_awaited()
+
+
+async def test_restore_page_refuses_a_trashed_page_with_an_excluded_collectives_tag(
+    tools, client, excluded, page_tags
+):
+    page_tags()
+    client.collectives.get_trashed_pages.return_value = [
+        {**PAGES[PAGE_ID], "trashTimestamp": 1700000500, "tags": [EXCLUDED_TAG_ID]}
+    ]
+
+    with pytest.raises(ToolError, match="excluded tag"):
+        await tools["collectives_restore_page"](
+            ctx=CTX, collective_id=4, page_id=PAGE_ID
+        )
+
+    client.collectives.restore_page.assert_not_awaited()
+
+
+async def test_delete_collective_refuses_a_page_with_an_excluded_collectives_tag(
+    tools, client, excluded, page_tags
+):
+    page_tags()
+    client.collectives.get_pages.return_value = [
+        PAGES[OTHER_ID],
+        {**PAGES[PAGE_ID], "tags": [EXCLUDED_TAG_ID]},
+    ]
+
+    with pytest.raises(ToolError, match="Nothing was deleted"):
+        await tools["collectives_delete_collective"](ctx=CTX, collective_id=4)
+
+    client.collectives.delete_collective.assert_not_awaited()
+    client.collectives.get_tags.assert_awaited_once_with(4)
+
+
+async def test_update_page_content_refuses_a_page_with_an_excluded_collectives_tag(
+    tools, client, excluded, page_tags
+):
+    page_tags(EXCLUDED_TAG_ID)
+
+    with pytest.raises(ToolError, match="excluded tag"):
+        await tools["collectives_update_page_content"](
+            ctx=CTX, collective_id=4, page_id=PAGE_ID, content="new"
+        )
+
+    client.webdav.write_file.assert_not_awaited()

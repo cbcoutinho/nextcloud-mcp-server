@@ -1994,32 +1994,48 @@ recursively, via path-prefix match.
 
 #### Collectives pages
 
-`EXCLUDED_TAGS` also covers Collectives pages: a page whose `.md` file, or a
-folder above it (a parent page's folder, the collective's folder), carries an
-excluded system tag is refused by `collectives_get_page` ("Access denied ...
+`EXCLUDED_TAGS` also covers Collectives pages. A page's tags come from two
+sources, and a tag name from either one counts the same way:
+
+- the Nextcloud **system tags** on the page's `.md` file or a folder above it
+  (a parent page's folder, the collective's folder), set by anyone who can
+  tag the file;
+- the page's **Collectives tags** (Collectives 3.1.0+, managed with the
+  `collectives_*_tag` tools), set in the collective by a member with edit
+  rights and applying to the page for every member. The tag IDs on the page
+  are resolved to names through the collective's tag list; IDs of deleted
+  tags are ignored.
+
+Names are compared exactly, as system tag names are. A page carrying an
+excluded name from either source is refused by `collectives_get_page`
+("Access denied ...
 excluded tag"), left out of `collectives_search_pages`, refused by
 `collectives_move_page` (as the source or the target parent),
-`collectives_trash_page`, `collectives_restore_page` (checked on the path the
-trash listing reports) and `collectives_delete_collective` (when any of the
-collective's pages is denied), and kept out of semantic search: the scanner
+`collectives_trash_page`, `collectives_restore_page` (checked on the path and
+tags the trash listing reports), `collectives_set_page_emoji`,
+`collectives_assign_tag`, `collectives_remove_tag` (so a client cannot un-hide
+a page by removing the Collectives tag that hides it) and
+`collectives_delete_collective` (when any of the collective's pages is
+denied), and kept out of semantic search: the scanner
 does not index it, and an already indexed page is removed from the index for
 every reader. `collectives_get_pages` and `collectives_get_trashed_pages`
 return page metadata only and are unchanged.
 
 While `EXCLUDED_TAGS` or `ALLOWED_TAGS` is set, the Collectives tools fail
 closed: a page whose file path Nextcloud does not report, a tag lookup that
-fails, or a collective whose pages cannot be listed (for
-`collectives_delete_collective`) refuses the call. Semantic search then
+fails, a collective whose tag list cannot be fetched, or a collective whose
+pages cannot be listed (for `collectives_delete_collective`) refuses the call.
+Each collective's tag list is fetched at most once per call or scan, and only
+for pages that carry Collectives tags; with neither setting set, no tag or tag
+list request is made. Semantic search then
 withholds every Collectives page result, without removing anything from the
 index, and the scanner indexes no pages that pass.
 
-> **Collectives page tags are ignored.** `EXCLUDED_TAGS` and `ALLOWED_TAGS`
-> (like the indexing tags `VECTOR_SYNC_TAG` / `VECTOR_SYNC_KEYWORD_TAG`) match
-> Nextcloud **system tags only**, on the page's file or its folders. The page
-> tags of the Collectives app (added in Collectives 3.1.0, managed with the
-> `collectives_*_tag` tools) are stored separately by that app and never become
-> system tags on the page's `.md` file, so a Collectives tag named like an
-> excluded or allowed tag neither hides nor admits the page.
+> **Both kinds of tag count.** A member of a collective reaches the same page
+> both as a file and through the collective, so the policy treats a system
+> tag on the page's file and a Collectives tag on the page alike. The indexing
+> tags `VECTOR_SYNC_TAG` / `VECTOR_SYNC_KEYWORD_TAG` are different: they match
+> system tags only.
 
 ### Security considerations
 
@@ -2095,9 +2111,11 @@ server logs one line naming the allowed tags.
 
 `ALLOWED_TAGS` covers Collectives pages the same way (see *Collectives pages*
 above): a page is usable only when its `.md` file or a folder above it carries
-an allowed system tag. A page outside the allowlist gets the same "File not
-found" as a missing page, and after a failed allowlist lookup every page is
-refused. Collectives page tags do not count as allowed tags.
+an allowed system tag, or the page carries a Collectives tag with an allowed
+name. Exclusion still wins: an excluded name from either source denies the
+page. A page outside the allowlist gets the same "File not found" as a missing
+page, and after a failed allowlist lookup every page is refused, whatever its
+Collectives tags.
 
 - **Fail closed.** If any allowed-tag lookup fails (network error, non-2xx
   answer, unparseable response, a tag without an id), every path is denied

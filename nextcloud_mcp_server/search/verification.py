@@ -44,9 +44,10 @@ result outside the allowlist, or every file result when the allowlist lookup
 fails, is withheld without eviction (``_allowlist_withheld_files``).
 
 Collectives pages take ``EXCLUDED_TAGS`` / ``ALLOWED_TAGS`` inside
-``_verify_collective_pages``, on the page path its listing reports: a denied
-page is dropped and its shared point set evicted for every reader, and every
-page is withheld without eviction when the policy cannot be resolved.
+``_verify_collective_pages``, on the page path its listing reports and the
+page's Collectives tags: a denied page is dropped and its shared point set
+evicted for every reader, and a page is withheld without eviction when the
+policy or its collective's tag list cannot be resolved.
 """
 
 import logging
@@ -58,7 +59,12 @@ from anyio.abc import TaskGroup
 from httpx2 import HTTPStatusError
 
 from nextcloud_mcp_server.config import Settings, get_settings
-from nextcloud_mcp_server.models.collectives import page_record_path
+from nextcloud_mcp_server.models.collectives import (
+    CollectiveTagNames,
+    CollectiveTagsUnavailable,
+    page_record_path,
+    page_tag_ids,
+)
 from nextcloud_mcp_server.search.algorithms import (
     NextcloudClientProtocol,
     SearchResult,
@@ -605,8 +611,9 @@ async def _verify_collective_pages(
     without a usable ``collective_id`` cannot be checked and is kept, as the
     other verifiers keep a malformed id.
 
-    With ``EXCLUDED_TAGS`` or ``ALLOWED_TAGS`` set, each live page's file path
-    from that same listing must pass the policy too; the pages kept out are
+    With ``EXCLUDED_TAGS`` or ``ALLOWED_TAGS`` set, each live page from that
+    same listing must pass the policy too, on its file path and its
+    Collectives tags (the collective's tag list fetched once); the pages kept out are
     recorded in *outcome* (see :class:`PagePolicyOutcome`). This fails closed:
     a page that cannot be checked (the "keep" cases above included) is
     withheld, and if the policy cannot be resolved every page is.
@@ -624,6 +631,9 @@ async def _verify_collective_pages(
         )
         outcome.withheld.update(r.id for r in results)
         return set()
+
+    # One tag-list fetch per collective, for the pages that carry tags.
+    tag_names = CollectiveTagNames(client)
 
     def keep_unchecked(doc_ids: list[str]) -> None:
         # Kept unverified without the policy; withheld when it is set.
@@ -692,7 +702,15 @@ async def _verify_collective_pages(
             path = page_record_path(live[d])
             if path is None:
                 outcome.withheld.add(d)
-            elif policy.permits(path):
+                continue
+            try:
+                names = await tag_names.names(collective_id, page_tag_ids(live[d]))
+            except CollectiveTagsUnavailable:
+                # The collective's tag list is unavailable: fail closed for
+                # its pages, without eviction.
+                outcome.withheld.add(d)
+                continue
+            if policy.permits_page(path, names):
                 accessible.add(d)
             else:
                 outcome.denied.add(d)

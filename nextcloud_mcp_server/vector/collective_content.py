@@ -9,7 +9,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any, Protocol
 
-from nextcloud_mcp_server.models.collectives import PageInfo, page_file_path
+from nextcloud_mcp_server.models.collectives import (
+    CollectiveTagNames,
+    CollectiveTagsUnavailable,
+    PageInfo,
+    page_file_path,
+)
 
 if TYPE_CHECKING:
     from nextcloud_client import NextcloudClient
@@ -35,7 +40,7 @@ def collective_page_text(title: str, body: str) -> str:
 
 
 class CollectivePageDenied(Exception):
-    """``EXCLUDED_TAGS`` / ``ALLOWED_TAGS`` deny the page's file.
+    """``EXCLUDED_TAGS`` / ``ALLOWED_TAGS`` deny the page.
 
     The policy is server-wide, so the caller removes the page's shared points
     for every reader.
@@ -79,14 +84,16 @@ async def fetch_collective_page(
 ) -> tuple[PageInfo, str]:
     """Fetch a page's metadata and the text it is embedded from.
 
-    The page's file passes the ``EXCLUDED_TAGS`` / ``ALLOWED_TAGS`` check
-    before it is read, so neither indexing nor chunk-context expansion sees a
+    The page passes the ``EXCLUDED_TAGS`` / ``ALLOWED_TAGS`` check (system
+    tags on its file and folders, and its Collectives tags) before its file
+    is read, so neither indexing nor chunk-context expansion sees a
     denied page's text.
 
     Raises:
         ValueError: If Nextcloud does not report where the page's file is.
         CollectivePageDenied: If the tag policy denies the page's file.
-        CollectivePagePolicyUnavailable: If the tag policy cannot be resolved.
+        CollectivePagePolicyUnavailable: If the tag policy, or the
+            collective's tag list, cannot be resolved.
 
     HTTP and decoding errors propagate to the caller.
     """
@@ -97,7 +104,16 @@ async def fetch_collective_page(
             f"Collectives page {page_id} in collective {collective_id} has no file path"
         )
     policy = await collective_page_policy(nc_client)
-    if policy is not None and not policy.permits(path):
+    if policy is None:
+        tag_names: list[str] = []
+    else:
+        try:
+            tag_names = await CollectiveTagNames(nc_client).names(
+                collective_id, page.tags
+            )
+        except CollectiveTagsUnavailable as e:
+            raise CollectivePagePolicyUnavailable(str(e)) from e
+    if policy is not None and not policy.permits_page(path, tag_names):
         raise CollectivePageDenied(
             f"Collectives page {page_id} in collective {collective_id} is denied "
             "by EXCLUDED_TAGS / ALLOWED_TAGS"
