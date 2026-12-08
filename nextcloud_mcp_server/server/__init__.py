@@ -17,6 +17,7 @@ from .lucarne import configure_lucarne_tools
 from .mail import configure_mail_tools
 from .news import configure_news_tools
 from .notes import configure_notes_tools
+from .photos import configure_photos_tools
 from .sharing import configure_sharing_tools
 from .shopping_list import configure_shopping_list_tools
 from .tables import configure_tables_tools
@@ -47,6 +48,7 @@ AVAILABLE_APPS: dict[str, Callable[[MCPServer], None]] = {
     "whiteboard": configure_whiteboard_tools,
     "lucarne": configure_lucarne_tools,
     "activity": configure_activity_tools,
+    "photos": configure_photos_tools,
 }
 
 # App name → the key it publishes on /ocs/v2.php/cloud/capabilities, for apps
@@ -66,6 +68,7 @@ AVAILABLE_APPS: dict[str, Callable[[MCPServer], None]] = {
 #   shopping_list                    → likewise; gating it would hide working
 #                                      tools on every instance that has it
 #   whiteboard                       → likewise; its tools are WebDAV reads anyway
+#   photos                           → publishes no capability block
 #   lucarne                          → an AppAPI ExApp, not an app with capabilities
 #   webdav / sharing                 → core `files`/`files_sharing`, always there
 APP_CAPABILITY_KEY: dict[str, str] = {
@@ -120,6 +123,7 @@ __all__ = [
     "configure_mail_tools",
     "configure_news_tools",
     "configure_notes_tools",
+    "configure_photos_tools",
     "configure_sharing_tools",
     "configure_shopping_list_tools",
     "configure_lucarne_tools",

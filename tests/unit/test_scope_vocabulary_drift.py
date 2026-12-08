@@ -135,3 +135,29 @@ def test_cli_default_upstream_scopes_cover_every_supported_scope():
     # leaving the real scope out.
     unknown = default - supported_scopes() - {"openid", "profile", "email"}
     assert not unknown, f"DEFAULT_OIDC_SCOPES has unknown scopes: {sorted(unknown)}"
+
+
+# The Nextcloud OIDC app (H2CK/oidc 2.5.1 and later) rejects a longer scope
+# string with invalid_scope, which breaks client registration and sign-in.
+OIDC_APP_SCOPE_LIMIT = 512
+
+
+@pytest.mark.parametrize(
+    "scopes",
+    [
+        build_dcr_scopes(vector_sync_enabled=True, offline_access_enabled=True),
+        # What the AS proxy sends when a client asks for everything.
+        " ".join(
+            sorted(
+                set(DEFAULT_OIDC_SCOPES.split())
+                | supported_scopes()
+                | {"offline_access"}
+            )
+        ),
+    ],
+    ids=["dcr", "as_proxy"],
+)
+def test_scope_string_fits_the_nextcloud_oidc_limit(scopes):
+    assert len(scopes) <= OIDC_APP_SCOPE_LIMIT, (
+        f"{len(scopes)} characters: reuse an existing scope or shorten the list"
+    )

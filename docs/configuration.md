@@ -2075,7 +2075,8 @@ Caching may be added in a future release.
 
 `EXCLUDED_TAGS` covers the WebDAV file tools, download and the
 `nc://Files` resource, image and whiteboard tools, activity, the document
-viewer, Collectives pages (see *Collectives pages* above) and semantic search.
+viewer, Collectives pages (see *Collectives pages* above), Photos albums and
+semantic search.
 `ALLOWED_TAGS` covers the same surface plus the sharing tools. Neither covers Notes (including a shared note read
 through WebDAV), Deck, Mail or Collectives attachments, Talk, Calendar,
 Contacts or other ID-based app tools: they do not go through file paths.

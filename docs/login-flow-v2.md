@@ -376,7 +376,7 @@ Scopes are **per-app** and follow an `<app>.<read|write>` pattern. There is no `
 |-------|--------|
 | `notes.read` / `notes.write` | Notes app |
 | `talk.read` / `talk.write` | Talk (spreed) |
-| `files.read` / `files.write` | Files / WebDAV |
+| `files.read` / `files.write` | Files / WebDAV, and Photos albums (see [photos.md](photos.md)) |
 | `calendar.read` / `calendar.write` | Calendar (events + tasks/VTODO) |
 | `contacts.read` / `contacts.write` | Contacts (CardDAV) |
 | `deck.read` / `deck.write` | Deck |
