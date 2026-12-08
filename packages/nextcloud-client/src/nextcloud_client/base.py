@@ -12,10 +12,15 @@ from urllib.parse import unquote
 import anyio
 from httpx2 import (
     AsyncClient,
+    ConnectError,
+    ConnectTimeout,
     HTTPError,
     HTTPStatusError,
+    PoolTimeout,
     RequestError,
     Response,
+    TransportError,
+    UnsupportedProtocol,
     codes,
 )
 
@@ -80,6 +85,200 @@ def _lock_backoff(attempt: int) -> float:
     return ceiling / 2 + random.uniform(0, ceiling / 2)  # NOSONAR
 
 
+#: Retry policy for transient server (5xx) and transport failures.
+#:
+#: ``SERVER_ERROR_MAX_ATTEMPTS`` counts every send, the first included. Waits
+#: double from ``SERVER_ERROR_BACKOFF_SECONDS`` with equal jitter (as for 423),
+#: are capped at ``SERVER_ERROR_MAX_BACKOFF_SECONDS`` each, and no wait is
+#: started that would end after ``SERVER_ERROR_RETRY_DEADLINE_SECONDS`` from the
+#: first attempt. The budget is separate from the 429 and 423 budgets.
+SERVER_ERROR_MAX_ATTEMPTS = 4
+SERVER_ERROR_BACKOFF_SECONDS = 1.0
+SERVER_ERROR_MAX_BACKOFF_SECONDS = 8.0
+SERVER_ERROR_RETRY_DEADLINE_SECONDS = 30.0
+
+#: HTTP statuses that mean "the server failed for now", worth another try.
+RETRYABLE_SERVER_STATUSES = frozenset({500, 502, 503, 504})
+
+#: Methods that may be re-sent after an ambiguous failure: sending them twice
+#: has the same effect as sending them once.
+IDEMPOTENT_METHODS = frozenset(
+    {"GET", "HEAD", "OPTIONS", "PROPFIND", "REPORT", "PUT", "DELETE"}
+)
+
+#: Transport errors raised before the request left this process, so even a
+#: POST can be re-sent safely.
+_NOT_SENT_TRANSPORT_ERRORS = (ConnectError, ConnectTimeout, PoolTimeout)
+
+#: Clock read by the deadline check. Module-level so tests can patch it.
+_monotonic = time.monotonic
+
+
+def _server_error_backoff(retry: int) -> float:
+    """Jittered, capped backoff before the *retry*-th (1-based) 5xx retry."""
+    ceiling = min(
+        SERVER_ERROR_BACKOFF_SECONDS * 2 ** (retry - 1),
+        SERVER_ERROR_MAX_BACKOFF_SECONDS,
+    )
+    # Not a security decision; see _lock_backoff.
+    return ceiling / 2 + random.uniform(0, ceiling / 2)  # NOSONAR
+
+
+def _is_retryable_failure(error: Exception) -> bool:
+    """True for a 500/502/503/504 or a transport error worth retrying."""
+    if isinstance(error, (RetriesExhaustedHTTPError, RetriesExhaustedTransportError)):
+        return False
+    if isinstance(error, HTTPStatusError):
+        return error.response.status_code in RETRYABLE_SERVER_STATUSES
+    # An unsupported URL scheme is a configuration error, not a blip.
+    return isinstance(error, TransportError) and not isinstance(
+        error, UnsupportedProtocol
+    )
+
+
+def is_ambiguous_failure(error: Exception) -> bool:
+    """True when a retryable failure may have been processed by the server.
+
+    A 503 (maintenance mode, "unavailable") and a connect/pool failure mean
+    the request never reached the app; a 500/502/504, a read or write timeout
+    or a protocol error after sending mean it may have. Only the former may be
+    retried for a non-idempotent request.
+    """
+    if not _is_retryable_failure(error):
+        return False
+    if isinstance(error, HTTPStatusError):
+        return error.response.status_code != codes.SERVICE_UNAVAILABLE
+    return not isinstance(error, _NOT_SENT_TRANSPORT_ERRORS)
+
+
+def _describe_error(error: Exception) -> str:
+    if isinstance(error, HTTPStatusError):
+        return f"HTTP {error.response.status_code} ({type(error).__name__}: {error})"
+    return f"{type(error).__name__}: {error}"
+
+
+class RetriesExhaustedHTTPError(HTTPStatusError):
+    """A retryable HTTP status persisted until the 5xx budget or deadline ran out.
+
+    Still an ``HTTPStatusError``, so existing handlers catch it. ``last_error``
+    (also ``__cause__``) is the final attempt's error, enriched DAV type
+    included.
+    """
+
+    def __init__(self, *, operation: str, attempts: int, last_error: HTTPStatusError):
+        self.operation = operation
+        self.attempts = attempts
+        self.last_error = last_error
+        super().__init__(
+            f"{operation} failed after {attempts} attempt(s): "
+            f"{_describe_error(last_error)}",
+            request=last_error.request,
+            response=last_error.response,
+        )
+
+
+class RetriesExhaustedTransportError(TransportError):
+    """A transport error persisted until the retry budget or deadline ran out.
+
+    Still a ``TransportError`` (so a ``RequestError``). ``last_error`` (also
+    ``__cause__``) is the final attempt's error.
+    """
+
+    def __init__(self, *, operation: str, attempts: int, last_error: TransportError):
+        self.operation = operation
+        self.attempts = attempts
+        self.last_error = last_error
+        try:
+            request = last_error.request
+        except RuntimeError:
+            request = None
+        super().__init__(
+            f"{operation} failed after {attempts} attempt(s): "
+            f"{_describe_error(last_error)}",
+            request=request,
+        )
+
+
+class ServerErrorRetryBudget:
+    """Attempts and wall-clock deadline shared by the sends of one operation.
+
+    ``retry_on_429`` creates one per call. ``DeckClient.create_comment`` passes
+    its own (``retry_budget=``) so its landed check and re-sends share one
+    budget.
+    """
+
+    def __init__(self, *, operation: str, app: str | None = None):
+        self.operation = operation
+        self.app = app
+        #: Sends made, 429/423 retries included; reported in the error.
+        self.attempts = 0
+        #: 5xx/transport failures; what SERVER_ERROR_MAX_ATTEMPTS bounds.
+        self.failures = 0
+        self._deadline: float | None = None
+
+    def record_attempt(self) -> None:
+        if self._deadline is None:
+            self._deadline = _monotonic() + SERVER_ERROR_RETRY_DEADLINE_SECONDS
+        self.attempts += 1
+
+    def exhausted_error(self, error: Exception) -> Exception:
+        if isinstance(error, HTTPStatusError):
+            return RetriesExhaustedHTTPError(
+                operation=self.operation, attempts=self.attempts, last_error=error
+            )
+        assert isinstance(error, TransportError)
+        return RetriesExhaustedTransportError(
+            operation=self.operation, attempts=self.attempts, last_error=error
+        )
+
+    async def wait_or_raise(self, error: Exception) -> None:
+        """Sleep before the next attempt, or raise the retries-exhausted error.
+
+        Raises when the attempts are spent or the wait would end after the
+        deadline; never starts such a wait.
+        """
+        self.failures += 1
+        if self.failures >= SERVER_ERROR_MAX_ATTEMPTS:
+            logger.warning("%s: all %s attempts failed", self.operation, self.attempts)
+            raise self.exhausted_error(error) from error
+        delay = _server_error_backoff(self.failures)
+        if self._deadline is None or _monotonic() + delay > self._deadline:
+            logger.warning(
+                "%s: retry deadline of %ss reached after %s attempt(s)",
+                self.operation,
+                SERVER_ERROR_RETRY_DEADLINE_SECONDS,
+                self.attempts,
+            )
+            raise self.exhausted_error(error) from error
+        reason = "5xx" if isinstance(error, HTTPStatusError) else "transport"
+        logger.warning(
+            "%s failed with %s, retrying in %.2fs (attempt %s of %s)",
+            self.operation,
+            _describe_error(error),
+            delay,
+            self.failures,
+            SERVER_ERROR_MAX_ATTEMPTS,
+        )
+        if self.app is not None:
+            instrumentation.hooks.on_api_retry(app=self.app, reason=reason)
+        await anyio.sleep(delay)
+
+
+def _describe_operation(func, args, kwargs) -> tuple[str | None, str]:
+    """``(method, "METHOD /resolved/path")`` for a ``_make_request``-shaped call.
+
+    Falls back to the function name when the call does not carry a method and
+    URL (``self, method, url``).
+    """
+    method = args[1] if len(args) > 1 else kwargs.get("method")
+    url = args[2] if len(args) > 2 else kwargs.get("url")
+    if not isinstance(method, str):
+        return None, getattr(func, "__qualname__", repr(func))
+    if isinstance(url, str) and args and hasattr(args[0], "_resolve_url"):
+        url = args[0]._resolve_url(url)
+    return method, f"{method} {url}" if url is not None else method
+
+
 def retry_on_429(func):
     """Retry the two Nextcloud responses that mean "not now" rather than "no".
 
@@ -95,9 +294,22 @@ def retry_on_429(func):
       so a genuinely locked resource still surfaces as 423 rather than as a
       retry-exhausted error.
 
-    The two budgets are counted separately: a lock wait is not a rate-limit
+    * **500/502/503/504 and transport errors** (connect errors, timeouts,
+      protocol errors) -- retried with a jittered, capped exponential backoff
+      for up to ``SERVER_ERROR_MAX_ATTEMPTS`` attempts and within
+      ``SERVER_ERROR_RETRY_DEADLINE_SECONDS``, then raised as
+      :class:`RetriesExhaustedHTTPError` / :class:`RetriesExhaustedTransportError`
+      (subclasses of the original kind). A non-idempotent method (POST, PATCH,
+      MKCOL, MOVE, ...) is only re-sent when the request certainly was not
+      processed: a 503, or a connect/connect-timeout/pool-timeout error. Other
+      failures are raised as they are. The wrapped call may take keyword-only
+      ``idempotent`` (override the default from the HTTP method) and
+      ``retry_budget`` (a shared :class:`ServerErrorRetryBudget`); both are
+      consumed here and not passed on.
+
+    The budgets are counted separately: a lock wait is not a rate-limit
     attempt, and spending one on the other would make either failure arrive
-    early.
+    early. Neither is spent by a 5xx or transport retry.
 
     (The name predates the 423 handling and is kept because every client
     imports it.)
@@ -107,14 +319,33 @@ def retry_on_429(func):
     async def wrapper(*args, **kwargs):
         retries = 0
         lock_retries = 0
+        method, operation = _describe_operation(func, args, kwargs)
+        idempotent = kwargs.pop("idempotent", None)
+        if idempotent is None:
+            idempotent = method is not None and method.upper() in IDEMPOTENT_METHODS
+        budget = kwargs.pop("retry_budget", None)
+        if budget is None:
+            app = getattr(args[0], "app_name", None) if args else None
+            budget = ServerErrorRetryBudget(operation=operation, app=app)
+
+        def should_retry(error: Exception) -> bool:
+            return _is_retryable_failure(error) and (
+                idempotent or not is_ambiguous_failure(error)
+            )
 
         while True:
             try:
                 retries += 1
+                budget.record_attempt()
                 response = await func(*args, **kwargs)
                 break
 
             except HTTPStatusError as e:
+                if should_retry(e):
+                    # A server-error wait is not a rate-limit attempt.
+                    retries -= 1
+                    await budget.wait_or_raise(e)
+                    continue
                 # If we get a '429 Client Error: Too Many Requests'
                 # error we wait a couple of seconds and do a retry
                 if e.response.status_code == codes.TOO_MANY_REQUESTS:
@@ -182,6 +413,10 @@ def retry_on_429(func):
                     )
                     raise
             except RequestError as e:
+                if should_retry(e):
+                    retries -= 1
+                    await budget.wait_or_raise(e)
+                    continue
                 logger.warning(
                     "RequestError %s: %s, Number of attempts: %s",
                     e.request.url,

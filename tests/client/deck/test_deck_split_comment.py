@@ -1,5 +1,8 @@
 """Unit tests for posting over-length Deck comments as threaded parts."""
 
+import json
+from datetime import datetime, timezone
+
 import httpx2
 import pytest
 from nextcloud_client.comments import COMMENT_MAX_LENGTH
@@ -146,3 +149,169 @@ async def test_failure_on_part_1_reports_nothing_posted(deck):
 
     assert excinfo.value.posted == []
     assert excinfo.value.failed_part == 1
+
+
+async def test_resume_posts_only_the_remaining_parts(deck):
+    parts = split_comment(long_message(3))
+    assert len(parts) == 3
+    part1 = comment(301)
+    deck.create_comment.side_effect = [comment(302), comment(303)]
+
+    posted = await deck.create_split_comment(42, long_message(3), resume_from=[part1])
+
+    assert [c.id for c in posted] == [301, 302, 303]
+    calls = deck.create_comment.await_args_list
+    assert [c.args for c in calls] == [(42, part) for part in parts[1:]]
+    assert [c.kwargs["parent_id"] for c in calls] == [301, 301]
+
+
+@pytest.mark.parametrize("posted_count", [0, 3, 4])
+async def test_resume_with_empty_or_too_long_list_posts_nothing(deck, posted_count):
+    resume_from = [comment(300 + i) for i in range(posted_count)]
+
+    with pytest.raises(ValueError, match="resume_from"):
+        await deck.create_split_comment(42, long_message(3), resume_from=resume_from)
+
+    deck.create_comment.assert_not_awaited()
+
+
+async def test_failed_resume_reports_every_posted_part(deck):
+    cause = http_error(403)
+    deck.create_comment.side_effect = [comment(302), cause]
+
+    with pytest.raises(PartialSplitCommentError) as excinfo:
+        await deck.create_split_comment(42, long_message(3), resume_from=[comment(301)])
+
+    assert [c.id for c in excinfo.value.posted] == [301, 302]
+    assert (excinfo.value.failed_part, excinfo.value.total_parts) == (3, 3)
+
+
+# DeckClient.create_comment retries (through a mock transport) ----------------
+
+
+class _CommentServer:
+    """A Deck comments endpoint that stores POSTs and can fail on cue.
+
+    ``post_failures`` maps a 1-based POST number to the status to answer it
+    with; ``store_on_failure`` decides whether a failed POST is stored anyway
+    (the "landed but the reply was lost" case).
+    """
+
+    def __init__(self, post_failures=None, *, store_on_failure=False):
+        self.post_failures = dict(post_failures or {})
+        self.store_on_failure = store_on_failure
+        self.posts: list[dict] = []
+        self.stored: list[dict] = []
+        self.gets = 0
+
+    def __call__(self, request: httpx2.Request) -> httpx2.Response:
+        if request.method == "GET":
+            self.gets += 1
+            return httpx2.Response(
+                200, json={"ocs": {"data": list(reversed(self.stored))}}
+            )
+        body = json.loads(request.content)
+        self.posts.append(body)
+        failure = self.post_failures.get(len(self.posts))
+        if failure is None or self.store_on_failure:
+            self.stored.append(self._comment(body))
+        if failure is not None:
+            return httpx2.Response(failure)
+        return httpx2.Response(200, json={"ocs": {"data": self.stored[-1]}})
+
+    def _comment(self, body: dict) -> dict:
+        parent = body.get("parentId")
+        return {
+            "id": 300 + len(self.stored) + 1,
+            "objectId": 42,
+            "message": body["message"].strip(),
+            "actorId": "alice",
+            "actorType": "users",
+            "actorDisplayName": "Alice",
+            "creationDateTime": datetime.now(timezone.utc).isoformat(),
+            "mentions": [],
+            "replyTo": {"id": parent} if parent is not None else None,
+        }
+
+
+@pytest.fixture
+def no_sleep(mocker):
+    return mocker.patch("nextcloud_client.base.anyio.sleep")
+
+
+async def _with_server(server: _CommentServer, action):
+    transport = httpx2.MockTransport(server)
+    async with httpx2.AsyncClient(
+        transport=transport, base_url="https://nc.example"
+    ) as http:
+        return await action(DeckClient(http, "alice"))
+
+
+async def test_comment_stored_despite_504_is_not_posted_twice(no_sleep):
+    server = _CommentServer({1: 504}, store_on_failure=True)
+
+    result = await _with_server(
+        server, lambda deck: deck.create_comment(42, "Status update ", parent_id=7)
+    )
+
+    assert len(server.posts) == 1
+    assert server.gets == 1
+    assert result.id == server.stored[0]["id"]
+    assert len(server.stored) == 1
+
+
+async def test_comment_not_stored_after_504_is_posted_again(no_sleep):
+    server = _CommentServer({1: 504})
+
+    result = await _with_server(
+        server, lambda deck: deck.create_comment(42, "Status update")
+    )
+
+    assert len(server.posts) == 2
+    assert server.gets == 1
+    assert result.id == server.stored[-1]["id"]
+    assert len(server.stored) == 1
+
+
+async def test_comment_from_another_parent_does_not_count_as_landed(no_sleep):
+    server = _CommentServer({2: 504})
+
+    async def action(deck):
+        await deck.create_comment(42, "Same text", parent_id=1)
+        return await deck.create_comment(42, "Same text", parent_id=2)
+
+    result = await _with_server(server, action)
+
+    assert len(server.posts) == 3
+    assert result.replyTo == {"id": 2}
+
+
+async def test_failed_landed_check_raises_the_original_error(no_sleep, mocker):
+    server = _CommentServer({1: 504})
+
+    async def action(deck):
+        mocker.patch.object(deck, "get_comments", side_effect=http_error(403))
+        return await deck.create_comment(42, "Status update")
+
+    with pytest.raises(httpx2.HTTPStatusError) as excinfo:
+        await _with_server(server, action)
+
+    assert excinfo.value.response.status_code == 504
+    assert len(server.posts) == 1
+
+
+async def test_split_part_failing_once_with_503_is_retried_in_place(no_sleep):
+    server = _CommentServer({2: 503})
+
+    posted = await _with_server(
+        server, lambda deck: deck.create_split_comment(42, long_message(3))
+    )
+
+    assert len(posted) == 3
+    part1_id = posted[0].id
+    parts = split_comment(long_message(3))
+    sent = [p["message"] for p in server.posts]
+    assert sent.count(parts[0]) == 1
+    assert sent == [parts[0], parts[1], parts[1], parts[2]]
+    assert [p.get("parentId") for p in server.posts[1:]] == [part1_id] * 3
+    assert len(server.stored) == 3
