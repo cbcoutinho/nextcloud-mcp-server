@@ -89,8 +89,73 @@ async def _all_albums(client: "NextcloudClient") -> list[PhotoAlbum]:
     return own + shared
 
 
+async def _file_albums(client: "NextcloudClient", file_id: int) -> FileAlbumsResponse:
+    albums = await _all_albums(client)
+    matches: list[tuple[PhotoAlbum, AlbumFile]] = []
+    # Any failure propagates: a partial answer would look like "not in it".
+    for album in albums:
+        entries = await _album_files(client, album.name, album.shared_with_you)
+        matches += [(album, e) for e in entries if e.file_id == file_id]
+    shown = await _visible(client, [entry for _, entry in matches])
+    return FileAlbumsResponse(
+        file_id=file_id,
+        albums=[
+            FileAlbum(**album.model_dump(), origin=entry.origin)
+            for album, entry in matches
+            if entry in shown
+        ],
+        albums_checked=len(albums),
+    )
+
+
+async def _add_file(
+    client: "NextcloudClient", album: str, path: str
+) -> AlbumFileChangeResponse:
+    info = await resolve_tool_file_info(
+        client.webdav, path, f"{path!r} is a folder; add its files one at a time"
+    )
+    file_id = int(info["id"])
+    # Also proves the album exists before anything is sent to it.
+    entries = await _album_files(client, album)
+    present = any(e.file_id == file_id for e in entries)
+    if not present:
+        await _call(
+            client.photos.add_file(album, path),
+            f"add {path!r} to album {album!r}",
+            status_403=f"Only your own files can be added to albums: {path!r}",
+            status_409=f"{path!r} is already in album {album!r}",
+        )
+    return AlbumFileChangeResponse(album=album, file_id=file_id, changed=not present)
+
+
+async def _remove_file(
+    client: "NextcloudClient", album: str, file_id: int
+) -> AlbumFileChangeResponse:
+    matches = [e for e in await _album_files(client, album) if e.file_id == file_id]
+    entry = next(iter(await _visible(client, matches)), None)
+    if entry is None:
+        if matches:
+            raise ToolError(f"File {file_id} not found in album {album!r}")
+        return AlbumFileChangeResponse(album=album, file_id=file_id, changed=False)
+    if entry.origin not in (None, "user"):
+        raise ToolError(
+            f"File {file_id} is in album {album!r} because of an album "
+            "filter, so it cannot be removed by hand"
+        )
+    await _call(
+        client.photos.remove_file(album, file_id, entry.name),
+        f"remove file {file_id} from album {album!r}",
+    )
+    return AlbumFileChangeResponse(album=album, file_id=file_id, changed=True)
+
+
 def configure_photos_tools(mcp: MCPServer) -> None:
     """Configure Photos album MCP tools."""
+    _register_read_tools(mcp)
+    _register_write_tools(mcp)
+
+
+def _register_read_tools(mcp: MCPServer) -> None:
 
     @mcp.tool(
         title="List Photo Albums",
@@ -156,25 +221,10 @@ def configure_photos_tools(mcp: MCPServer) -> None:
         Args:
             file_id: Nextcloud file id
         """
-        client = await get_client(ctx)
-        albums = await _all_albums(client)
-        matches: list[tuple[PhotoAlbum, AlbumFile]] = []
-        # Any failure propagates: a partial answer would look like "not in it".
-        for album in albums:
-            for entry in await _album_files(client, album.name, album.shared_with_you):
-                if entry.file_id == file_id:
-                    matches.append((album, entry))
-        shown = await _visible(client, [entry for _, entry in matches])
-        return FileAlbumsResponse(
-            file_id=file_id,
-            albums=[
-                FileAlbum(**album.model_dump(), origin=entry.origin)
-                for album, entry in matches
-                if entry in shown
-            ],
-            albums_checked=len(albums),
-        )
+        return await _file_albums(await get_client(ctx), file_id)
 
+
+def _register_write_tools(mcp: MCPServer) -> None:
     @mcp.tool(
         title="Create Photo Album",
         annotations=ToolAnnotations(idempotent_hint=False, open_world_hint=True),
@@ -263,24 +313,7 @@ def configure_photos_tools(mcp: MCPServer) -> None:
             album: Album name, from nc_photos_list_albums
             path: Path of the file in your files
         """
-        client = await get_client(ctx)
-        info = await resolve_tool_file_info(
-            client.webdav, path, f"{path!r} is a folder; add its files one at a time"
-        )
-        file_id = int(info["id"])
-        # Also proves the album exists before anything is sent to it.
-        entries = await _album_files(client, album)
-        present = any(e.file_id == file_id for e in entries)
-        if not present:
-            await _call(
-                client.photos.add_file(album, path),
-                f"add {path!r} to album {album!r}",
-                status_403=f"Only your own files can be added to albums: {path!r}",
-                status_409=f"{path!r} is already in album {album!r}",
-            )
-        return AlbumFileChangeResponse(
-            album=album, file_id=file_id, changed=not present
-        )
+        return await _add_file(await get_client(ctx), album, path)
 
     @mcp.tool(
         title="Remove File from Album",
@@ -299,21 +332,4 @@ def configure_photos_tools(mcp: MCPServer) -> None:
             album: Album name, from nc_photos_list_albums
             file_id: Nextcloud file id, from nc_photos_list_album_files
         """
-        client = await get_client(ctx)
-        matches = [e for e in await _album_files(client, album) if e.file_id == file_id]
-        entry = next(iter(await _visible(client, matches)), None)
-        if matches and entry is None:
-            raise ToolError(f"File {file_id} not found in album {album!r}")
-        if entry is not None:
-            if entry.origin not in (None, "user"):
-                raise ToolError(
-                    f"File {file_id} is in album {album!r} because of an album "
-                    "filter, so it cannot be removed by hand"
-                )
-            await _call(
-                client.photos.remove_file(album, file_id, entry.name),
-                f"remove file {file_id} from album {album!r}",
-            )
-        return AlbumFileChangeResponse(
-            album=album, file_id=file_id, changed=entry is not None
-        )
+        return await _remove_file(await get_client(ctx), album, file_id)
