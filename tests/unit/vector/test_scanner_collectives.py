@@ -13,8 +13,13 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from nextcloud_mcp_server.server import tag_exclusion
+from nextcloud_mcp_server.vector import eviction as eviction_mod
 from nextcloud_mcp_server.vector import scanner as scanner_mod
-from nextcloud_mcp_server.vector.scanner import scan_collective_pages
+from nextcloud_mcp_server.vector.scanner import (
+    AllowlistUnavailable,
+    scan_collective_pages,
+)
 from tests.unit.vector.test_shared_text_dedup import (  # noqa: F401 (fixture)
     ALICE,
     BOB,
@@ -26,6 +31,8 @@ pytestmark = pytest.mark.unit
 
 PAGE_ID = "501"  # the harness's visible_to() looks this id up
 COLLECTIVE_ID = 9
+PAGE_FOLDER = "Collectives/Team/Ops"  # invented
+EXCLUDED_TAG, ALLOWED_TAG = "no-ai", "ai-ok"
 
 
 class _PageEnv(_Env):
@@ -33,13 +40,40 @@ class _PageEnv(_Env):
 
     trashed = False
     listing_fails = False
+    # System-tag state the WebDAV stand-in reports: tagged paths per tag name.
+    tagged: dict[str, list[str]] = {}
+    tag_lookup_fails = False
 
     def page(self) -> dict:
         return {
             "id": int(PAGE_ID),
+            "title": "Runbook",
+            "fileName": "Runbook.md",
+            "filePath": "Ops",
+            "collectivePath": "Collectives/Team",
+            "parentId": 0,
+            "size": 10,
             "timestamp": self.card_modified,
             "trashTimestamp": 1700000000 if self.trashed else None,
         }
+
+    def webdav(self) -> SimpleNamespace:
+        names = sorted(self.tagged)
+
+        async def get_tag_by_name(name: str) -> dict | None:
+            if self.tag_lookup_fails:
+                raise RuntimeError("systemtags unavailable")
+            return {"id": names.index(name)} if name in names else None
+
+        async def get_files_by_tag(tag_id: int) -> list[dict]:
+            return [
+                {"path": p, "is_directory": True} for p in self.tagged[names[tag_id]]
+            ]
+
+        return SimpleNamespace(
+            get_tag_by_name=AsyncMock(side_effect=get_tag_by_name),
+            get_files_by_tag=AsyncMock(side_effect=get_files_by_tag),
+        )
 
     def nc_client(self, user_id: str) -> SimpleNamespace:
         pages = [self.page()] if self.visible[user_id] else []
@@ -53,7 +87,8 @@ class _PageEnv(_Env):
             collectives=SimpleNamespace(
                 get_collectives=AsyncMock(return_value=[{"id": COLLECTIVE_ID}]),
                 get_pages=get_pages,
-            )
+            ),
+            webdav=self.webdav(),
         )
 
     async def scan(self, user_id: str, *, initial_sync: bool = False) -> None:
@@ -69,6 +104,24 @@ class _PageEnv(_Env):
 @pytest.fixture
 def pages(env: _Env) -> _PageEnv:  # noqa: F811
     return _PageEnv(env.client, env.settings)
+
+
+@pytest.fixture
+def tag_policy(pages: _PageEnv, monkeypatch):
+    """Set EXCLUDED_TAGS / ALLOWED_TAGS; eviction writes to the harness."""
+    monkeypatch.setattr(
+        eviction_mod, "get_qdrant_client", AsyncMock(return_value=pages.client)
+    )
+    monkeypatch.setattr(eviction_mod, "get_settings", lambda: pages.settings)
+
+    def _set(*, excluded: str = "", allowed: str = "") -> None:
+        monkeypatch.setattr(
+            tag_exclusion,
+            "get_settings",
+            lambda: SimpleNamespace(excluded_tags=excluded, allowed_tags=allowed),
+        )
+
+    return _set
 
 
 async def test_page_task_carries_its_collective(pages: _PageEnv) -> None:
@@ -136,3 +189,69 @@ async def test_failed_listing_does_not_start_deletion(pages: _PageEnv) -> None:
 
     assert scanner_mod._potentially_deleted == {}
     assert await pages.visible_to(ALICE)
+
+
+# --- EXCLUDED_TAGS / ALLOWED_TAGS ---
+
+
+async def test_page_in_an_excluded_folder_is_not_queued(
+    pages: _PageEnv, tag_policy
+) -> None:
+    tag_policy(excluded=EXCLUDED_TAG)
+    pages.tagged = {EXCLUDED_TAG: [PAGE_FOLDER]}
+
+    await pages.scan(ALICE, initial_sync=True)
+
+    assert pages.queue.tasks == []
+
+
+async def test_page_outside_the_allowlist_is_not_queued(
+    pages: _PageEnv, tag_policy
+) -> None:
+    tag_policy(allowed=ALLOWED_TAG)
+    pages.tagged = {ALLOWED_TAG: ["Collectives/Team/Other"]}
+
+    await pages.scan(ALICE, initial_sync=True)
+
+    assert pages.queue.tasks == []
+
+
+async def test_page_inside_the_allowlist_is_queued(pages: _PageEnv, tag_policy) -> None:
+    tag_policy(allowed=ALLOWED_TAG)
+    pages.tagged = {ALLOWED_TAG: [PAGE_FOLDER]}
+
+    await pages.scan(ALICE, initial_sync=True)
+
+    assert [t.doc_id for t in pages.queue.tasks] == [PAGE_ID]
+
+
+async def test_unresolvable_allowlist_queues_nothing_and_deletes_nothing(
+    pages: _PageEnv, tag_policy
+) -> None:
+    await pages.round(ALICE)
+    tag_policy(allowed=ALLOWED_TAG)
+    pages.tagged = {ALLOWED_TAG: [PAGE_FOLDER]}
+    pages.tag_lookup_fails = True
+    pages.card_modified += 50  # would be re-queued if the scan ran
+
+    with pytest.raises(AllowlistUnavailable):
+        await pages.scan(ALICE)
+
+    assert pages.queue.tasks == []
+    assert scanner_mod._potentially_deleted == {}
+    assert await pages.visible_to(ALICE)
+
+
+async def test_indexed_page_tagged_later_is_evicted_for_every_reader(
+    pages: _PageEnv, tag_policy
+) -> None:
+    await pages.round(ALICE, BOB)
+    assert await pages.visible_to(BOB)
+    tag_policy(excluded=EXCLUDED_TAG)
+    pages.tagged = {EXCLUDED_TAG: [PAGE_FOLDER]}
+
+    await pages.scan(ALICE)
+
+    assert pages.queue.tasks == []
+    assert not await pages.visible_to(ALICE)
+    assert not await pages.visible_to(BOB)
