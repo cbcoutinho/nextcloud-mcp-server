@@ -94,6 +94,7 @@ async def test_an_unreachable_item_is_an_error(stub, mocker):
         ("deck_card", "deck.read"),
         ("news_item", "news.read"),
         ("mail_message", "mail.read"),
+        ("collective_page", "collectives.read"),
     ],
 )
 async def test_each_type_needs_its_apps_read_scope(stub, mocker, doc_type, scope):
@@ -137,10 +138,10 @@ def test_the_record_view_is_read_only_and_self_contained():
     assert tool.meta[EFFECT_META_KEY] == "read"
     # Hosts mint the call's token from these (Astrolabe drops a tool publishing
     # none); the tool checks the one each doc_type needs.
-    scopes = ["deck.read", "mail.read", "news.read", "notes.read"]
+    scopes = ["collectives.read", "deck.read", "mail.read", "news.read", "notes.read"]
     assert tool.meta[SCOPES_META_KEY] == scopes
     assert res_meta(apps)[SCOPES_META_KEY] == scopes
-    assert get_required_scopes(tool.fn) == []  # not all four at once
+    assert get_required_scopes(tool.fn) == []  # not all of them at once
     html = apps.resources()[0].resource.text
     assert (
         "const mcpBridge" in html
@@ -159,7 +160,8 @@ def res_meta(apps):
     ("user_scopes", "visible"),
     [
         ({"openid", "profile"}, False),  # no read scope: hidden, like require_scopes
-        ({"openid", "mail.read"}, True),  # one of the four is enough
+        ({"openid", "mail.read"}, True),  # one of them is enough
+        ({"openid", "collectives.read"}, True),
         ({"notes.read", "deck.read", "news.read", "mail.read"}, True),
     ],
 )
@@ -240,3 +242,54 @@ async def test_card_deep_link_needs_no_capability_lookup(stub, mocker):
     sc = (await _open(mocker, doc_type="deck_card", doc_id=3)).structured_content
     assert sc["deep_link"] == "https://nc.example/index.php/apps/deck/card/3"
     stub.client.capabilities.assert_not_awaited()
+
+
+PAGE = "Tide tables\n\nHigh water at noon"
+
+
+async def test_collective_page_opens_with_its_collectives_link(stub, mocker):
+    capabilities.clear_cache()
+    stub.fetch.return_value = PAGE
+    stub.client.capabilities = mocker.AsyncMock(return_value=_capabilities(True))
+    resolve = mocker.patch.object(
+        rv, "resolve_collective_id", mocker.AsyncMock(return_value=7)
+    )
+    try:
+        res = await _open(mocker, doc_type="collective_page", doc_id=901)
+    finally:
+        capabilities.clear_cache()
+    sc = res.structured_content
+    assert (sc["doc_type"], sc["title"], sc["text"]) == (
+        "collective_page",
+        "Tide tables",
+        PAGE,
+    )
+    assert sc["deep_link"] == "https://nc.example/apps/collectives/c-7/p-901"
+    stub.fetch.assert_awaited_once_with(stub.client, "901", "collective_page", "alice")
+    resolve.assert_awaited_once_with(stub.client, "alice", "901", None)
+
+
+async def test_collective_page_without_a_known_collective_has_no_link(stub, mocker):
+    stub.fetch.return_value = PAGE
+    mocker.patch.object(
+        rv, "resolve_collective_id", mocker.AsyncMock(return_value=None)
+    )
+    sc = (
+        await _open(mocker, doc_type="collective_page", doc_id=901)
+    ).structured_content
+    assert sc["deep_link"] is None
+
+
+async def test_collective_page_needs_collectives_read(stub, mocker):
+    rv.check_scopes.return_value = (False, {"collectives.read"})
+    with pytest.raises(InsufficientScopeError, match="collectives.read"):
+        await _open(mocker, doc_type="collective_page", doc_id=901)
+    stub.fetch.assert_not_awaited()
+
+
+def test_open_record_lists_collective_page_in_its_doc_type_enum():
+    """Astrolabe opens a page in the record viewer only when this enum has it."""
+    from mcp.server.mcpserver.tools import Tool
+
+    schema = Tool.from_function(rv.open_record).parameters["properties"]["doc_type"]
+    assert "collective_page" in schema["enum"]
