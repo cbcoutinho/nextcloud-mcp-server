@@ -5,6 +5,15 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.251.0 (2026-12-08)
+
+### Feat
+
+- **record-viewer**: open Collectives pages with open_record
+- **vector-sync**: coalesce webhook saves to one Collectives page
+- **vector-sync**: resolve a missing collective id for webhook pages
+- **vector-sync**: map Collectives-marked webhook events to collective_page tasks
+
 ## v0.250.1 (2026-12-08)
 
 ### Fix
