@@ -5,6 +5,25 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.249.0 (2026-12-08)
+
+### BREAKING CHANGE
+
+- AccessToken.resource (and any app password stored
+under it) now key on the Nextcloud canonical UID instead of the raw
+OIDC sub/preferred_username claim on external-IdP deployments where
+they differ. Rows already provisioned under the raw claim (server/
+auth_tools.py, auth/provision_routes.py) become unreachable under the
+new key; affected users see NotProvisionedError until they
+re-provision their app password.
+
+### Fix
+
+- **auth**: key login-flow clients on the Nextcloud UID, not the loginName
+- **auth**: key every identity on the Nextcloud UID behind an external IdP
+- **auth**: adapt #1357 to httpx2 and shared OCS header
+- **auth**: resolve OIDC sub claim to the Nextcloud canonical UID
+
 ## v0.248.0 (2026-12-07)
 
 ### Feat
