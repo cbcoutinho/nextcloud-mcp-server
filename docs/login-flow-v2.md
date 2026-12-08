@@ -337,6 +337,12 @@ ADR-002 already requires). Without it the caller's UID cannot be established and
 provisioning fails closed. Note that no token claim can substitute: with
 `user_oidc --unique-uid` the Nextcloud UID is a hash of the IdP `sub`.
 
+Once stored, the `loginName` is used only as the app password's credential.
+Everything that identifies the user (search filters, share scope, verify-on-read,
+the background indexer) uses the canonical UID. Users can therefore complete
+Login Flow with whatever Nextcloud accepts at its login screen: their UID, an
+email address, or an LDAP login.
+
 A grant that does not match — or that cannot be verified at all — is refused:
 nothing is stored, and the app password it produced is revoked. Both the browser
 route and the MCP tools go through this check.
