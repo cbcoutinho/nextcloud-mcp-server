@@ -43,6 +43,10 @@ class _PageEnv(_Env):
     # System-tag state the WebDAV stand-in reports: tagged paths per tag name.
     tagged: dict[str, list[str]] = {}
     tag_lookup_fails = False
+    # Collectives tags: the IDs on the page, and the collective's tag list.
+    page_tags: tuple[int, ...] = ()
+    collective_tags = ({"id": 7, "name": EXCLUDED_TAG}, {"id": 8, "name": ALLOWED_TAG})
+    tag_list_fails = False
 
     def page(self) -> dict:
         return {
@@ -55,6 +59,7 @@ class _PageEnv(_Env):
             "size": 10,
             "timestamp": self.card_modified,
             "trashTimestamp": 1700000000 if self.trashed else None,
+            "tags": list(self.page_tags),
         }
 
     def webdav(self) -> SimpleNamespace:
@@ -87,6 +92,12 @@ class _PageEnv(_Env):
             collectives=SimpleNamespace(
                 get_collectives=AsyncMock(return_value=[{"id": COLLECTIVE_ID}]),
                 get_pages=get_pages,
+                get_tags=AsyncMock(
+                    side_effect=RuntimeError("tags unavailable")
+                    if self.tag_list_fails
+                    else None,
+                    return_value=list(self.collective_tags),
+                ),
             ),
             webdav=self.webdav(),
         )
@@ -255,3 +266,82 @@ async def test_indexed_page_tagged_later_is_evicted_for_every_reader(
     assert pages.queue.tasks == []
     assert not await pages.visible_to(ALICE)
     assert not await pages.visible_to(BOB)
+
+
+# --- Collectives tags: the second source of a page's tags ---
+
+EXCLUDED_TAG_ID, ALLOWED_TAG_ID = 7, 8
+
+
+async def test_page_with_an_excluded_collectives_tag_is_not_queued(
+    pages: _PageEnv, tag_policy
+) -> None:
+    tag_policy(excluded=EXCLUDED_TAG)
+    pages.page_tags = (EXCLUDED_TAG_ID,)
+
+    await pages.scan(ALICE, initial_sync=True)
+
+    assert pages.queue.tasks == []
+
+
+async def test_page_with_an_allowed_collectives_tag_only_is_queued(
+    pages: _PageEnv, tag_policy
+) -> None:
+    tag_policy(allowed=ALLOWED_TAG)
+    pages.tagged = {ALLOWED_TAG: ["Collectives/Team/Other"]}
+    pages.page_tags = (ALLOWED_TAG_ID,)
+
+    await pages.scan(ALICE, initial_sync=True)
+
+    assert [t.doc_id for t in pages.queue.tasks] == [PAGE_ID]
+
+
+async def test_indexed_page_given_an_excluded_collectives_tag_is_evicted(
+    pages: _PageEnv, tag_policy
+) -> None:
+    await pages.round(ALICE, BOB)
+    tag_policy(excluded=EXCLUDED_TAG)
+    pages.page_tags = (EXCLUDED_TAG_ID,)
+
+    await pages.scan(ALICE)
+
+    assert pages.queue.tasks == []
+    assert not await pages.visible_to(ALICE)
+    assert not await pages.visible_to(BOB)
+
+
+async def test_unfetchable_tag_list_queues_nothing_and_deletes_nothing(
+    pages: _PageEnv, tag_policy
+) -> None:
+    await pages.round(ALICE)
+    tag_policy(excluded=EXCLUDED_TAG)
+    pages.page_tags = (ALLOWED_TAG_ID,)
+    pages.tag_list_fails = True
+    pages.card_modified += 50  # would be re-queued if the scan ran
+
+    with pytest.raises(AllowlistUnavailable):
+        await pages.scan(ALICE)
+
+    assert pages.queue.tasks == []
+    assert scanner_mod._potentially_deleted == {}
+    assert await pages.visible_to(ALICE)
+
+
+async def test_without_tag_settings_no_tag_list_is_fetched(
+    pages: _PageEnv, tag_policy
+) -> None:
+    tag_policy()
+    pages.page_tags = (EXCLUDED_TAG_ID,)
+    client = pages.nc_client(ALICE)
+
+    await scan_collective_pages(
+        user_id=ALICE,
+        send_stream=pages.queue,  # type: ignore[arg-type]
+        nc_client=client,  # type: ignore[arg-type]
+        initial_sync=True,
+        scan_id=1,
+    )
+
+    assert [t.doc_id for t in pages.queue.tasks] == [PAGE_ID]
+    client.collectives.get_tags.assert_not_awaited()
+    client.webdav.get_tag_by_name.assert_not_awaited()

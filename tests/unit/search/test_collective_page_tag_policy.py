@@ -20,6 +20,7 @@ from nextcloud_mcp_server.search.verification import (
 )
 from nextcloud_mcp_server.vector.collective_content import (
     CollectivePageDenied,
+    CollectivePagePolicyUnavailable,
     fetch_collective_page,
 )
 
@@ -45,6 +46,17 @@ def _page(page_id: int, folder: str) -> dict:
 
 
 PAGES = {DENIED_ID: _page(DENIED_ID, "Restricted"), OPEN_ID: _page(OPEN_ID, "Open")}
+TAGGED_ID = 14  # in an open folder, carrying the excluded name as a Collectives tag
+EXCLUDED_TAG_ID, OTHER_TAG_ID = 7, 9
+COLLECTIVE_TAGS = [
+    {"id": EXCLUDED_TAG_ID, "collectiveId": COLLECTIVE_ID, "name": "no-ai"},
+    {"id": OTHER_TAG_ID, "collectiveId": COLLECTIVE_ID, "name": "misc"},
+]
+TAGGED_PAGES = {
+    **PAGES,
+    OPEN_ID: {**PAGES[OPEN_ID], "tags": [OTHER_TAG_ID]},
+    TAGGED_ID: {**_page(TAGGED_ID, "Open"), "tags": [EXCLUDED_TAG_ID]},
+}
 
 
 def _result(page_id: int) -> SearchResult:
@@ -79,6 +91,7 @@ def client(tag_lookup) -> SimpleNamespace:
         collectives=SimpleNamespace(
             get_pages=AsyncMock(return_value=list(PAGES.values())),
             get_page=AsyncMock(side_effect=lambda _c, page_id: PAGES[page_id]),
+            get_tags=AsyncMock(return_value=COLLECTIVE_TAGS),
         ),
         webdav=SimpleNamespace(
             get_tag_by_name=AsyncMock(side_effect=get_tag_by_name),
@@ -203,7 +216,15 @@ async def test_context_expansion_returns_no_text_for_a_denied_page(
 # --- processor ---
 
 
-async def test_processor_skips_and_evicts_a_denied_page(client, excluded, mocker):
+@pytest.mark.parametrize(
+    "page_id",
+    [DENIED_ID, TAGGED_ID],
+    ids=["excluded-system-tag", "excluded-collectives-tag"],
+)
+async def test_processor_skips_and_evicts_a_denied_page(
+    client, excluded, mocker, page_id
+):
+    client.collectives.get_page.side_effect = lambda _c, pid: TAGGED_PAGES[pid]
     from nextcloud_mcp_server.vector import processor
     from nextcloud_mcp_server.vector.scanner import DocumentTask
 
@@ -219,7 +240,7 @@ async def test_processor_skips_and_evicts_a_denied_page(client, excluded, mocker
     skipped = mocker.patch.object(processor, "record_vector_sync_processing")
     task = DocumentTask(
         user_id="alice",
-        doc_id=str(DENIED_ID),
+        doc_id=str(page_id),
         doc_type="collective_page",
         operation="index",
         modified_at=0,  # skips the shared-version claim, which needs Qdrant
@@ -230,5 +251,90 @@ async def test_processor_skips_and_evicts_a_denied_page(client, excluded, mocker
 
     client.webdav.read_file.assert_not_awaited()
     embed.assert_not_called()
-    evict.assert_awaited_once_with(str(DENIED_ID), "collective_page")
+    evict.assert_awaited_once_with(str(page_id), "collective_page")
     assert skipped.call_args.args[1] == "skipped"
+
+
+# --- Collectives tags: the second source of a page's tags ---
+
+
+@pytest.fixture
+def tagged(client) -> SimpleNamespace:
+    """Pages carrying Collectives tags; TAGGED_ID has the excluded name."""
+    client.collectives.get_pages.return_value = list(TAGGED_PAGES.values())
+    client.collectives.get_page.side_effect = lambda _c, page_id: TAGGED_PAGES[page_id]
+    return client
+
+
+async def test_search_drops_a_page_with_an_excluded_collectives_tag(
+    tagged, excluded, evictions
+):
+    kept, dropped = await verify_search_results(
+        tagged, [_result(TAGGED_ID), _result(OPEN_ID)], max_concurrent=5
+    )
+
+    assert [r.id for r in kept] == [str(OPEN_ID)]
+    assert dropped == 1
+    evictions.shared.assert_awaited_once_with(str(TAGGED_ID), "collective_page")
+    evictions.released.assert_not_awaited()
+    tagged.collectives.get_tags.assert_awaited_once_with(COLLECTIVE_ID)
+
+
+async def test_search_withholds_pages_without_eviction_when_the_tag_list_fails(
+    tagged, excluded, evictions
+):
+    tagged.collectives.get_tags.side_effect = RuntimeError("tags unavailable")
+
+    kept, dropped = await verify_search_results(
+        tagged, [_result(TAGGED_ID), _result(OPEN_ID)], max_concurrent=5
+    )
+
+    assert kept == []
+    assert dropped == 0
+    evictions.shared.assert_not_awaited()
+    evictions.released.assert_not_awaited()
+
+
+async def test_search_without_tag_settings_fetches_no_tag_list(tagged, evictions):
+    kept, _ = await verify_search_results(
+        tagged, [_result(TAGGED_ID), _result(OPEN_ID)], max_concurrent=5
+    )
+
+    assert {r.id for r in kept} == {str(TAGGED_ID), str(OPEN_ID)}
+    tagged.collectives.get_tags.assert_not_awaited()
+
+
+async def test_fetch_refuses_a_page_with_an_excluded_collectives_tag(tagged, excluded):
+    with pytest.raises(CollectivePageDenied):
+        await fetch_collective_page(tagged, COLLECTIVE_ID, TAGGED_ID)  # type: ignore[arg-type]
+
+    tagged.webdav.read_file.assert_not_awaited()
+
+
+async def test_fetch_reads_nothing_when_the_tag_list_fails(tagged, excluded):
+    tagged.collectives.get_tags.side_effect = RuntimeError("tags unavailable")
+
+    with pytest.raises(CollectivePagePolicyUnavailable):
+        await fetch_collective_page(tagged, COLLECTIVE_ID, OPEN_ID)  # type: ignore[arg-type]
+
+    tagged.webdav.read_file.assert_not_awaited()
+
+
+async def test_context_expansion_returns_no_text_for_a_collectives_tagged_page(
+    tagged, excluded, mocker
+):
+    from nextcloud_mcp_server.search import context
+
+    mocker.patch.object(
+        context, "_get_collective_id_from_qdrant", AsyncMock(return_value=COLLECTIVE_ID)
+    )
+
+    text = await context.fetch_document_text(
+        tagged,  # type: ignore[arg-type]
+        str(TAGGED_ID),
+        "collective_page",
+        "alice",
+    )
+
+    assert text is None
+    tagged.webdav.read_file.assert_not_awaited()
