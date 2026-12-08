@@ -21,10 +21,12 @@ Required environment:
   - ``PACT_PROVIDER_PACT_DIR`` — verify against a local directory of pacts.
 
 Optional:
-- ``PACT_WEBHOOK_SECRET`` — the provider's ``WEBHOOK_SECRET``. When set, every
-  replayed request carries ``Authorization: Bearer <secret>`` so the webhook
-  ingress interactions (``POST /webhooks/nextcloud``) are verified for real;
-  the public endpoints ignore the header.
+- ``PACT_WEBHOOK_SECRET`` — the provider's ``WEBHOOK_SECRET``, defaulting to
+  the one the compose ``mcp`` service uses when ``WEBHOOK_SECRET`` is not
+  overridden (what the ``provider`` job starts). Every replayed request
+  carries ``Authorization: Bearer <secret>`` so the webhook ingress
+  interactions (``POST /webhooks/nextcloud``) are verified for real; the
+  public endpoints ignore the header.
 - ``PACT_PROVIDER_VERSION`` — provider version (git SHA) to publish results under.
 - ``PACT_PROVIDER_BRANCH`` — provider branch for the published results.
 - ``PACT_PUBLISH_RESULTS=true`` — publish verification results to the broker.
@@ -50,7 +52,10 @@ _BROKER_URL = os.environ.get("PACT_BROKER")
 _BROKER_USERNAME = os.environ.get("PACT_USERNAME")
 _BROKER_PASSWORD = os.environ.get("PACT_PASSWORD")
 _LOCAL_PACT_DIR = os.environ.get("PACT_PROVIDER_PACT_DIR")
-_WEBHOOK_SECRET = os.environ.get("PACT_WEBHOOK_SECRET")
+# docker-compose.yml: WEBHOOK_SECRET=${WEBHOOK_SECRET:-dev-webhook-secret-change-me}.
+# A dev-only placeholder already public in that file, not a credential.
+_COMPOSE_WEBHOOK_SECRET = "dev-webhook-secret-change-me"  # noqa: S105
+_WEBHOOK_SECRET = os.environ.get("PACT_WEBHOOK_SECRET") or _COMPOSE_WEBHOOK_SECRET
 
 # A usable broker source needs the URL *and* its basic-auth credentials; gating
 # on all three keeps a misconfigured CI (broker set, creds missing) a clean skip
@@ -183,11 +188,6 @@ def _state_webhook_ingress_configured() -> None:
     timeout; anything else (404 unmounted, 401 secret mismatch) fails the
     state, since the interactions could not pass.
     """
-    if not _WEBHOOK_SECRET:
-        raise RuntimeError(
-            "PACT_WEBHOOK_SECRET is not set; the webhook interactions need the "
-            "provider's WEBHOOK_SECRET"
-        )
     probe = {
         "event": {"class": "OCA\\PactProbe\\Event\\NothingEvent"},
         "user": {"uid": "pact-probe", "displayName": "Pact probe"},
@@ -259,11 +259,10 @@ def test_verify_astrolabe_consumer_pacts() -> None:
     """Verify the MCP server honours every interaction astrolabe published."""
     verifier = Verifier(PROVIDER_NAME).add_transport(url=_PROVIDER_URL)
     verifier.state_handler(_dispatch_state, teardown=True)
-    if _WEBHOOK_SECRET:
-        # The webhook ingress authenticates with the shared secret; the public
-        # endpoints ignore the header, and the OAuth-authenticated ones ride
-        # the pending flow until the phase-4 token hook exists.
-        verifier.add_custom_header("Authorization", f"Bearer {_WEBHOOK_SECRET}")
+    # The webhook ingress authenticates with the shared secret; the public
+    # endpoints ignore the header, and the OAuth-authenticated ones ride the
+    # pending flow until the phase-4 token hook exists.
+    verifier.add_custom_header("Authorization", f"Bearer {_WEBHOOK_SECRET}")
 
     if _BROKER_READY:
         # selector=True to opt into pending pacts: a new/authenticated contract
