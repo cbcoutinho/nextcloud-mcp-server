@@ -416,6 +416,25 @@ async def get_file_access_policy(webdav: WebDAVClient) -> FileAccessPolicy:
     return await file_access_policy(webdav, await get_excluded_file_paths(webdav))
 
 
+def tag_policy_configured() -> bool:
+    """Whether ``EXCLUDED_TAGS`` or ``ALLOWED_TAGS`` is set (no request made)."""
+    return bool(get_excluded_tag_names() or get_allowed_tag_names())
+
+
+async def configured_file_access_policy(
+    webdav: WebDAVClient,
+) -> FileAccessPolicy | None:
+    """The :class:`FileAccessPolicy`, or ``None`` when neither list is set.
+
+    ``None`` means no check applies, and no request was made. The callers that
+    must fail closed (Collectives pages) tell "not configured" apart from "set
+    but resolved to nothing" with it. Lookup errors propagate to the caller.
+    """
+    if not tag_policy_configured():
+        return None
+    return await get_file_access_policy(webdav)
+
+
 def _normalise_path(path: str) -> str:
     """Canonicalise *path* for comparison against the excluded set.
 

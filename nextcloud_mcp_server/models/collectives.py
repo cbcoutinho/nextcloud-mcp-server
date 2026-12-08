@@ -2,7 +2,7 @@
 
 import re
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from .base import BaseResponse, StatusResponse
 
@@ -95,6 +95,16 @@ def page_file_path(page: PageInfo) -> str | None:
         return None
     parts = [page.collectivePath, page.filePath, page.fileName]
     return "/".join(p.strip("/") for p in parts if p)
+
+
+def page_record_path(raw_page: object) -> str | None:
+    """:func:`page_file_path` of a raw page record; ``None`` when unusable."""
+    if not isinstance(raw_page, dict):
+        return None
+    try:
+        return page_file_path(PageInfo(**raw_page))
+    except ValidationError:
+        return None
 
 
 class CollectiveTag(BaseModel):
