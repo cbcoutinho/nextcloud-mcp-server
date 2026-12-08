@@ -11,6 +11,7 @@ from urllib.parse import unquote
 
 import anyio
 from httpx2 import (
+    URL,
     AsyncClient,
     HTTPError,
     HTTPStatusError,
@@ -216,6 +217,19 @@ class BaseNextcloudClient(ABC):
     def _get_webdav_base_path(self) -> str:
         """Helper to get the base WebDAV path for the authenticated user."""
         return f"/remote.php/dav/files/{self._principal_or_username()}"
+
+    def _destination_uri(self, dav_path: str) -> str:
+        """Prefix a DAV path with the base URL's subpath, for use in headers.
+
+        The request URL is joined onto ``base_url``, so it keeps a subpath such
+        as ``/nextcloud``. Header values are sent as written, so ``Destination``
+        needs the subpath added or sabre rejects it with 403 "out of base uri".
+        """
+        base_url = getattr(self._client, "base_url", None)
+        if not isinstance(base_url, URL):
+            return dav_path
+        prefix = base_url.raw_path.decode("ascii").rstrip("/")
+        return f"{prefix}{dav_path}"
 
     async def _ensure_principal_id(self) -> None:
         """Discover the canonical DAV principal id via current-user-principal."""
