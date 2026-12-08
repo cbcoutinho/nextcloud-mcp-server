@@ -208,6 +208,9 @@ _DEFAULTS: dict[str, Any] = {
     "vector_sync_fast_concurrency": None,
     "vector_sync_structured_concurrency": None,
     "vector_sync_queue_max_size": 10000,
+    # Trailing-edge window that coalesces a burst of webhook saves to one
+    # Collectives page into one task; 0 disables (see vector/webhook_coalescer.py).
+    "vector_sync_webhook_coalesce_seconds": 5.0,
     "vector_sync_metrics_refresh_interval": 20,
     "vector_density_snapshot_enabled": True,
     "vector_density_snapshot_interval": 300,
@@ -835,6 +838,7 @@ _dynaconf = Dynaconf(
             },
         ),
         Validator("VECTOR_SYNC_QUEUE_MAX_SIZE", gte=1),
+        Validator("VECTOR_SYNC_WEBHOOK_COALESCE_SECONDS", gte=0),
         Validator("VECTOR_SYNC_METRICS_REFRESH_INTERVAL", gte=1),
         Validator("VECTOR_DENSITY_SNAPSHOT_INTERVAL", gte=1),
         Validator("VECTOR_DENSITY_SNAPSHOT_MAX_DOCUMENTS", gte=1),
@@ -1398,6 +1402,8 @@ class Settings:
     vector_sync_fast_concurrency: int | None = None
     vector_sync_structured_concurrency: int | None = None
     vector_sync_queue_max_size: int = 10000
+    # Webhook coalescing window for collective_page tasks (seconds, 0 = off).
+    vector_sync_webhook_coalesce_seconds: float = 5.0
     # Cadence for the periodic gauge publisher (vector/metrics_publisher.py):
     # outstanding-work + indexed documents/chunks. Decoupled from the consumer
     # so the gauges are correct on every deployment mode and queue backend.

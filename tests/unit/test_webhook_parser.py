@@ -185,6 +185,7 @@ _EVENT_CLASSES = [
     "OCP\\Files\\Events\\Node\\NodeCreatedEvent",
     "OCP\\Files\\Events\\Node\\NodeWrittenEvent",
     "OCP\\Files\\Events\\Node\\BeforeNodeDeletedEvent",
+    "OCP\\Files\\Events\\Node\\NodeRenamedEvent",
     "OCA\\Deck\\Event\\CardCreatedEvent",
     "OCA\\Deck\\Event\\CardUpdatedEvent",
     "OCA\\Deck\\Event\\CardDeletedEvent",
@@ -195,7 +196,8 @@ _EVENT_CLASSES = [
 _ids = st.integers() | st.text() | json_values
 _paths = (
     st.from_regex(
-        r"/[a-z]{1,5}/files/(Notes/)?[A-Za-z]{1,8}\.(md|pdf|txt)", fullmatch=True
+        r"/[a-z]{1,5}/files/(Notes/|\.attachments\.1/)?[A-Za-z]{1,8}\.(md|pdf|txt)",
+        fullmatch=True,
     )
     | json_values
 )
@@ -218,6 +220,14 @@ def webhook_payloads(draw):
                 "objectType": st.just("files") | json_values,
                 "objectId": _ids,
                 "boardId": _ids,
+                "target": st.fixed_dictionaries(
+                    {}, optional={"id": _ids, "path": _paths}
+                )
+                | json_values,
+                "collective": st.fixed_dictionaries(
+                    {}, optional={"source": st.just("collectives"), "id": _ids}
+                )
+                | json_values,
             },
         )
     )
@@ -267,7 +277,13 @@ def test_any_payload_yields_a_faithful_task_or_none(payload):
     assert task.operation in {"index", "delete"}
 
 
-_FILE_EVENT_CLASSES = [c for c in _EVENT_CLASSES if c.startswith("OCP\\Files\\")]
+# Created/Written/BeforeDeleted. A rename is only handled when Astrolabe marks
+# it as a Collectives page, so it is left out of the unmarked strategies.
+_FILE_EVENT_CLASSES = [
+    c
+    for c in _EVENT_CLASSES
+    if c.startswith("OCP\\Files\\") and not c.endswith("NodeRenamedEvent")
+]
 
 
 @st.composite
@@ -672,3 +688,245 @@ def test_pdf_inside_notes_folder_is_a_file_not_a_note():
 
     assert task is not None
     assert task.doc_type == "file"
+
+
+# --- Collectives pages (events marked by Astrolabe's collectives_sync preset) ---
+
+_CREATED = "OCP\\Files\\Events\\Node\\NodeCreatedEvent"
+_WRITTEN = "OCP\\Files\\Events\\Node\\NodeWrittenEvent"
+_RENAMED = "OCP\\Files\\Events\\Node\\NodeRenamedEvent"
+_DELETED = "OCP\\Files\\Events\\Node\\BeforeNodeDeletedEvent"
+_PAGE_PATH = "/alice/files/Collectives/Field Guide/Tide tables.md"
+
+
+def _marked(event_class: str, path: str, *, collective_id=None, node_id=901) -> dict:
+    collective: dict = {"source": "collectives"}
+    if collective_id is not None:
+        collective["id"] = collective_id
+    return {
+        "user": {"uid": "alice", "displayName": "Alice"},
+        "time": 1765000000,
+        "event": {
+            "class": event_class,
+            "node": {"id": node_id, "path": path},
+            "collective": collective,
+        },
+    }
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("event_class", [_CREATED, _WRITTEN])
+def test_marked_page_event_with_collective_id_yields_collective_page(event_class):
+    task = extract_document_task(_marked(event_class, _PAGE_PATH, collective_id=7))
+
+    assert task is not None
+    assert (task.doc_type, task.doc_id, task.operation, task.user_id) == (
+        "collective_page",
+        "901",
+        "index",
+        "alice",
+    )
+    assert task.modified_at == 1765000000
+    assert task.metadata == {"collective_id": 7}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("event_class", [_CREATED, _WRITTEN])
+def test_marked_page_event_without_collective_id_has_no_metadata(event_class):
+    task = extract_document_task(_marked(event_class, _PAGE_PATH))
+
+    assert task is not None
+    assert task.doc_type == "collective_page"
+    assert task.metadata is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("bad_id", [0, -3, None, "7", True, 1.5])
+def test_unusable_collective_id_is_treated_as_absent(bad_id):
+    payload = _marked(_WRITTEN, _PAGE_PATH)
+    payload["event"]["collective"]["id"] = bad_id
+
+    task = extract_document_task(payload)
+
+    assert task is not None
+    assert task.doc_type == "collective_page"
+    assert task.metadata is None
+
+
+@pytest.mark.unit
+def test_page_suffix_is_case_insensitive():
+    task = extract_document_task(
+        _marked(_WRITTEN, "/alice/files/Collectives/Field Guide/Readme.MD")
+    )
+
+    assert task is not None
+    assert task.doc_type == "collective_page"
+
+
+@pytest.mark.unit
+def test_marked_rename_uses_the_target():
+    payload = {
+        "user": {"uid": "bob", "displayName": "Bob"},
+        "time": 1765000100,
+        "event": {
+            "class": _RENAMED,
+            "source": {"id": 900, "path": "/bob/files/Collectives/Field Guide/Old.md"},
+            "target": {"id": 901, "path": "/bob/files/Collectives/Field Guide/New.md"},
+            "collective": {"source": "collectives", "id": 7},
+        },
+    }
+
+    task = extract_document_task(payload)
+
+    assert task is not None
+    assert (task.doc_type, task.doc_id, task.operation, task.user_id) == (
+        "collective_page",
+        "901",
+        "index",
+        "bob",
+    )
+    assert task.metadata == {"collective_id": 7}
+
+
+@pytest.mark.unit
+def test_marked_rename_of_a_non_page_is_ignored():
+    payload = {
+        "user": {"uid": "bob"},
+        "time": 1,
+        "event": {
+            "class": _RENAMED,
+            "source": {"id": 5, "path": "/bob/files/Collectives/Field Guide/a.pdf"},
+            "target": {"id": 5, "path": "/bob/files/Collectives/Field Guide/b.pdf"},
+            "collective": {"source": "collectives"},
+        },
+    }
+
+    assert extract_document_task(payload) is None
+
+
+@pytest.mark.unit
+def test_unmarked_rename_is_ignored():
+    payload = {
+        "user": {"uid": "bob"},
+        "time": 1,
+        "event": {
+            "class": _RENAMED,
+            "source": {"id": 5, "path": "/bob/files/Notes/a.md"},
+            "target": {"id": 5, "path": "/bob/files/Notes/b.md"},
+        },
+    }
+
+    assert extract_document_task(payload) is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/alice/files/Collectives/Field Guide/.attachments.901/notes.md",
+        "/alice/files/Collectives/Field Guide/.attachments.901/chart.png",
+        "/alice/files/Collectives/Field Guide/Subpage",  # a folder
+        "/alice/files/Collectives/Field Guide/data.txt",
+    ],
+)
+def test_marked_non_page_is_not_a_collective_page(path):
+    task = extract_document_task(_marked(_WRITTEN, path, collective_id=7))
+
+    assert task is None
+
+
+@pytest.mark.unit
+def test_marked_indexable_attachment_falls_through_to_file_handling():
+    """A marked Created/Written that is not a page keeps the unmarked handling:
+    a PDF attachment is still a tagged-file reconcile."""
+    task = extract_document_task(
+        _marked(
+            _CREATED,
+            "/alice/files/Collectives/Field Guide/.attachments.901/report.pdf",
+            collective_id=7,
+        )
+    )
+
+    assert task is not None
+    assert (task.doc_type, task.file_path, task.metadata) == ("file", None, None)
+
+
+@pytest.mark.unit
+def test_marker_on_a_delete_event_is_ignored():
+    task = extract_document_task(_marked(_DELETED, _PAGE_PATH, collective_id=7))
+
+    assert task is None
+
+
+@pytest.mark.unit
+def test_marked_page_without_node_id_returns_none():
+    payload = _marked(_WRITTEN, _PAGE_PATH)
+    del payload["event"]["node"]["id"]
+
+    assert extract_document_task(payload) is None
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "collective", [{"source": "files"}, {"id": 7}, "collectives", None, []]
+)
+def test_event_without_a_valid_marker_keeps_the_unmarked_handling(collective):
+    """Only ``event.collective.source == "collectives"`` marks a page; a Notes
+    write with anything else under ``collective`` is still a note."""
+    payload = {
+        "user": {"uid": "alice"},
+        "time": 1,
+        "event": {
+            "class": _WRITTEN,
+            "node": {"id": 3, "path": "/alice/files/Notes/a.md"},
+            "collective": collective,
+        },
+    }
+
+    task = extract_document_task(payload)
+
+    assert task is not None
+    assert task.doc_type == "note"
+
+
+@st.composite
+def collective_page_payloads(draw):
+    """A well-formed marked page event, and the task it must yield."""
+    uid = draw(st.from_regex(r"[a-z]{1,8}", fullmatch=True))
+    event_class = draw(st.sampled_from([_CREATED, _WRITTEN, _RENAMED]))
+    node_id = draw(st.integers(min_value=1, max_value=2**40))
+    time = draw(st.integers(min_value=0, max_value=2**40))
+    name = draw(st.from_regex(r"[A-Za-z0-9 ]{1,12}", fullmatch=True))
+    suffix = draw(st.sampled_from([".md", ".MD", ".Md"]))
+    collective_id = draw(st.none() | st.integers(min_value=1, max_value=2**31))
+    node = {"id": node_id, "path": f"/{uid}/files/Collectives/C/{name}{suffix}"}
+    collective: dict = {"source": "collectives"}
+    if collective_id is not None:
+        collective["id"] = collective_id
+    event: dict = {"class": event_class, "collective": collective}
+    if event_class == _RENAMED:
+        event["source"] = {"id": node_id, "path": f"/{uid}/files/Collectives/C/x.md"}
+        event["target"] = node
+    else:
+        event["node"] = node
+    payload = {"user": {"uid": uid}, "time": time, "event": event}
+    metadata = {"collective_id": collective_id} if collective_id is not None else None
+    return payload, (uid, str(node_id), time, metadata)
+
+
+@pytest.mark.unit
+@given(collective_page_payloads())
+def test_a_well_formed_marked_page_event_yields_its_task(case):
+    payload, (uid, doc_id, time, metadata) = case
+
+    task = extract_document_task(payload)
+
+    assert task is not None
+    assert (task.user_id, task.doc_id, task.doc_type, task.operation) == (
+        uid,
+        doc_id,
+        "collective_page",
+        "index",
+    )
+    assert task.modified_at == time
+    assert task.metadata == metadata

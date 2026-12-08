@@ -21,6 +21,12 @@ Required environment:
   - ``PACT_PROVIDER_PACT_DIR`` — verify against a local directory of pacts.
 
 Optional:
+- ``PACT_WEBHOOK_SECRET`` — the provider's ``WEBHOOK_SECRET``, defaulting to
+  the one the compose ``mcp`` service uses when ``WEBHOOK_SECRET`` is not
+  overridden (what the ``provider`` job starts). Every replayed request
+  carries ``Authorization: Bearer <secret>`` so the webhook ingress
+  interactions (``POST /webhooks/nextcloud``) are verified for real; the
+  public endpoints ignore the header.
 - ``PACT_PROVIDER_VERSION`` — provider version (git SHA) to publish results under.
 - ``PACT_PROVIDER_BRANCH`` — provider branch for the published results.
 - ``PACT_PUBLISH_RESULTS=true`` — publish verification results to the broker.
@@ -30,8 +36,10 @@ See ADR-029.
 
 import logging
 import os
+import time
 from collections.abc import Callable
 
+import httpx2
 import pytest
 from pact import Verifier
 
@@ -44,6 +52,10 @@ _BROKER_URL = os.environ.get("PACT_BROKER")
 _BROKER_USERNAME = os.environ.get("PACT_USERNAME")
 _BROKER_PASSWORD = os.environ.get("PACT_PASSWORD")
 _LOCAL_PACT_DIR = os.environ.get("PACT_PROVIDER_PACT_DIR")
+# docker-compose.yml: WEBHOOK_SECRET=${WEBHOOK_SECRET:-dev-webhook-secret-change-me}.
+# A dev-only placeholder already public in that file, not a credential.
+_COMPOSE_WEBHOOK_SECRET = "dev-webhook-secret-change-me"  # noqa: S105
+_WEBHOOK_SECRET = os.environ.get("PACT_WEBHOOK_SECRET") or _COMPOSE_WEBHOOK_SECRET
 
 # A usable broker source needs the URL *and* its basic-auth credentials; gating
 # on all three keeps a misconfigured CI (broker set, creds missing) a clean skip
@@ -161,7 +173,45 @@ def _state_missing_search_folder() -> None:
     # Intentionally empty: no bearer/provisioning hook in the provider yet (phase 4).
 
 
+#: How long the webhook state waits for vector sync to come up on the provider.
+_WEBHOOK_READY_TIMEOUT_SECONDS = 60.0
+
+
+def _state_webhook_ingress_configured() -> None:
+    """Provider state for astrolabe's sync-event delivery pacts
+    (``POST /webhooks/nextcloud``, Deck card #2239 and the Notes delivery).
+
+    The ingress answers ``queued`` only when it is mounted (``WEBHOOK_SECRET``
+    set) and vector sync is running (a task producer is wired). Probe it with
+    an event class the parser ignores, which queues nothing: a ``200 ignored``
+    proves both. A 503 means vector sync is still starting, so retry until the
+    timeout; anything else (404 unmounted, 401 secret mismatch) fails the
+    state, since the interactions could not pass.
+    """
+    probe = {
+        "event": {"class": "OCA\\PactProbe\\Event\\NothingEvent"},
+        "user": {"uid": "pact-probe", "displayName": "Pact probe"},
+        "time": 0,
+    }
+    deadline = time.monotonic() + _WEBHOOK_READY_TIMEOUT_SECONDS
+    while True:
+        resp = httpx2.post(
+            f"{_PROVIDER_URL}/webhooks/nextcloud",
+            json=probe,
+            headers={"Authorization": f"Bearer {_WEBHOOK_SECRET}"},
+            timeout=10.0,
+        )
+        if resp.status_code == 200 and resp.json().get("status") == "ignored":
+            return
+        if resp.status_code != 503 or time.monotonic() > deadline:
+            raise RuntimeError(
+                f"Webhook ingress is not ready: HTTP {resp.status_code} {resp.text}"
+            )
+        time.sleep(2)
+
+
 _PROVIDER_STATES: dict[str, Callable[[], None]] = {
+    "the webhook ingress is configured": _state_webhook_ingress_configured,
     "the requested search folder does not exist": _state_missing_search_folder,
     "the server has reranking configured": _state_reranking_configured,
     "a user with background access can create a SAR case": _state_sar_case,
@@ -189,6 +239,9 @@ def _dispatch_state(state: str, **kwargs) -> None:
     states so contracts that don't require seeded state (``/api/v1/status``,
     ``/api/v1/vector-sync/status``) verify without a handler.
     """
+    if kwargs.get("action") == "teardown":
+        # Every handler only sets up (or checks) state; nothing to undo.
+        return
     handler = _PROVIDER_STATES.get(state)
     if handler is None:
         # Log any params astrolabe passed so they're visible once real handlers
@@ -206,6 +259,10 @@ def test_verify_astrolabe_consumer_pacts() -> None:
     """Verify the MCP server honours every interaction astrolabe published."""
     verifier = Verifier(PROVIDER_NAME).add_transport(url=_PROVIDER_URL)
     verifier.state_handler(_dispatch_state, teardown=True)
+    # The webhook ingress authenticates with the shared secret; the public
+    # endpoints ignore the header, and the OAuth-authenticated ones ride the
+    # pending flow until the phase-4 token hook exists.
+    verifier.add_custom_header("Authorization", f"Bearer {_WEBHOOK_SECRET}")
 
     if _BROKER_READY:
         # selector=True to opt into pending pacts: a new/authenticated contract

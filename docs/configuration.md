@@ -400,7 +400,11 @@ keep them to the types you want.
 
 Plain text, Markdown and CSV files are picked up by the polling scanner only,
 not on the change webhook: editors such as Text save them on every few
-keystrokes.
+keystrokes. Collectives pages are the exception: with Astrolabe's
+`collectives_sync` preset enabled, a page written in a collective's folder
+(in the Collectives app, over WebDAV or by desktop sync) arrives on the
+webhook as a `collective_page` task, and a burst of saves is coalesced (see
+`VECTOR_SYNC_WEBHOOK_COALESCE_SECONDS` below).
 
 Set `VECTOR_SYNC_INDEXABLE_MIME_TYPES` to a comma-separated list to narrow that,
 for example to PDF only:
@@ -750,6 +754,7 @@ VECTOR_SYNC_MAX_INDEX_FAILURES=5      # Failed index attempts before a document 
 VECTOR_SYNC_FAST_CONCURRENCY=         # Fast-tier worker concurrency (default: unset)
 VECTOR_SYNC_STRUCTURED_CONCURRENCY=   # Structured-tier worker concurrency (default: unset)
 VECTOR_SYNC_QUEUE_MAX_SIZE=10000      # Max queued documents (default: 10000)
+VECTOR_SYNC_WEBHOOK_COALESCE_SECONDS=5 # Quiet period before a webhook Collectives page is queued (default: 5, 0 = off)
 
 # Document chunking settings (for vector embeddings)
 DOCUMENT_CHUNK_SIZE=2048              # Characters per chunk (default: 2048)
@@ -757,6 +762,15 @@ DOCUMENT_CHUNK_OVERLAP=200            # Overlapping characters between chunks (d
 DOCUMENT_CHUNK_PAGE_PACK=false        # Merge consecutive sub-budget PDF pages into one chunk (default: false)
 CHUNKING_CONFIG_VERSION=1             # Chunker config generation; bump on any chunker behaviour change (default: 1)
 ```
+
+`VECTOR_SYNC_WEBHOOK_COALESCE_SECONDS` applies to `collective_page` tasks that
+arrive on the change webhook (Astrolabe's `collectives_sync` preset). The
+webhook is answered `queued` at once; the server then waits until no event for
+that page has arrived for this many seconds and queues one task with the
+latest modification time, keeping a collective id from any event in the
+burst. It works the same with `INGEST_QUEUE=memory` and `postgres`. Held tasks
+are kept in memory, so a restart inside the window loses them and the scanner
+indexes the page on its next pass. `0` queues every write as it arrives.
 
 > **Note:** The `VECTOR_SYNC_*` tuning parameters keep their names as they're implementation details. Only the user-facing feature flag was renamed to `ENABLE_SEMANTIC_SEARCH`.
 

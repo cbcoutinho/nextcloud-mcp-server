@@ -9,10 +9,13 @@ import hmac
 import logging
 
 import anyio
+from anyio.abc import TaskGroup
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from nextcloud_mcp_server.config import get_settings
+from nextcloud_mcp_server.vector.scanner import DocumentTask
+from nextcloud_mcp_server.vector.webhook_coalescer import get_webhook_coalescer
 from nextcloud_mcp_server.vector.webhook_parser import extract_document_task
 
 logger = logging.getLogger(__name__)
@@ -121,6 +124,22 @@ async def handle_nextcloud_webhook(request: Request) -> JSONResponse:
             status_code=503,
         )
 
+    coalescer = get_webhook_coalescer()
+    if coalescer.applies_to(task):
+        task_group = _background_task_group()
+        if task_group is not None:
+            coalescer.submit(task, producer, task_group)
+            logger.info(
+                "Webhook queued %s_%s (%s) for user %s; coalescing for %ss",
+                task.doc_type,
+                task.doc_id,
+                task.operation,
+                task.user_id,
+                coalescer.window_seconds,
+            )
+            return _queued_response(task)
+        # No lifespan task group to flush from: send straight away.
+
     try:
         with anyio.fail_after(1.0):
             await producer.send(task)
@@ -156,6 +175,10 @@ async def handle_nextcloud_webhook(request: Request) -> JSONResponse:
         task.operation,
         task.user_id,
     )
+    return _queued_response(task)
+
+
+def _queued_response(task: DocumentTask) -> JSONResponse:
     return JSONResponse(
         {
             "status": "queued",
@@ -165,3 +188,10 @@ async def handle_nextcloud_webhook(request: Request) -> JSONResponse:
         },
         status_code=200,
     )
+
+
+def _background_task_group() -> TaskGroup | None:
+    """The server lifespan's long-lived task group (``None`` outside it)."""
+    from nextcloud_mcp_server.app import background_task_group  # noqa: PLC0415
+
+    return background_task_group()

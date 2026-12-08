@@ -70,6 +70,7 @@ from nextcloud_mcp_server.vector.collective_content import (
     COLLECTIVE_ID_KEY,
     fetch_collective_page,
 )
+from nextcloud_mcp_server.vector.collective_resolver import resolve_collective_id
 from nextcloud_mcp_server.vector.dead_letter import (
     clear_dead_letter,
     mark_dead_letter,
@@ -1100,6 +1101,28 @@ async def process_document(
                     record_ingest_dropped("admin_disabled")
                     record_vector_sync_processing(time.time() - start_time, "skipped")
                     return
+
+            # A Collectives page from a webhook may arrive without its
+            # collective (Astrolabe could not read it from the mount). Place it
+            # here; an unplaceable page is dropped and left to the scanner.
+            if doc_task.doc_type == "collective_page" and doc_task.operation == "index":
+                collective_id = await resolve_collective_id(
+                    nc_client, doc_task.user_id, doc_task.doc_id, doc_task.metadata
+                )
+                if collective_id is None:
+                    logger.warning(
+                        "Dropping collective_page_%s for %s: collective not "
+                        "found; the scanner will index it",
+                        doc_task.doc_id,
+                        doc_task.user_id,
+                    )
+                    record_ingest_dropped("collective_unresolved")
+                    record_vector_sync_processing(time.time() - start_time, "skipped")
+                    return
+                doc_task.metadata = {
+                    **(doc_task.metadata or {}),
+                    COLLECTIVE_ID_KEY: collective_id,
+                }
 
             # Handle deletion
             if doc_task.operation == "delete":
