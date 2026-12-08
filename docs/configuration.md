@@ -400,7 +400,11 @@ keep them to the types you want.
 
 Plain text, Markdown and CSV files are picked up by the polling scanner only,
 not on the change webhook: editors such as Text save them on every few
-keystrokes.
+keystrokes. Collectives pages are the exception: with Astrolabe's
+`collectives_sync` preset enabled, a page written in a collective's folder
+(in the Collectives app, over WebDAV or by desktop sync) arrives on the
+webhook as a `collective_page` task, and a burst of saves is coalesced (see
+`VECTOR_SYNC_WEBHOOK_COALESCE_SECONDS` below).
 
 Set `VECTOR_SYNC_INDEXABLE_MIME_TYPES` to a comma-separated list to narrow that,
 for example to PDF only:
