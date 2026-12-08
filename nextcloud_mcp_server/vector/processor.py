@@ -9,13 +9,14 @@ import uuid
 from typing import TYPE_CHECKING, Any, cast
 
 import anyio
-import httpx
+import httpx2
 from anyio.abc import TaskStatus
 from anyio.streams.memory import MemoryObjectReceiveStream
 from qdrant_client.models import (
     FieldCondition,
     Filter,
     MatchValue,
+    PointIdsList,
     PointStruct,
     Range,
 )
@@ -28,16 +29,18 @@ if TYPE_CHECKING:
 
 from contextlib import AsyncExitStack
 
+from nextcloud_client import NextcloudClient
+from nextcloud_client.models.deck import DeckCard
+
 from nextcloud_mcp_server.acl_hash import compute_acl_hash
 from nextcloud_mcp_server.capabilities import allowed_doc_types, is_doc_type_allowed
-from nextcloud_mcp_server.client import NextcloudClient
 from nextcloud_mcp_server.config import get_settings
-from nextcloud_mcp_server.document_processors.source import (
+from nextcloud_mcp_server.document_source import (
     DocumentSource,
     MemoryDocumentSource,
 )
-from nextcloud_mcp_server.models.deck import DeckCard
 from nextcloud_mcp_server.observability.metrics import (
+    document_download_truncated_total,
     estimate_vector_bytes,
     record_chunk_density,
     record_document_chunks,
@@ -63,6 +66,10 @@ from nextcloud_mcp_server.utils.validation import is_valid_nextcloud_doc_id
 from nextcloud_mcp_server.vector import payload_keys
 from nextcloud_mcp_server.vector._errors import format_exception_group
 from nextcloud_mcp_server.vector.collection_metadata import build_embedding_identity
+from nextcloud_mcp_server.vector.collective_content import (
+    COLLECTIVE_ID_KEY,
+    fetch_collective_page,
+)
 from nextcloud_mcp_server.vector.dead_letter import (
     clear_dead_letter,
     mark_dead_letter,
@@ -74,7 +81,14 @@ from nextcloud_mcp_server.vector.document_chunker import (
     PageAwareChunker,
 )
 from nextcloud_mcp_server.vector.html_processor import html_to_markdown
+from nextcloud_mcp_server.vector.image_ingest import (
+    base_mime,
+    embed_document_image,
+    in_image_scope,
+)
 from nextcloud_mcp_server.vector.mail_content import (
+    MAIL_CONTENT_VERSION,
+    MAIL_CONTENT_VERSION_KEY,
     build_mail_content,
     format_mail_addresses,
 )
@@ -82,15 +96,27 @@ from nextcloud_mcp_server.vector.placeholder import (
     delete_placeholder_point,
     update_placeholder_status,
 )
-from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
+from nextcloud_mcp_server.vector.qdrant_client import (
+    IMAGE_VECTOR_NAME,
+    get_qdrant_client,
+    image_vector_ready,
+)
 from nextcloud_mcp_server.vector.scanner import DocumentTask, _discover_tagged_files
 from nextcloud_mcp_server.vector.sharing_state import (
+    SHARED_TEXT_DOC_TYPES,
+    VERSION_CLAIMED,
     claim_existing_index,
+    claim_shared_version,
     existing_principals,
     file_title_from_path,
     release_document_for_user,
 )
 from nextcloud_mcp_server.vector.spool import download_ceiling, spooled_document
+from nextcloud_mcp_server.vector.text_content import (
+    content_hash,
+    deck_card_location,
+    deck_card_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -116,12 +142,12 @@ def _drop_reason(exc: BaseException) -> str:
     while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
         exc = exc.exceptions[0]
 
-    # Raw httpx transport errors from direct Nextcloud API calls (the nc_client
-    # uses httpx directly); the openai checks below catch the SDK-wrapped
+    # Raw httpx2 transport errors from direct Nextcloud API calls (the nc_client
+    # uses httpx2 directly); the openai checks below catch the SDK-wrapped
     # variants of the same failure modes.
-    if isinstance(exc, httpx.TimeoutException):
+    if isinstance(exc, httpx2.TimeoutException):
         return "timeout"
-    if isinstance(exc, httpx.ConnectError):
+    if isinstance(exc, httpx2.ConnectError):
         return "connection"
 
     # openai.* is always installed (provider dep) but import lazily to keep this
@@ -154,6 +180,21 @@ def _is_pdf(content_type: str) -> bool:
     return content_type.split(";")[0].strip().lower() == PDF_MIME_TYPE
 
 
+def _uses_tier_ladder(registry: "ProcessorRegistry", content_type: str) -> bool:
+    """Whether the per-tier path parses this type tier by tier.
+
+    PDFs always do. So does a standalone image the OCR tier is the reader for
+    (``DOCUMENT_OCR_IMAGES``, #1882): it must run on the ``ingest-ocr`` worker,
+    whose queue depth scales the GPU and where batch OCR's pending result becomes
+    ``BatchPending``. An image a dedicated processor (Docling, Tesseract) wins by
+    priority stays inline.
+    """
+    if _is_pdf(content_type):
+        return True
+    processor = registry.find_processor(content_type)
+    return processor is not None and processor.tier == "ocr"
+
+
 async def _parse_pdf_tier(
     registry: "ProcessorRegistry",
     source: DocumentSource,
@@ -180,6 +221,10 @@ async def _parse_pdf_tier(
     processor returns a *pending sentinel* result; we translate it here into a
     ``BatchPending`` raise (same decision point as ``EscalateError``) so the
     retry strategy re-runs this tier after a delay instead of indexing empty text.
+
+    Standalone images the OCR tier claims (#1882) take the same path: below the
+    ``ocr`` tier they hop to it unparsed (reason ``image``), and on it they run
+    the OCR processor without the PDF quality gate.
     """
     # Lazy import: keep the document stack (pymupdf/_isolation) off the module
     # load path; this runs only on the per-tier worker, which needs it anyway.
@@ -196,10 +241,19 @@ async def _parse_pdf_tier(
     # the OCR tier so batch mode can key its job-tracking table (Deck #332). Other
     # tiers ignore it. The inline path (registry.process) passes None.
     filename = source.filename
+    is_pdf = _is_pdf(source.content_type)
+    if not is_pdf and tier != "ocr":
+        # A standalone image only the OCR tier reads (#1882): the text tiers have
+        # nothing to extract, so hop straight to the OCR queue without parsing.
+        record_document_escalation(tier, "ocr", "image")
+        logger.info("Escalating %s %s->ocr (reason=image)", filename, tier)
+        raise EscalateError(from_tier=tier, to_tier="ocr", reason="image")
     result = await registry.process_tier_source(source, tier, options=options)
     if result.metadata.get(OCR_BATCH_PENDING_KEY):
         raise BatchPending(retry_in=int(result.metadata[OCR_BATCH_RETRY_IN_KEY]))
-    if result.success:
+    # The post-parse quality gate classifies PDF text layers; an image's OCR
+    # output is already the top rung, so there is nothing to escalate to.
+    if result.success and is_pdf:
         decision = registry.evaluate_escalation_source(result, source, tier, settings)
         if decision is not None:
             if decision.kind == "suppressed":
@@ -431,7 +485,7 @@ def should_use_page_aware(
 def preflight_oversize_result(
     doc_task: Any, file_path: str | None, settings: Any
 ) -> Any:
-    """Apply the PDF size cap to the scanned size, before any download.
+    """Apply the document size cap to the scanned size, before any download.
 
     ``DocumentTask.size_bytes`` carries the WebDAV ``getcontentlength`` captured
     at scan time, so an over-cap document can be rejected without fetching it.
@@ -445,11 +499,11 @@ def preflight_oversize_result(
     or ``None`` when the size is unknown or within the cap -- in which case the
     post-download guard still applies as the backstop.
     """
-    # The cap is PDF-specific, but content type is not known before the download.
-    # Safe because file discovery is PDF-only: _discover_tagged_files passes
-    # mime_type_filter="application/pdf" (vector/scanner.py), so every
-    # doc_type="file" task is a PDF. If discovery is ever broadened to other MIME
-    # types, gate this on content type rather than silently applying a PDF cap.
+    # Discovery is no longer PDF-only (settings.indexable_mime_types), so this
+    # cap now lands on office documents too. That is deliberate rather than an
+    # oversight: it is a guard on *bytes*, and an OOXML reader inflates the whole
+    # package into memory (bounded separately by _ooxml.MAX_UNCOMPRESSED_BYTES).
+    # The wording of the rejection says "document" rather than "PDF" to match.
     size_bytes = getattr(doc_task, "size_bytes", None)
     if not size_bytes:
         return None
@@ -466,6 +520,66 @@ def preflight_oversize_result(
     return result
 
 
+def empty_download_result(
+    doc_task: Any, source: Any, file_path: str | None
+) -> "ProcessingResult | None":
+    """Reject a document that downloaded to zero bytes, before anything parses it.
+
+    Nothing downstream can use an empty document, and the OCR tier does worse
+    than nothing with one: it base64-encodes ``b""`` and the gateway rejects the
+    submission with 422 ``"document decodes to empty bytes"`` — a permanent
+    validation failure, so the document is dead-lettered under the generic
+    ``error`` reason and the loss is invisible (card #1230).
+
+    Which failure it is depends on what the scanner measured. Every tier is a
+    separate procrastinate job, so an escalated tier RE-DOWNLOADS the document;
+    a file the scanner saw as non-empty that comes back empty from *this*
+    request is a bad response, not a bad file, so it is raised as the same
+    short-read error the truncation guard raises (#965) and re-queued by the
+    next scan — bounded by the consecutive-failure counter, so a file that is
+    empty every time still parks eventually.
+
+    A file the scanner measured as empty (or never measured) really is empty:
+    returns the terminal ``empty_document`` failure, which names the cause
+    instead of surfacing as a generic OCR error.
+
+    Returns ``None`` — the overwhelmingly common case — when the download
+    produced bytes.
+    """
+    if source is None or source.size != 0:
+        return None
+    scanned_size = getattr(doc_task, "size_bytes", None)
+    if scanned_size:
+        # Same counter as the Content-Length short-read guard: both are "the
+        # server returned fewer bytes than it should have", and the only
+        # difference is which oracle caught it. Without this the retryable half
+        # of the guard would be the one thing here with no signal at all, which
+        # is the invisibility this whole change exists to end.
+        document_download_truncated_total.inc()
+        logger.warning(
+            "Empty download for %s: scanner saw %d bytes, got 0; re-queueing",
+            file_path,
+            scanned_size,
+        )
+        raise httpx2.RemoteProtocolError(
+            f"Empty download for {file_path!r}: scanner saw {scanned_size} bytes, got 0"
+        )
+    from nextcloud_mcp_server.document_processors.base import (  # noqa: PLC0415
+        EMPTY_DOCUMENT_REASON,
+        ProcessingResult,
+    )
+
+    logger.warning("Document %s has no bytes; failing as empty", file_path)
+    record_document_ingest_rejected(doc_task.doc_type, EMPTY_DOCUMENT_REASON)
+    return ProcessingResult(
+        text="",
+        metadata={"parse_failed_reason": EMPTY_DOCUMENT_REASON},
+        processor="empty_guard",
+        success=False,
+        error="document is empty",
+    )
+
+
 def ingested_byte_size(source_size: int | None, content: str) -> int:
     """Bytes ingested for one document (card #401).
 
@@ -480,6 +594,42 @@ def ingested_byte_size(source_size: int | None, content: str) -> int:
     if source_size is not None:
         return source_size
     return len(content.encode("utf-8"))
+
+
+async def _drop_stale_image_point(
+    qdrant_client: Any, doc_task: Any, content_type: str | None
+) -> None:
+    """Delete an image file's old image point when this run wrote none.
+
+    Covers a retag to ``keyword-index`` and changed content the image model
+    skipped (ADR-042 §3), whether or not text was indexed. ``prune_stale_chunks``
+    can't reach the point: it has no ``chunk_index``. Skipped while the feature
+    is off, when the points are inert and are reused if it comes back.
+    """
+    if not (
+        doc_task.doc_type == "file"
+        and image_vector_ready()
+        and base_mime(content_type or "").startswith("image/")
+    ):
+        return
+    try:
+        await qdrant_client.delete(
+            collection_name=get_settings().get_collection_name(),
+            points_selector=PointIdsList(
+                points=[payload_keys.image_point_id(doc_task.doc_id)]
+            ),
+            wait=True,
+        )
+    except Exception:  # noqa: BLE001
+        # Best-effort: raising would retry the whole document and pay for its
+        # embeddings again, or be suppressed by a dead-letter marker already
+        # written. A stale image point is dropped by the next re-index.
+        logger.warning(
+            "Could not drop the stale image point of %s:%s",
+            doc_task.doc_type,
+            doc_task.doc_id,
+            exc_info=True,
+        )
 
 
 def build_point_vector(
@@ -789,8 +939,8 @@ async def _reconcile_tag_event(
     indexable file was created or written — see
     ``webhook_parser._parse_file_event``). Neither payload says whether the file
     is (still) tagged for indexing, nor where it lives. Look up the user's current
-    tagged PDFs across BOTH tags (the same discovery the scanner uses, which
-    applies hybrid precedence and expands tagged folders into their PDF
+    tagged files across BOTH tags (the same discovery the scanner uses, which
+    applies hybrid precedence and expands tagged folders into their indexable
     descendants) and reconcile the task in place:
 
     - fileid present -> index it; fill path/etag/mtime and set ``index_mode`` from
@@ -1096,7 +1246,11 @@ async def process_document(
                                 doc_task.doc_id,
                                 doc_task.doc_type,
                                 doc_task.etag,
-                                escalation_tiers_signature(get_settings()),
+                                escalation_tiers_signature(
+                                    get_settings(),
+                                    file_path=doc_task.file_path,
+                                    index_mode=doc_task.index_mode,
+                                ),
                                 reason,
                                 file_path=doc_task.file_path,
                             )
@@ -1137,7 +1291,7 @@ async def _index_document(
     embedding and bbox extraction, then be removed however this call ends. The
     exit stack scopes exactly that, so the file cannot outlive the document it
     belongs to and no caller has to remember to unlink it (see
-    ``document_processors.source.spool_target``).
+    ``document_source.spool_target``).
     """
     async with AsyncExitStack() as stack:
         return await _index_document_inner(
@@ -1171,13 +1325,49 @@ async def _index_document_inner(
         qdrant_client: Qdrant client instance
     """
     settings = get_settings()
-    # Set by the pre-flight size gate (files only) when a document is rejected
-    # from its scanned size; substituted for the parse result further down so the
-    # existing terminal/dead-letter handling is reached unchanged.
-    preflight_failure = None
+    # Set (files only) when a document is rejected before anything parses it —
+    # the pre-flight size gate, or an empty download; substituted for the parse
+    # result further down so the existing terminal/dead-letter handling is
+    # reached unchanged.
+    pre_parse_failure = None
     # The document handle for files; None for text doc types (note, deck card,
     # news item, mail message), which carry no binary.
     source: DocumentSource | None = None
+    # ADR-042 §5: whether this file gets an image point, and the outcome: the
+    # image vector, or why it was skipped. Decided once the type is known.
+    image_scope = False
+    image_vector: list[float] | None = None
+    image_skip: str | None = None
+
+    # Cross-worker race guard for shared text documents (Deck cards, notes):
+    # two readers' scans can both queue the same card before either task runs.
+    # Whichever runs second finds this version already indexed, records its
+    # reader's access and skips the fetch and the embedding. A task without a
+    # modification time (0) is never claimed here, so it always indexes.
+    if (
+        doc_task.doc_type in SHARED_TEXT_DOC_TYPES
+        and doc_task.modified_at
+        and await claim_shared_version(
+            doc_task.doc_id,
+            doc_task.doc_type,
+            doc_task.user_id,
+            doc_task.modified_at,
+        )
+        == VERSION_CLAIMED
+    ):
+        await delete_placeholder_point(
+            doc_id=doc_task.doc_id,
+            doc_type=doc_task.doc_type,
+            user_id=doc_task.user_id,
+        )
+        logger.info(
+            "%s %s already indexed at this version; claimed for user %s "
+            "without reprocessing (no embedding/usage recorded)",
+            doc_task.doc_type,
+            doc_task.doc_id,
+            doc_task.user_id,
+        )
+        return None
 
     # Fetch document content
     with trace_operation(
@@ -1271,6 +1461,30 @@ async def _index_document_inner(
             file_path = None
             content_bytes = None
             content_type = None
+        elif doc_task.doc_type == "collective_page":
+            # The Collectives API addresses a page by (collective_id, page_id);
+            # the scanner puts the collective id in the task metadata. Validate
+            # both before the network call so a malformed queue record fails
+            # with a specific error.
+            raw_collective_id = (doc_task.metadata or {}).get(COLLECTIVE_ID_KEY)
+            if not is_valid_nextcloud_doc_id(doc_task.doc_id) or not (
+                is_valid_nextcloud_doc_id(str(raw_collective_id))
+            ):
+                raise ValueError(
+                    f"Invalid collective_page task: page {doc_task.doc_id!r}, "
+                    f"collective {raw_collective_id!r}"
+                )
+            collective_id = int(str(raw_collective_id))
+            page, content = await fetch_collective_page(
+                nc_client, collective_id, int(doc_task.doc_id)
+            )
+            title = page.title
+            # Collectives moves the page timestamp on every save, as the scanner assumes.
+            etag = str(page.timestamp)
+            file_metadata = {COLLECTIVE_ID_KEY: collective_id}
+            file_path = None
+            content_bytes = None
+            content_type = None
         elif doc_task.doc_type == "deck_card":
             # Fetch card from Deck API
             # Use metadata from scanner if available (O(1) lookup)
@@ -1350,21 +1564,46 @@ async def _index_document_inner(
             assert board is not None
             assert stack is not None
 
-            # Build content from card title and description
-            content_parts = [card.title]
-            if card.description:
-                content_parts.append(card.description)
-            content = "\n\n".join(content_parts)
+            # Build content from card title and description (shared with the
+            # scanner, whose unchanged-text check must hash the same string).
+            content = deck_card_text(card.title, card.description)
             title = card.title
+            location = deck_card_location(board, stack, card)
+            text_hash = content_hash(content)
+
+            # A task queued for a bare lastModified bump (a webhook, or a scan
+            # that raced the one that refreshed it) finds the same text
+            # already embedded: update the location fields and stop here.
+            if (
+                doc_task.modified_at
+                and await claim_shared_version(
+                    doc_task.doc_id,
+                    doc_task.doc_type,
+                    doc_task.user_id,
+                    doc_task.modified_at,
+                    content_hash=text_hash,
+                    refresh=location,
+                )
+                == VERSION_CLAIMED
+            ):
+                await delete_placeholder_point(
+                    doc_id=doc_task.doc_id,
+                    doc_type=doc_task.doc_type,
+                    user_id=doc_task.user_id,
+                )
+                logger.info(
+                    "deck_card %s text unchanged; metadata updated for user %s "
+                    "without reprocessing (no embedding/usage recorded)",
+                    doc_task.doc_id,
+                    doc_task.user_id,
+                )
+                return None
 
             # Store deck-specific metadata
             file_metadata = {
-                "board_id": board.id,
-                "board_title": board.title,
-                "stack_id": stack.id,
-                "stack_title": stack.title,
+                **location,
+                payload_keys.CONTENT_HASH: text_hash,
                 "card_type": card.type,
-                "duedate": (card.duedate.isoformat() if card.duedate else None),
                 "archived": card.archived,
                 "owner": (
                     card.owner.uid if hasattr(card.owner, "uid") else str(card.owner)
@@ -1394,6 +1633,14 @@ async def _index_document_inner(
                 doc_task.user_id,
                 index_mode=doc_task.index_mode,
                 current_path=doc_task.file_path,
+                # Same rule as the scanner's claim, or a stale image would be
+                # claimed here and re-queued by the scanner forever.
+                image_identity=(
+                    settings.get_image_embedding_identity()
+                    if doc_task.content_type
+                    and in_image_scope(doc_task.content_type, doc_task.index_mode)
+                    else None
+                ),
             ):
                 await delete_placeholder_point(
                     doc_id=doc_task.doc_id,
@@ -1449,8 +1696,8 @@ async def _index_document_inner(
             # Pre-flight size gate: reject an over-cap document from the size the
             # scanner already captured, so the download is never paid for. Falls
             # through to the post-download guard when the size is unknown.
-            preflight_failure = preflight_oversize_result(doc_task, file_path, settings)
-            if preflight_failure is not None:
+            pre_parse_failure = preflight_oversize_result(doc_task, file_path, settings)
+            if pre_parse_failure is not None:
                 content_bytes, content_type = b"", PDF_MIME_TYPE
             elif settings.document_stream_download_enabled:
                 # Stream to a spool file: resident memory stays at one chunk
@@ -1483,6 +1730,11 @@ async def _index_document_inner(
                 # leaks one file per document, which is the very failure mode the
                 # streaming side's exit-stack scoping exists to prevent.
                 exit_stack.callback(source.cleanup)
+
+            # Downloaded nothing? Stop here, however the bytes were fetched.
+            pre_parse_failure = (
+                empty_download_result(doc_task, source, file_path) or pre_parse_failure
+            )
         else:
             raise ValueError(f"Unsupported doc_type: {doc_task.doc_type}")
 
@@ -1511,6 +1763,10 @@ async def _index_document_inner(
             from nextcloud_mcp_server.document_processors import (  # noqa: PLC0415
                 get_registry,
             )
+            from nextcloud_mcp_server.document_processors.base import (  # noqa: PLC0415
+                EMPTY_DOCUMENT_REASON,
+                ProcessingResult,
+            )
             from nextcloud_mcp_server.document_processors.escalation import (  # noqa: PLC0415
                 TIER_LADDER,
                 BatchPending,
@@ -1522,6 +1778,9 @@ async def _index_document_inner(
             )
 
             registry = get_registry()
+            image_scope = pre_parse_failure is None and in_image_scope(
+                content_type, doc_task.index_mode
+            )
 
             try:
                 # External per-tier path (Deck #323): run only this worker's tier
@@ -1529,14 +1788,21 @@ async def _index_document_inner(
                 # queue-hop to the next tier). Everything else -- non-PDF files,
                 # and the in-process/memory pool (tier is None) -- runs the inline
                 # tiered pipeline (fast -> OCR escalation in one call).
-                if preflight_failure is not None:
+                if pre_parse_failure is not None:
                     # Rejected from its scanned size before the download, so
                     # there is nothing to parse. Substituting the guard's result
                     # here (rather than returning early) keeps oversize handling
                     # on the single terminal/dead-letter path below, however the
                     # size became known.
-                    result = preflight_failure
-                elif tier is not None and _is_pdf(content_type):
+                    result = pre_parse_failure
+                elif (
+                    image_scope
+                    and registry.find_processor(base_mime(content_type)) is None
+                ):
+                    # No text processor reads this image. "Unsupported type" is
+                    # not a failure when the image vector is what gets indexed.
+                    result = ProcessingResult(text="", metadata={}, processor="image")
+                elif tier is not None and _uses_tier_ladder(registry, content_type):
                     # Narrowing: the download branch above always sets ``source``
                     # when it did not short-circuit on the pre-flight gate.
                     assert source is not None
@@ -1561,6 +1827,38 @@ async def _index_document_inner(
                     assert source is not None
                     result = await registry.process_source(source)
 
+                # Embedded before anything is written: a transient failure raises
+                # and retries the whole job, so text and image points land
+                # together or not at all (ADR-042 §5).
+                if image_scope:
+                    assert source is not None
+                    image_vector, image_skip = await embed_document_image(
+                        source, content_type, settings
+                    )
+                    if not result.success:
+                        # The text side failed (e.g. OCR on a picture with no
+                        # words). The image is still indexable on its own; with
+                        # no vector either, the text failure stands.
+                        if image_vector is not None:
+                            logger.info(
+                                "Text extraction failed for %s (%s); indexing "
+                                "its image only",
+                                file_path,
+                                result.metadata.get("parse_failed_reason", "error"),
+                            )
+                            result = ProcessingResult(
+                                text="", metadata={}, processor=result.processor
+                            )
+                    elif image_vector is None and not result.text.strip():
+                        # Nothing to write. Dead-letter the skip on the terminal
+                        # path below, or the scanner re-queues it every cycle.
+                        result = ProcessingResult(
+                            text="",
+                            metadata={"parse_failed_reason": f"image_{image_skip}"},
+                            processor=result.processor,
+                            success=False,
+                        )
+
                 # A permanent parse failure (e.g. an isolated-worker OOM/timeout
                 # on a pathological PDF) returns success=False rather than
                 # raising -- there is nothing to index and retrying would just
@@ -1581,10 +1879,15 @@ async def _index_document_inner(
                     # ``unsupported_type``: the tier ladder is PDF-only, so a mime
                     # type no processor claims cannot be parsed by a higher rung
                     # either -- escalating it would just walk the queues to burn
-                    # the same dispatch failure three times (Deck #1016).
+                    # the same dispatch failure three times (Deck #1016). And for
+                    # ``empty_document``: zero bytes yield no text at any tier
+                    # (card #1230). And for an ``image_*`` skip of an image with no
+                    # text: no tier changes the bytes the image model rejected.
                     next_avail = (
                         None
-                        if reason in ("oversize", UNSUPPORTED_TYPE_REASON)
+                        if reason
+                        in ("oversize", UNSUPPORTED_TYPE_REASON, EMPTY_DOCUMENT_REASON)
+                        or reason.startswith("image_")
                         else registry.next_available_tier(failing_tier, settings)
                     )
                     # #399: a hard parse failure (an isolated-worker timeout/OOM on
@@ -1642,9 +1945,14 @@ async def _index_document_inner(
                             doc_task.doc_id,
                             doc_task.doc_type,
                             doc_task.etag,
-                            escalation_tiers_signature(settings),
+                            escalation_tiers_signature(
+                                settings,
+                                file_path=file_path,
+                                index_mode=doc_task.index_mode,
+                            ),
                             reason,
                             file_path=file_path,
+                            image_skipped_reason=image_skip,
                         )
                         record_document_dead_lettered(reason)
                         logger.warning(
@@ -1698,6 +2006,7 @@ async def _index_document_inner(
                                 "Could not mark placeholder failed for %s",
                                 doc_task.doc_id,
                             )
+                    await _drop_stale_image_point(qdrant_client, doc_task, content_type)
                     return False
 
                 content = result.text
@@ -1761,7 +2070,12 @@ async def _index_document_inner(
             "vector_sync.page_aware": use_page_aware,
         },
     ) as chunk_span:
-        if use_page_aware:
+        if image_vector is not None and not content.strip():
+            # Image-only file: the image point is its whole index. Elsewhere an
+            # empty chunk keeps a textless document reading as indexed; here it
+            # would only be a blank text hit.
+            chunks = []
+        elif use_page_aware:
             page_boundaries_list = cast(list[dict[str, Any]], page_boundaries)
             chunks = await PageAwareChunker(
                 chunk_size=settings.document_chunk_size,
@@ -2053,7 +2367,7 @@ async def _index_document_inner(
                             full_text=content,
                         )
 
-                batch_results = await anyio.to_thread.run_sync(  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+                batch_results = await anyio.to_thread.run_sync(  # type: ignore[attr-defined]
                     _compute_bboxes
                 )
 
@@ -2086,10 +2400,12 @@ async def _index_document_inner(
             # failed/unavailable embedding endpoint raises out of
             # generate_dense_embeddings into process_document's retry/dead-letter
             # path rather than silently degrading to sparse-only.
-            if dense_for_doc:
-                tg.start_soon(generate_dense_embeddings)
-            tg.start_soon(generate_sparse_embeddings)
-            tg.start_soon(generate_highlights)
+            # An image-only file has no text chunks, so nothing to embed here.
+            if chunk_texts:
+                if dense_for_doc:
+                    tg.start_soon(generate_dense_embeddings)
+                tg.start_soon(generate_sparse_embeddings)
+                tg.start_soon(generate_highlights)
 
     # Usage metering (Deck #67), recorded once per document AFTER the embedding/
     # sparse task group so it covers BOTH modes (byte + page dimensions for
@@ -2171,17 +2487,16 @@ async def _index_document_inner(
     _acl_hash = compute_acl_hash([("user", doc_task.user_id)])
 
     # Observed-access ACL principals (computed once per document, not per chunk).
-    # Seed with the indexer (and owner, if distinct). For files — the only type
-    # with cross-user dedup and globally-unique IDs (Nextcloud fileid) — union in
-    # any principals already recorded so re-indexing after a content change
-    # preserves visibility for readers who had previously claimed the file. For
-    # note/news_item/deck_card, IDs are per-user (not globally unique) and point
-    # IDs are user-agnostic, so merging another user's principals on an ID
-    # collision would wrongly cross-surface their content; those types are
-    # seeded with the indexer only.
+    # Seed with the indexer (and owner, if distinct). For the types more than one
+    # user can see — files (Nextcloud fileid), Deck cards on a shared board and
+    # notes in a shared folder (SHARED_TEXT_DOC_TYPES) — union in the principals
+    # already recorded, so re-indexing after a content change keeps the document
+    # visible to every reader who had claimed it. Their ids are instance-global,
+    # so the same id is the same document. News items and mail messages are
+    # per-user rows that no second user can see; they keep the indexer only.
     _prior_principals = (
         await existing_principals(doc_task.doc_id, doc_task.doc_type)
-        if doc_task.doc_type == "file"
+        if doc_task.doc_type == "file" or doc_task.doc_type in SHARED_TEXT_DOC_TYPES
         else []
     )
     _acl_principals = sorted(
@@ -2252,6 +2567,144 @@ async def _index_document_inner(
                 missing_deck_fields,
             )
 
+    # Document-level payload: identical on every point of the document, the image
+    # point included (ADR-042 §4). The "is it already indexed?" reads take
+    # whichever point an unordered scroll returns first, so a point missing one
+    # of these would read as unindexed and re-queue the document every cycle.
+    doc_payload: dict[str, Any] = {
+        "user_id": doc_task.user_id,
+        # owner_id is the UID of the file's owner — what
+        # search-time ACL expansion filters on. Today the scanner
+        # always runs as the file's owner (per-user crawl, only
+        # surfaces files the user owns or that fall under their
+        # WebDAV root), so owner_id == user_id is correct for
+        # every doc type indexed here. The fields are kept
+        # separate so a future indexer change that lets a user
+        # crawl shared-with-them content can set owner_id to the
+        # true owner without losing the "who indexed this" trail.
+        "owner_id": doc_task.owner_id or doc_task.user_id,
+        # Observed-access ACL set: every user whose scanner has seen
+        # (hence can read) this document. Seeded with the indexer (and
+        # owner, if distinct); grown lazily as other readers' scanners
+        # hit the tenant-wide dedup path. Search ORs a
+        # MatchAny(acl_principals, ["user:<me>"]) branch so a
+        # deduplicated shared file stays findable by every reader.
+        "acl_principals": _acl_principals,
+        "doc_id": doc_task.doc_id,
+        "doc_type": doc_task.doc_type,
+        "is_placeholder": False,  # Real indexed document (not placeholder)
+        "title": title,
+        "indexed_at": indexed_at,
+        "modified_at": doc_task.modified_at,
+        "etag": etag,
+        "metadata_version": 2,  # v2 includes position metadata
+        # Raw source size (bytes) at ingestion — the denominator the
+        # current-corpus density snapshot needs, previously discarded
+        # after embedding. Same on every chunk of the document.
+        payload_keys.SOURCE_BYTES: source_bytes,
+        # Decomposition payload keys (design §10.2), additive.
+        payload_keys.PROCESSOR_VERSION: "monolith-v1",
+        payload_keys.PARSED_AT: indexed_at,
+        # Actual tier that produced this doc (registry stamps it on
+        # the result metadata); non-PDF doc types stay "fast".
+        payload_keys.PIPELINE_TIER: file_metadata.get("pipeline_tier", "fast"),
+        payload_keys.EMBEDDING_IDENTITY: _embedding_identity,
+        # Per-document index mode: "hybrid" (this point carries a
+        # dense vector) or "keyword" (sparse-only). Drives verify-on-
+        # read tag selection, the dedup monotonic rule, and billing.
+        payload_keys.INDEX_MODE: doc_task.index_mode,
+        payload_keys.ACL_HASH: _acl_hash,
+        # File-specific metadata (PDF, etc.)
+        **(
+            {
+                "file_path": file_path,  # Store file path for retrieval
+                # ADR-033 Phase 3: ancestor folder fileids for the
+                # folder-scope search filter (same value on every
+                # chunk). Omitted implicitly when resolution yielded
+                # nothing — search then uses the file_path fallback.
+                payload_keys.FOLDER_ANCESTORS: _folder_ancestors,
+                "mime_type": content_type,  # From WebDAV response
+                "file_size": file_metadata.get("file_size"),
+                "page_count": file_metadata.get("page_count"),
+                "author": file_metadata.get("author"),
+                "creation_date": file_metadata.get("creation_date"),
+                "has_images": file_metadata.get("has_images", False),
+                "image_count": file_metadata.get("image_count", 0),
+            }
+            if doc_task.doc_type == "file"
+            else {}
+        ),
+        # News item-specific metadata
+        **(
+            {
+                "feed_id": file_metadata.get("feed_id"),
+                "feed_title": file_metadata.get("feed_title"),
+                "author": file_metadata.get("author"),
+                "pub_date": file_metadata.get("pub_date"),
+                "starred": file_metadata.get("starred"),
+                "unread": file_metadata.get("unread"),
+                "url": file_metadata.get("url"),
+                "guid_hash": file_metadata.get("guid_hash"),
+                "enclosure_link": file_metadata.get("enclosure_link"),
+                "enclosure_mime": file_metadata.get("enclosure_mime"),
+            }
+            if doc_task.doc_type == "news_item"
+            else {}
+        ),
+        # Deck card-specific metadata
+        **(
+            {
+                "board_id": file_metadata.get("board_id"),
+                "board_title": file_metadata.get("board_title"),
+                "stack_id": file_metadata.get("stack_id"),
+                "stack_title": file_metadata.get("stack_title"),
+                "card_type": file_metadata.get("card_type"),
+                "duedate": file_metadata.get("duedate"),
+                "owner": file_metadata.get("owner"),
+                # Lets the scanner skip a card whose lastModified moved but
+                # whose text did not (see claim_shared_version).
+                payload_keys.CONTENT_HASH: file_metadata.get(payload_keys.CONTENT_HASH),
+            }
+            if doc_task.doc_type == "deck_card"
+            else {}
+        ),
+        # Collectives page: the collective id backs the search-time access
+        # check, chunk-context expansion and the link to the page.
+        **(
+            {COLLECTIVE_ID_KEY: file_metadata.get(COLLECTIVE_ID_KEY)}
+            if doc_task.doc_type == "collective_page"
+            else {}
+        ),
+        # Mail message-specific metadata
+        **(
+            {
+                "subject": file_metadata.get("subject"),
+                "from": file_metadata.get("from"),
+                "to": file_metadata.get("to"),
+                "cc": file_metadata.get("cc"),
+                "bcc": file_metadata.get("bcc"),
+                "date_int": file_metadata.get("date_int"),
+                "has_attachments": file_metadata.get("has_attachments"),
+                "account_id": file_metadata.get("account_id"),
+                "mailbox_id": file_metadata.get("mailbox_id"),
+                # Read by the scanner to re-index mail built by an older
+                # build_mail_content layout (see MAIL_CONTENT_VERSION).
+                MAIL_CONTENT_VERSION_KEY: MAIL_CONTENT_VERSION,
+            }
+            if doc_task.doc_type == "mail_message"
+            else {}
+        ),
+    }
+    if image_scope:
+        # Stamped whether the image point was written or skipped, so the
+        # scanner's freshness check reads a skip as fresh until the content or
+        # the image model changes (ADR-042 §3).
+        doc_payload[payload_keys.IMAGE_EMBEDDING_IDENTITY] = (
+            settings.get_image_embedding_identity()
+        )
+        if image_skip is not None:
+            doc_payload[payload_keys.IMAGE_SKIPPED_REASON] = image_skip
+
     for i, (chunk, sparse_emb) in enumerate(zip(chunks, sparse_embeddings)):
         # Generate deterministic UUID for point ID
         # Using uuid5 with DNS namespace and combining doc info
@@ -2275,122 +2728,15 @@ async def _index_document_inner(
                 id=point_id,
                 vector=point_vector,
                 payload={
-                    "user_id": doc_task.user_id,
-                    # owner_id is the UID of the file's owner — what
-                    # search-time ACL expansion filters on. Today the scanner
-                    # always runs as the file's owner (per-user crawl, only
-                    # surfaces files the user owns or that fall under their
-                    # WebDAV root), so owner_id == user_id is correct for
-                    # every doc type indexed here. The fields are kept
-                    # separate so a future indexer change that lets a user
-                    # crawl shared-with-them content can set owner_id to the
-                    # true owner without losing the "who indexed this" trail.
-                    "owner_id": doc_task.owner_id or doc_task.user_id,
-                    # Observed-access ACL set: every user whose scanner has seen
-                    # (hence can read) this document. Seeded with the indexer (and
-                    # owner, if distinct); grown lazily as other readers' scanners
-                    # hit the tenant-wide dedup path. Search ORs a
-                    # MatchAny(acl_principals, ["user:<me>"]) branch so a
-                    # deduplicated shared file stays findable by every reader.
-                    "acl_principals": _acl_principals,
-                    "doc_id": doc_task.doc_id,
-                    "doc_type": doc_task.doc_type,
-                    "is_placeholder": False,  # Real indexed document (not placeholder)
-                    "title": title,
+                    **doc_payload,
                     "excerpt": chunk.text,  # Full chunk text (up to chunk_size, default 2048 chars)
-                    "indexed_at": indexed_at,
-                    "modified_at": doc_task.modified_at,
-                    "etag": etag,
                     "chunk_index": i,
                     "total_chunks": len(chunks),
                     "chunk_start_offset": chunk.start_offset,
                     "chunk_end_offset": chunk.end_offset,
-                    "metadata_version": 2,  # v2 includes position metadata
-                    # Raw source size (bytes) at ingestion — the denominator the
-                    # current-corpus density snapshot needs, previously discarded
-                    # after embedding. Same on every chunk of the document.
-                    payload_keys.SOURCE_BYTES: source_bytes,
-                    # Decomposition payload keys (design §10.2), additive.
-                    payload_keys.PROCESSOR_VERSION: "monolith-v1",
-                    payload_keys.PARSED_AT: indexed_at,
-                    # Actual tier that produced this doc (registry stamps it on
-                    # the result metadata); non-PDF doc types stay "fast".
-                    payload_keys.PIPELINE_TIER: file_metadata.get(
-                        "pipeline_tier", "fast"
-                    ),
-                    payload_keys.EMBEDDING_IDENTITY: _embedding_identity,
-                    # Per-document index mode: "hybrid" (this point carries a
-                    # dense vector) or "keyword" (sparse-only). Drives verify-on-
-                    # read tag selection, the dedup monotonic rule, and billing.
-                    payload_keys.INDEX_MODE: doc_task.index_mode,
-                    payload_keys.ACL_HASH: _acl_hash,
-                    # File-specific metadata (PDF, etc.)
                     **(
-                        {
-                            "file_path": file_path,  # Store file path for retrieval
-                            # ADR-033 Phase 3: ancestor folder fileids for the
-                            # folder-scope search filter (same value on every
-                            # chunk). Omitted implicitly when resolution yielded
-                            # nothing — search then uses the file_path fallback.
-                            payload_keys.FOLDER_ANCESTORS: _folder_ancestors,
-                            "mime_type": content_type,  # From WebDAV response
-                            "file_size": file_metadata.get("file_size"),
-                            "page_number": chunk.page_number,
-                            "page_end": page_end,
-                            "page_count": file_metadata.get("page_count"),
-                            "author": file_metadata.get("author"),
-                            "creation_date": file_metadata.get("creation_date"),
-                            "has_images": file_metadata.get("has_images", False),
-                            "image_count": file_metadata.get("image_count", 0),
-                        }
+                        {"page_number": chunk.page_number, "page_end": page_end}
                         if doc_task.doc_type == "file"
-                        else {}
-                    ),
-                    # News item-specific metadata
-                    **(
-                        {
-                            "feed_id": file_metadata.get("feed_id"),
-                            "feed_title": file_metadata.get("feed_title"),
-                            "author": file_metadata.get("author"),
-                            "pub_date": file_metadata.get("pub_date"),
-                            "starred": file_metadata.get("starred"),
-                            "unread": file_metadata.get("unread"),
-                            "url": file_metadata.get("url"),
-                            "guid_hash": file_metadata.get("guid_hash"),
-                            "enclosure_link": file_metadata.get("enclosure_link"),
-                            "enclosure_mime": file_metadata.get("enclosure_mime"),
-                        }
-                        if doc_task.doc_type == "news_item"
-                        else {}
-                    ),
-                    # Deck card-specific metadata
-                    **(
-                        {
-                            "board_id": file_metadata.get("board_id"),
-                            "board_title": file_metadata.get("board_title"),
-                            "stack_id": file_metadata.get("stack_id"),
-                            "stack_title": file_metadata.get("stack_title"),
-                            "card_type": file_metadata.get("card_type"),
-                            "duedate": file_metadata.get("duedate"),
-                            "owner": file_metadata.get("owner"),
-                        }
-                        if doc_task.doc_type == "deck_card"
-                        else {}
-                    ),
-                    # Mail message-specific metadata
-                    **(
-                        {
-                            "subject": file_metadata.get("subject"),
-                            "from": file_metadata.get("from"),
-                            "to": file_metadata.get("to"),
-                            "cc": file_metadata.get("cc"),
-                            "bcc": file_metadata.get("bcc"),
-                            "date_int": file_metadata.get("date_int"),
-                            "has_attachments": file_metadata.get("has_attachments"),
-                            "account_id": file_metadata.get("account_id"),
-                            "mailbox_id": file_metadata.get("mailbox_id"),
-                        }
-                        if doc_task.doc_type == "mail_message"
                         else {}
                     ),
                     # Chunk bbox (PDF only) — normalized rectangles in [0,1]
@@ -2404,6 +2750,23 @@ async def _index_document_inner(
                         if i in chunk_bboxes
                         else {}
                     ),
+                },
+            )
+        )
+
+    # Counted before the image point joins: prune and the log speak of chunks.
+    text_point_count = len(points)
+    if image_vector is not None:
+        # One point per file, no chunk_index: prune_stale_chunks' range filter
+        # never matches it, and whole-document deletes (by doc_id) still do.
+        points.append(
+            PointStruct(
+                id=payload_keys.image_point_id(doc_task.doc_id),
+                vector={IMAGE_VECTOR_NAME: image_vector},
+                payload={
+                    **doc_payload,
+                    payload_keys.VECTOR_KIND: payload_keys.VECTOR_KIND_IMAGE,
+                    payload_keys.IMAGE_ONLY: text_point_count == 0,
                 },
             )
         )
@@ -2453,12 +2816,15 @@ async def _index_document_inner(
                     (len(points) + BATCH_SIZE - 1) // BATCH_SIZE,
                 )
 
+    if image_vector is None:
+        await _drop_stale_image_point(qdrant_client, doc_task, content_type)
+
     await prune_stale_chunks(
         qdrant_client,
         collection_name=settings.get_collection_name(),
         doc_id=doc_task.doc_id,
         doc_type=doc_task.doc_type,
-        kept_chunks=len(points),
+        kept_chunks=text_point_count,
     )
 
     # A successful (re-)index supersedes any prior failure record: clear the
@@ -2493,11 +2859,12 @@ async def _index_document_inner(
         doc_task.doc_type,
         doc_task.doc_id,
         doc_task.user_id,
-        len(points),
+        text_point_count,
         extra={
             "doc_id": doc_task.doc_id,
             "doc_type": doc_task.doc_type,
-            "chunks": len(points),
+            "chunks": text_point_count,
+            "image_point": image_vector is not None,
             "status": "success",
         },
     )

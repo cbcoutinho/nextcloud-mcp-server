@@ -30,6 +30,7 @@ from collections import OrderedDict
 from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
+from httpx2 import HTTPStatusError, RequestError
 from qdrant_client.models import (
     Condition,
     FieldCondition,
@@ -43,7 +44,10 @@ from qdrant_client.models import (
 )
 
 from nextcloud_mcp_server.vector import payload_keys
-from nextcloud_mcp_server.vector.placeholder import get_placeholder_filter
+from nextcloud_mcp_server.vector.placeholder import (
+    exclude_image_points,
+    get_placeholder_filter,
+)
 
 if TYPE_CHECKING:
     from nextcloud_mcp_server.vector.folder_ancestors import FileIdResolver
@@ -374,8 +378,13 @@ def build_base_filter_conditions(
     path_prefixes: Iterable[str] | None = None,
     path_prefix_folder_ids: list[str] | None = None,
     shared_root_ids: list[str] | None = None,
+    include_image_points: bool = False,
 ) -> list[Condition]:
     """Build the common ``must`` conditions shared by every search algorithm.
+
+    Image points (ADR-042) are excluded unless ``include_image_points`` is set,
+    which only the image prefetch does: it keeps every other condition here,
+    so image results are access-controlled exactly like text results.
 
     This is the single place the structured-filter contract (ADR-027) lives, so
     both the BM25-hybrid (MCP tool) and dense-only (visualization/API) algorithms
@@ -425,6 +434,8 @@ def build_base_filter_conditions(
         get_placeholder_filter(),
         build_ownership_filter(user_id, accessible_owners, shared_root_ids),
     ]
+    if not include_image_points:
+        conditions.append(exclude_image_points())
 
     if doc_type:
         conditions.append(
@@ -451,13 +462,16 @@ def build_base_filter_conditions(
     #     identical for every reader) and evaluated inside HNSW traversal.
     #   * legacy ``MatchText(file_path)`` per folder — retained as a fallback for
     #     points that predate ``folder_ancestors`` (until an admin backfill
-    #     populates them) and for prefixes that could not be resolved to a fileid.
+    #     populates them).
     #
-    # OR-ing keeps recall during migration (an un-backfilled point still matches
-    # via file_path); once a collection is fully backfilled the folder-ancestor
-    # branch is authoritative and the MatchText branch only adds the same-or-
-    # looser matches. The whole disjunction is AND-ed against the other ``must``
-    # conditions (ACL, doc_type, date).
+    # MatchText is token-based (``/A/Projects`` matches ``/A/AI-Projects/x.md``,
+    # and a nonexistent ``/A/Requirement`` matches ``/A/B/LinkProbe-Requirement.md``),
+    # so once the caller has resolved the prefixes (``path_prefix_folder_ids`` is
+    # a list, even an empty one) the MatchText branch only admits points WITHOUT
+    # ``folder_ancestors``; a point that has them is judged on them alone
+    # (GH #1982). ``None`` means "not resolved" and keeps MatchText on every
+    # point, the pre-ADR-033 behaviour, for callers that hold no WebDAV client.
+    # The whole disjunction is AND-ed against the other ``must`` conditions.
     folders = normalize_path_prefixes(path_prefix, path_prefixes)
     folder_ids = [fid for fid in (path_prefix_folder_ids or []) if fid and fid.strip()]
     if folders or folder_ids:
@@ -468,10 +482,23 @@ def build_base_filter_conditions(
                     key=payload_keys.FOLDER_ANCESTORS, match=MatchAny(any=folder_ids)
                 )
             )
-        should.extend(
+        text_matches = [
             FieldCondition(key="file_path", match=MatchText(text=folder))
             for folder in folders
-        )
+        ]
+        if path_prefix_folder_ids is None:
+            should.extend(text_matches)
+        elif text_matches:
+            should.append(
+                Filter(
+                    must=[
+                        IsEmptyCondition(
+                            is_empty=PayloadField(key=payload_keys.FOLDER_ANCESTORS)
+                        )
+                    ],
+                    should=text_matches,
+                )
+            )
         # A single branch attaches directly to ``must`` (the original Phase 2
         # shape for one folder, no resolved id); multiple branches OR under a
         # nested ``Filter(should=...)``.
@@ -481,6 +508,27 @@ def build_base_filter_conditions(
             conditions.append(Filter(should=should))
 
     return conditions
+
+
+class FolderNotFoundError(LookupError):
+    """A requested folder scope does not exist for the caller (GH #1982)."""
+
+    def __init__(self, folders: list[str]) -> None:
+        self.folders = folders
+        super().__init__(f"Folder(s) not found: {', '.join(folders)}")
+
+
+class FolderLookupError(RuntimeError):
+    """A folder scope could not be looked up (network error or HTTP error).
+
+    Kept apart from ``FolderNotFoundError`` so a brief WebDAV outage reads as
+    "try again", not "that folder does not exist".
+    """
+
+    def __init__(self, folder: str, reason: str) -> None:
+        self.folder = folder
+        self.reason = reason
+        super().__init__(f"Could not look up folder {folder}: {reason}")
 
 
 async def resolve_prefix_folder_ids(
@@ -497,22 +545,30 @@ async def resolve_prefix_folder_ids(
     folder's fileid is identical for every user who mounts it, so the resolved id
     scopes correctly for owner and readers alike.
 
-    Best-effort: a prefix that does not resolve (404, not a folder, transport
-    error) is omitted — the query then falls back to that prefix's
-    ``MatchText(file_path)`` branch. Returns the resolved fileids in prefix order.
+    Returns the resolved fileids in prefix order. Never falls back to the text
+    match, which returns files that merely share a folder's words (GH #1982):
+
+    * a prefix that does not exist (404) raises ``FolderNotFoundError`` naming
+      every missing one;
+    * a network error or any other HTTP error raises ``FolderLookupError``.
     """
     folders = normalize_path_prefixes(path_prefix, path_prefixes)
     resolved: list[str] = []
+    missing: list[str] = []
     for folder in folders:
         try:
             fileid = await webdav.get_fileid(folder)
-        except Exception as exc:  # noqa: BLE001 — best-effort; fall back to MatchText
-            logger.debug(
-                "Prefix folder-id resolve failed for %r (%s); using file_path match",
-                folder,
-                exc,
-            )
-            fileid = None
+        except HTTPStatusError as exc:  # get_fileid already maps 404 to None
+            raise FolderLookupError(
+                folder, f"Nextcloud returned HTTP {exc.response.status_code}"
+            ) from exc
+        except RequestError as exc:
+            logger.warning("Folder lookup failed for %r", folder, exc_info=True)
+            raise FolderLookupError(folder, "network error, try again") from exc
         if fileid:
             resolved.append(fileid)
+        else:
+            missing.append(folder)
+    if missing:
+        raise FolderNotFoundError(missing)
     return resolved

@@ -2,21 +2,26 @@
 
 import logging
 
-import httpx
+import httpx2
 import pytest
-
-from nextcloud_mcp_server.client.talk import TalkClient, _validate_token
-from nextcloud_mcp_server.models.talk import (
+from hypothesis import example, given
+from hypothesis import strategies as st
+from nextcloud_client.http import nextcloud_httpx_client
+from nextcloud_client.models.talk import (
     TalkConversation,
     TalkMessage,
     TalkParticipant,
 )
+from nextcloud_client.talk import TalkClient, _validate_token
+from pydantic import ValidationError
+
 from tests.client.conftest import (
     create_mock_error_response,
     create_mock_response,
     create_mock_talk_message_response,
     create_mock_talk_room_response,
 )
+from tests.strategies import header_text, wire_json_values
 
 logger = logging.getLogger(__name__)
 pytestmark = pytest.mark.unit
@@ -53,7 +58,7 @@ async def test_talk_get_conversation_rejects_path_traversal(mocker):
     """Pathological tokens never reach the HTTP layer."""
     mock_make_request = mocker.patch.object(TalkClient, "_make_request")
 
-    client = TalkClient(mocker.AsyncMock(spec=httpx.AsyncClient), "testuser")
+    client = TalkClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
     with pytest.raises(ValueError, match="Invalid Talk conversation token"):
         await client.get_conversation("../etc/passwd")
 
@@ -96,7 +101,7 @@ async def test_talk_list_conversations(mocker):
         TalkClient, "_make_request", return_value=mock_response
     )
 
-    client = TalkClient(mocker.AsyncMock(spec=httpx.AsyncClient), "testuser")
+    client = TalkClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
     rooms = await client.list_conversations()
 
     assert len(rooms) == 2
@@ -112,6 +117,93 @@ async def test_talk_list_conversations(mocker):
     assert call_args[1]["params"]["noStatusUpdate"] == 1
 
 
+async def test_talk_list_conversations_federated_last_message(mocker):
+    """A federated room's lastMessage has no id or token; listing must not fail.
+
+    spreed proxies federated conversations and caches only part of the last
+    message (Talk 25 / Nextcloud 35: actor, message, parameters, timestamp,
+    type), so ``id`` and ``token`` are absent. One such room used to fail
+    validation of the whole list.
+    """
+    mock_response = create_mock_response(
+        status_code=200,
+        json_data={
+            "ocs": {
+                "meta": {"status": "ok"},
+                "data": [
+                    {
+                        "id": 1,
+                        "token": "abc",
+                        "type": 2,
+                        "name": "Local",
+                        "displayName": "Local",
+                        "lastMessage": {
+                            "id": 42,
+                            "token": "abc",
+                            "actorType": "users",
+                            "actorId": "alice",
+                            "actorDisplayName": "Alice",
+                            "timestamp": 1700000000,
+                            "messageType": "comment",
+                            "message": "hi",
+                            "messageParameters": [],
+                        },
+                    },
+                    {
+                        "id": 2,
+                        "token": "fed",
+                        "type": 2,
+                        "name": "Federated",
+                        "displayName": "Federated",
+                        "remoteServer": "https://other.example.com",
+                        "remoteToken": "remote1",
+                        "lastMessage": {
+                            "actorType": "federated_users",
+                            "actorId": "bob@other.example.com",
+                            "actorDisplayName": "Bob",
+                            "timestamp": 1700000100,
+                            "systemMessage": "",
+                            "messageType": "comment",
+                            "message": "hello from afar",
+                            "messageParameters": [],
+                            "expirationTimestamp": 0,
+                        },
+                    },
+                ],
+            }
+        },
+    )
+    mocker.patch.object(TalkClient, "_make_request", return_value=mock_response)
+
+    client = TalkClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    rooms = await client.list_conversations()
+
+    assert len(rooms) == 2
+    assert rooms[0].lastMessage is not None
+    assert rooms[0].lastMessage.id == 42
+    federated = rooms[1].lastMessage
+    assert federated is not None
+    assert federated.id is None
+    assert federated.token is None
+    assert not isinstance(federated, TalkMessage)
+    assert federated.message == "hello from afar"
+
+
+def test_talk_message_still_requires_id_and_token():
+    """Chat history messages keep their strict id/token contract."""
+    with pytest.raises(ValidationError):
+        TalkMessage.model_validate(
+            {
+                "actorType": "users",
+                "actorId": "alice",
+                "actorDisplayName": "Alice",
+                "timestamp": 1,
+                "messageType": "comment",
+                "message": "x",
+            }
+        )
+
+
 async def test_talk_list_conversations_with_modified_since(mocker):
     """modifiedSince and includeStatus are forwarded as query params."""
     mock_response = create_mock_response(
@@ -122,7 +214,7 @@ async def test_talk_list_conversations_with_modified_since(mocker):
         TalkClient, "_make_request", return_value=mock_response
     )
 
-    client = TalkClient(mocker.AsyncMock(spec=httpx.AsyncClient), "testuser")
+    client = TalkClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
     await client.list_conversations(modified_since=1700000000, include_status=True)
 
     params = mock_make_request.call_args[1]["params"]
@@ -139,7 +231,7 @@ async def test_talk_get_conversation(mocker):
         TalkClient, "_make_request", return_value=mock_response
     )
 
-    client = TalkClient(mocker.AsyncMock(spec=httpx.AsyncClient), "testuser")
+    client = TalkClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
     room = await client.get_conversation("xyz")
 
     assert isinstance(room, TalkConversation)
@@ -155,14 +247,14 @@ async def test_talk_get_conversation_not_found(mocker):
     """A 404 from spreed propagates as HTTPStatusError."""
     error_response = create_mock_error_response(404, "Conversation not found")
     mock_make_request = mocker.patch.object(TalkClient, "_make_request")
-    mock_make_request.side_effect = httpx.HTTPStatusError(
+    mock_make_request.side_effect = httpx2.HTTPStatusError(
         "404 Not Found",
-        request=httpx.Request("GET", "http://test.local"),
+        request=httpx2.Request("GET", "http://test.local"),
         response=error_response,
     )
 
-    client = TalkClient(mocker.AsyncMock(spec=httpx.AsyncClient), "testuser")
-    with pytest.raises(httpx.HTTPStatusError) as excinfo:
+    client = TalkClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    with pytest.raises(httpx2.HTTPStatusError) as excinfo:
         await client.get_conversation("nope")
     assert excinfo.value.response.status_code == 404
 
@@ -176,7 +268,7 @@ async def test_talk_create_conversation(mocker):
         TalkClient, "_make_request", return_value=mock_response
     )
 
-    client = TalkClient(mocker.AsyncMock(spec=httpx.AsyncClient), "testuser")
+    client = TalkClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
     room = await client.create_conversation(room_name="New Room")
 
     assert room.token == "new"
@@ -195,7 +287,7 @@ async def test_talk_delete_conversation(mocker):
         TalkClient, "_make_request", return_value=mock_response
     )
 
-    client = TalkClient(mocker.AsyncMock(spec=httpx.AsyncClient), "testuser")
+    client = TalkClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
     await client.delete_conversation("doomed")
 
     call_args = mock_make_request.call_args
@@ -243,7 +335,7 @@ async def test_talk_get_messages(mocker):
         TalkClient, "_make_request", return_value=mock_response
     )
 
-    client = TalkClient(mocker.AsyncMock(spec=httpx.AsyncClient), "testuser")
+    client = TalkClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
     messages, last_given = await client.get_messages("abc", limit=20)
 
     assert len(messages) == 2
@@ -272,7 +364,7 @@ async def test_talk_get_messages_pagination_cursor(mocker):
         TalkClient, "_make_request", return_value=mock_response
     )
 
-    client = TalkClient(mocker.AsyncMock(spec=httpx.AsyncClient), "testuser")
+    client = TalkClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
     messages, last_given = await client.get_messages(
         "abc", last_known_message_id=500, include_last_known=True
     )
@@ -285,6 +377,44 @@ async def test_talk_get_messages_pagination_cursor(mocker):
     assert params["includeLastKnown"] == 1
 
 
+async def test_talk_get_messages_end_of_history(mocker):
+    """spreed's 304 once no older history remains is an empty last page."""
+    mocker.patch.object(
+        TalkClient,
+        "_make_request",
+        side_effect=httpx2.HTTPStatusError(
+            "304 Not Modified",
+            request=httpx2.Request("GET", "http://test.local"),
+            response=httpx2.Response(304),
+        ),
+    )
+
+    client = TalkClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    messages, last_given = await client.get_messages(
+        "abc", last_known_message_id=1, thread_id=42
+    )
+
+    assert messages == []
+    assert last_given is None
+
+
+async def test_talk_get_messages_other_http_errors_propagate(mocker):
+    """Only 304 is treated as end of history; other errors still raise."""
+    mocker.patch.object(
+        TalkClient,
+        "_make_request",
+        side_effect=httpx2.HTTPStatusError(
+            "404 Not Found",
+            request=httpx2.Request("GET", "http://test.local"),
+            response=create_mock_error_response(404, "Thread not found"),
+        ),
+    )
+
+    client = TalkClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    with pytest.raises(httpx2.HTTPStatusError):
+        await client.get_messages("abc", thread_id=42)
+
+
 async def test_talk_get_messages_invalid_last_given_header(mocker, caplog):
     """A non-numeric X-Chat-Last-Given falls back to None and logs a warning."""
     mock_response = create_mock_response(
@@ -294,8 +424,8 @@ async def test_talk_get_messages_invalid_last_given_header(mocker, caplog):
     )
     mocker.patch.object(TalkClient, "_make_request", return_value=mock_response)
 
-    client = TalkClient(mocker.AsyncMock(spec=httpx.AsyncClient), "testuser")
-    with caplog.at_level(logging.WARNING, logger="nextcloud_mcp_server.client.talk"):
+    client = TalkClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    with caplog.at_level(logging.WARNING, logger="nextcloud_client.talk"):
         messages, last_given = await client.get_messages("abc")
 
     assert messages == []
@@ -303,6 +433,82 @@ async def test_talk_get_messages_invalid_last_given_header(mocker, caplog):
     assert any(
         "Invalid X-Chat-Last-Given" in record.message for record in caplog.records
     ), "Expected a warning log for the malformed header"
+
+
+def _chat_message(message_id: int, thread_id: int) -> dict:
+    return {
+        "id": message_id,
+        "token": "abc",
+        "actorType": "users",
+        "actorId": "alice",
+        "actorDisplayName": "Alice",
+        "timestamp": 1700000000 + message_id,
+        "messageType": "comment",
+        "message": f"Message {message_id}",
+        "threadId": thread_id,
+    }
+
+
+async def test_talk_get_messages_thread_id_param(mocker):
+    """thread_id is forwarded as spreed's threadId and omitted when unset."""
+    mock_response = create_mock_response(
+        status_code=200,
+        json_data={"ocs": {"meta": {"status": "ok"}, "data": []}},
+    )
+    mock_make_request = mocker.patch.object(
+        TalkClient, "_make_request", return_value=mock_response
+    )
+
+    client = TalkClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    await client.get_messages("abc", thread_id=42)
+    assert mock_make_request.call_args[1]["params"]["threadId"] == 42
+
+    await client.get_messages("abc")
+    assert "threadId" not in mock_make_request.call_args[1]["params"]
+
+
+async def test_talk_get_messages_thread_id_filters_ignored_param(mocker):
+    """Messages outside the thread are dropped when spreed ignores threadId.
+
+    spreed ignores threadId where threads are unsupported (e.g. federated
+    rooms) and returns the whole chat; the cursor must still come from the
+    unfiltered page so pagination keeps advancing.
+    """
+    mock_response = create_mock_response(
+        status_code=200,
+        headers={"X-Chat-Last-Given": "40"},
+        json_data={
+            "ocs": {
+                "meta": {"status": "ok"},
+                "data": [
+                    _chat_message(40, 40),
+                    _chat_message(41, 41),
+                    _chat_message(42, 42),
+                    _chat_message(43, 42),
+                    _chat_message(44, 41),
+                ],
+            }
+        },
+    )
+    mocker.patch.object(TalkClient, "_make_request", return_value=mock_response)
+
+    client = TalkClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    messages, last_given = await client.get_messages("abc", thread_id=42)
+
+    assert [m.id for m in messages] == [42, 43]
+    assert last_given == 40
+
+
+@pytest.mark.parametrize("bad_thread_id", [0, -5, True])
+async def test_talk_get_messages_invalid_thread_id(mocker, bad_thread_id):
+    """Invalid thread ids are rejected before any request is made."""
+    mock_make_request = mocker.patch.object(TalkClient, "_make_request")
+
+    client = TalkClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    with pytest.raises(ValueError):
+        await client.get_messages("abc", thread_id=bad_thread_id)
+
+    mock_make_request.assert_not_called()
 
 
 async def test_talk_send_message(mocker):
@@ -314,7 +520,7 @@ async def test_talk_send_message(mocker):
         TalkClient, "_make_request", return_value=mock_response
     )
 
-    client = TalkClient(mocker.AsyncMock(spec=httpx.AsyncClient), "testuser")
+    client = TalkClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
     posted = await client.send_message("abc", "Posted from MCP")
 
     assert isinstance(posted, TalkMessage)
@@ -341,7 +547,7 @@ async def test_talk_send_message_with_reference_id_and_reply(mocker):
         TalkClient, "_make_request", return_value=mock_response
     )
 
-    client = TalkClient(mocker.AsyncMock(spec=httpx.AsyncClient), "testuser")
+    client = TalkClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
     await client.send_message(
         "abc",
         "A reply",
@@ -359,6 +565,46 @@ async def test_talk_send_message_with_reference_id_and_reply(mocker):
     }
 
 
+async def test_talk_send_message_with_thread_title_starts_new_thread(mocker):
+    """send_message forwards thread_title, which starts a real new thread."""
+    mock_response = create_mock_talk_message_response(
+        message_id=2001,
+        token="abc",
+        text="Kickoff",
+        threadId=2001,
+        isThread=True,
+    )
+    mock_make_request = mocker.patch.object(
+        TalkClient, "_make_request", return_value=mock_response
+    )
+
+    client = TalkClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    posted = await client.send_message("abc", "Kickoff", thread_title="Budget Q3")
+
+    body = mock_make_request.call_args[1]["json"]
+    assert body == {"message": "Kickoff", "threadTitle": "Budget Q3"}
+    assert posted.threadId == 2001
+    assert posted.isThread is True
+
+
+async def test_talk_send_message_with_thread_id_posts_into_existing_thread(mocker):
+    """send_message forwards thread_id to post a follow-up inside a thread."""
+    mock_response = create_mock_talk_message_response(
+        message_id=2002, token="abc", text="Reply in thread", threadId=2001
+    )
+    mock_make_request = mocker.patch.object(
+        TalkClient, "_make_request", return_value=mock_response
+    )
+
+    client = TalkClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    posted = await client.send_message("abc", "Reply in thread", thread_id=2001)
+
+    body = mock_make_request.call_args[1]["json"]
+    assert body == {"message": "Reply in thread", "threadId": 2001}
+    assert posted.threadId == 2001
+    assert posted.isThread is None
+
+
 async def test_talk_mark_as_read_no_message(mocker):
     """mark_as_read with no message ID sends no body (json=None)."""
     mock_response = create_mock_response(
@@ -369,13 +615,13 @@ async def test_talk_mark_as_read_no_message(mocker):
         TalkClient, "_make_request", return_value=mock_response
     )
 
-    client = TalkClient(mocker.AsyncMock(spec=httpx.AsyncClient), "testuser")
+    client = TalkClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
     await client.mark_as_read("abc")
 
     call_args = mock_make_request.call_args
     assert call_args[0][0] == "POST"
     assert "/chat/abc/read" in call_args[0][1]
-    # Empty body is sent as ``json=None`` so httpx skips both the body and
+    # Empty body is sent as ``json=None`` so httpx2 skips both the body and
     # the ``Content-Type: application/json`` header for this bodyless POST.
     assert call_args[1]["json"] is None
 
@@ -390,7 +636,7 @@ async def test_talk_mark_as_read_with_message(mocker):
         TalkClient, "_make_request", return_value=mock_response
     )
 
-    client = TalkClient(mocker.AsyncMock(spec=httpx.AsyncClient), "testuser")
+    client = TalkClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
     await client.mark_as_read("abc", last_read_message=500)
 
     assert mock_make_request.call_args[1]["json"] == {"lastReadMessage": 500}
@@ -433,7 +679,7 @@ async def test_talk_list_participants(mocker):
         TalkClient, "_make_request", return_value=mock_response
     )
 
-    client = TalkClient(mocker.AsyncMock(spec=httpx.AsyncClient), "testuser")
+    client = TalkClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
     participants = await client.list_participants("abc")
 
     assert len(participants) == 2
@@ -458,7 +704,7 @@ async def test_talk_list_participants_with_include_status(mocker):
         TalkClient, "_make_request", return_value=mock_response
     )
 
-    client = TalkClient(mocker.AsyncMock(spec=httpx.AsyncClient), "testuser")
+    client = TalkClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
     await client.list_participants("abc", include_status=True)
 
     params = mock_make_request.call_args[1]["params"]
@@ -535,20 +781,27 @@ async def test_remove_reaction_sends_delete_with_body(mocker):
     assert kwargs["json"] == {"reaction": "🎉"}
 
 
-@pytest.mark.parametrize("empty", [{}, [], None])
-async def test_reaction_map_normalises_empty_payloads(mocker, empty):
-    """ "No reactions" arrives in three shapes across spreed's responses.
+_reaction_actors = st.fixed_dictionaries(
+    {"actorType": st.just("users"), "actorId": st.text(), "timestamp": st.integers()}
+)
 
-    Talk 22 returns ``{}`` for an unreacted message, but PHP serialises empty
-    maps as ``[]`` elsewhere in this API and ``null`` shows up on error paths.
-    All three have to mean the same thing to the caller.
-    """
-    response = mocker.Mock()
-    response.json.return_value = {"ocs": {"meta": {"statuscode": 200}, "data": empty}}
-    mocker.patch.object(TalkClient, "_make_request", return_value=response)
-    client = TalkClient(mocker.AsyncMock(), "testuser")
 
-    assert await client.list_reactions("abc123", 1) == {}
+@given(
+    st.dictionaries(st.text(min_size=1), st.lists(_reaction_actors), min_size=1)
+    | wire_json_values
+)
+@example({})
+@example([])
+@example(None)
+async def test_reaction_map_keeps_a_map_and_empties_anything_else(data):
+    """ "No reactions" arrives as ``{}`` (Talk 22), ``[]`` (PHP's empty map) or
+    ``null`` (error paths); anything that is not a reaction map reads as empty
+    rather than raising."""
+    response = httpx2.Response(
+        200, json={"ocs": {"meta": {"statuscode": 200}, "data": data}}
+    )
+    reactions = await _talk(response, "list_reactions", "abc123", 1)
+    assert reactions == (data if isinstance(data, dict) else {})
 
 
 async def test_list_reactions_filters_by_emoji(mocker):
@@ -651,3 +904,140 @@ async def test_create_group_conversation_sends_room_name(mocker):
         "roomType": 2,
         "roomName": "Team",
     }
+
+
+# ── Response parsing properties ─────────────────────────────────────────
+
+
+async def _talk(response: httpx2.Response, method: str, *args, **kwargs):
+    """Call a TalkClient method against a canned response, through the real
+    ``_make_request`` (so a 304 raises and is handled as in production)."""
+    async with nextcloud_httpx_client(
+        base_url="https://nc.example.com",
+        transport=httpx2.MockTransport(lambda request: response),
+    ) as http:
+        return await getattr(TalkClient(http, "testuser"), method)(*args, **kwargs)
+
+
+def _ocs_list(data, headers=None) -> httpx2.Response:
+    return httpx2.Response(
+        200, json={"ocs": {"meta": {"statuscode": 200}, "data": data}}, headers=headers
+    )
+
+
+_ints = st.integers(min_value=-(2**53), max_value=2**53)
+
+#: The optional message fields, each with its default when spreed omits it.
+_MESSAGE_DEFAULTS = {
+    "systemMessage": "",
+    "messageParameters": {},
+    "expirationTimestamp": None,
+    "referenceId": None,
+    "markdown": None,
+    "threadId": None,
+    "isThread": None,
+}
+_message_optionals = {
+    "systemMessage": st.text(),
+    "expirationTimestamp": st.none() | _ints,
+    "referenceId": st.none() | st.text(),
+    "markdown": st.none() | st.booleans(),
+    "threadId": st.none() | _ints,
+    "isThread": st.none() | st.booleans(),
+}
+
+
+@st.composite
+def message_payloads(draw, *, with_identity: bool = True):
+    """``(message as spreed sends it, the model fields it should parse to)``."""
+    sent = draw(
+        st.fixed_dictionaries(
+            {
+                "actorType": st.sampled_from(["users", "guests", "bots"]),
+                "actorId": st.text(),
+                "actorDisplayName": st.text(),
+                "timestamp": _ints,
+                "messageType": st.sampled_from(["comment", "system"]),
+                "message": st.text(),
+            }
+            | ({"id": _ints, "token": st.text()} if with_identity else {}),
+            optional=_message_optionals,
+        )
+    )
+    expected = _MESSAGE_DEFAULTS | sent
+    params = draw(
+        st.none()
+        | st.just([])
+        | st.dictionaries(st.text(), st.dictionaries(st.text(), st.text()))
+    )
+    if params is not None:
+        # PHP serialises an empty parameter map as [].
+        sent["messageParameters"] = params
+        expected["messageParameters"] = params or {}
+    # spreed sends many fields the model does not map; they are dropped.
+    sent["reactions"] = draw(st.dictionaries(st.text(), st.integers(), max_size=2))
+    return sent, expected
+
+
+@st.composite
+def last_given_headers(draw):
+    """``(X-Chat-Last-Given or None, the cursor get_messages should return)``."""
+    kind = draw(st.sampled_from(["absent", "int", "garbage"]))
+    if kind == "absent":
+        return None, None
+    if kind == "int":
+        n = draw(_ints)
+        return str(n), n
+    return draw(header_text.filter(lambda t: not any(c.isdigit() for c in t))), None
+
+
+@given(st.lists(message_payloads(), max_size=3), last_given_headers())
+@example([], ("not-a-number", None))
+async def test_messages_parse_to_exactly_the_sent_fields(messages, header):
+    sent_header, cursor = header
+    response = _ocs_list(
+        [sent for sent, _ in messages],
+        headers={"X-Chat-Last-Given": sent_header} if sent_header is not None else None,
+    )
+    parsed, last_given = await _talk(response, "get_messages", "abc")
+    assert [m.model_dump() for m in parsed] == [want for _, want in messages]
+    assert last_given == cursor
+
+
+@st.composite
+def room_payloads(draw):
+    """``(room as spreed sends it, fields it should parse to)``.
+
+    ``type`` is renamed to ``room_type``; ``lastMessage`` is ``[]`` in a room
+    with no messages yet, and lacks ``id``/``token`` in a federated room.
+    """
+    room = {
+        "id": draw(_ints),
+        "token": draw(st.text()),
+        "type": draw(st.integers(1, 6)),
+        "name": draw(st.text()),
+        "displayName": draw(st.text()),
+        "unreadMessages": draw(_ints),
+    }
+    expected = {k: v for k, v in room.items() if k != "type"} | {
+        "room_type": room["type"]
+    }
+    shape = draw(st.sampled_from(["never", "local", "federated", "absent"]))
+    if shape == "never":
+        room["lastMessage"] = []
+        expected["lastMessage"] = None
+    elif shape == "absent":
+        expected["lastMessage"] = None
+    else:
+        sent, want = draw(message_payloads(with_identity=shape == "local"))
+        room["lastMessage"] = sent
+        expected["lastMessage"] = {"id": None, "token": None} | want
+    return room, expected
+
+
+@given(st.lists(room_payloads(), max_size=3))
+async def test_rooms_parse_to_exactly_the_sent_fields(rooms):
+    parsed = await _talk(_ocs_list([sent for sent, _ in rooms]), "list_conversations")
+    for room, (_, expected) in zip(parsed, rooms, strict=True):
+        dumped = room.model_dump()
+        assert {k: dumped[k] for k in expected} == expected

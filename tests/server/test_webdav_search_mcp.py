@@ -6,8 +6,7 @@ import uuid
 
 import pytest
 from mcp import ClientSession
-
-from nextcloud_mcp_server.client import NextcloudClient
+from nextcloud_client import NextcloudClient
 
 logger = logging.getLogger(__name__)
 pytestmark = pytest.mark.integration
@@ -25,9 +24,9 @@ def normalize_search_response(data):
         return []
 
 
-@pytest.fixture
-async def search_test_files(nc_client: NextcloudClient):
-    """Create test files for WebDAV search testing via MCP."""
+@pytest.fixture(scope="module")
+async def search_test_files(anyio_backend, nc_client: NextcloudClient):
+    """Create test files for WebDAV search testing via MCP. Module-scoped: every test only reads them."""
     test_dir = f"mcp_webdav_search_{uuid.uuid4().hex[:8]}"
 
     # Create base directory
@@ -220,7 +219,7 @@ async def test_nc_webdav_search_files_unfiltered(
         arguments={"scope": search_test_files},
     )
 
-    assert not result.isError, f"unfiltered search failed: {result.content[0].text}"
+    assert not result.is_error, f"unfiltered search failed: {result.content[0].text}"
 
     files = normalize_search_response(json.loads(result.content[0].text))
     logger.info("Unfiltered search returned %s files", len(files))

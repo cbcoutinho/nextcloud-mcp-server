@@ -14,18 +14,75 @@ The Token Broker provides:
 - Background token management
 """
 
+import hashlib
 import logging
+import weakref
 from datetime import datetime, timedelta, timezone
 from typing import Dict, Optional, Tuple
 
 import anyio
-import httpx
+import httpx2
 
 from nextcloud_mcp_server.auth.storage import RefreshTokenStorage
 
 from ..http import nextcloud_httpx_client
 
 logger = logging.getLogger(__name__)
+
+# Fallback lifetime for a rotated refresh token when the IdP's token response
+# has no usable ``refresh_expires_in`` (it is not part of RFC 6749, and many
+# IdPs omit it).
+_DEFAULT_REFRESH_TOKEN_LIFETIME = timedelta(days=90)
+
+# Ceiling on an IdP-reported lifetime. Some IdPs report "never expires" as a
+# very large number; capping it keeps the timestamp inside the BIGINT
+# ``expires_at`` column and inside ``timedelta``'s range.
+_MAX_REFRESH_TOKEN_LIFETIME = timedelta(days=3650)
+
+
+def refresh_token_lifetime(raw: object) -> int | None:
+    """Seconds of IdP-reported ``refresh_expires_in``, or None when unusable.
+
+    A positive int, float or numeric string (AWS Cognito sends a JSON string)
+    is capped at ``_MAX_REFRESH_TOKEN_LIFETIME``. Absent, zero, negative, a
+    bool, or not a number yields None. Zero is included because Keycloak
+    reports ``0`` for offline tokens that do not expire.
+    """
+    # bool is an int subclass, and ``true`` is not a lifetime.
+    if not isinstance(raw, (int, float, str)) or isinstance(raw, bool):
+        return None
+    try:
+        seconds = int(raw)
+    except (ValueError, OverflowError):  # "abc", "1.5", NaN, infinity
+        return None
+    if seconds <= 0:
+        return None
+    return min(seconds, int(_MAX_REFRESH_TOKEN_LIFETIME.total_seconds()))
+
+
+def _refresh_token_expires_at(token_data: dict) -> int:
+    """Unix timestamp at which the refresh token in *token_data* expires.
+
+    Falls back to ``_DEFAULT_REFRESH_TOKEN_LIFETIME`` when the IdP's lifetime
+    is unusable: the sliding 90-day window the broker has always applied.
+
+    Storage deletes a refresh token once this time passes, so an expiry later
+    than the IdP's keeps a dead token in use, and an earlier one discards a
+    live token.
+    """
+    raw = token_data.get("refresh_expires_in")
+    seconds = refresh_token_lifetime(raw)
+    if seconds is None:
+        if raw is not None:
+            logger.debug(
+                "Ignoring unusable refresh_expires_in=%r, using the %s-day default",
+                raw,
+                _DEFAULT_REFRESH_TOKEN_LIFETIME.days,
+            )
+        lifetime = _DEFAULT_REFRESH_TOKEN_LIFETIME
+    else:
+        lifetime = timedelta(seconds=seconds)
+    return int((datetime.now(timezone.utc) + lifetime).timestamp())
 
 
 class TokenCache:
@@ -128,16 +185,20 @@ class TokenBrokerService:
         self.cache = TokenCache(cache_ttl, cache_early_refresh)
         self._oidc_config = None
 
-        # Per-user locks for token refresh operations (prevents race conditions)
-        self._user_refresh_locks: dict[str, anyio.Lock] = {}
+        # Per-user locks for token refresh operations (prevents race conditions).
+        # Weak values: a lock lives only while a caller holds or waits on it, so
+        # the dict does not grow by one entry per user forever (GH #408).
+        self._user_refresh_locks: weakref.WeakValueDictionary[str, anyio.Lock] = (
+            weakref.WeakValueDictionary()
+        )
         self._locks_lock = anyio.Lock()  # Protects the locks dict itself
         self._http_client = None
 
-    async def _get_http_client(self) -> httpx.AsyncClient:
+    async def _get_http_client(self) -> httpx2.AsyncClient:
         """Get or create HTTP client."""
         if self._http_client is None:
             self._http_client = nextcloud_httpx_client(
-                timeout=httpx.Timeout(30.0), follow_redirects=True
+                timeout=httpx2.Timeout(30.0), follow_redirects=True
             )
         return self._http_client
 
@@ -152,12 +213,19 @@ class TokenBrokerService:
             user_id: User ID to get lock for
 
         Returns:
-            anyio.Lock for this user's refresh operations
+            anyio.Lock for this user's refresh operations. The caller must keep
+            the returned reference until it has released the lock: the dict
+            holds it weakly, so a dropped reference lets the entry disappear.
         """
         async with self._locks_lock:
-            if user_id not in self._user_refresh_locks:
-                self._user_refresh_locks[user_id] = anyio.Lock()
-            return self._user_refresh_locks[user_id]
+            # Bind the lock to a local before storing it. With weak values, a
+            # lock that only the dict refers to is collected at once, so a
+            # store-then-reread would raise KeyError.
+            lock = self._user_refresh_locks.get(user_id)
+            if lock is None:
+                lock = anyio.Lock()
+                self._user_refresh_locks[user_id] = lock
+            return lock
 
     async def _get_oidc_config(self) -> dict:
         """Get OIDC configuration from discovery endpoint."""
@@ -258,7 +326,13 @@ class TokenBrokerService:
             Nextcloud access token for background operations or None if not provisioned
         """
         # Check cache first (background tokens can be cached)
-        cache_key = f"{user_id}:background:{','.join(sorted(required_scopes))}"
+        # Hash the sorted scopes so the key has a fixed length however many
+        # scopes are requested (GH #409). Sorting first makes the order of
+        # required_scopes irrelevant.
+        scope_hash = hashlib.sha256(
+            ",".join(sorted(required_scopes)).encode()
+        ).hexdigest()[:16]
+        cache_key = f"{user_id}:background:{scope_hash}"
         refresh_in_progress_key = f"{user_id}:refresh_in_progress"
 
         cached_token = await self.cache.get(cache_key)
@@ -391,10 +465,7 @@ class TokenBrokerService:
         # Handle refresh token rotation (Nextcloud OIDC rotates on every use)
         new_refresh_token = token_data.get("refresh_token")
         if user_id and new_refresh_token and new_refresh_token != refresh_token:
-            # Calculate expiry as Unix timestamp (90 days from now)
-            expires_at = int(
-                (datetime.now(timezone.utc) + timedelta(days=90)).timestamp()
-            )
+            expires_at = _refresh_token_expires_at(token_data)
             await self.storage.store_refresh_token(
                 user_id=user_id,
                 refresh_token=new_refresh_token,
@@ -479,10 +550,7 @@ class TokenBrokerService:
         new_refresh_token = token_data.get("refresh_token")
         if user_id and new_refresh_token and new_refresh_token != refresh_token:
             # Store the new refresh token for future use
-            # Calculate expiry as Unix timestamp (90 days from now)
-            expires_at = int(
-                (datetime.now(timezone.utc) + timedelta(days=90)).timestamp()
-            )
+            expires_at = _refresh_token_expires_at(token_data)
             await self.storage.store_refresh_token(
                 user_id=user_id,
                 refresh_token=new_refresh_token,
@@ -555,10 +623,7 @@ class TokenBrokerService:
 
             if new_refresh_token and new_refresh_token != current_refresh_token:
                 # storage.store_refresh_token() handles encryption internally
-                # Convert datetime to Unix timestamp (int) for database storage
-                expires_at = int(
-                    (datetime.now(timezone.utc) + timedelta(days=90)).timestamp()
-                )
+                expires_at = _refresh_token_expires_at(token_data)
                 await self.storage.store_refresh_token(
                     user_id=user_id,
                     refresh_token=new_refresh_token,

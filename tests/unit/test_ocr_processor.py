@@ -1,16 +1,20 @@
 """Unit tests for the OCR tier processor + backend selection."""
 
+import html
 from types import SimpleNamespace
 from typing import Any
 
 import anyio
-import httpx
+import httpx2
 import pytest
+from hypothesis import event, example, given
+from hypothesis import strategies as st
 
 from nextcloud_mcp_server.document_processors import ocr
 from nextcloud_mcp_server.document_processors.base import ProcessorError
 from nextcloud_mcp_server.providers.gateway_batch import BatchPollResult
 from nextcloud_mcp_server.vector import batch_ocr_store as _bos
+from tests.strategies import json_values
 
 pytestmark = pytest.mark.unit
 
@@ -27,6 +31,7 @@ def _settings(**kw) -> Any:  # a Settings stand-in (only the read fields matter)
         embedding_gateway_client_secret=None,
         embedding_gateway_token_url=None,
         embedding_gateway_scope=None,
+        embedding_gateway_token_file=None,
         mistral_api_key=None,
         mistral_base_url=None,
         docling_api_url=None,
@@ -187,19 +192,65 @@ def test_normalize_bbox_shape_and_range():
     assert ocr._normalize_bbox([0.4, 0.5, 0.3, 0.6]) is None  # x1 < x0
 
 
-@pytest.mark.parametrize(
-    "html, expected",
-    [
-        ("<h1>Heading</h1>", "Heading"),
-        ("<p>Total due: 42.00 USD</p>", "Total due: 42.00 USD"),
-        ("<p>a <b>bold</b> word</p>", "a bold word"),  # nested tags stripped
-        ("AT&amp;T &lt;x&gt;", "AT&T <x>"),  # entities unescaped
-        ("  <p>  trim  </p>  ", "trim"),  # outer whitespace stripped
-        ("", ""),
-    ],
-)
-def test_strip_html(html, expected):
-    assert ocr._strip_html(html) == expected
+_unit = st.floats(0, 1) | st.sampled_from([0, 1])
+
+
+@st.composite
+def normalized_bboxes(draw):
+    """A well-formed gateway bbox: ints or floats in [0, 1], positive area."""
+    x0, x1 = sorted(draw(st.lists(_unit, min_size=2, max_size=2, unique=True)))
+    y0, y1 = sorted(draw(st.lists(_unit, min_size=2, max_size=2, unique=True)))
+    container = draw(st.sampled_from([list, tuple]))
+    return container([x0, y0, x1, y1])
+
+
+@given(normalized_bboxes())
+def test_normalized_bbox_round_trips(raw):
+    assert ocr._normalize_bbox(raw) == [float(v) for v in raw]
+
+
+# Booleans on purpose: float(True) is in range, so only the bool check drops them.
+_coord = st.floats() | st.integers() | st.booleans() | st.text(max_size=2)
+
+
+@given(json_values | st.lists(_coord, min_size=4, max_size=4) | normalized_bboxes())
+@example([0.1, 0.2, 0.3, float("nan")])
+def test_normalize_bbox_yields_a_valid_box_or_none(raw):
+    """Never raises; a result is a positive-area box in [0, 1] that normalizes
+    to itself, so a stored bbox survives being read back through it."""
+    out = ocr._normalize_bbox(raw)
+    event(f"bbox kept: {out is not None}")
+    if out is None:
+        return
+    x0, y0, x1, y1 = out
+    assert all(type(v) is float and 0.0 <= v <= 1.0 for v in out)
+    assert x0 < x1 and y0 < y1
+    assert ocr._normalize_bbox(out) == out
+
+
+_tags = st.from_regex(r'</?[a-z][a-z0-9]{0,4}( [a-z]+="[^"<>]*")?>', fullmatch=True)
+
+
+@st.composite
+def block_html(draw) -> tuple[str, str]:
+    """A block's text, escaped and with tags dropped anywhere, as surya emits it."""
+    text = draw(st.text(st.characters(codec="utf-8"), max_size=30))
+    escaped = html.escape(text)
+    cuts = sorted(draw(st.lists(st.integers(0, len(escaped)), max_size=4)))
+    pieces = [escaped[i:j] for i, j in zip([0, *cuts], [*cuts, len(escaped)])]
+    marked = "".join(p + draw(_tags) for p in pieces[:-1]) + pieces[-1]
+    pad = st.text(" \n\t", max_size=3)
+    return draw(pad) + marked + draw(pad), text.strip()
+
+
+@given(block_html())
+@example(("<h1>Heading</h1>", "Heading"))
+@example(("<p>a <b>bold</b> word</p>", "a bold word"))
+@example(("AT&amp;T &lt;x&gt;", "AT&T <x>"))
+@example(("  <p>  trim  </p>  ", "trim"))
+def test_strip_html(case):
+    raw, expected = case
+    assert ocr._strip_html(raw) == expected
 
 
 def test_pages_to_text_drops_unnormalized_block_bbox():
@@ -518,13 +569,13 @@ async def test_processor_timeout_returns_timeout_reason(monkeypatch):
 
 
 async def test_gateway_httpx_timeout_maps_to_timeout_reason(monkeypatch):
-    """A gateway httpx.ReadTimeout (not a builtin TimeoutError) must still map to
+    """A gateway httpx2.ReadTimeout (not a builtin TimeoutError) must still map to
     parse_failed_reason='timeout', not 'error'."""
-    import httpx
+    import httpx2
 
     class _HttpxTimeoutBackend:
         async def ocr(self, content, mime_type):
-            raise httpx.ReadTimeout("read timed out")
+            raise httpx2.ReadTimeout("read timed out")
 
     monkeypatch.setattr(
         ocr, "get_settings", lambda: _settings(document_ocr_timeout_seconds=5.0)
@@ -556,7 +607,7 @@ async def test_gateway_backend_uses_configured_timeout(mocker, monkeypatch):
         captured["timeout"] = kwargs.get("timeout")
         return client
 
-    monkeypatch.setattr(ocr.httpx, "AsyncClient", _make_client)
+    monkeypatch.setattr(ocr.httpx2, "AsyncClient", _make_client)
     monkeypatch.setattr(
         ocr, "get_settings", lambda: _settings(document_ocr_timeout_seconds=42.0)
     )
@@ -564,7 +615,7 @@ async def test_gateway_backend_uses_configured_timeout(mocker, monkeypatch):
     backend = ocr._GatewayOcrBackend("https://gw", "mistral/mistral-ocr-latest")
     await backend.ocr(b"%PDF-1.7", "application/pdf")
 
-    # httpx.Timeout(42.0, connect=10.0): the read/overall budget is the setting.
+    # httpx2.Timeout(42.0, connect=10.0): the read/overall budget is the setting.
     assert captured["timeout"].read == pytest.approx(42.0)
     assert captured["timeout"].connect == pytest.approx(10.0)
 
@@ -590,22 +641,101 @@ async def test_mistral_backend_applies_timeout(mocker, monkeypatch):
         await backend.ocr(b"%PDF-1.7", "application/pdf")
 
 
-# --- batch mode (Deck #332) --------------------------------------------------
+@pytest.mark.parametrize(
+    ("mime", "kind"),
+    [
+        ("application/pdf", "document_url"),
+        ("image/png", "image_url"),
+        ("image/jpeg", "image_url"),
+        ("image/webp", "image_url"),
+    ],
+)
+async def test_mistral_backend_sends_images_as_image_url(
+    mocker, monkeypatch, mime, kind
+):
+    """Mistral OCR takes images as ``image_url`` chunks, PDFs as ``document_url``
+    (#1882); the data URL carries the real MIME type either way."""
+    monkeypatch.setattr(ocr, "get_settings", lambda: _settings())
+    backend = ocr._MistralOcrBackend.__new__(ocr._MistralOcrBackend)
+    backend._model = "mistral-ocr-latest"
+    backend._client = mocker.MagicMock()
+    backend._client.ocr.process_async = mocker.AsyncMock(
+        return_value=SimpleNamespace(pages=[SimpleNamespace(index=0, markdown="hi")])
+    )
+
+    text, _, _ = await backend.ocr(b"bytes", mime)
+
+    assert text == "hi"
+    document = backend._client.ocr.process_async.call_args.kwargs["document"]
+    assert document == {"type": kind, kind: f"data:{mime};base64,Ynl0ZXM="}
 
 
 @pytest.mark.parametrize(
-    "options",
+    ("ocr_enabled", "ocr_images", "images_claimed"),
     [
-        None,
-        {},
-        {"doc_id": "d", "doc_type": "file"},  # missing user_id
-        {"user_id": "u", "doc_type": "file"},  # missing doc_id
-        {"user_id": "u", "doc_id": "d"},  # missing doc_type
-        {"user_id": "u", "doc_id": "d", "doc_type": ""},  # empty doc_type
+        (False, False, False),
+        (True, False, False),
+        (False, True, False),
+        (True, True, True),
     ],
 )
-def test_batch_identity_returns_none_without_full_identity(options):
-    assert ocr._batch_identity(options) is None
+def test_supported_mime_types_claims_images_only_when_opted_in(
+    monkeypatch, ocr_enabled, ocr_images, images_claimed
+):
+    """Images are claimed only with both DOCUMENT_OCR_ENABLED and
+    DOCUMENT_OCR_IMAGES, read per call; PDFs always."""
+    monkeypatch.setattr(
+        ocr,
+        "get_settings",
+        lambda: _settings(
+            document_ocr_enabled=ocr_enabled, document_ocr_images=ocr_images
+        ),
+    )
+    processor = ocr.OcrProcessor()
+    expected = {"application/pdf"}
+    if images_claimed:
+        expected |= {"image/png", "image/jpeg", "image/webp"}
+    assert processor.supported_mime_types == expected
+    assert processor.supports("image/png; charset=binary") is images_claimed
+    assert processor.supports("image/gif") is False
+
+
+# --- batch mode (Deck #332) --------------------------------------------------
+
+
+_IDENTITY_KEYS = ("user_id", "doc_id", "doc_type")
+_present = st.one_of(st.text(min_size=1, max_size=5), st.integers(min_value=1))
+_absent = st.sampled_from(["missing", None, "", 0])
+
+
+@st.composite
+def batch_options(draw) -> tuple[dict[str, Any] | None, tuple | None]:
+    """Processor options and the identity they carry (``None``: not all of it)."""
+    complete = draw(st.booleans())
+    event("complete" if complete else "incomplete")
+    # One key short is the case that pins each condition on its own.
+    missing = set() if complete else {draw(st.sampled_from(_IDENTITY_KEYS))}
+    options: dict[str, Any] = {}
+    for key in _IDENTITY_KEYS:
+        value = draw(_absent if key in missing else _present)
+        if value != "missing":
+            options[key] = value
+    etag = draw(st.one_of(_absent, st.text(max_size=5)))
+    if etag != "missing":
+        options["etag"] = etag
+    if not complete:
+        return draw(st.sampled_from([options, None])), None
+    expected = tuple(str(options[k]) for k in _IDENTITY_KEYS)
+    return options, (*expected, str(options.get("etag") or ""))
+
+
+@given(batch_options())
+@example(({"doc_id": "d", "doc_type": "file"}, None))  # missing user_id
+@example(({"user_id": "u", "doc_id": "d", "doc_type": ""}, None))  # empty doc_type
+def test_batch_identity_needs_all_three_keys(case):
+    """No identity without user_id, doc_id and doc_type; etag defaults to ""."""
+    options, expected = case
+    assert ocr._batch_identity(options) == expected
 
 
 def test_batch_identity_extracts_tuple_and_defaults_etag():
@@ -745,7 +875,7 @@ async def test_batch_poll_404_drops_row_and_resubmits(monkeypatch):
     # NOT re-poll the dead id forever (which flapped the burst GPU).
     from nextcloud_mcp_server.providers.gateway_batch import OcrBatchJobNotFound
 
-    preset = SimpleNamespace(job_id="surya/dead", submitted_at=1000)
+    preset = SimpleNamespace(job_id="mistral/dead", submitted_at=1000)
     client = _FakeBatchClient()
 
     async def _poll_404(job_id):
@@ -760,7 +890,7 @@ async def test_batch_poll_404_drops_row_and_resubmits(monkeypatch):
         b"%PDF", "application/pdf", options=dict(_IDENTITY)
     )
 
-    assert client.polled == ["surya/dead"]
+    assert client.polled == ["mistral/dead"]
     # tracking row dropped -> store.get is None next cycle -> fresh submit
     assert ("u1", "d1", "file", "v1") in store.deleted
     # returned the pending sentinel (re-poll → resubmit); did NOT resubmit inline
@@ -935,7 +1065,7 @@ async def test_batch_submit_transport_error_propagates_not_caught(monkeypatch):
         submitted: list = []
 
         async def submit(self, content, mime_type, custom_id):
-            raise httpx.ConnectError("gateway down")
+            raise httpx2.ConnectError("gateway down")
 
         async def poll(self, job_id):  # pragma: no cover - not reached
             raise AssertionError("poll should not be called")
@@ -950,7 +1080,7 @@ async def test_batch_submit_transport_error_propagates_not_caught(monkeypatch):
     monkeypatch.setattr(ocr, "build_ocr_backend", _build_backend)
     _wire_batch(monkeypatch, client=_DownClient(), store=_FakeStore())
 
-    with pytest.raises(httpx.ConnectError):
+    with pytest.raises(httpx2.ConnectError):
         await ocr.OcrProcessor().process(
             b"%PDF", "application/pdf", options=dict(_IDENTITY)
         )
@@ -975,7 +1105,7 @@ async def test_poll_pending_no_job_falls_through(monkeypatch):
 async def test_poll_pending_defers_without_download(monkeypatch):
     """A still-pending job within its deadline -> return the poll interval so the
     caller defers WITHOUT re-downloading the file (the win: polled by job_id only)."""
-    preset = SimpleNamespace(job_id="surya/j", submitted_at=1000)
+    preset = SimpleNamespace(job_id="mistral/j", submitted_at=1000)
     client = _FakeBatchClient(poll=BatchPollResult(status="pending", pages=[]))
     _wire_batch(monkeypatch, client=client, store=_FakeStore(preset=preset))
     got = await ocr.poll_pending_batch_ocr(
@@ -987,13 +1117,13 @@ async def test_poll_pending_defers_without_download(monkeypatch):
         ),
     )
     assert got == 120
-    assert client.polled == ["surya/j"]  # polled by job_id; never submitted/fetched
+    assert client.polled == ["mistral/j"]  # polled by job_id; never submitted/fetched
 
 
 async def test_poll_pending_terminal_falls_through(monkeypatch):
     """A terminal (succeeded) job -> None so the caller re-polls + indexes via the
     pipeline (whose post-parse quality gate needs the real bytes)."""
-    preset = SimpleNamespace(job_id="surya/j", submitted_at=1000)
+    preset = SimpleNamespace(job_id="mistral/j", submitted_at=1000)
     client = _FakeBatchClient(
         poll=BatchPollResult(status="succeeded", pages=[(0, "hello", None)])
     )
@@ -1010,7 +1140,7 @@ async def test_poll_pending_terminal_falls_through(monkeypatch):
 async def test_poll_pending_polls_forever_no_deadline(monkeypatch):
     """Deck #523: past the old deadline still re-defers (a positive retry_in), never
     None — the gateway owns the lifecycle, so the worker polls forever."""
-    preset = SimpleNamespace(job_id="surya/j", submitted_at=1000)
+    preset = SimpleNamespace(job_id="mistral/j", submitted_at=1000)
     client = _FakeBatchClient(poll=BatchPollResult(status="pending", pages=[]))
     _wire_batch(monkeypatch, client=client, store=_FakeStore(preset=preset))
     got = await ocr.poll_pending_batch_ocr(
@@ -1025,7 +1155,7 @@ async def test_poll_pending_polls_forever_no_deadline(monkeypatch):
 async def test_poll_pending_honours_retry_after(monkeypatch):
     """The gateway's Retry-After sets the poll cadence (anti-storm) when it's above
     the configured floor — passed through, not clamped (Deck #523)."""
-    preset = SimpleNamespace(job_id="surya/j", submitted_at=1000)
+    preset = SimpleNamespace(job_id="mistral/j", submitted_at=1000)
     client = _FakeBatchClient(
         poll=BatchPollResult(status="pending", pages=[], retry_after=200)
     )
@@ -1044,7 +1174,7 @@ async def test_poll_pending_honours_retry_after(monkeypatch):
 async def test_poll_pending_floors_retry_after(monkeypatch):
     """A Retry-After BELOW the poll interval is raised to the floor so a tiny value
     can't busy-loop the gateway (Deck #523)."""
-    preset = SimpleNamespace(job_id="surya/j", submitted_at=1000)
+    preset = SimpleNamespace(job_id="mistral/j", submitted_at=1000)
     client = _FakeBatchClient(
         poll=BatchPollResult(status="pending", pages=[], retry_after=5)
     )
@@ -1063,7 +1193,7 @@ async def test_poll_pending_floors_retry_after(monkeypatch):
 async def test_poll_pending_caps_retry_after(monkeypatch):
     """An absurd Retry-After (e.g. a malformed header with an extra zero) is capped
     so one document can't stall for an absurd duration — still no give-up (Deck #523)."""
-    preset = SimpleNamespace(job_id="surya/j", submitted_at=1000)
+    preset = SimpleNamespace(job_id="mistral/j", submitted_at=1000)
     client = _FakeBatchClient(
         poll=BatchPollResult(status="pending", pages=[], retry_after=999_999)
     )
@@ -1087,7 +1217,7 @@ async def test_poll_pending_job_gone_falls_through(monkeypatch):
         async def poll(self, job_id):
             raise OcrBatchJobNotFound(job_id)
 
-    preset = SimpleNamespace(job_id="surya/gone", submitted_at=1000)
+    preset = SimpleNamespace(job_id="mistral/gone", submitted_at=1000)
     _wire_batch(monkeypatch, client=_NotFoundClient(), store=_FakeStore(preset=preset))
     got = await ocr.poll_pending_batch_ocr(
         user_id="u1",
@@ -1096,3 +1226,78 @@ async def test_poll_pending_job_gone_falls_through(monkeypatch):
         settings=_settings(document_ocr_mode="batch"),
     )
     assert got is None
+
+
+# --- Deck #1192: a tracked job outliving a provider switch ---------------------
+
+
+def test_job_is_stale_for_model_compares_provider_segment():
+    assert ocr._job_is_stale_for_model("mistral/j", "surya/surya-ocr-2") is True
+    assert ocr._job_is_stale_for_model("surya/j", "surya/surya-ocr-2") is False
+    # Same provider, different model: not stale — the in-flight job is still
+    # pollable and its output still usable.
+    assert ocr._job_is_stale_for_model("mistral/j", "mistral/other") is False
+    # Case is not a config change — comparing case-sensitively would read a
+    # casing difference as a provider switch and re-pay for the OCR.
+    assert ocr._job_is_stale_for_model("Mistral/j", "mistral/other") is False
+
+
+def test_job_is_stale_for_model_fails_open_without_a_prefix():
+    """An unattributable id must never read as stale: a false positive re-submits,
+    and re-pays for, the OCR on every poll."""
+    assert ocr._job_is_stale_for_model("bare-job-id", "surya/surya-ocr-2") is False
+    assert ocr._job_is_stale_for_model("surya/j", "bare-model") is False
+    # An EMPTY provider segment is unattributable too, not "a provider that
+    # differs from every real one".
+    assert ocr._job_is_stale_for_model("/rest", "surya/surya-ocr-2") is False
+    assert ocr._job_is_stale_for_model("surya/j", "/surya-ocr-2") is False
+
+
+async def test_poll_pending_stale_provider_falls_through(monkeypatch):
+    """A job submitted under the OLD provider is not polled: fall through so the
+    normal path re-submits under the configured model."""
+    preset = SimpleNamespace(job_id="mistral/j", submitted_at=1000)
+    client = _FakeBatchClient()
+    _wire_batch(monkeypatch, client=client, store=_FakeStore(preset=preset))
+
+    got = await ocr.poll_pending_batch_ocr(
+        user_id="u1",
+        doc_id="d1",
+        etag="v1",
+        settings=_settings(
+            document_ocr_mode="batch", document_ocr_model="surya/surya-ocr-2"
+        ),
+    )
+
+    assert got is None
+    assert client.polled == []  # never talked to the old provider's job
+
+
+async def test_batch_stale_provider_drops_row_and_resubmits(monkeypatch):
+    """Deck #1192: batch_ocr_jobs is keyed on content (etag), not on config, so a
+    row survives a DOCUMENT_OCR_MODEL switch and keeps polling the old provider for
+    as long as the content is unchanged. The row must be dropped and re-submitted."""
+    preset = SimpleNamespace(job_id="mistral/j", submitted_at=1000)
+    client = _FakeBatchClient(submit_job="surya/fresh")
+    store = _FakeStore(preset=preset)
+    _wire_batch(
+        monkeypatch,
+        client=client,
+        store=store,
+        settings=_settings(
+            document_ocr_mode="batch",
+            document_ocr_provider="gateway",
+            embedding_gateway_url="https://gw",
+            document_ocr_model="surya/surya-ocr-2",
+        ),
+    )
+
+    r = await ocr.OcrProcessor().process(
+        b"%PDF", "application/pdf", options=dict(_IDENTITY)
+    )
+
+    assert client.polled == []  # the stale job is never polled
+    assert ("u1", "d1", "file", "v1") in store.deleted
+    assert len(client.submitted) == 1  # re-submitted under the configured model
+    assert store.rows[("u1", "d1", "file", "v1")].job_id == "surya/fresh"
+    assert r.metadata[ocr.OCR_BATCH_PENDING_KEY] is True

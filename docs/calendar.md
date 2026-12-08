@@ -6,13 +6,13 @@
 |------|-------------|
 | `nc_calendar_list_calendars` | List all available calendars for the user |
 | `nc_calendar_create_event` | Create a comprehensive calendar event with full feature support (recurring, reminders, attendees, etc.) |
-| `nc_calendar_list_events` | **Enhanced:** List events with advanced filtering (min attendees, duration, categories, status, search across all calendars). `calendar_name` is optional when `search_all_calendars=True` |
+| `nc_calendar_list_events` | **Enhanced:** List events with advanced filtering (min attendees, duration, categories, status, search across all calendars). `calendar_name` is optional when `search_all_calendars=True`. Filters run before `limit`, the earliest matches are kept, and `truncated: true` means more matched than `limit` |
 | `nc_calendar_get_event` | Get detailed information about a specific event |
-| `nc_calendar_update_event` | Update any aspect of an existing event |
-| `nc_calendar_delete_event` | Delete a calendar event |
+| `nc_calendar_update_event` | Update any aspect of an existing event, or of one occurrence of a recurring event (`recurrence_id`) |
+| `nc_calendar_delete_event` | Delete a calendar event, or cancel one occurrence of a recurring event (`recurrence_id`) |
 | `nc_calendar_create_meeting` | Quick meeting creation with smart defaults |
 | `nc_calendar_get_upcoming_events` | Get upcoming events in the next N days |
-| `nc_calendar_find_availability` | **New:** Intelligent availability finder - find free time slots for meetings with attendee conflict detection |
+| `nc_calendar_find_availability` | Find free time slots for meetings, from your own calendars plus any attendees' free/busy |
 | `nc_calendar_bulk_operations` | **New:** Bulk update, delete, or move events matching filter criteria |
 | `nc_calendar_manage_calendar` | **New:** Create, delete, and manage calendar properties |
 | `nc_calendar_complete_todo` | **New:** Mark a todo complete, setting `STATUS`, `PERCENT-COMPLETE` and `COMPLETED` together |
@@ -41,33 +41,34 @@ calendars = await nc_calendar_list_calendars()
 # Create a simple event
 await nc_calendar_create_event(
     calendar_name="personal",
-    title="Team Meeting", 
+    title="Team Meeting",
     start_datetime="2025-07-28T14:00:00",
     end_datetime="2025-07-28T15:00:00",
     description="Weekly team sync",
-    location="Conference Room A"
+    location="Conference Room A",
 )
 
 # Create a recurring weekly meeting
 await nc_calendar_create_event(
     calendar_name="work",
     title="Weekly Standup",
-    start_datetime="2025-07-28T09:00:00", 
+    start_datetime="2025-07-28T09:00:00",
     end_datetime="2025-07-28T09:30:00",
     recurring=True,
-    recurrence_rule="FREQ=WEEKLY;BYDAY=MO"
+    recurrence_rule="FREQ=WEEKLY;BYDAY=MO",
 )
 
-# Quick meeting creation
+# Quick meeting creation. `timezone` defaults to the user's Nextcloud
+# timezone setting; pass an IANA name to override it.
 await nc_calendar_create_meeting(
     title="Client Call",
     date="2025-07-28",
     time="15:00",
     duration_minutes=60,
-    attendees="client@example.com,colleague@company.com"
+    attendees="client@example.com,colleague@company.com",
 )
 
-# Get upcoming events  
+# Get upcoming events
 events = await nc_calendar_get_upcoming_events(days_ahead=7)
 
 # Advanced search - find all meetings with 5+ attendees lasting 2+ hours
@@ -75,10 +76,10 @@ long_meetings = await nc_calendar_list_events(
     calendar_name="",  # Search all calendars
     search_all_calendars=True,
     start_date="2025-07-01",
-    end_date="2025-07-31", 
+    end_date="2025-07-31",
     min_attendees=5,
     min_duration_minutes=120,
-    title_contains="meeting"
+    title_contains="meeting",
 )
 
 # Find availability for a 1-hour meeting with specific attendees
@@ -89,18 +90,22 @@ availability = await nc_calendar_find_availability(
     date_range_end="2025-08-04",
     business_hours_only=True,
     exclude_weekends=True,
-    preferred_times="09:00-12:00,14:00-17:00"
+    preferred_times="09:00-12:00,14:00-17:00",
+    timezone="Europe/Amsterdam",
 )
 
 # Bulk update all team meetings to new location
 bulk_result = await nc_calendar_bulk_operations(
     operation="update",
     title_contains="team meeting",
-    start_date="2025-08-01", 
+    start_date="2025-08-01",
     end_date="2025-08-31",
     new_location="Conference Room B",
-    new_reminder_minutes=15
+    new_reminder_minutes=15,
 )
+# Each stored event is acted on once. A matched occurrence of a recurring
+# event stands for its whole series, so update/delete skip it (status
+# "skipped") unless apply_to_series=True. Move never takes a recurring series.
 
 # Create a new project calendar
 new_calendar = await nc_calendar_manage_calendar(
@@ -108,8 +113,112 @@ new_calendar = await nc_calendar_manage_calendar(
     calendar_name="project-alpha",
     display_name="Project Alpha Calendar",
     description="Calendar for Project Alpha team",
-    color="#FF5722"
+    color="#FF5722",
 )
+```
+
+## One occurrence of a recurring event
+
+A recurring event is one stored object: the series, plus an override for each
+occurrence that differs from it. Without `recurrence_id`,
+`nc_calendar_update_event` and `nc_calendar_delete_event` act on that whole
+object, so on every occurrence. Pass `recurrence_id` to act on one occurrence
+only. Its value is the occurrence's original start, exactly as
+`nc_calendar_list_events` reports it in `recurrence_id`; an instant in another
+UTC offset matches too.
+
+```python
+# The weekly lunch on 24 November moves to the Friday, nothing else changes.
+await nc_calendar_update_event(
+    calendar_name="personal",
+    event_uid="lunch-series-uid",
+    recurrence_id="2026-11-24T12:00:00-08:00",
+    start_datetime="2026-11-27T12:00:00",
+    end_datetime="2026-11-27T13:00:00",
+)
+
+# The one on 1 December is cancelled; the series keeps the rest.
+await nc_calendar_delete_event(
+    calendar_name="personal",
+    event_uid="lunch-series-uid",
+    recurrence_id="2026-12-01T12:00:00-08:00",
+)
+```
+
+- **Update** writes an RFC 5545 override (`RECURRENCE-ID`) that starts as a
+  copy of the occurrence, so fields you leave out keep their values. Updating
+  the same occurrence again edits that override. The series fields
+  (`recurring`, `recurrence_rule`, `recurrence_end_date`) are rejected with
+  `recurrence_id`.
+- **Delete** adds an `EXDATE` to the series, in the series' own value type and
+  zone, and removes any override for that occurrence.
+- A `recurrence_id` that names no occurrence (a typo, a cancelled one, a
+  non-recurring event) is an error. Nothing is written.
+- Series-wide updates and `nc_calendar_get_event` always use the series
+  itself, never one of its overrides, whatever order they are stored in.
+
+## Finding availability
+
+`nc_calendar_find_availability` subtracts busy time from the windows you are
+willing to meet in and returns what is left.
+
+**Slots are maximal free windows, not a grid.** A free morning comes back once
+as a single 09:00-12:00 slot of 180 minutes rather than as five overlapping
+60-minute candidates. Pick any sub-range of at least `duration_minutes` from a
+slot.
+
+**Not everything on a calendar consumes time.** Ignored as busy:
+
+- events marked free (`TRANSP:TRANSPARENT`);
+- events on a calendar set to "never show me as busy"
+  (`schedule-calendar-transp: transparent`, RFC 4791 5.2.9);
+- cancelled events;
+- all-day events, unless you pass `include_all_day=True`. Birthdays, name days
+  and subscribed school-holiday feeds are all-day and opaque, and honouring
+  them would blank out entire working days.
+
+**Attendees are looked up for real.** Each address in `attendees` is resolved
+through an RFC 6638 free/busy request to the scheduling outbox, and their busy
+time is merged with yours. An attendee the server will not report on raises an
+error rather than being quietly treated as free.
+
+**The window.** `date_range_start` defaults to now and is never allowed into the
+past; `date_range_end` defaults to a week later. The response reports the window
+that was actually searched.
+
+`timezone` (an IANA name) is the zone `business_hours_only` (09:00-17:00) and
+`preferred_times` are expressed in. An unknown name is an **error**, not a
+fallback -- business hours in the wrong zone are a confidently wrong answer.
+Omitting it uses the server's current UTC offset, which is why a window that
+crosses a daylight-saving change is better served by naming the zone.
+
+`preferred_times`, when given, *replaces* business hours rather than narrowing
+them -- so `preferred_times="19:00-21:00"` finds evening slots without also
+having to unset `business_hours_only`. Overlapping ranges are merged (so the
+same free time is never returned twice), and a malformed range is logged and
+skipped rather than failing the whole query.
+
+**A calendar that cannot be read is an error too.** If one of your calendars
+fails to load during the search it is not skipped: it would contribute no busy
+time and its booked hours would be offered as free. The same holds for an
+attendee the server will not report free/busy for.
+
+```python
+availability = await nc_calendar_find_availability(
+    duration_minutes=45,
+    date_range_start="2025-07-28",
+    date_range_end="2025-07-30",
+    timezone="Europe/Amsterdam",
+)
+# -> {"available_slots": [{"start": "2025-07-28T09:00:00+02:00",
+#                          "end":   "2025-07-28T11:00:00+02:00",
+#                          "duration_minutes": 120,
+#                          "date":  "2025-07-28"}, ...],
+#     "duration_requested": 45,
+#     "date_range_start": "2025-07-28T09:14:03+02:00",
+#     "date_range_end":   "2025-07-30T23:59:59+02:00",
+#     "attendees_checked": [],
+#     "business_hours_only": true}
 ```
 
 ## Completing a todo
@@ -221,3 +330,25 @@ Two bounds worth knowing: the backlog is searched over the last three years, so
 `pending_count` is a lower bound for a long-abandoned series; and if the
 recurrence cannot be resolved at all (no `DTSTART` to anchor the rule, or an
 unexpandable rule) every field above is omitted rather than guessed.
+
+### Creating and changing a recurring todo
+
+`nc_calendar_create_todo` and `nc_calendar_update_todo` take the same
+`recurrence_rule` / `recurrence_end_date` pair as the event tools. A recurring
+todo needs a `dtstart`: RFC 5545 anchors the rule there, and the expansion above
+has nothing to resolve without it, so a rule without one is rejected.
+
+```python
+# Rent is due on the 1st of every month, until the end of the year
+await nc_calendar_create_todo(
+    calendar_name="Personal",
+    summary="Pay rent",
+    dtstart="2026-01-01",
+    due="2026-01-01",
+    recurrence_rule="FREQ=MONTHLY;BYMONTHDAY=1",
+    recurrence_end_date="2026-12-31",
+)
+```
+
+On update, `recurrence_rule=""` removes the series, and `recurrence_end_date`
+alone re-bounds the stored rule. A todo updated without either keeps its rule.

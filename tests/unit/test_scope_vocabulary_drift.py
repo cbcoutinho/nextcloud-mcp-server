@@ -16,7 +16,8 @@ from pathlib import Path
 import pytest
 
 from nextcloud_mcp_server.app import build_dcr_scopes
-from nextcloud_mcp_server.models.auth import ALL_SUPPORTED_SCOPES
+from nextcloud_mcp_server.cli import DEFAULT_OIDC_SCOPES
+from nextcloud_mcp_server.models.auth import ALL_SUPPORTED_SCOPES, SAR_SCOPES
 from tests.conftest import DEFAULT_FULL_SCOPES
 
 pytestmark = pytest.mark.unit
@@ -39,7 +40,11 @@ def _hook_allowed_scopes() -> set[str]:
 def test_dcr_advertises_every_supported_scope():
     """The DCR registration must cover the whole vocabulary."""
     advertised = set(
-        build_dcr_scopes(vector_sync_enabled=True, offline_access_enabled=True).split()
+        build_dcr_scopes(
+            vector_sync_enabled=True,
+            offline_access_enabled=True,
+            plugin_scopes=[(SAR_SCOPES, True)],
+        ).split()
     )
     assert ALL_SUPPORTED_SCOPES <= advertised, (
         f"not advertised via DCR: {sorted(ALL_SUPPORTED_SCOPES - advertised)}"
@@ -66,6 +71,22 @@ def test_dcr_omits_semantic_read_when_vector_sync_disabled():
     assert "semantic.read" not in scopes
 
 
+def test_dcr_advertises_sar_scopes_only_when_sar_is_available():
+    """Like semantic.read: no SAR scopes for tools that are not registered."""
+    off = build_dcr_scopes(
+        vector_sync_enabled=True,
+        offline_access_enabled=False,
+        plugin_scopes=[(SAR_SCOPES, False)],
+    ).split()
+    on = build_dcr_scopes(
+        vector_sync_enabled=True,
+        offline_access_enabled=False,
+        plugin_scopes=[(SAR_SCOPES, True)],
+    ).split()
+    assert "sar.read" not in off and "sar.write" not in off
+    assert on.count("sar.read") == 1 and on.count("sar.write") == 1
+
+
 def test_astrolabe_oidc_client_allows_every_supported_scope():
     """The Astrolabe OIDC client is a hard ceiling on the tokens it issues.
 
@@ -82,3 +103,34 @@ def test_full_access_test_token_carries_every_supported_scope():
     vocabulary, or e2e tests pass while real deployments lose those tools."""
     missing = ALL_SUPPORTED_SCOPES - set(DEFAULT_FULL_SCOPES.split())
     assert not missing, f"DEFAULT_FULL_SCOPES is missing: {sorted(missing)}"
+
+
+def test_dcr_withholds_every_plugin_scope_and_advertises_available_ones():
+    """Each plugin's scopes are withheld from the base list and re-added only
+    while that plugin is available -- independently per plugin."""
+    on, off = frozenset({"sar.read"}), frozenset({"sar.write"})
+    scopes = build_dcr_scopes(
+        vector_sync_enabled=False,
+        offline_access_enabled=False,
+        plugin_scopes=[(on, True), (off, False)],
+    ).split()
+    assert scopes.count("sar.read") == 1
+    assert "sar.write" not in scopes
+
+
+def test_cli_default_upstream_scopes_cover_every_supported_scope():
+    """The AS proxy requests these from Nextcloud on top of the MCP client's
+    own request when NEXTCLOUD_OIDC_SCOPES is unset.
+
+    A client that cached an older scopes_supported never asks for a scope added
+    since, so this default is the only way that scope reaches its token. The
+    list predated semantic.read, mail.*, talk.* and sar.*, so SAR stayed
+    unreachable from Mistral after it was enabled.
+    """
+    default = set(DEFAULT_OIDC_SCOPES.split())
+    missing = ALL_SUPPORTED_SCOPES - default
+    assert not missing, f"DEFAULT_OIDC_SCOPES is missing: {sorted(missing)}"
+    # And nothing stale or misspelt: a typo would pass the check above while
+    # leaving the real scope out.
+    unknown = default - ALL_SUPPORTED_SCOPES - {"openid", "profile", "email"}
+    assert not unknown, f"DEFAULT_OIDC_SCOPES has unknown scopes: {sorted(unknown)}"

@@ -19,12 +19,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - **Type all function signatures** - Parameters and return types
 - **Type checker**: `ty` is configured for static type checking
   ```bash
-  uv run ty check -- nextcloud_mcp_server
+  uv run ty check -- nextcloud_mcp_server packages/nextcloud-client/src
   ```
 
 ### Code Quality
 - **Before committing or pushing, invoke the `pre-push-review` skill**:
-  - Runs `ruff check`, `ruff format --check`, `ty check`, and unit tests, then audits the
+  - Runs `ruff check`, `ruff format --check`, `ty check`, and only the unit tests related to the
+    diff (GitHub CI is authoritative for the full suite), then audits the
     branch diff against this repo's recurring PR-review patterns (mined from PRs #733–#750).
   - Output is a labelled punch list (🔴 blocking / 🟡 important / 🟢 nit). The main loop
     fixes; the skill reports.
@@ -36,8 +37,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   ```bash
   uv run ruff check
   uv run ruff format
-  uv run ty check -- nextcloud_mcp_server
-  uv run pytest -m unit -n auto -q
+  uv run ty check -- nextcloud_mcp_server packages/nextcloud-client/src
+  uv run pytest -m unit -q <tests related to the diff>  # skip if none — never unscoped; GitHub CI runs the full suite
   ```
 - **Ruff configuration** in pyproject.toml (extends select: ["I"] for import sorting)
 
@@ -79,20 +80,50 @@ Use the authenticated **SonarQube CLI** (`sonar`, on `PATH` via
 
 ### Error Handling
 - **Use custom decorators**: `@retry_on_429` for rate limiting (see base_client.py)
-- **Standard exceptions**: `HTTPStatusError` from httpx, `McpError` for MCP-specific errors
+- **Standard exceptions**: `HTTPStatusError` from httpx2 (not `httpx` — see the note below), `MCPError` for MCP-specific errors
 - **Logging patterns**:
   - `logger.debug()` for expected 404s and normal operations
   - `logger.warning()` for retries and non-critical issues
   - `logger.error()` for actual errors
+- **A handler that turns an exception into `None`, `False`, `continue` or `pass`
+  must log what happened**, unless the fallback value is itself the answer, as in
+  a validation predicate or an optional import. A broad `except Exception` needs
+  `exc_info=True`. Otherwise a bug in the guarded code disappears into a silent
+  default.
+- **HTTP client is `httpx2`, not `httpx`.** `httpx` stays installed (qdrant-client
+  and huggingface-hub depend on it), so `import httpx` still works. But
+  `except httpx.X` never matches the `httpx2.X` that our clients, mcp, openai and
+  mistralai raise, and nothing reports the miss. Only qdrant/huggingface traffic
+  uses legacy `httpx`, and qdrant wraps it in `ResponseHandlingException`.
 
 ### Testing Patterns
+- **Read `docs/testing.md` before adding tests.** It has the tier costs, the
+  rule for which tier a test belongs in (push checks to the cheapest tier that
+  catches the bug), unit-tier speed rules, and how to benchmark the suite.
 - **Use existing fixtures** from `tests/conftest.py` (2888 lines of test infrastructure)
 - **Session-scoped fixtures** handle anyio/pytest-asyncio incompatibility
-- **Mocked unit tests** use `mocker.AsyncMock(spec=httpx.AsyncClient)`
+- **Mocked unit tests** use `mocker.AsyncMock(spec=httpx2.AsyncClient)`
 - **pytest-timeout**: 180s default per test
 - **Mark tests appropriately**: `@pytest.mark.unit`, `@pytest.mark.integration`, `@pytest.mark.oauth`, `@pytest.mark.smoke`
 
 ### Architectural Patterns
+- **The Nextcloud clients are a separate package: `nextcloud_client`.** The
+  source is `packages/nextcloud-client/src/nextcloud_client/`, a uv workspace
+  member published to PyPI as `nextcloud-client` in lockstep with the server
+  (Deck card #1484). It must not import `nextcloud_mcp_server` or server-only
+  libraries (mcp, dynaconf, prometheus, OpenTelemetry, sqlalchemy, …). A new
+  third-party import there goes in *its* `pyproject.toml`.
+  `tests/unit/test_client_import_boundary.py` enforces this. Consequences:
+  - Settings arrive as arguments. `NextcloudClient(..., verify=, keepalive=)`.
+    Server code builds clients with `**nextcloud_client_kwargs()` or
+    `nextcloud_client_from_env()` (both in `nextcloud_mcp_server/http.py`). A
+    bare `NextcloudClient(...)` in server code ignores `NEXTCLOUD_VERIFY_SSL`,
+    `NEXTCLOUD_CA_BUNDLE` and `NEXTCLOUD_HTTP_KEEPALIVE`.
+  - Metrics and traces go through `nextcloud_client.instrumentation.hooks` (no-op by
+    default). `observability/metrics.py` installs the server's implementation.
+    Add a hook method rather than importing `observability` from a client.
+  - Data models a client returns live in `nextcloud_client.models`. The MCP
+    `BaseResponse` envelopes stay in `nextcloud_mcp_server/models/`.
 - **Base classes**: **All app API clients MUST extend `BaseNextcloudClient`** and
   issue requests through its `_make_request`. That method centralizes `_resolve_url`
   (prepends `/index.php` to bare `/apps/...` paths — the universal entry point that
@@ -103,14 +134,59 @@ Use the authenticated **SonarQube CLI** (`sonar`, on `PATH` via
   - Don't reimplement `_make_request` in a subclass — a private copy silently skips
     `_resolve_url`/retry/tracing (and, if it omits `raise_for_status`, breaks 429
     retry). Override only for a genuinely different transport.
+  - **Never pass `OCS-APIRequest` yourself.** Every Nextcloud-bound httpx2 client
+    sends it as a client default (`nextcloud_client.http.NEXTCLOUD_DEFAULT_HEADERS`, applied by
+    `nextcloud_httpx_client`, which `NextcloudClient` also uses). Build any new
+    Nextcloud-bound `httpx2.AsyncClient` through that factory (server code:
+    `nextcloud_mcp_server.http.nextcloud_httpx_client`, which adds the
+    configured TLS settings). Pass only
+    request-specific headers (`OCS_REQUEST_HEADERS` for OCS JSON, `Depth`,
+    `Content-Type`, …). `tests/unit/test_ocs_headers_are_shared.py` enforces
+    both rules (GH #1664: the per-call opt-in left the Tables v1 routes without
+    the header, and Nextcloud 33 answers those with an empty 404).
   - **Known exception**: `CalendarClient` talks CalDAV via its own `caldav` session,
     not the shared Nextcloud HTTP client, so it does not extend `BaseNextcloudClient`.
     This is intentional — do not "fix" it.
 - **Pydantic responses**: All MCP tools return Pydantic models inheriting from `BaseResponse`
 - **Decorators**: `@require_scopes`, `@require_provisioning` for access control
 - **Context pattern**: `await get_client(ctx)` to access authenticated NextcloudClient (async!)
-- **FastMCP decorators**: `@mcp.tool()`, `@mcp.resource()`
+- **MCPServer decorators**: `@mcp.tool()`, `@mcp.resource()`
 - **Token acquisition**: `get_client()` resolves credentials per deployment mode (see Deployment Modes below)
+
+#### Getting a `Context` where the SDK does not inject one
+
+**Declare `ctx: Context` as a parameter.** That is the only supported route in
+mcp 2.x, and it works for `@mcp.tool()` handlers and *template* resources
+(`@mcp.resource("nc://Notes/{note_id}")`).
+
+It does **not** work for two places, and both fail *silently* rather than
+raising, so reaching for the wrong thing here is expensive:
+
+- a **static** `@mcp.resource("nc://capabilities")` — the SDK refuses to
+  register one whose function declares a `Context` parameter;
+- `MCPServer.list_tools()`, which capability gating overrides and which takes no
+  context.
+
+For those, and only those, use
+`nextcloud_mcp_server.request_context.current_context(mcp)`. It reads a
+contextvar that `NextcloudMCPServer` publishes from a middleware for the
+duration of every inbound message.
+
+```python
+from nextcloud_mcp_server.request_context import current_context
+
+
+@mcp.resource("nc://capabilities")  # static: no ctx parameter allowed
+async def nc_get_capabilities():
+    client = await get_client(current_context(mcp))
+    return await client.capabilities()
+```
+
+`mcp.get_context()` and `mcp.server.lowlevel.server.request_ctx` were both
+**removed in mcp 2.x** — don't reach for either. `current_context()` raises
+`LookupError` outside a request served through the middleware (a direct
+`mcp.call_tool()` in a unit test), which is why the capability-gating callers
+fail open.
 
 ### Version-dependent API surface: gate, don't try/except
 
@@ -125,7 +201,7 @@ from nextcloud_mcp_server.capabilities import require_capability
 async def deck_assign_dependent_card(ctx: Context, ...) -> DeckCardResponse: ...
 ```
 
-`NextcloudFastMCP` then hides the tool from `tools/list` and refuses
+`NextcloudMCPServer` then hides the tool from `tools/list` and refuses
 `tools/call` with the reason, per user, from the OCS capabilities the instance
 advertises (`capabilities.<app>.version`). Notes/Tables/Deck/Cookbook/Talk are
 additionally gated on the app being installed at all, via `APP_CAPABILITY_KEY`
@@ -153,8 +229,8 @@ from mcp.types import ToolAnnotations
 @mcp.tool(
     title="Human Readable Name",
     annotations=ToolAnnotations(
-        readOnlyHint=True,
-        openWorldHint=True,  # Nextcloud is external to MCP server
+        read_only_hint=True,
+        open_world_hint=True,  # Nextcloud is external to MCP server
     ),
 )
 
@@ -162,8 +238,8 @@ from mcp.types import ToolAnnotations
 @mcp.tool(
     title="Create Resource",
     annotations=ToolAnnotations(
-        idempotentHint=False,  # Creates new resources each time
-        openWorldHint=True,
+        idempotent_hint=False,  # Creates new resources each time
+        open_world_hint=True,
     ),
 )
 
@@ -171,8 +247,8 @@ from mcp.types import ToolAnnotations
 @mcp.tool(
     title="Update Resource",
     annotations=ToolAnnotations(
-        idempotentHint=False,  # ETag changes = different inputs
-        openWorldHint=True,
+        idempotent_hint=False,  # ETag changes = different inputs
+        open_world_hint=True,
     ),
 )
 
@@ -180,9 +256,9 @@ from mcp.types import ToolAnnotations
 @mcp.tool(
     title="Delete Resource",
     annotations=ToolAnnotations(
-        destructiveHint=True,   # Permanently deletes data
-        idempotentHint=True,    # Same end state if called repeatedly
-        openWorldHint=True,
+        destructive_hint=True,   # Permanently deletes data
+        idempotent_hint=True,    # Same end state if called repeatedly
+        open_world_hint=True,
     ),
 )
 
@@ -190,8 +266,8 @@ from mcp.types import ToolAnnotations
 @mcp.tool(
     title="Write File",
     annotations=ToolAnnotations(
-        idempotentHint=True,  # Same content = same end state
-        openWorldHint=True,
+        idempotent_hint=True,  # Same content = same end state
+        open_world_hint=True,
     ),
 )
 ```
@@ -199,13 +275,13 @@ from mcp.types import ToolAnnotations
 **Key Principles**:
 - **Idempotency**: Same inputs → same result. ETags change after updates, making them non-idempotent
 - **Destructive**: Operations that permanently delete/overwrite data
-- **Open World**: All Nextcloud tools access external service (openWorldHint=True)
+- **Open World**: All Nextcloud tools access external service (open_world_hint=True)
 - **Titles**: Use human-readable names, not snake_case function names
 
 **See**: `docs/ADR-017-mcp-tool-annotations.md` for detailed rationale and examples
 
 ### Project Structure
-- `nextcloud_mcp_server/client/` - HTTP clients for Nextcloud APIs
+- `packages/nextcloud-client/src/nextcloud_client/` - HTTP clients for Nextcloud APIs
 - `nextcloud_mcp_server/server/` - MCP tool/resource definitions
 - `nextcloud_mcp_server/auth/` - OAuth/OIDC authentication
 - `nextcloud_mcp_server/models/` - Pydantic response models
@@ -266,8 +342,8 @@ clients live under `providers/` (`bm25.py`, `gateway.py`, `gateway_batch.py`).
 # Select unit tests by MARKER, not by directory: ~250 unit-marked tests live
 # outside tests/unit/ (tests/client/, tests/test_models.py, ...), so
 # `pytest tests/unit/` silently skips them.
-uv run pytest -m unit -q                        # Unit tests (~5min)
-uv run pytest -m unit -n auto -q                # Same, across all cores (~2min)
+uv run pytest -m unit -q                        # Unit tests (~3min)
+uv run pytest -m unit -n auto -q                # Same, across all cores (~1.5min)
 uv run pytest -m smoke -v                       # Smoke tests (~30-60s)
 
 # Integration tests
@@ -286,10 +362,31 @@ uv run pytest tests/server/test_mcp.py -k "notes" -v
 uv run pytest tests/client/notes/test_notes_api.py -v
 ```
 
-**Important**: After code changes, rebuild the correct container:
+**Important**: With Docker available, rebuild the correct container after code
+changes before running integration tests against it:
 - Single-user tests: `docker compose up --build -d mcp`
 - Login Flow tests: `docker compose up --build -d mcp-login-flow`
 - Keycloak tests: `docker compose up --build -d mcp-keycloak`
+
+Without Docker, skip this step and follow *Working without Docker* below.
+
+### Working without Docker
+
+Coding agents and sandboxes often have no Docker daemon. There:
+
+- **Don't** try to start, build or rebuild containers, and don't run the
+  `integration`, `oauth`, `smoke` or other stack-backed tests: they need the
+  compose stack and will only error or time out.
+- **Do** run the unit tests related to your change: the test files for the
+  modules you touched (`uv run pytest -m unit <those test files> -q`), plus
+  the repository-wide guard tests at the root of `tests/`
+  (`uv run pytest -m unit tests/test_*.py tests/unit/test_*boundary*.py -q`).
+  Contract tests (`uv run pytest -m contract tests/contract/`) run without
+  Docker too; run them when you touch a pact.
+- Run the linters and the `pre-push-review` skill as usual (see *Code Quality*
+  above); none of them need Docker.
+- **Leave the full suite to CI**: the unit, integration and Pact workflows run
+  on every PR. Say in the PR which tests you ran locally and which you left to CI.
 
 ### Running the Server
 ```bash
@@ -407,8 +504,8 @@ Use `scripts/sqlitequery.py` for all SQLite queries:
 - `docs/ADR-004-progressive-consent.md` - Progressive consent implementation
 
 **Core Components**:
-- `nextcloud_mcp_server/app.py` - FastMCP server entry point
-- `nextcloud_mcp_server/client/` - HTTP clients (Notes, Calendar, Contacts, Tables, WebDAV)
+- `nextcloud_mcp_server/app.py` - MCPServer entry point
+- `packages/nextcloud-client/src/nextcloud_client/` - HTTP clients (Notes, Calendar, Contacts, Tables, WebDAV)
 - `nextcloud_mcp_server/server/` - MCP tool/resource definitions
 - `nextcloud_mcp_server/auth/` - OAuth/OIDC authentication
 
@@ -418,7 +515,7 @@ Use `scripts/sqlitequery.py` for all SQLite queries:
 1. `NextcloudClient` orchestrates all app-specific clients
 2. `BaseNextcloudClient` provides common HTTP functionality + retry logic
 3. MCP tools use context pattern: `get_client(ctx)` → `NextcloudClient`
-4. All operations are async using httpx
+4. All operations are async using httpx2
 
 ### Deployment Modes
 
@@ -486,7 +583,7 @@ window (keep it, log on use, remove a version later), not a merge-order note.
 
 **Every MCP tool MUST return a Pydantic model that inherits from `BaseResponse`
 (`nextcloud_mcp_server/models/base.py`) — never a raw `dict`, `list`, or
-`List[Dict]`.** Raw `list`/`List[Dict]` returns are mangled by FastMCP into dicts
+`List[Dict]`.** Raw `list`/`List[Dict]` returns are mangled by MCPServer into dicts
 with numeric string keys; raw `dict` returns silently bypass the typed schema and
 the `success`/`timestamp` envelope every other tool provides, so clients can't rely
 on a consistent contract. This applies to **all** tools — list/search *and*
@@ -522,8 +619,11 @@ required-changes finding (reviewers, including the Claude review bot, must flag 
 ## Testing Best Practices (MANDATORY)
 
 ### Always Run Tests
-- **Run tests to completion** before considering any task complete
-- **Rebuild the correct container** after code changes (see Development Commands above)
+- **Run tests to completion** before considering any task complete: the tests
+  your environment can run. Without Docker that is the related unit tests, and
+  CI runs the rest (see *Working without Docker* above)
+- **Rebuild the correct container** after code changes when Docker is available
+  (see Development Commands above); without Docker, skip it
 - **If tests require modifications**, ask for permission before proceeding
 
 ### End-to-end + contract coverage for API surface (MANDATORY — review gate)
@@ -542,9 +642,23 @@ This service participates in Pact contract tests (ADR-029) under
 
 - a **consumer** of `astrolabe-cloud-gateway` (sync `POST /v1/ocr` and batch
   `POST /v1/ocr/batch` + `GET /v1/ocr/batch/{job_id}`) and of `astrolabe` (OCS
-  capabilities + credentials-status), and
+  capabilities + credentials-status),
 - a **provider** of the `/api/v1/*` API that the `astrolabe` Nextcloud app
-  consumes (verified via `test_mcp_provider_verification.py`).
+  consumes (verified via `test_mcp_provider_verification.py`), and
+- a **provider** of the `POST /mcp` JSON-RPC surface astrolabe drives for the
+  MCP App viewer. It is a separate pacticipant, `nextcloud-mcp-server-mcp`,
+  verified by `test_mcp_jsonrpc_provider_verification.py` against an
+  in-process stateless server with faked provider states (ADR-043 §9A).
+  Locally: `PACT_MCP_PACT_DIR=<dir with astrolabe's pact> uv run pytest -m
+  contract tests/contract/test_mcp_jsonrpc_provider_verification.py`.
+
+**Upstream Nextcloud is not a Pact participant.** The Nextcloud server and its
+apps that we don't own (Mail, WebDAV, `/core/preview`, Notes, Deck, Tables, …)
+can't run a provider verifier, and a consumer pact nobody verifies would never
+fail when they change. For those boundaries the **integration lanes against a
+real Nextcloud are the contract** (e.g. `tests/integration/test_mail_greenmail.py`).
+A tool that only calls upstream Nextcloud needs e2e coverage, not a pact. See
+ADR-029 → *Upstream Nextcloud apps*.
 
 **Reviewers (including the Claude review bot) must flag any API-surface PR that
 lacks e2e + contract coverage** as a required change under "Test coverage". If a
@@ -562,10 +676,17 @@ Known gaps (tracked on board 11):
   request (`dimensions`), pinning the base64 wire format and the returned width
   (`test_gateway_embeddings_consumer.py`). The full-width request, batch input,
   and the 400 for an unsupported width are not pacted. (`/v1/models`, rerank and
-  OCR have their own consumer pacts.)
+  OCR have their own consumer pacts. Image embeddings are covered in
+  `test_gateway_image_embeddings_consumer.py`: catalogue confirmation, image
+  items, text into image space, and the coded `unsupported_mime_type` and
+  `invalid_image` 422s.)
 - There is **no dedicated `e2e` tier** (no `e2e` marker/dir); full-stack behavior
   is spread across `tests/integration/` + `tests/smoke/`.
 - `can-i-deploy` runs in non-blocking **shadow mode**.
+- Mail **send** (`/apps/mail/api/outbox`) has no passing e2e test:
+  `test_send_message_via_outbox` is `xfail`, because Mail returns a 500 for a
+  CLI-provisioned GreenMail account. Only the outbox *create* step is
+  exercised.
 
 ### Use Existing Fixtures
 See `tests/conftest.py` for 2888 lines of test infrastructure:
@@ -581,15 +702,18 @@ For client-layer response parsing tests, use mocked HTTP responses:
 async def test_notes_api_get_note(mocker):
     """Test that get_note correctly parses the API response."""
     mock_response = create_mock_note_response(
-        note_id=123, title="Test Note", content="Test content",
-        category="Test", etag="abc123"
+        note_id=123,
+        title="Test Note",
+        content="Test content",
+        category="Test",
+        etag="abc123",
     )
 
     mock_make_request = mocker.patch.object(
         NotesClient, "_make_request", return_value=mock_response
     )
 
-    client = NotesClient(mocker.AsyncMock(spec=httpx.AsyncClient), "testuser")
+    client = NotesClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
     note = await client.get_note(note_id=123)
 
     assert note["id"] == 123
@@ -600,6 +724,61 @@ async def test_notes_api_get_note(mocker):
 
 **When to use**: Response parsing, error handling, request parameter building
 **When NOT to use**: CalDAV/CardDAV/WebDAV protocols, OAuth flows, end-to-end MCP testing
+
+### Property-based tests (Hypothesis)
+
+Unit tier only. When a test's inputs form a family, test a property instead of
+listing cases in `@pytest.mark.parametrize`. A property needs fewer tests, and it
+has found real bugs here that the hand-picked lists missed: CRLF splitting in
+`apply_edits`, non-idempotent `normalize_etag`, vCard N slot shifting, and
+parsers that raised on `Infinity` or an unknown XML encoding.
+
+- **Couple input and expected output in a composite strategy.** An
+  `@st.composite` returns `(input, expected)`, built together, so the test does
+  not re-derive the answer. Examples: `transported_etags` in
+  `tests/unit/client/test_webdav.py` and `statuscodes` in
+  `tests/unit/client/test_ocs.py`.
+- **Never discard an input with an early `return`.** Hypothesis counts a
+  returned example as a *pass*, so a `return` on an input the test does not
+  cover inflates the run with examples that checked nothing. Prefer, in order:
+  1. a strategy that only generates what the test covers (a composite, or
+     required keys in `fixed_dictionaries`);
+  2. `assume(...)` inside the test for a condition across several drawn values.
+     Hypothesis then discards the example and raises a `filter_too_much`
+     health check if it discards too many;
+  3. `.filter` only for a condition on a single strategy.
+
+  A `return` is fine only to **end a branch whose outcome was already
+  asserted**: `except InvalidBoardError: return` in a "raises only X"
+  property, or `pytest.raises(...)` followed by `return`.
+- **Check that generation reaches the asserted branch.** A branching property
+  (`if result is None: return`) is only as good as the share of draws reaching
+  the other branch. Mutation-style strategies (every key optional *and*
+  wrong-typed) can reach it on ~0% of draws, leaving those assertions run only
+  by `@example`s. When a new property branches, sample the strategy once, e.g.
+  by recording the branch in a counter over 500 draws. If one side is starved,
+  add a strategy for the well-formed shape, either mixed in with `|` or as its
+  own property. Example: `note_payloads` beside `webhook_payloads` in
+  `tests/unit/test_webhook_parser.py`. Use `hypothesis.event("…")` to make the
+  split visible in `--hypothesis-show-statistics`.
+- **Draw text that the code can encode.** `st.characters()` without
+  `codec="utf-8"` can yield lone surrogates, which raise `UnicodeEncodeError`
+  in `.encode()`. CI's derandomized `ci` profile can miss this for months, so
+  it surfaces only as a local flake.
+- **Pin every bug a property found as an `@example`** on that property. The
+  regression is then replayed on every run, independent of generation.
+- **Parsers of untrusted input** (webhook payloads, OCS/DAV bodies, provider
+  responses) get a "never raises" property over arbitrary JSON or bytes, with
+  floats left in. `json.loads` accepts `Infinity` and `NaN`.
+- **Keep an example test when it pins a single decision**, not a family of
+  inputs. For example, the 997 wording, or absent `meta` being treated as
+  success.
+- **Profiles:** Hypothesis loads its built-in `ci` profile automatically in CI
+  (derandomized, no deadline). Do not re-register it, or its health-check
+  suppression is lost. `tests/conftest.py` loads a local `dev` profile that only
+  disables the deadline.
+- **Version cap:** `hypothesis` is capped below the next minor version in the
+  dev group, so every bump arrives as a Renovate PR.
 
 ### OAuth Testing
 OAuth tests use **Playwright browser automation** to complete flows programmatically.

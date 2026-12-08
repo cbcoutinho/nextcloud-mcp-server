@@ -6,6 +6,35 @@ from pydantic import BaseModel, Field, field_validator
 
 from .base import BaseResponse, StatusResponse
 
+#: Shared wording for the deep links. Populated by ``links.with_links``; see
+#: ADR-035.
+COLLECTIVE_URL_DESCRIPTION = (
+    "Link that opens this collective in the Nextcloud Collectives app. Offer it to "
+    "the user when referring to the collective. None for a trashed collective, or "
+    "when the server has no browser-reachable Nextcloud base URL configured."
+)
+PAGE_URL_DESCRIPTION = (
+    "Link that opens this page in the Nextcloud Collectives app. Offer it to the "
+    "user when referring to the page so they can read or edit it in place. None "
+    "for a trashed page, or when the server has no browser-reachable Nextcloud "
+    "base URL configured."
+)
+#: Shared wording for how Collectives tags relate to Nextcloud system tags.
+COLLECTIVES_TAGS_NOTE = (
+    "Collectives tags belong to the Collectives app and are separate from "
+    "Nextcloud system (file) tags: they do not hide a page from EXCLUDED_TAGS / "
+    "ALLOWED_TAGS and do not trigger indexing (vector_sync_tag / keyword-index)."
+)
+PAGE_TAGS_DESCRIPTION = (
+    "IDs of the Collectives tags on this page. Resolve them to names and colours "
+    "with collectives_get_tags; the list may include IDs of tags that have since "
+    "been deleted. Empty on Collectives older than 3.1.0. " + COLLECTIVES_TAGS_NOTE
+)
+TAG_COLOR_DESCRIPTION = (
+    "Hex colour without '#' (e.g. 'FF0000'), or an empty string when the tag "
+    "has no colour (the same value collectives_create_tag takes for no colour)"
+)
+
 # Domain Models
 
 
@@ -20,6 +49,10 @@ class Collective(BaseModel):
     canEdit: bool = Field(description="Whether the user can edit")
     canShare: bool = Field(description="Whether the user can share")
     pageMode: int = Field(description="Default page mode: 0=view, 1=edit")
+    trashTimestamp: int | None = Field(
+        default=None, description="Timestamp when the collective was trashed"
+    )
+    url: str | None = Field(default=None, description=COLLECTIVE_URL_DESCRIPTION)
 
 
 class PageInfo(BaseModel):
@@ -47,19 +80,38 @@ class PageInfo(BaseModel):
     trashTimestamp: int | None = Field(
         default=None, description="Timestamp when the page was trashed"
     )
+    tags: list[int] = Field(default_factory=list, description=PAGE_TAGS_DESCRIPTION)
+    url: str | None = Field(default=None, description=PAGE_URL_DESCRIPTION)
+
+
+def page_file_path(page: PageInfo) -> str | None:
+    """WebDAV path of a page's markdown file: collectivePath/filePath/fileName.
+
+    ``filePath`` is empty for a root-level page. ``None`` when the page record
+    carries no ``collectivePath`` (the file cannot be located). Shared by the
+    Collectives tools and the indexer, so both read the same file.
+    """
+    if not (page.collectivePath and page.fileName):
+        return None
+    parts = [page.collectivePath, page.filePath, page.fileName]
+    return "/".join(p.strip("/") for p in parts if p)
 
 
 class CollectiveTag(BaseModel):
-    """A tag within a Collective."""
+    """A tag within a Collective (separate from Nextcloud system tags)."""
 
     id: int = Field(description="Tag ID")
     collectiveId: int = Field(description="Parent collective ID")
     name: str = Field(description="Tag name")
-    color: str = Field(description="Hex color code (e.g. 'FF0000')")
+    color: str = Field(default="", description=TAG_COLOR_DESCRIPTION)
 
-    @field_validator("color")
+    @field_validator("color", mode="before")
     @classmethod
-    def validate_hex_color(cls, v: str) -> str:
+    def validate_hex_color(cls, v: str | None) -> str:
+        # Collectives stores "no colour" as an empty string. Keep it as "" so
+        # the value can be passed back to collectives_create_tag.
+        if v is None or v == "":
+            return ""
         if not re.fullmatch(r"[0-9A-Fa-f]{3}(?:[0-9A-Fa-f]{3})?", v):
             raise ValueError(f"Invalid hex color: {v!r}")
         return v
@@ -81,6 +133,7 @@ class CreateCollectiveResponse(BaseResponse):
     id: int = Field(description="Created collective ID")
     name: str = Field(description="Created collective name")
     emoji: str | None = Field(default=None, description="Collective emoji")
+    url: str | None = Field(default=None, description=COLLECTIVE_URL_DESCRIPTION)
 
 
 class CollectiveOperationResponse(StatusResponse):
@@ -101,9 +154,18 @@ class GetPageResponse(BaseResponse):
     """Response for getting a single page with content."""
 
     page: PageInfo = Field(description="Page metadata")
+    collective_id: int | None = Field(default=None, description="Collective ID")
     content: str | None = Field(
         default=None,
         description="Page markdown content (fetched via WebDAV)",
+    )
+    etag: str | None = Field(
+        default=None,
+        description=(
+            "Version tag of the page's markdown file. Pass it to "
+            "collectives_update_page_content as etag so the update fails "
+            "instead of overwriting a change made since this read."
+        ),
     )
 
 
@@ -114,6 +176,27 @@ class CreatePageResponse(BaseResponse):
     title: str = Field(description="Created page title")
     collective_id: int = Field(description="Collective ID")
     parent_id: int = Field(description="Parent page ID")
+    etag: str | None = Field(
+        default=None,
+        description="Version tag of the page's markdown file after content was written",
+    )
+    url: str | None = Field(default=None, description=PAGE_URL_DESCRIPTION)
+
+
+class UpdatePageContentResponse(BaseResponse):
+    """Response for writing a page's markdown content."""
+
+    id: int = Field(description="Page ID")
+    collective_id: int = Field(description="Collective ID")
+    etag: str | None = Field(
+        default=None,
+        description="New version tag of the page's markdown file, for the next update",
+    )
+    replacements: int | None = Field(
+        default=None, description="Occurrences replaced, when edits were applied"
+    )
+    size: int = Field(description="Size of the page content in bytes")
+    url: str | None = Field(default=None, description=PAGE_URL_DESCRIPTION)
 
 
 class PageOperationResponse(StatusResponse):
@@ -156,4 +239,4 @@ class CreateTagResponse(BaseResponse):
 
     id: int = Field(description="Created tag ID")
     name: str = Field(description="Tag name")
-    color: str = Field(description="Tag color")
+    color: str = Field(default="", description=TAG_COLOR_DESCRIPTION)

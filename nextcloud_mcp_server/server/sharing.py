@@ -3,16 +3,52 @@
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from mcp.server.fastmcp import Context, FastMCP
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
+from nextcloud_client.sharing import PublicLinkRecipientError
 
 from nextcloud_mcp_server.auth import require_scopes
-from nextcloud_mcp_server.client.sharing import PublicLinkRecipientError
 from nextcloud_mcp_server.context import get_client
 from nextcloud_mcp_server.models import PublicDownloadLinkResponse
 from nextcloud_mcp_server.observability.metrics import instrument_tool
 from nextcloud_mcp_server.serialization import compact_json_dumps
+from nextcloud_mcp_server.server.tag_exclusion import (
+    FileAccessPolicy,
+    get_allowed_tag_names,
+    get_file_access_policy,
+)
+
+
+async def _allowlist_policy(client: Any) -> FileAccessPolicy | None:
+    """The ``ALLOWED_TAGS`` policy, or ``None`` (no request) when it is off.
+
+    The share tools follow the allowlist only: ``EXCLUDED_TAGS`` alone never
+    covered them, and that stays so.
+    """
+    if not get_allowed_tag_names():
+        return None
+    return await get_file_access_policy(client.webdav)
+
+
+def _share_permitted(policy: FileAccessPolicy, share: Any) -> bool:
+    """Whether the file a share points at is permitted by *policy*."""
+    if not isinstance(share, dict):
+        return False
+    return policy.permits(str(share.get("path") or ""))
+
+
+async def _check_share_id(client: Any, share_id: int) -> None:
+    """Refuse a share id whose file is outside ``ALLOWED_TAGS``.
+
+    The refusal reads like an unknown id and names no path.
+    """
+    policy = await _allowlist_policy(client)
+    if policy is None:
+        return
+    share = await client.sharing.get_share(share_id)
+    if not _share_permitted(policy, share):
+        raise ToolError(f"Share {share_id} not found")
 
 
 def _compute_link_expiry(expires_in_minutes: int, now: datetime) -> tuple[str, str]:
@@ -32,13 +68,17 @@ def _compute_link_expiry(expires_in_minutes: int, now: datetime) -> tuple[str, s
         A tuple of ``(expireDate as YYYY-MM-DD, expires_at as RFC3339 'Z')``.
 
     Raises:
-        ValueError: If ``expires_in_minutes`` is not positive — this tool only
-            creates short-lived links, never a permanent (non-expiring) one.
+        ToolError: If ``expires_in_minutes`` is not positive — this tool only
+            creates short-lived links, never a permanent (non-expiring) one —
+            or so large the expiry falls past ``datetime.max``.
     """
     if expires_in_minutes <= 0:
-        raise ValueError("expires_in_minutes must be a positive number of minutes")
-    target = now + timedelta(minutes=expires_in_minutes)
-    expire_date = (target.date() + timedelta(days=1)).isoformat()
+        raise ToolError("expires_in_minutes must be a positive number of minutes")
+    try:
+        target = now + timedelta(minutes=expires_in_minutes)
+        expire_date = (target.date() + timedelta(days=1)).isoformat()
+    except OverflowError as e:
+        raise ToolError("expires_in_minutes is too large") from e
     # Match BaseResponse.serialize_timestamp: only collapse a *trailing* UTC
     # offset to "Z", rather than replacing any "+00:00" occurrence.
     iso = target.isoformat()
@@ -57,13 +97,16 @@ def _build_link_response(
         expires_at: Advisory RFC3339 expiry computed by ``_compute_link_expiry``.
 
     Raises:
-        RuntimeError: If the payload carries no ``url``. OCS always returns one
+        ToolError: If the payload carries no ``url``. OCS always returns one
             for ``shareType=3``; its absence means the response shape changed,
             and a hard error beats handing the caller unusable empty URLs.
+            ``ToolError`` rather than a bare exception because mcp 2.x replaces
+            an unanticipated exception's message with "Error executing tool
+            <name>" -- the model would be told the call failed but not why.
     """
     url = share_data.get("url", "")
     if not url:
-        raise RuntimeError(
+        raise ToolError(
             f"Public link share {share_data.get('id')} for {path} returned no "
             "url — unexpected OCS response shape"
         )
@@ -79,16 +122,16 @@ def _build_link_response(
     )
 
 
-def configure_sharing_tools(mcp: FastMCP):
+def configure_sharing_tools(mcp: MCPServer):
     """Configure sharing-related MCP tools.
 
     Args:
-        mcp: FastMCP server instance
+        mcp: MCPServer server instance
     """
 
     @mcp.tool(
         title="Create Share",
-        annotations=ToolAnnotations(idempotentHint=False, openWorldHint=True),
+        annotations=ToolAnnotations(idempotent_hint=False, open_world_hint=True),
     )
     @require_scopes("sharing.write")
     @instrument_tool
@@ -134,6 +177,9 @@ def configure_sharing_tools(mcp: FastMCP):
             ToolError: If the share_type/share_with pairing is invalid
         """
         client = await get_client(ctx)
+        policy = await _allowlist_policy(client)
+        if policy is not None:
+            policy.check(path)
         try:
             share_data = await client.sharing.create_share(
                 path=path,
@@ -158,7 +204,7 @@ def configure_sharing_tools(mcp: FastMCP):
 
     @mcp.tool(
         title="Create Public Download Link",
-        annotations=ToolAnnotations(idempotentHint=False, openWorldHint=True),
+        annotations=ToolAnnotations(idempotent_hint=False, open_world_hint=True),
     )
     @require_scopes("sharing.write")
     @instrument_tool
@@ -205,13 +251,17 @@ def configure_sharing_tools(mcp: FastMCP):
             advisory expiry.
 
         Raises:
-            ValueError: If ``expires_in_minutes`` is not positive.
+            ToolError: If ``expires_in_minutes`` is not positive, or if the OCS
+                response carries no share url.
         """
         expire_date, expires_at = _compute_link_expiry(
             expires_in_minutes, datetime.now(timezone.utc)
         )
 
         client = await get_client(ctx)
+        policy = await _allowlist_policy(client)
+        if policy is not None:
+            policy.check(path)
         share_data = await client.sharing.create_public_link(
             path=path,
             permissions=1,
@@ -222,7 +272,7 @@ def configure_sharing_tools(mcp: FastMCP):
     @mcp.tool(
         title="Delete Share",
         annotations=ToolAnnotations(
-            destructiveHint=True, idempotentHint=True, openWorldHint=True
+            destructive_hint=True, idempotent_hint=True, open_world_hint=True
         ),
     )
     @require_scopes("sharing.write")
@@ -239,6 +289,7 @@ def configure_sharing_tools(mcp: FastMCP):
             JSON string confirming deletion
         """
         client = await get_client(ctx)
+        await _check_share_id(client, share_id)
         await client.sharing.delete_share(share_id)
         return compact_json_dumps(
             {"success": True, "message": f"Share {share_id} deleted"}
@@ -246,7 +297,7 @@ def configure_sharing_tools(mcp: FastMCP):
 
     @mcp.tool(
         title="Get Share Details",
-        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True),
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
     )
     @require_scopes("sharing.write")
     @instrument_tool
@@ -264,11 +315,14 @@ def configure_sharing_tools(mcp: FastMCP):
         """
         client = await get_client(ctx)
         share_data = await client.sharing.get_share(share_id)
+        policy = await _allowlist_policy(client)
+        if policy is not None and not _share_permitted(policy, share_data):
+            raise ToolError(f"Share {share_id} not found")
         return compact_json_dumps(share_data)
 
     @mcp.tool(
         title="List Shares",
-        annotations=ToolAnnotations(readOnlyHint=True, openWorldHint=True),
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
     )
     @require_scopes("sharing.write")
     @instrument_tool
@@ -286,14 +340,19 @@ def configure_sharing_tools(mcp: FastMCP):
             JSON string with list of shares
         """
         client = await get_client(ctx)
+        policy = await _allowlist_policy(client)
+        if policy is not None and path:
+            policy.check(path)
         shares = await client.sharing.list_shares(
             path=path, shared_with_me=shared_with_me
         )
+        if policy is not None:
+            shares = [sh for sh in shares if _share_permitted(policy, sh)]
         return compact_json_dumps(shares)
 
     @mcp.tool(
         title="Update Share",
-        annotations=ToolAnnotations(idempotentHint=False, openWorldHint=True),
+        annotations=ToolAnnotations(idempotent_hint=False, open_world_hint=True),
     )
     @require_scopes("sharing.write")
     @instrument_tool
@@ -317,6 +376,7 @@ def configure_sharing_tools(mcp: FastMCP):
             JSON string with updated share information
         """
         client = await get_client(ctx)
+        await _check_share_id(client, share_id)
         share_data = await client.sharing.update_share(
             share_id=share_id, permissions=permissions
         )

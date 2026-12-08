@@ -3,7 +3,7 @@ OpenTelemetry distributed tracing for the Nextcloud MCP Server.
 
 This module provides:
 - OpenTelemetry SDK initialization with OTLP exporter
-- Auto-instrumentation for ASGI (Starlette/FastAPI) and httpx
+- Auto-instrumentation for ASGI (Starlette/FastAPI) and httpx2
 - Helper functions for creating custom spans
 - Context propagation utilities
 - Span attribute standardization
@@ -29,7 +29,7 @@ logger = logging.getLogger(__name__)
 # Global tracer instance (initialized in setup_tracing)
 _tracer: Tracer | None = None
 
-# Auto-instrument httpx for Nextcloud API calls
+# Auto-instrument httpx2 for Nextcloud API calls
 
 
 def setup_tracing(
@@ -178,7 +178,7 @@ def trace_server_request(
             # raised AttributeError out of the middleware and turned every
             # unsampled request into a 500 (seen on /oauth/token, breaking
             # client connect). Non-recording spans discard status anyway.
-            if span.is_recording() and span.status.status_code is StatusCode.UNSET:  # ty: ignore[unresolved-attribute]  # OTel API Span type omits .status; the runtime SDK span provides it
+            if span.is_recording() and span.status.status_code is StatusCode.UNSET:  # ty: ignore[missing-attribute]  # OTel API Span type omits .status; the runtime SDK span provides it
                 span.set_status(Status(StatusCode.OK))
         except Exception as e:
             span.record_exception(e)
@@ -288,7 +288,8 @@ def trace_nextcloud_api_call(
     """
     attributes = {
         "nextcloud.app": app,
-        "http.method": method,
+        "http.method": method,  # old semconv, kept for existing queries
+        "http.request.method": method,
     }
 
     if path:

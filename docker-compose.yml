@@ -3,7 +3,7 @@ services:
   # https://hub.docker.com/_/mariadb
   db:
     # Note: Check the recommend version here: https://docs.nextcloud.com/server/latest/admin_manual/installation/system_requirements.html#server
-    image: docker.io/library/mariadb:12.3.3-noble@sha256:dd9b303aed4f4890ed09f766d8ca9ddfd176c0c6f6267feff53b3192ec65a979
+    image: docker.io/library/mariadb:12.3.4-noble@sha256:627879448e584e4483ca080e2278c504e222324a745185b4e313a4e9a5ae3bba
     restart: always
     command: --transaction-isolation=READ-COMMITTED
     volumes:
@@ -19,11 +19,11 @@ services:
   # Note: Redis is an external service. You can find more information about the configuration here:
   # https://hub.docker.com/_/redis
   redis:
-    image: docker.io/library/redis:8.10.1-alpine@sha256:becdda6c7f4b3fb42e42fd7f120bbf5c54c4caaaf16f26da24e4563d2c1f0576
+    image: docker.io/library/redis:8.12.1-alpine@sha256:87c61606a75b9881ae72965b6c1e3a6d676294877cad108035812c34b06b7434
     restart: always
 
   app:
-    image: ${NEXTCLOUD_IMAGE:-docker.io/library/nextcloud:32.0.14@sha256:29d45e778fe42c07cd3b06ddbf5fe4bf383f3f663c69dee8f0def1e7441f48b8}
+    image: &nextcloud-image ${NEXTCLOUD_IMAGE:-docker.io/library/nextcloud:33.0.11@sha256:c62ca81aa5ba8db04e137f296031312cbfeb166a34311a94a730cedd7ee48906}
     restart: always
     ports:
       - 127.0.0.1:8080:80
@@ -33,11 +33,12 @@ services:
     volumes:
       - nextcloud:/var/www/html
       - ./app-hooks:/docker-entrypoint-hooks.d:ro
-      # Mount OIDC development directory outside /var/www/html to avoid rsync conflicts
-      # The post-installation hook will register /opt/apps as an additional app directory
+      # oidc and astrolabe install from the app store. To develop against an
+      # unreleased build, mount it in a local docker-compose.override.yml, e.g.
+      # ./third_party/oidc:/opt/apps/oidc:ro (outside /var/www/html to avoid
+      # rsync conflicts); the post-installation hooks prefer a mounted copy.
       #- ./third_party:/opt/apps:ro
       #- ./third_party/astrolabe:/opt/apps/astrolabe:ro
-      #- ./third_party/oidc:/opt/apps/oidc:ro
     environment:
       - NEXTCLOUD_TRUSTED_DOMAINS=app
       - NEXTCLOUD_ADMIN_USER=admin
@@ -51,21 +52,56 @@ services:
       # (before-starting hook creates OIDC client + stores credentials in config.php)
       # Example: MCP_SERVER_URL=http://mcp-login-flow:8004 docker compose --profile login-flow up -d
       - MCP_SERVER_URL=${MCP_SERVER_URL:-}
+      # Static OIDC client for mcp-login-flow, created by
+      # app-hooks/before-starting/27-create-login-flow-mcp-client.sh when set.
+      - LOGIN_FLOW_OIDC_CLIENT_ID=${LOGIN_FLOW_OIDC_CLIENT_ID:-}
+      - LOGIN_FLOW_OIDC_CLIENT_SECRET=${LOGIN_FLOW_OIDC_CLIENT_SECRET:-}
+      # Astrolabe signs its sync-event deliveries to MCP_SERVER_URL's
+      # /webhooks/nextcloud with this; 25-configure-mcp-server-url.sh stores it.
+      - WEBHOOK_SECRET=${WEBHOOK_SECRET:-dev-webhook-secret-change-me}
     healthcheck:
       test: ["CMD-SHELL", "curl -Ss http://localhost/status.php | grep '\"installed\":true' || exit 1"]
       interval: 10s
       timeout: 30s
       retries: 30
 
+  # Runs Astrolabe's queued sync-event deliveries (its webhooks to the MCP
+  # server) within a second. Nextcloud's default AJAX cron runs background jobs
+  # only on page visits, so without this a change waits for the MCP scanner's
+  # next pass (VECTOR_SYNC_SCAN_INTERVAL) instead.
+  astrolabe-sync-worker:
+    image: *nextcloud-image
+    restart: always
+    user: "33:33"  # www-data, the owner of the shared Nextcloud volume
+    working_dir: /var/www/html
+    depends_on:
+      - app
+    volumes:
+      - nextcloud:/var/www/html
+    environment:
+      - REDIS_HOST=redis  # read by the image's redis.config.php
+    entrypoint: ["/bin/sh", "-c"]
+    command:
+      - |
+        until php occ status 2>/dev/null | grep -q 'installed: true'; do sleep 5; done
+        # A worker reads config.php once; restart it so a URL or secret the
+        # app's start hooks write afterwards takes effect within seconds. If occ
+        # fails (database down, say), back off rather than spin. Without
+        # Astrolabe it just finds no jobs: deliveries are queued only by
+        # Astrolabe's listener.
+        while true; do
+          php occ background-job:worker --stop_after=10s 'OCA\Astrolabe\BackgroundJob\SyncEventDeliveryJob' || sleep 5
+        done
+
   recipes:
-    image: docker.io/library/nginx:1.31.4-alpine@sha256:db35bfc6b2951e7f8a72db5db120288c127ffaeeb4a6d4b95a26fead017d5913
+    image: docker.io/library/nginx:1.31.10-alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
     restart: always
     volumes:
       - ./tests/fixtures/test_recipe.html:/usr/share/nginx/html/test_recipe.html:ro
       - ./tests/fixtures/nginx.conf:/etc/nginx/nginx.conf:ro
 
   unstructured:
-    image: downloads.unstructured.io/unstructured-io/unstructured-api:0.1.10@sha256:0df934a22e4e893cf15e7aeaf35c463ecc75937758a83099aefdc13041619a1d
+    image: downloads.unstructured.io/unstructured-io/unstructured-api:0.1.16@sha256:2cb743acbd3db1cc42f73cd76615500c413be11a7abc6a73e079382f7b58a5c4
     restart: always
     ports:
       - 127.0.0.1:8005:8000
@@ -82,7 +118,7 @@ services:
   # runs on plain GitHub-hosted runners. CPU OCR is slow; give it a generous
   # DOCLING_TIMEOUT.
   docling:
-    image: ghcr.io/docling-project/docling-serve-cpu:v1.31.0@sha256:32ba1a1dded8d8fd21f9d8da1b9837e04cfee164ef891d9513174c3d989dcee9
+    image: ghcr.io/docling-project/docling-serve-cpu:v1.41.0@sha256:01150ae379e663bfd8667a499d056f0ec6464fc2952c5ca01f7af58216239453
     restart: always
     ports:
       - 127.0.0.1:5001:5001
@@ -101,6 +137,24 @@ services:
       start_period: 30s
     profiles:
       - docling
+
+  # Collabora Online (CODE): converts legacy .doc/.xls/.ppt and ODF
+  # .odt/.ods/.odp to OOXML over its stateless POST /cool/convert-to API, for the
+  # native readers to parse (ADR-039). Opt-in via the "collabora" profile; point
+  # the MCP server at it with COLLABORA_URL=http://collabora:9980. convert-to is
+  # only answered for clients in coolwsd's net.post_allow list, whose default
+  # already covers the private ranges a compose network uses. TLS is off because
+  # the MCP server reaches it on the compose network. The image ships no shell,
+  # so there is no container healthcheck; poll /hosting/capabilities instead.
+  collabora:
+    image: docker.io/collabora/code:26.04.6.2.1@sha256:a2f5d4e88addd46033d8440f7a13b82f7e6fe444bf8c6b5a3eadc789f0b5342b
+    restart: always
+    ports:
+      - 127.0.0.1:9980:9980
+    environment:
+      - extra_params=--o:ssl.enable=false
+    profiles:
+      - collabora
 
   # infinity: self-hosted embeddings + CROSS-ENCODER RERANKING. Opt-in via the
   # "infinity" profile. The reason it exists here: Ollama serves no rerank
@@ -122,7 +176,7 @@ services:
   # raise SEARCH_RERANK_TIMEOUT_SECONDS or lower SEARCH_RERANK_POOL_SIZE, or
   # use the GPU image (drop the "-cpu" suffix) for real workloads.
   infinity:
-    image: docker.io/michaelf34/infinity:0.0.77-cpu@sha256:94db836145f609c508f3f296f3b9bd0e78ae088025e879664d073dfd9f929e96
+    image: docker.io/michaelf34/infinity:0.0.80-cpu@sha256:2e1bc9e82f06c9f4616813dc66617ebe2caa241351f602f3e97453de1ef55896
     restart: always
     command:
       - v2
@@ -151,6 +205,18 @@ services:
       start_period: 300s
     profiles:
       - infinity
+
+  # Canned stand-in for the embedding gateway's POST /v1/ner, so the login-flow
+  # tests exercise SAR export redaction (ADR-040) without a model. It detects
+  # only the synthetic names hard-coded in tests/fixtures/ner_stub.py.
+  ner-stub:
+    image: docker.io/library/python:3.14-alpine@sha256:5862d971d1f0ae26b258cefa4e893556b1d3aba81bd2ff30888704ad378bab67
+    restart: always
+    command: ["python", "/stub/ner_stub.py"]
+    volumes:
+      - ./tests/fixtures/ner_stub.py:/stub/ner_stub.py:ro
+    profiles:
+      - login-flow
 
   mcp:
     build: .
@@ -192,6 +258,13 @@ services:
       # sync-wait budget.
       - VECTOR_SYNC_SCAN_INTERVAL=30
       - VECTOR_SYNC_PROCESSOR_WORKERS=2
+      # Image embeddings (ADR-042) on the Simple provider's test-only model, so
+      # the integration lane exercises image ingest, status and search end to
+      # end. Its vectors are content hashes with no meaning, so the floor admits
+      # every hit: tests assert the plumbing, not relevance. Never copy these
+      # two into a real deployment.
+      - IMAGE_EMBEDDING_MODEL=simple-image-hash
+      - IMAGE_SEARCH_SCORE_THRESHOLD=-1
       # Required to enable the /webhooks/nextcloud receiver (GHSA-8vh3-g2qg-2h2c).
       # Without it the route is not mounted and vector sync relies on polling.
       - WEBHOOK_SECRET=${WEBHOOK_SECRET:-dev-webhook-secret-change-me}
@@ -259,6 +332,10 @@ services:
       # A client-friendly bound (e.g. 45-60) makes a slow VLM/OCR read return the
       # raw file fast instead of blocking past the MCP client's own timeout.
       - DOCUMENT_READ_TIMEOUT_SECONDS=${DOCUMENT_READ_TIMEOUT_SECONDS:-}
+      # Collabora Online conversion service for legacy/ODF office files
+      # (ADR-039). Empty = those types are not claimed. The CI "collabora" lane
+      # starts the `collabora` profile and sets COLLABORA_URL=http://collabora:9980.
+      - COLLABORA_URL=${COLLABORA_URL:-}
     profiles:
       - single-user
 
@@ -326,7 +403,7 @@ services:
       - multi-user-basic
 
   keycloak:
-    image: quay.io/keycloak/keycloak:26.7.2@sha256:9d1f1b2b7261ff53c66cb1092dfcdc34a5fb77e81f9e6a6e75b8b6a795de8067
+    image: quay.io/keycloak/keycloak:26.8.2@sha256:b12c63c23040beff917078db3d32acfefae21383dc96362cd4b47dd7a9e3ec43
     command:
       - "start-dev"
       - "--import-realm"
@@ -387,6 +464,8 @@ services:
       # Login Flow v2 (ADR-022) with external IdP — derived from the
       # auto-detected LOGIN_FLOW deployment mode; no separate flag needed.
       - ENABLE_DCR=true
+      # CIMD (GH #1470): trust claude.ai's Client ID Metadata Document
+      - CIMD_ALLOWED_HOSTS=claude.ai
 
       # OAuth scopes (optional - uses defaults if not specified)
       - NEXTCLOUD_OIDC_SCOPES=openid profile email offline_access notes.read notes.write calendar.read calendar.write contacts.read contacts.write cookbook.read cookbook.write deck.read deck.write tables.read tables.write files.read files.write sharing.read sharing.write todo.read todo.write
@@ -409,6 +488,8 @@ services:
     depends_on:
       app:
         condition: service_healthy
+      ner-stub:
+        condition: service_started
     ports:
       - 127.0.0.1:8004:8004
     environment:
@@ -421,13 +502,16 @@ services:
       # the browser-based app-password layer is derived automatically.
       - MCP_DEPLOYMENT_MODE=login_flow
 
-      # NOTE: this dev/test service relies on Dynamic Client Registration for
-      # the MCP server's own OIDC client, which is fine for short-lived CI runs.
-      # For a real self-hosted login_flow deployment, register a STATIC client
-      # in Nextcloud (Administration → OpenID Connect provider) and set
-      # NEXTCLOUD_OIDC_CLIENT_ID / NEXTCLOUD_OIDC_CLIENT_SECRET — the built-in
-      # `oidc` app deletes DCR clients after ~1h, which breaks auth (see #907
-      # and docs/login-flow-v2.md → Troubleshooting).
+      # The MCP server's own OIDC client. With LOGIN_FLOW_OIDC_CLIENT_ID/_SECRET
+      # set (CI generates them) it is a STATIC client, created by
+      # app-hooks/before-starting/27-create-login-flow-mcp-client.sh. That is
+      # required from oidc 2.5.0, which never approves an RFC 8707 resource for
+      # a DCR client (`invalid_target`), and it is what a real self-hosted
+      # login_flow deployment should use anyway: the built-in `oidc` app also
+      # deletes DCR clients after ~1h (see #907 and docs/login-flow-v2.md →
+      # Troubleshooting). Unset, the server falls back to DCR (oidc < 2.5.0).
+      - NEXTCLOUD_OIDC_CLIENT_ID=${LOGIN_FLOW_OIDC_CLIENT_ID:-}
+      - NEXTCLOUD_OIDC_CLIENT_SECRET=${LOGIN_FLOW_OIDC_CLIENT_SECRET:-}
 
       # Token storage (required for app password + session persistence).
       # Source the key from .env — see env.sample. To generate a fresh key:
@@ -449,6 +533,13 @@ services:
       # against this profile too.
       - ALLOWED_MGMT_CLIENT=astrolabeMcpClientOAuth00000000000
 
+      # SAR export (ADR-040): opt-in, enabled here for the SAR tests. Names are
+      # detected via the gateway's /v1/ner, stubbed here like the `mcp`
+      # service. OCR and reranking are off by default, so nothing else routes
+      # through the gateway.
+      - SAR_ENABLED=${SAR_ENABLED:-true}
+      - EMBEDDING_GATEWAY_URL=${EMBEDDING_GATEWAY_URL:-http://ner-stub:8080}
+
       # Observability -- same host passthrough as the `mcp` service. This is the
       # profile Astrolabe drives, so it is the one to point at a collector when
       # tracing the search/chunk-context path end to end.
@@ -461,7 +552,7 @@ services:
       - login-flow
 
   qdrant:
-    image: docker.io/qdrant/qdrant:v1.19.0@sha256:057ee3a8da769fe7310dd3537b4dc7583bf87a95ce8ac43c0af5a46bc580d1fc
+    image: docker.io/qdrant/qdrant:v1.20.3@sha256:688a2aad51c5d5321b475f797ba54d706c712988b80a20d4a56bc70b321f3649
     restart: always
     ports:
       - 127.0.0.1:6333:6333  # REST API
@@ -485,7 +576,7 @@ services:
   # Bring up with:  docker compose --profile postgres up -d postgres-test
   # See ADR-026 for the pluggable-database-backend design.
   postgres-test:
-    image: docker.io/library/postgres:18-alpine@sha256:d3e1620b530c944afa6e887d22eb899824da68e19c52024bf98f5220c88a65b2
+    image: docker.io/library/postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
     restart: unless-stopped
     environment:
       POSTGRES_USER: mcp
@@ -507,7 +598,7 @@ services:
   # provisioned by the post-installation hook can connect without seeding users.
   # SMTP 3025 / IMAP 3143 are the plaintext ports (ssl-mode "none").
   greenmail:
-    image: docker.io/greenmail/standalone:2.1.13@sha256:3df66b7edd01c8a301343ca5e3601d8674760d4708655573560c24745e624fb2
+    image: docker.io/greenmail/standalone:2.1.17@sha256:5ea864820ea8f3ab478c816690ca5c7aded46f57d063100daf28a74ec785f103
     restart: always
     environment:
       - GREENMAIL_OPTS=-Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.auth.disabled -Dgreenmail.verbose
@@ -534,7 +625,7 @@ services:
   # backends can't produce. Bootstrapped fresh on every `up` (no data volume),
   # so the custom LDIF is always applied.
   openldap:
-    image: docker.io/vegardit/openldap:2.6.10@sha256:4378fb00077a0dd4a969f35694d7a3660c171ccb2bd62e9260647490882f17c5
+    image: docker.io/vegardit/openldap:2.6.10@sha256:4684d38e6ee1aae4a6b56031f9de7a641cef54046b910abe76b60e9f73605025
     environment:
       - LDAP_INIT_ORG_DN=dc=example,dc=org
       - LDAP_INIT_ORG_NAME=Example Org

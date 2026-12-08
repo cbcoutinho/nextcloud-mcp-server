@@ -5,9 +5,15 @@ from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle guard
-    from .source import DocumentSource
+    from nextcloud_mcp_server.document_source import DocumentSource
 
 from pydantic import BaseModel
+
+#: ``parse_failed_reason`` for a document whose bytes are empty. Terminal: no
+#: tier can extract text from zero bytes, so escalating it would just walk the
+#: queues to fail three times. Lives here rather than in ``registry`` so
+#: ``ocr`` can use it without importing the registry that imports ``ocr``.
+EMPTY_DOCUMENT_REASON = "empty_document"
 
 
 class ProcessingResult(BaseModel):

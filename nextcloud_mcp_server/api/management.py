@@ -25,12 +25,8 @@ from starlette.responses import JSONResponse
 
 from nextcloud_mcp_server.config import Settings, get_settings
 from nextcloud_mcp_server.config_validators import AuthMode, detect_auth_mode
-from nextcloud_mcp_server.search.rerank import rerank_available
-from nextcloud_mcp_server.vector.metrics_publisher import (
-    count_indexed,
-    estimate_hybrid_vector_bytes,
-)
-from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
+from nextcloud_mcp_server.features import rerank_available
+from nextcloud_mcp_server.plugins import load_plugins
 
 logger = logging.getLogger(__name__)
 
@@ -43,7 +39,8 @@ _server_start_time = time.time()
 
 # The search algorithms astrolabe's McpServerClient understands (the ``algorithm``
 # request param to /api/v1/search and /api/v1/vector-viz/search): ``semantic``
-# (dense only), ``bm25``, ``hybrid``.
+# (dense only), ``bm25``, ``hybrid``, and ``exact`` (every document containing
+# the query as a phrase, unranked; see search/exact.py).
 # Single source of truth, also consumed by api/visualization.py for validation.
 #
 # CAVEAT — ``bm25`` and ``hybrid`` are currently BEHAVIOURALLY IDENTICAL. Both are
@@ -59,7 +56,18 @@ _server_start_time = time.time()
 # fused score, bounded by ``2/VECTOR_SEARCH_RRF_K``, or an unbounded DBSF score.
 # Either giving ``bm25`` a genuinely sparse-only path or dropping it from the
 # advertised set is a behaviour change and is tracked on Deck #958, not here.
-SUPPORTED_SEARCH_ALGORITHMS: tuple[str, ...] = ("semantic", "bm25", "hybrid")
+SUPPORTED_SEARCH_ALGORITHMS: tuple[str, ...] = ("semantic", "bm25", "hybrid", "exact")
+
+
+def _image_search_ready(settings: Settings) -> bool:
+    if not settings.vector_sync_enabled:
+        return False
+    # Deferred: the vector stack is only importable when vector sync is on.
+    from nextcloud_mcp_server.vector.qdrant_client import (  # noqa: PLC0415
+        image_vector_ready,
+    )
+
+    return image_vector_ready()
 
 
 def supported_search_types(settings: Settings) -> list[str]:
@@ -69,10 +77,11 @@ def supported_search_types(settings: Settings) -> list[str]:
     it offers:
 
     - vector sync disabled → ``[]`` (no Qdrant-backed search at all)
-    - vector sync enabled  → all three (``semantic``, ``bm25``, ``hybrid``). The
-      collection is always dense-capable; keyword-only documents
-      (``keyword-index`` tag) simply contribute to ``bm25``/``hybrid`` via their
-      sparse vector.
+    - vector sync enabled  → all four (``semantic``, ``bm25``, ``hybrid``,
+      ``exact``). The collection is always dense-capable; keyword-only
+      documents (``keyword-index`` tag) simply contribute to ``bm25``/``hybrid``
+      via their sparse vector. ``exact`` is a different mechanism: a filtered
+      scroll over chunk text, needing no vectors at all.
 
     Order follows ``SUPPORTED_SEARCH_ALGORITHMS`` for a stable contract.
     """
@@ -311,6 +320,27 @@ def _validate_query_string(query: str, max_length: int = 10000) -> None:
         raise ValueError(f"Query too long: maximum {max_length} characters")
 
 
+def _plugin_availability(settings: Settings, served: bool) -> dict[str, bool]:
+    """``<name>_available`` for every installed plugin, e.g. ``sar_available``
+    for /api/v1/sar/cases (ADR-040). Present even when false, like
+    ``rerank_available``, so Astrolabe can hide a plugin's UI.
+
+    Unlike the startup callers (DCR scopes, tool registration), which let a
+    raising ``available()`` fail the server once, this one reports the plugin
+    unavailable: Astrolabe polls this endpoint, and one faulty plugin must not
+    take the whole status down.
+    """
+    flags = {}
+    for plugin in load_plugins():
+        try:
+            available = plugin.available(settings)
+        except Exception:
+            logger.exception("Plugin %s: available() raised", plugin.name)
+            available = False
+        flags[f"{plugin.name}_available"] = served and available
+    return flags
+
+
 async def get_server_status(request: Request) -> JSONResponse:
     """GET /api/v1/status - Server status and version.
 
@@ -341,7 +371,7 @@ async def get_server_status(request: Request) -> JSONResponse:
     else:
         auth_mode = "unknown"
 
-    response_data = {
+    response_data: dict[str, Any] = {
         "version": __version__,
         "auth_mode": auth_mode,
         "vector_sync_enabled": settings.vector_sync_enabled,
@@ -362,6 +392,13 @@ async def get_server_status(request: Request) -> JSONResponse:
         # when unconfigured, so a client can distinguish "server says no" from
         # "server too old to know about reranking".
         "rerank_available": rerank_available(settings),
+        # ADR-042 §7: hybrid search also matches images. The effective
+        # capability (image_vector_ready), not the configured model, so a client
+        # renders image results only when the server can produce them. Settled
+        # before the first request (starlette_lifespan initialises Qdrant before
+        # it yields, and aborts startup if that fails), so a client may cache it
+        # until the server restarts.
+        "image_search": _image_search_ready(settings),
         "uptime_seconds": uptime_seconds,
         "management_api_version": "1.0",
     }
@@ -376,6 +413,9 @@ async def get_server_status(request: Request) -> JSONResponse:
     oauth_provisioning_available = auth_mode == "oauth" or (
         mode == AuthMode.MULTI_USER_BASIC and settings.enable_offline_access
     )
+    # Plugin routes mount alongside the authenticated management API, hence
+    # the provisioning gate.
+    response_data |= _plugin_availability(settings, oauth_provisioning_available)
     if oauth_provisioning_available:
         # Provide IdP discovery information for NC PHP app
         oidc_config = {}
@@ -413,8 +453,19 @@ async def get_vector_sync_status(request: Request) -> JSONResponse:
     try:
         # Outstanding-work view depends on the queue backend (Deck #183):
         # memory → stream buffer depth; postgres → procrastinate job counts.
+        # Deferred, like everything below: the vector stack is optional and
+        # only importable when vector sync is on.
         from nextcloud_mcp_server.vector.ingest_status import (  # noqa: PLC0415
             get_ingest_pending,
+        )
+        from nextcloud_mcp_server.vector.metrics_publisher import (  # noqa: PLC0415
+            ImageCounts,
+            count_images_or_zero,
+            count_indexed,
+            estimate_hybrid_vector_bytes,
+        )
+        from nextcloud_mcp_server.vector.qdrant_client import (  # noqa: PLC0415
+            get_qdrant_client,
         )
 
         pending = await get_ingest_pending(
@@ -432,6 +483,7 @@ async def get_vector_sync_status(request: Request) -> JSONResponse:
         indexed_chunks = 0
         hybrid_chunks = 0
         estimated_vector_bytes = 0
+        images = ImageCounts()
         try:
             qdrant_client = await get_qdrant_client()
             indexed_documents, indexed_chunks = await count_indexed(
@@ -445,8 +497,17 @@ async def get_vector_sync_status(request: Request) -> JSONResponse:
                 settings.get_collection_name(),
                 settings.vector_ram_hnsw_overhead_factor,
             )
+            # Last, and zeros on its own failure: the image figures can't take
+            # the text ones down with them. Image-only files have no
+            # chunk_index == 0 point to be counted by. Shared with the MCP tool.
+            images = await count_images_or_zero(
+                qdrant_client, settings.get_collection_name()
+            )
+            indexed_documents += images.image_only
         except Exception as e:
-            logger.warning("Failed to query Qdrant for indexed counts: %s", e)
+            logger.warning(
+                "Failed to query Qdrant for indexed counts: %s", e, exc_info=True
+            )
             # Continue with zeroed counts
 
         # Determine status
@@ -467,6 +528,11 @@ async def get_vector_sync_status(request: Request) -> JSONResponse:
             "estimated_vector_bytes": estimated_vector_bytes,
             "pending_documents": pending.pending,
             "ingest_queue": settings.ingest_queue,
+            # ADR-042: image files queued for, holding, or skipped from an image
+            # embedding.
+            "image_pending": images.pending,
+            "image_embedded": images.embedded,
+            "image_skipped": images.skipped,
         }
         if pending.job_counts is not None:
             # Per-status breakdown (todo/doing/failed/…) on the postgres backend.

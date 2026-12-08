@@ -16,6 +16,9 @@ authenticated client):
 from datetime import datetime, timezone
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
+from mcp.server.mcpserver.exceptions import ToolError
 
 from nextcloud_mcp_server.server.sharing import (
     _build_link_response,
@@ -49,14 +52,27 @@ def test_compute_link_expiry_crosses_midnight():
     assert expires_at == "2026-06-03T00:20:00Z"
 
 
-@pytest.mark.parametrize("minutes", [0, -1, -60])
-def test_compute_link_expiry_rejects_non_positive(minutes):
+_nows = st.datetimes(timezones=st.just(timezone.utc))
+
+
+@given(st.integers(max_value=0), _nows)
+@example(0, datetime(2026, 6, 2, 12, 0, 0, tzinfo=timezone.utc))
+def test_compute_link_expiry_rejects_non_positive(minutes, now):
     """Non-positive durations are rejected — this tool never mints a permanent
     (non-expiring) public link."""
-    now = datetime(2026, 6, 2, 12, 0, 0, tzinfo=timezone.utc)
-
-    with pytest.raises(ValueError, match="positive"):
+    with pytest.raises(ToolError, match="positive"):
         _compute_link_expiry(minutes, now)
+
+
+@given(st.integers(), _nows)
+@example(
+    10**10, datetime(2026, 6, 2, 12, 0, 0, tzinfo=timezone.utc)
+)  # once OverflowError
+def test_compute_link_expiry_raises_only_tool_error(minutes, now):
+    try:
+        _compute_link_expiry(minutes, now)
+    except ToolError:
+        return
 
 
 def test_build_link_response_maps_fields():
@@ -94,6 +110,11 @@ def test_build_link_response_strips_trailing_slash():
 @pytest.mark.parametrize("share_data", [{"id": 1, "url": ""}, {"id": 1}])
 def test_build_link_response_raises_on_missing_url(share_data):
     """A payload without a usable url is a hard error, not a silent empty
-    response — OCS always returns one for shareType=3."""
-    with pytest.raises(RuntimeError, match="no url"):
+    response — OCS always returns one for shareType=3.
+
+    ToolError specifically, not a bare exception: mcp 2.x replaces an
+    unanticipated exception's message with "Error executing tool <name>", so a
+    RuntimeError here would tell the model the call failed and nothing else.
+    """
+    with pytest.raises(ToolError, match="no url"):
         _build_link_response("/f.png", share_data, "2026-06-02T12:30:00Z")

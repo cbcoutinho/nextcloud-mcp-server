@@ -29,23 +29,39 @@ jobs:
           fetch-depth: 0
 
       - name: Set up Python
-        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: '3.11'
+          python-version: '3.14'
 
       # The pinned action replaces `curl https://astral.sh/uv/install.sh | sh`,
       # which piped an unverified script straight into a shell
       # (githubactions:S8482/S6506). Same action, same pin as pact.yml.
       - name: Install uv
-        uses: astral-sh/setup-uv@20cfd1bf945f4377ade1205e4dbc17946fc9a30d # v10.0.1
+        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
 
       - name: Configure git
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
 
+      # The concurrency group serialises runs but cannot stop master moving
+      # between this run's checkout and its push: back-to-back merges then fail
+      # with "cannot lock ref" / "rejected (fetch first)". A run that is no
+      # longer the tip is redundant — the newest run's commitizen bump covers
+      # every commit since the last tag — so skip it instead of failing.
+      - name: Skip if superseded
+        id: tip
+        run: |
+          git fetch origin master
+          if [ "$(git rev-parse origin/master)" = "$GITHUB_SHA" ]; then
+            echo "tip=true" >> $GITHUB_OUTPUT
+          else
+            echo "Superseded by a newer push to master; skipping bump."
+          fi
+
       - name: Detect and bump version
         id: bump
+        if: steps.tip.outputs.tip == 'true'
         run: |
           set -euo pipefail
 
@@ -76,10 +92,30 @@ jobs:
             echo "bumped=false" >> $GITHUB_OUTPUT
           fi
 
-      - name: Push tags
+      # The branch is pushed as the astrolabe-cloud-releaser GitHub App, the
+      # single release identity across repos. The default-branch ruleset lets that
+      # App push directly; GitHub Actions itself can't be a bypass actor on a
+      # personal account (homelab-terraform github-rulesets.tf, github-releaser.tf).
+      # Tags stay on GITHUB_TOKEN, so they don't fire the `push: tags` workflows:
+      # release/docker already run below via workflow_call.
+      - name: Mint release App token
         if: steps.bump.outputs.bumped == 'true'
+        id: app-token
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ secrets.RELEASER_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASER_PRIVATE_KEY }}
+
+      - name: Push bump commit and tags
+        if: steps.bump.outputs.bumped == 'true'
+        env:
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
-          git push
+          # The empty extraheader drops checkout's persisted GITHUB_TOKEN for this
+          # one push, so the App token in the URL is the credential that's used.
+          git -c http.https://github.com/.extraheader= \
+            push "https://x-access-token:${APP_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/master
+          # If this fails, master has an untagged bump commit (a re-run skips as superseded): push the tag by hand.
           git push --tags
 
       - name: Summary
@@ -91,6 +127,10 @@ jobs:
             echo "- **MCP Server**: \`$tag\`" >> $GITHUB_STEP_SUMMARY
             echo "" >> $GITHUB_STEP_SUMMARY
             echo "Tag has been pushed and release workflows will trigger automatically." >> $GITHUB_STEP_SUMMARY
+          elif [ "${{ steps.tip.outputs.tip }}" != "true" ]; then
+            echo "## Version Bump Summary" >> $GITHUB_STEP_SUMMARY
+            echo "" >> $GITHUB_STEP_SUMMARY
+            echo "Skipped: superseded by a newer push to master, whose run will bump instead." >> $GITHUB_STEP_SUMMARY
           else
             echo "## Version Bump Summary" >> $GITHUB_STEP_SUMMARY
             echo "" >> $GITHUB_STEP_SUMMARY

@@ -18,6 +18,9 @@
 | `deck_update_card_comment` | Edit your own comment (cannot be split — see below) |
 | `deck_delete_card_comment` | Delete your own comment |
 | `deck_create_board` | Create a new Deck board with title and color |
+| `deck_update_board` | Rename, recolour, archive (`archived=true`) or unarchive (`archived=false`) a board; omitted fields keep their current values |
+| `deck_delete_board` | Soft-delete a board (requires Deck ≥ 1.18.6, see below) |
+| `deck_undo_delete_board` | Restore a board deleted with `deck_delete_board` |
 | `deck_create_stack` | Create a new stack in a board |
 | `deck_update_stack` | Update stack title and order |
 | `deck_delete_stack` | Delete a stack and all its cards |
@@ -37,6 +40,14 @@
 | `deck_unassign_user_from_card` | Remove a user assignment from a card |
 | `deck_assign_dependent_card` | Mark a card as depending on another card ("Add dependent card") |
 | `deck_remove_dependent_card` | Remove a dependency between two cards |
+
+**Version gate on `deck_delete_board`:** the tool is only listed when Deck
+reports version 1.18.6 or later. On older Deck releases, deleting a board whose
+cards have file attachments breaks file access for every board member
+([nextcloud/deck#8433](https://github.com/nextcloud/deck/issues/8433)). The fix
+was also released as 1.16.9 and 1.17.8, but the gate uses a single minimum
+version, so the tool stays hidden on those older release lines too.
+`deck_update_board` and `deck_undo_delete_board` are not gated.
 
 ### Deck Resources
 | Resource | Description |
@@ -185,7 +196,7 @@ await deck_create_card(
     description="Create mockups for the new homepage layout",
     type="plain",
     order=1,
-    duedate="2025-08-15T17:00:00"
+    duedate="2025-08-15T17:00:00",
 )
 
 # Create and assign labels for organization
@@ -199,10 +210,10 @@ await deck_assign_user_to_card(board_id=1, stack_id=1, card_id=1, user_id="desig
 # Move cards through workflow
 await deck_reorder_card(
     board_id=1,
-    stack_id=1,        # From "To Do"
+    stack_id=1,  # From "To Do"
     card_id=1,
     order=1,
-    target_stack_id=2  # To "In Progress"
+    target_stack_id=2,  # To "In Progress"
 )
 
 # Update task progress
@@ -211,18 +222,28 @@ await deck_update_card(
     stack_id=2,
     card_id=1,
     description="Homepage mockups completed, starting development",
-    order=1
+    order=1,
 )
 
 # Complete tasks
 await deck_reorder_card(
     board_id=1,
-    stack_id=2,        # From "In Progress"  
+    stack_id=2,  # From "In Progress"
     card_id=1,
     order=1,
-    target_stack_id=3  # To "Done"
+    target_stack_id=3,  # To "Done"
 )
 
 # Archive completed cards
 await deck_archive_card(board_id=1, stack_id=3, card_id=1)
+
+# Archive the board when the project ends (title and colour are kept),
+# rename it later without unarchiving it, or unarchive it again
+await deck_update_board(board_id=1, archived=True)
+await deck_update_board(board_id=1, title="Website Redesign (2025)")
+await deck_update_board(board_id=1, archived=False)
+
+# Delete a board, then restore it (Deck >= 1.18.6)
+await deck_delete_board(board_id=1)
+await deck_undo_delete_board(board_id=1)
 ```

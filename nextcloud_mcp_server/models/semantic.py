@@ -1,5 +1,7 @@
 """Pydantic models for semantic search responses."""
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 from .base import BaseResponse
@@ -27,6 +29,14 @@ class SemanticSearchResult(BaseModel):
         default="", description="Document category (notes) or location (calendar)"
     )
     excerpt: str = Field(description="Excerpt from matching chunk")
+    match: Literal["text", "image"] = Field(
+        default="text",
+        description=(
+            "What matched: a text passage, or (`image`) the file's picture, "
+            "when image embeddings are on (ADR-042). An image match has no "
+            "excerpt; view it with nc_webdav_view_image."
+        ),
+    )
     score: float = Field(
         description=(
             "Ranking score (≥ 0.0, higher is better). Orders results within "
@@ -118,6 +128,16 @@ class SemanticSearchResult(BaseModel):
             "Nextcloud base URL configured."
         ),
     )
+    app_url: str | None = Field(
+        default=None,
+        description=(
+            "Link that opens the item itself in its Nextcloud app, for results "
+            "whose `doc_type` is `collective_page` (the page in Collectives). "
+            "Offer it when the user wants the page rather than the quotation. "
+            "None for every other doc_type, and when the server has no "
+            "browser-reachable Nextcloud base URL configured."
+        ),
+    )
     # Context expansion fields (optional, populated when include_context=True)
     has_context_expansion: bool = Field(
         default=False, description="Whether context expansion was performed"
@@ -147,13 +167,28 @@ class SemanticSearchResponse(BaseResponse):
         description="Semantic search results with similarity scores"
     )
     query: str = Field(description="The search query used")
-    total_found: int = Field(description="Total number of documents found")
+    total_found: int = Field(
+        description=(
+            "Number of results returned, except for search_method 'exact', "
+            "where it is every matching indexed document (page with offset)"
+        )
+    )
     search_method: str = Field(
         default="semantic",
         description=(
             "Search method used, e.g. 'bm25_hybrid_<fusion>' (dense + BM25 sparse "
             "fused). Keyword-only documents contribute via the sparse side of the "
-            "same fused query."
+            "same fused query. 'bm25' means the query ran on BM25 alone and the "
+            "embedding service was not used. 'semantic' is dense-only; 'exact' "
+            "is the unranked exhaustive phrase match."
+        ),
+    )
+    truncated: bool | None = Field(
+        default=None,
+        description=(
+            "search_method 'exact' only: true when the match stopped at its "
+            "cap (20,000 documents or 200,000 chunks per doc type), so "
+            "total_found is a floor. None for ranked searches."
         ),
     )
     granularity: str = Field(
@@ -274,6 +309,23 @@ class VectorSyncStatusResponse(BaseResponse):
             "Chunks indexed in hybrid mode (dense + sparse). These carry a dense "
             "vector and so drive the vector-RAM footprint; keyword-index chunks "
             "(indexed_chunks - hybrid_chunks) are sparse-only and cost no dense RAM."
+        ),
+    )
+    image_pending: int = Field(
+        default=0,
+        description=(
+            "Queued image files that will get an image embedding (ADR-042). Tag a "
+            "folder and read this to see the paid-call volume before it is spent."
+        ),
+    )
+    image_embedded: int = Field(
+        default=0, description="Files with an image embedding (ADR-042)"
+    )
+    image_skipped: int = Field(
+        default=0,
+        description=(
+            "Image files permanently skipped: over IMAGE_EMBEDDING_MAX_SOURCE_BYTES, "
+            "undecodable, or rejected by the image model (ADR-042)"
         ),
     )
     estimated_vector_bytes: int = Field(

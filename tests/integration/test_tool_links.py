@@ -2,10 +2,9 @@
 
 The unit tests pin the URL builders against hand-built models. What they cannot
 show is that the real tools reach them with real values — the ids the links are
-built from (a note's id, a file's ``file_id``, a card's board) come from live
-Nextcloud responses, and the board id in particular is threaded out of either the
-enclosing model or the tool's own arguments. So this drives the actual MCP tools
-and asserts a link comes back that a browser could open.
+built from (a note's id, a file's ``file_id``, a card's id) come from live
+Nextcloud responses. So this drives the actual MCP tools and asserts a link comes
+back that a browser could open.
 """
 
 import json
@@ -19,7 +18,7 @@ pytestmark = pytest.mark.integration
 
 def _payload(result) -> dict:
     """Parsed JSON body of an MCP tool result."""
-    assert result.isError is False, f"tool call failed: {result.content}"
+    assert result.is_error is False, f"tool call failed: {result.content}"
     return json.loads(result.content[0].text)
 
 
@@ -134,8 +133,8 @@ async def test_file_link_opens_the_file_not_just_its_folder(
     )
 
 
-async def test_board_overview_links_cards_using_the_boards_id(nc_mcp_client, nc_client):
-    """Cards carry no boardId — the link proves the id was threaded from the envelope."""
+async def test_board_overview_links_every_card(nc_mcp_client, nc_client):
+    """Cards nested two levels down (board -> stacks -> cards) are each linked."""
     boards = await nc_client.deck.get_boards()
     if not boards:
         pytest.skip("No Deck board available")
@@ -150,7 +149,7 @@ async def test_board_overview_links_cards_using_the_boards_id(nc_mcp_client, nc_
         pytest.skip("Board has no cards to link")
 
     for card in cards:
-        _assert_openable(card["url"], f"/apps/deck/board/{board.id}/card/{card['id']}")
+        _assert_openable(card["url"], f"/apps/deck/card/{card['id']}")
 
 
 async def test_created_card_is_linked_and_no_longer_echoes_its_description(
@@ -180,9 +179,18 @@ async def test_created_card_is_linked_and_no_longer_echoes_its_description(
     )
 
     try:
-        _assert_openable(
-            created["url"], f"/apps/deck/board/{board.id}/card/{created['id']}"
+        _assert_openable(created["url"], f"/apps/deck/card/{created['id']}")
+        # The link goes through Deck's redirect route, so pin where it lands:
+        # the server-built card route, never a doubled /apps/deck/index.php/...
+        # path. Requested by path, because the browser base URL the link is built
+        # from need not be reachable from the test runner.
+        response = await nc_client._client.request(
+            "GET", urlparse(created["url"]).path, follow_redirects=False
         )
+        assert response.is_redirect, f"expected a redirect, got {response.status_code}"
+        location = urlparse(response.headers["location"]).path
+        assert location.endswith(f"/apps/deck/board/{board.id}/card/{created['id']}")
+        assert "/apps/deck/index.php" not in location
         assert "description" not in created, (
             "create responses should not echo the description back"
         )
@@ -194,4 +202,105 @@ async def test_created_card_is_linked_and_no_longer_echoes_its_description(
                 "stack_id": stack.id,
                 "card_id": created["id"],
             },
+        )
+
+
+# --- app routes follow the instance's pretty-URL setting ----------------------
+#
+# Notes and Collectives read the path with their own frontend router, which
+# expects /index.php exactly when the instance does not serve pretty URLs. Both
+# forms answer 200, and the wrong one then opens the wrong note or nothing, so
+# only the link's path can catch it.
+
+
+async def _app_prefix(nc_client) -> str:
+    """The prefix app links must carry on this instance."""
+    payload = await nc_client.capabilities()
+    core = payload["ocs"]["data"]["capabilities"].get("core", {})
+    return "" if core.get("mod-rewrite-working") is True else "/index.php"
+
+
+def _assert_app_link(url: str | None, route: str, prefix: str) -> None:
+    _assert_openable(url, prefix + route)
+    path = urlparse(url).path
+    if prefix:
+        assert f"/index.php{route}" in path, f"{url} lacks /index.php"
+    else:
+        assert "/index.php" not in path, f"{url} keeps /index.php on pretty URLs"
+
+
+async def test_note_link_matches_the_instance_url_form(
+    nc_mcp_client, nc_client, temporary_note
+):
+    prefix = await _app_prefix(nc_client)
+    note_id = temporary_note["id"]
+
+    payload = _payload(
+        await nc_mcp_client.call_tool("nc_notes_get_note", {"note_id": note_id})
+    )
+
+    _assert_app_link(payload["url"], f"/apps/notes/note/{note_id}", prefix)
+
+
+async def test_collectives_links_match_the_instance_url_form(nc_mcp_client, nc_client):
+    """Create, list, get and search responses each link by id."""
+    prefix = await _app_prefix(nc_client)
+    unique = uuid.uuid4().hex[:8]
+    created = _payload(
+        await nc_mcp_client.call_tool(
+            "collectives_create_collective", {"name": f"Link test {unique}"}
+        )
+    )
+    cid = created["id"]
+    try:
+        collective_route = f"/apps/collectives/c-{cid}"
+        _assert_app_link(created["url"], collective_route, prefix)
+
+        listed = _payload(
+            await nc_mcp_client.call_tool("collectives_get_collectives", {})
+        )
+        mine = next(c for c in listed["collectives"] if c["id"] == cid)
+        _assert_app_link(mine["url"], collective_route, prefix)
+
+        pages = _payload(
+            await nc_mcp_client.call_tool(
+                "collectives_get_pages", {"collective_id": cid}
+            )
+        )
+        landing = next(p for p in pages["pages"] if p["parentId"] == 0)
+        landing_route = f"{collective_route}/p-{landing['id']}"
+        _assert_app_link(landing["url"], landing_route, prefix)
+
+        page = _payload(
+            await nc_mcp_client.call_tool(
+                "collectives_get_page",
+                {"collective_id": cid, "page_id": landing["id"]},
+            )
+        )
+        _assert_app_link(page["page"]["url"], landing_route, prefix)
+
+        sub = _payload(
+            await nc_mcp_client.call_tool(
+                "collectives_create_page",
+                {"collective_id": cid, "parent_id": landing["id"], "title": "Sub"},
+            )
+        )
+        _assert_app_link(sub["url"], f"{collective_route}/p-{sub['id']}", prefix)
+
+        found = _payload(
+            await nc_mcp_client.call_tool(
+                "collectives_search_pages", {"collective_id": cid, "query": "Sub"}
+            )
+        )
+        # The search index may lag behind the new page; check whatever it found.
+        for result in found["results"]:
+            _assert_app_link(
+                result["url"], f"{collective_route}/p-{result['id']}", prefix
+            )
+    finally:
+        await nc_mcp_client.call_tool(
+            "collectives_trash_collective", {"collective_id": cid}
+        )
+        await nc_mcp_client.call_tool(
+            "collectives_delete_collective", {"collective_id": cid}
         )

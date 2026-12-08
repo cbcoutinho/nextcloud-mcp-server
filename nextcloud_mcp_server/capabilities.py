@@ -1,6 +1,10 @@
 """Reads what a Nextcloud instance advertises on its OCS capabilities endpoint.
 
-Two consumers, one cached lookup of ``/ocs/v2.php/cloud/capabilities``:
+Three consumers, one cached lookup of ``/ocs/v2.php/cloud/capabilities``:
+
+**Link form.** ``core["mod-rewrite-working"]`` says whether browser links to
+app pages must leave out ``/index.php`` (``mod_rewrite_working``, used by
+``links.py``).
 
 **Admin-approved searchable sources.** The Astrolabe Nextcloud app advertises,
 per user, which content sources an admin has approved for semantic search, under
@@ -32,11 +36,12 @@ from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any, Protocol
 
-from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ToolError
 from packaging.version import InvalidVersion, Version
 
 from nextcloud_mcp_server.config import cfg_bool
 from nextcloud_mcp_server.context import get_client
+from nextcloud_mcp_server.request_context import current_context
 
 logger = logging.getLogger(__name__)
 
@@ -148,6 +153,22 @@ async def allowed_doc_types(
         )
         return None
     return _parse_enabled_doc_types(payload)
+
+
+async def mod_rewrite_working(
+    client: _CapabilitiesClientProtocol, user_id: str
+) -> bool | None:
+    """Whether the instance serves pretty URLs (no ``/index.php``), or ``None``.
+
+    Reads ``capabilities.core["mod-rewrite-working"]``, which Nextcloud computes
+    with the same expression as the frontend's ``modRewriteWorking``. ``None``
+    when the key is absent, not a bool, or the lookup failed; callers then keep
+    ``/index.php`` (see ``links.app_base``).
+    """
+    caps = _capabilities_block(await _capabilities(client, user_id))
+    core = caps.get("core") if caps is not None else None
+    value = core.get("mod-rewrite-working") if isinstance(core, dict) else None
+    return value if isinstance(value, bool) else None
 
 
 def is_doc_type_allowed(doc_type: str, allowed: frozenset[str] | None) -> bool:
@@ -299,7 +320,7 @@ def _tool_gate(mcp: Any, name: str) -> tuple[str, str | None, str | None] | None
 
 async def _gate_client(mcp: Any) -> tuple[_CapabilitiesClientProtocol, str]:
     """An authenticated client (+ user id) for the request being served."""
-    client = await get_client(mcp.get_context())
+    client = await get_client(current_context(mcp))
     return client, client.username
 
 

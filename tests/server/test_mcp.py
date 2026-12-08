@@ -4,8 +4,7 @@ import uuid
 
 import pytest
 from mcp import ClientSession
-
-from nextcloud_mcp_server.client import NextcloudClient
+from nextcloud_client import NextcloudClient
 
 logger = logging.getLogger(__name__)
 pytestmark = pytest.mark.integration
@@ -28,10 +27,13 @@ async def test_mcp_connectivity(nc_mcp_client: ClientSession):
         "nc_notes_update_note",
         "nc_notes_append_content",
         "nc_notes_search_notes",
+        "nc_notes_list_notes",
         "nc_notes_delete_note",
         "nc_tables_list_tables",
         "nc_tables_get_schema",
         "nc_tables_read_table",
+        "nc_tables_read_view",
+        "nc_tables_get_row",
         "nc_tables_insert_row",
         "nc_tables_update_row",
         "nc_tables_delete_row",
@@ -88,9 +90,9 @@ async def test_mcp_connectivity(nc_mcp_client: ClientSession):
     templates = await nc_mcp_client.list_resource_templates()
     logger.info("\nAvailable resource templates:")
     template_uris = []
-    for template in templates.resourceTemplates:
-        logger.info("  - %s", template.uriTemplate)
-        template_uris.append(template.uriTemplate)
+    for template in templates.resource_templates:
+        logger.info("  - %s", template.uri_template)
+        template_uris.append(template.uri_template)
 
     # Verify expected resource templates
     # Note: Notes attachments are now handled via tools, not resource templates
@@ -150,7 +152,7 @@ async def test_mcp_notes_crud_workflow(
             {"title": test_title, "content": test_content, "category": test_category},
         )
 
-        assert create_result.isError is False, (
+        assert create_result.is_error is False, (
             f"MCP note creation failed: {create_result.content}"
         )
         created_note = create_result.content[0].text
@@ -199,7 +201,7 @@ async def test_mcp_notes_crud_workflow(
             },
         )
 
-        assert update_result.isError is False, (
+        assert update_result.is_error is False, (
             f"MCP note update failed: {update_result.content}"
         )
 
@@ -224,7 +226,7 @@ async def test_mcp_notes_crud_workflow(
             "nc_notes_append_content", {"note_id": note_id, "content": append_content}
         )
 
-        assert append_result.isError is False, (
+        assert append_result.is_error is False, (
             f"MCP note append failed: {append_result.content}"
         )
 
@@ -247,7 +249,7 @@ async def test_mcp_notes_crud_workflow(
             "nc_notes_search_notes", {"query": unique_suffix}
         )
 
-        assert search_result.isError is False, (
+        assert search_result.is_error is False, (
             f"MCP note search failed: {search_result.content}"
         )
         search_notes_text = search_result.content[0].text
@@ -282,13 +284,43 @@ async def test_mcp_notes_crud_workflow(
         )
         assert found_note["title"] == updated_title
 
+        # 8b. List notes via MCP: unfiltered includes ours, and the count matches
+        # the Notes API; the category filter narrows to it.
+        list_result = await nc_mcp_client.call_tool(
+            "nc_notes_list_notes", {"limit": 100000}
+        )
+        assert list_result.is_error is False, (
+            f"MCP note list failed: {list_result.content}"
+        )
+        list_response = json.loads(list_result.content[0].text)
+        assert note_id in [n["id"] for n in list_response["results"]]
+        # Compare within one response only: integration runs with xdist, so other
+        # workers create/delete notes for this user between any two calls.
+        assert list_response["total_found"] == len(list_response["results"])
+
+        # limit caps the listing, never the count (our note exists throughout).
+        limited = json.loads(
+            (await nc_mcp_client.call_tool("nc_notes_list_notes", {"limit": 0}))
+            .content[0]
+            .text
+        )
+        assert limited["results"] == []
+        assert limited["total_found"] >= 1
+
+        filtered_result = await nc_mcp_client.call_tool(
+            "nc_notes_list_notes", {"category": test_category}
+        )
+        filtered = json.loads(filtered_result.content[0].text)
+        assert note_id in [n["id"] for n in filtered["results"]]
+        assert all(n["category"] == test_category for n in filtered["results"])
+
         # 9. Delete note via MCP
         logger.info("Deleting note via MCP: %s", note_id)
         delete_result = await nc_mcp_client.call_tool(
             "nc_notes_delete_note", {"note_id": note_id}
         )
 
-        assert delete_result.isError is False, (
+        assert delete_result.is_error is False, (
             f"MCP note deletion failed: {delete_result.content}"
         )
 
@@ -332,7 +364,7 @@ async def test_mcp_notes_etag_conflict(
             {"title": test_title, "content": test_content, "category": test_category},
         )
 
-        assert create_result.isError is False
+        assert create_result.is_error is False
         note_data = json.loads(create_result.content[0].text)
         note_id = note_data["id"]
         original_etag = note_data["etag"]
@@ -350,7 +382,7 @@ async def test_mcp_notes_etag_conflict(
             },
         )
 
-        assert first_update_result.isError is False
+        assert first_update_result.is_error is False
         updated_data = json.loads(first_update_result.content[0].text)
         new_etag = updated_data["etag"]
         assert new_etag != original_etag, "ETag should have changed after update"
@@ -369,8 +401,8 @@ async def test_mcp_notes_etag_conflict(
         )
 
         # 4. Verify the update was rejected with a 412 error
-        # With McpError, tools now return proper error responses
-        assert conflict_result.isError is True, "Update with stale ETag should fail"
+        # With MCPError, tools now return proper error responses
+        assert conflict_result.is_error is True, "Update with stale ETag should fail"
         response_content = conflict_result.content[0].text
         assert "modified by someone else" in response_content, (
             f"Expected conflict error message, got: {response_content}"
@@ -406,7 +438,7 @@ async def test_mcp_webdav_workflow(
             "nc_webdav_create_directory", {"path": test_dir}
         )
 
-        assert create_dir_result.isError is False, (
+        assert create_dir_result.is_error is False, (
             f"MCP directory creation failed: {create_dir_result.content}"
         )
 
@@ -426,7 +458,7 @@ async def test_mcp_webdav_workflow(
             },
         )
 
-        assert write_result.isError is False, (
+        assert write_result.is_error is False, (
             f"MCP file write failed: {write_result.content}"
         )
         # WriteFileResponse (BaseResponse) structured fields, not a raw dict.
@@ -452,7 +484,7 @@ async def test_mcp_webdav_workflow(
             "nc_webdav_read_file", {"path": test_file_path}
         )
 
-        assert read_result.isError is False, (
+        assert read_result.is_error is False, (
             f"MCP file read failed: {read_result.content}"
         )
         read_data = json.loads(read_result.content[0].text)
@@ -476,7 +508,7 @@ async def test_mcp_webdav_workflow(
             "nc_webdav_list_directory", {"path": test_dir}
         )
 
-        assert list_result.isError is False, (
+        assert list_result.is_error is False, (
             f"MCP directory listing failed: {list_result.content}"
         )
         listing_text = list_result.content[0].text
@@ -582,7 +614,7 @@ async def test_mcp_calendar_workflow(
             "nc_calendar_list_calendars", {}
         )
 
-        assert calendars_result.isError is False, (
+        assert calendars_result.is_error is False, (
             f"MCP calendar listing failed: {calendars_result.content}"
         )
 
@@ -639,7 +671,7 @@ async def test_mcp_calendar_workflow(
             "nc_calendar_create_event", event_data
         )
 
-        assert create_result.isError is False, (
+        assert create_result.is_error is False, (
             f"MCP event creation failed: {create_result.content}"
         )
 
@@ -662,7 +694,7 @@ async def test_mcp_calendar_workflow(
             {"calendar_name": calendar_name, "event_uid": event_uid},
         )
 
-        assert get_result.isError is False, (
+        assert get_result.is_error is False, (
             f"MCP event get failed: {get_result.content}"
         )
 
@@ -692,7 +724,7 @@ async def test_mcp_calendar_workflow(
             "nc_calendar_list_events", list_events_data
         )
 
-        assert list_result.isError is False, (
+        assert list_result.is_error is False, (
             f"MCP list events failed: {list_result.content}"
         )
 
@@ -735,7 +767,7 @@ async def test_mcp_calendar_workflow(
             "nc_calendar_list_events", all_calendars_data
         )
 
-        assert all_list_result.isError is False, (
+        assert all_list_result.is_error is False, (
             f"MCP list all events failed: {all_list_result.content}"
         )
 
@@ -749,6 +781,25 @@ async def test_mcp_calendar_workflow(
         # Our event should still be found when searching all calendars
         found_in_all = any(event.get("uid") == event_uid for event in all_events_data)
         assert found_in_all, "Event not found when searching all calendars"
+        assert events_response["truncated"] is False
+
+        # 6b. GH #1774: a match beyond `limit` is reported as truncated, and
+        # min_duration_minutes is applied (the event lasts exactly 60 minutes).
+        async def list_matching(**extra):
+            result = await nc_mcp_client.call_tool(
+                "nc_calendar_list_events",
+                {**all_calendars_data, **extra},
+            )
+            assert result.is_error is False, result.content
+            return json.loads(result.content[0].text)
+
+        cut = await list_matching(limit=0)
+        assert cut["events"] == [] and cut["truncated"] is True
+
+        too_short = await list_matching(min_duration_minutes=61)
+        assert all(e["uid"] != event_uid for e in too_short["events"])
+        long_enough = await list_matching(min_duration_minutes=60)
+        assert any(e["uid"] == event_uid for e in long_enough["events"])
 
         # 7. Update event via MCP
         updated_title = f"Updated {test_event_title}"
@@ -767,7 +818,7 @@ async def test_mcp_calendar_workflow(
             "nc_calendar_update_event", update_data
         )
 
-        assert update_result.isError is False, (
+        assert update_result.is_error is False, (
             f"MCP event update failed: {update_result.content}"
         )
 
@@ -786,7 +837,7 @@ async def test_mcp_calendar_workflow(
             {"calendar_name": calendar_name, "days_ahead": 7, "limit": 10},
         )
 
-        assert upcoming_result.isError is False, (
+        assert upcoming_result.is_error is False, (
             f"MCP upcoming events failed: {upcoming_result.content}"
         )
 
@@ -804,7 +855,7 @@ async def test_mcp_calendar_workflow(
             {"calendar_name": calendar_name, "event_uid": event_uid},
         )
 
-        assert delete_result.isError is False, (
+        assert delete_result.is_error is False, (
             f"MCP event deletion failed: {delete_result.content}"
         )
 

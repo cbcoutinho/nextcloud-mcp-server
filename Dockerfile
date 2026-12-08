@@ -1,16 +1,29 @@
-FROM docker.io/library/python:3.12-slim-trixie@sha256:09f7da3bc104798d0afb40bc08d23ab2da20a76130cec1f2ef170848f5d85217
+FROM docker.io/library/python:3.14-slim-trixie@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604
 
-COPY --from=ghcr.io/astral-sh/uv:0.12.7@sha256:95f2aa1fe59274951cfe9b0cbc7972e879ff1004bc8945d130a32eb0dbd85945 /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.13.13@sha256:b22461f453ec935bce4a4c3f81f6a0b108868936a28d19ba268187a561bb27af /uv /uvx /bin/
 
 # Install dependencies
 # 1. curl (required for container healthcheck probes)
 # 2. git (required for caldav dependency from git)
 # 3. sqlite for development with token db
-RUN apt update && apt install --no-install-recommends --no-install-suggests -y \
+#
+# `apt-get upgrade` picks up Debian security fixes published after the pinned
+# base digest was built; the image scan (.github/workflows/image-scan.yml)
+# fails on any fixable High/Critical, and those land well before a new digest.
+#
+# The base image's pip is removed: nothing runs it (the app lives in
+# /opt/venv, managed by uv), and its vendored urllib3/msgpack/setuptools copies
+# lag upstream and show up as High CVEs in the scan.
+RUN apt-get update && apt-get upgrade -y \
+ && apt-get install --no-install-recommends --no-install-suggests -y \
     curl \
     git \
+    sqlite3 \
     tesseract-ocr \
-    sqlite3 && apt clean
+ && apt-get clean && rm -rf /var/lib/apt/lists/* \
+ && rm -rf /usr/local/bin/pip* /usr/local/lib/python3.*/site-packages/pip \
+    /usr/local/lib/python3.*/site-packages/pip-*.dist-info \
+    /usr/local/lib/python3.*/ensurepip/_bundled
 
 # Build in /src, run in /app, keep the venv in /opt/venv. The three have
 # different lifetimes: /opt/venv is immutable code, /app is mutable runtime
@@ -20,16 +33,25 @@ ENV UV_PROJECT_ENVIRONMENT=/opt/venv
 WORKDIR /src
 
 COPY pyproject.toml uv.lock README.md .
+# uv resolves the workspace from every member's pyproject.toml, so the
+# nextcloud-client member's metadata is needed before the dependency layer.
+COPY packages/nextcloud-client/pyproject.toml packages/nextcloud-client/
 
 # --no-build: every third-party dependency must arrive as a wheel, so no
-# dependency's setup.py executes at image-build time (docker:S8541). This is
-# the sync that installs them all; the second one only adds the project itself,
-# which by definition has to be built and cannot carry the flag.
-RUN uv sync --locked --no-dev --no-install-project --no-build --no-cache --extra postgres --extra observability
+# dependency's setup.py executes at image-build time (docker:S8541). The
+# workspace's own packages are still built by the second sync: their backend
+# is uv_build, which runs inside uv, and --no-build only forbids *editable*
+# installs of them, so --no-editable keeps both syncs under the flag.
+RUN uv sync --locked --no-dev --no-install-workspace --no-build --no-cache \
+    --extra semantic --extra postgres --extra observability
 
-COPY . .
+# Explicit sources rather than `COPY . .` (docker:S6470); .dockerignore is an
+# allowlist of the same paths.
+COPY nextcloud_mcp_server/ nextcloud_mcp_server/
+COPY packages/ packages/
 
-RUN uv sync --locked --no-dev --no-editable --no-cache --extra postgres --extra observability
+RUN uv sync --locked --no-dev --no-editable --no-build --no-cache \
+    --extra semantic --extra postgres --extra observability
 
 ENV PYTHONUNBUFFERED=1
 # Dump a Python + C-level traceback to stderr on a fatal native fault
@@ -42,6 +64,11 @@ ENV PYTHONFAULTHANDLER=1
 ENV VIRTUAL_ENV=/opt/venv
 ENV PATH=/opt/venv/bin:$PATH
 ENV TESSDATA_PREFIX=/usr/share/tesseract-ocr/5/tessdata
+# OTel HTTP instrumentation emits the old semconv (http.status_code) unless
+# opted in. "http/dup" emits the stable keys (http.response.status_code,
+# http.request.method) as well, so existing dashboards keep working. Set here,
+# not in the chart, so every deployment gets it (Deck #1511).
+ENV OTEL_SEMCONV_STABILITY_OPT_IN=http/dup
 
 # Runtime directory: the settings.toml mount and data/ only. Pre-creating
 # data/ with the right owner matters -- docker seeds a named volume's

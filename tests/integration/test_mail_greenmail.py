@@ -20,13 +20,18 @@ Requires the `mail` + `single-user` compose profiles:
 """
 
 import base64
+import imaplib
+import io
 import json
 import smtplib
 import subprocess
+import uuid
+from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 pytestmark = [pytest.mark.integration]
 
@@ -43,7 +48,7 @@ def _tool_payload(result) -> dict:
     content block; ``isError`` results raise so the test fails loudly with the
     server-side error (which, for a CSRF rejection, is the evidence we want).
     """
-    if getattr(result, "isError", False):
+    if getattr(result, "is_error", False):
         text = result.content[0].text if result.content else "<no content>"
         raise AssertionError(f"MCP tool returned an error: {text}")
     return json.loads(result.content[0].text)
@@ -144,8 +149,12 @@ def _minimal_pdf_bytes() -> bytes:
     return pdf
 
 
-def _sync_mail_account(account_id: int) -> None:
-    """Force Nextcloud Mail to sync the IMAP account so seeded mail is visible."""
+def _sync_mail_account(account_id: int, *, force: bool = False) -> None:
+    """Force Nextcloud Mail to sync the IMAP account so seeded mail is visible.
+
+    ``force`` bypasses Mail's 2h throttle on mailbox-list discovery, needed to
+    pick up a folder created directly over IMAP.
+    """
     proc = subprocess.run(
         [
             "docker",
@@ -156,6 +165,7 @@ def _sync_mail_account(account_id: int) -> None:
             "php",
             "/var/www/html/occ",
             "mail:account:sync",
+            *(["--force"] if force else []),
             str(account_id),
         ],
         cwd=str(_REPO_ROOT),
@@ -308,6 +318,86 @@ async def test_get_pdf_attachment_roundtrip(nc_mcp_client, provisioned_mail_acco
     assert fetched["size"] == len(payload)
 
 
+def _jpeg_bytes(size: tuple[int, int]) -> bytes:
+    """A solid-colour JPEG of ``size``, for the image-attachment tests."""
+    out = io.BytesIO()
+    Image.new("RGB", size, (20, 100, 180)).save(out, format="JPEG")
+    return out.getvalue()
+
+
+async def test_view_image_attachment_arrives_as_a_scaled_image(
+    nc_mcp_client, provisioned_mail_account
+):
+    """A photo attachment comes back as an MCP image block a vision model can see.
+
+    Goes through the real Mail app: the bytes are downloaded from the direct
+    attachment route, decoded and scaled on the MCP server, and the image block
+    is decoded here to assert what a model would actually receive.
+    """
+    subject = "Image attachment integration probe"
+    _seed_message_with_attachment(
+        subject,
+        _jpeg_bytes((3000, 2000)),
+        "photo.jpg",
+        maintype="image",
+        subtype="jpeg",
+    )
+
+    full = await _sync_and_fetch_message(nc_mcp_client, subject)
+    attachments = full["attachments"]
+    assert attachments, f"no attachments on message {full}"
+    att = attachments[0]
+    assert att["fileName"] == "photo.jpg"
+
+    result = await nc_mcp_client.call_tool(
+        "nc_mail_view_attachment",
+        {"message_id": full["id"], "attachment_id": att["id"]},
+    )
+
+    assert result.is_error is False, f"tool failed: {result.content}"
+    block = result.content[0]
+    assert block.type == "image", f"first block is {block.type}, not an image"
+    assert block.mime_type == "image/jpeg"
+    image = Image.open(io.BytesIO(base64.b64decode(block.data)))
+    assert image.size == (1568, 1045)
+    data = result.structured_content
+    assert data["name"] == "photo.jpg"
+    assert data["message_id"] == full["id"]
+    assert data["attachment_id"] == att["id"]
+    assert data["mime_type"] == "image/jpeg"
+    assert (data["width"], data["height"]) == (1568, 1045)
+    assert (data["source_width"], data["source_height"]) == (3000, 2000)
+    assert data["size"] == len(base64.b64decode(block.data))
+
+
+async def test_view_attachment_refuses_a_pdf(nc_mcp_client, provisioned_mail_account):
+    """A non-image attachment is refused, and the error names the right tool."""
+    subject = "PDF view-attachment integration probe"
+    _seed_message_with_attachment(
+        subject,
+        _minimal_pdf_bytes(),
+        "sample.pdf",
+        maintype="application",
+        subtype="pdf",
+    )
+
+    full = await _sync_and_fetch_message(nc_mcp_client, subject)
+    attachments = full["attachments"]
+    assert attachments, f"no attachments on message {full}"
+    att = attachments[0]
+
+    result = await nc_mcp_client.call_tool(
+        "nc_mail_view_attachment",
+        {"message_id": full["id"], "attachment_id": att["id"]},
+    )
+
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "not an image" in text
+    assert "sample.pdf" in text
+    assert "nc_mail_get_attachment" in text
+
+
 @pytest.mark.xfail(
     reason="Mail outbox send fails internally (HTTP 500, before any SMTP "
     "connection) for a CLI-provisioned GreenMail account — the sender identity "
@@ -320,7 +410,8 @@ async def test_send_message_via_outbox(nc_mcp_client, provisioned_mail_account):
     """Send a message through the Mail outbox (create succeeds; SMTP send is env-limited)."""
     account_id = await _first_account_id(nc_mcp_client)
     subject = "Sent from MCP via outbox"
-    # The tool takes `to` as a JSON-array string; From is derived from account_id.
+    # `to` as a JSON-array string, the form older callers use; the SDK decodes
+    # it before validation. From is derived from account_id.
     data = _tool_payload(
         await nc_mcp_client.call_tool(
             "nc_mail_send_message",
@@ -335,6 +426,149 @@ async def test_send_message_via_outbox(nc_mcp_client, provisioned_mail_account):
         )
     )
     assert data["success"] is True
+
+
+async def test_save_draft_lands_in_drafts_and_delivers_nothing(
+    nc_mcp_client, nc_client, provisioned_mail_account
+):
+    """Save a draft, find it in the account's Drafts mailbox, and prove nothing went out.
+
+    Both halves matter. The draft has to reach IMAP: one only staged in
+    Nextcloud's database is invisible to every mail client, which is why the
+    tool moves it. And the recipient must receive nothing: ``mail.draft`` exists
+    for deployments that withhold ``mail.send``, so a delivered draft would be a
+    privilege escalation, not a cosmetic bug.
+
+    GreenMail starts with no Drafts mailbox, so on a fresh stack this also
+    covers the Mail app creating one on the first save. Both checks go to IMAP
+    directly rather than through nc_mail_list_messages, whose listing of a
+    mailbox Mail does not sync in the background can lag behind the server.
+    """
+    token = uuid.uuid4().hex[:8]
+    subject = f"Draft probe {token}"
+    recipient = f"draft-probe-{token}@example.org"
+    cc_recipient = f"draft-cc-{token}@example.org"
+
+    account_id = await _first_account_id(nc_mcp_client)
+    saved = _tool_payload(
+        await nc_mcp_client.call_tool(
+            "nc_mail_save_draft",
+            {
+                "account_id": account_id,
+                # The array form, as the schema advertises it, with a cc: cc
+                # and bcc could not be passed at all before they were typed as
+                # arrays.
+                "to": [{"label": "Draft Probe", "email": recipient}],
+                "cc": [{"email": cc_recipient}],
+                "subject": subject,
+                "body": "prepared through the MCP server, never sent",
+            },
+        )
+    )
+    assert saved["account_id"] == account_id
+    assert saved["move_result"] == "Message moved to IMAP"
+
+    # The account's own drafts mailbox, as the Mail app records it.
+    accounts = await nc_client.mail.list_accounts()
+    account = next(a for a in accounts if a["id"] == account_id)
+    drafts_id = account.get("draftsMailboxId")
+    assert drafts_id is not None, f"no drafts mailbox after saving: {account}"
+    mailboxes = await nc_client.mail.get_mailboxes(account_id)
+    drafts_name = next(m["name"] for m in mailboxes if m["databaseId"] == drafts_id)
+
+    imap = imaplib.IMAP4("localhost", 3143)
+    try:
+        imap.login(ADMIN_EMAIL, "greenmail-test-pw")
+        typ, _ = imap.select(drafts_name, readonly=True)
+        assert typ == "OK", f"IMAP SELECT {drafts_name} failed"
+        _, found = imap.search(None, "SUBJECT", token)
+        ids = found[0].split()
+        assert len(ids) == 1, f"expected one draft {subject!r} in {drafts_name}"
+        _, flags = imap.fetch(ids[0], "(FLAGS)")
+        assert b"\\Draft" in flags[0], f"draft lacks the \\Draft flag: {flags}"
+        # Every draft the tool saves is marked as AI-generated, which Mail
+        # (5.12+) writes into the IMAP draft as a header.
+        _, header = imap.fetch(ids[0], "(BODY.PEEK[HEADER.FIELDS (X-AI-GENERATED)])")
+        assert b"X-AI-Generated: 1" in header[0][1], f"draft not marked: {header}"
+        _, cc_header = imap.fetch(ids[0], "(BODY.PEEK[HEADER.FIELDS (CC)])")
+        assert cc_recipient.encode() in cc_header[0][1], f"cc lost: {cc_header}"
+    finally:
+        imap.logout()
+
+    # Nothing was delivered. GreenMail runs with auth disabled, so logging in
+    # as the recipient works (and creates the mailbox if nothing ever arrived).
+    imap = imaplib.IMAP4("localhost", 3143)
+    try:
+        imap.login(recipient, "greenmail-test-pw")
+        imap.select("INBOX", readonly=True)
+        _, found = imap.search(None, "SUBJECT", token)
+        assert found[0].split() == [], f"draft {subject!r} was delivered"
+    finally:
+        imap.logout()
+
+
+async def test_save_draft_follows_editor_mode_and_appends_signature(
+    nc_mcp_client, nc_client, provisioned_mail_account
+):
+    """GH #1933: with no is_html, a richtext account gets an HTML draft that
+    carries the account's signature, as the Mail composer would write it."""
+    token = uuid.uuid4().hex[:8]
+    account_id = await _first_account_id(nc_mcp_client)
+    await nc_client.mail._api_write(
+        "PATCH", f"/accounts/{account_id}", json_data={"editorMode": "richtext"}
+    )
+    await nc_client.mail._api_write(
+        "PUT",
+        f"/accounts/{account_id}/signature",
+        json_data={"signature": f"<p>Sig-{token}</p>"},
+    )
+    try:
+        accounts = _tool_payload(
+            await nc_mcp_client.call_tool("nc_mail_list_accounts", {})
+        )
+        account = next(a for a in accounts["results"] if a["id"] == account_id)
+        # Responses serialize by alias, as for ``emailAddress`` above.
+        assert account["editorMode"] == "richtext"
+        assert account["has_signature"] is True
+
+        _tool_payload(
+            await nc_mcp_client.call_tool(
+                "nc_mail_save_draft",
+                {
+                    "account_id": account_id,
+                    "to": [],
+                    "subject": f"Signature probe {token}",
+                    "body": "<p>Body text</p>",
+                },
+            )
+        )
+        mailboxes = await nc_client.mail.get_mailboxes(account_id)
+        accounts_raw = await nc_client.mail.list_accounts()
+        drafts_id = next(a for a in accounts_raw if a["id"] == account_id)[
+            "draftsMailboxId"
+        ]
+        drafts_name = next(m["name"] for m in mailboxes if m["databaseId"] == drafts_id)
+
+        imap = imaplib.IMAP4("localhost", 3143)
+        try:
+            imap.login(ADMIN_EMAIL, "greenmail-test-pw")
+            imap.select(drafts_name, readonly=True)
+            _, found = imap.search(None, "SUBJECT", token)
+            ids = found[0].split()
+            assert len(ids) == 1
+            _, raw = imap.fetch(ids[0], "(RFC822)")
+        finally:
+            imap.logout()
+        source = raw[0][1].decode(errors="replace")
+        assert "text/html" in source, "draft is not HTML"
+        assert f"Sig-{token}" in source, "signature missing from draft"
+    finally:
+        await nc_client.mail._api_write(
+            "PATCH", f"/accounts/{account_id}", json_data={"editorMode": "plaintext"}
+        )
+        await nc_client.mail._api_write(
+            "PUT", f"/accounts/{account_id}/signature", json_data={"signature": None}
+        )
 
 
 # --- Write operations -------------------------------------------------------
@@ -513,18 +747,18 @@ async def test_delete_message_removes_it_from_the_inbox(
     assert message_id not in [m["databaseId"] for m in remaining]
 
     # Trashing is a move, so it invalidates the id the same way: a retry is
-    # rejected rather than being a no-op. This is what idempotentHint=False on
+    # rejected rather than being a no-op. This is what idempotent_hint=False on
     # nc_mail_delete_message records.
     retry = await nc_mcp_client.call_tool(
         "nc_mail_delete_message", {"message_id": message_id}
     )
-    assert retry.isError, "expected the stale message id to be rejected on retry"
+    assert retry.is_error, "expected the stale message id to be rejected on retry"
 
 
 async def test_move_message_between_mailboxes(nc_mcp_client, provisioned_mail_account):
     """Move a message out of INBOX and confirm it lands in the destination.
 
-    Also pins the move's *non*-idempotency, which is what ``idempotentHint=False``
+    Also pins the move's *non*-idempotency, which is what ``idempotent_hint=False``
     on the tool records: the move invalidates the source id (the message is
     re-cached in the destination under a new one), so repeating the call with
     the same id fails instead of being a harmless no-op. An agent that reads the
@@ -587,4 +821,164 @@ async def test_move_message_between_mailboxes(nc_mcp_client, provisioned_mail_ac
         "nc_mail_move_message",
         {"message_id": message_id, "destination_mailbox_id": destination["databaseId"]},
     )
-    assert retry.isError, "expected the stale message id to be rejected on retry"
+    assert retry.is_error, "expected the stale message id to be rejected on retry"
+
+
+async def test_list_messages_in_uncached_nested_subfolder(
+    nc_mcp_client, provisioned_mail_account
+):
+    """GH #1636: listing a subfolder Mail has never synced must not 400.
+
+    Mail background-syncs only INBOX (and ``syncInBackground`` mailboxes), so a
+    folder created directly over IMAP is discovered but left *uncached*, and
+    Mail's list route rejects it with 400 ``MailboxNotCachedException`` until
+    the folder's initial sync runs. The MCP client must run that sync itself.
+    """
+    parent = f"INBOX.Probe{uuid.uuid4().hex[:8]}"
+    folder = f"{parent}.Sub"
+    subject = f"Subfolder probe {folder}"
+    msg = EmailMessage()
+    msg["From"] = "sender@example.org"
+    msg["To"] = ADMIN_EMAIL
+    msg["Subject"] = subject
+    msg.set_content("in a nested folder")
+    msg.add_alternative("<p>in a nested folder</p>", subtype="html")
+
+    # GreenMail runs with auth disabled: any password logs in as the address.
+    imap = imaplib.IMAP4("localhost", 3143)
+    try:
+        imap.login(ADMIN_EMAIL, "greenmail-test-pw")
+        typ, _ = imap.create(folder)
+        assert typ == "OK", f"IMAP CREATE {folder} failed"
+        typ, _ = imap.append(folder, None, None, msg.as_bytes())
+        assert typ == "OK", f"IMAP APPEND to {folder} failed"
+    finally:
+        imap.logout()
+
+    try:
+        account_id = await _first_account_id(nc_mcp_client)
+        # Discovers the new folder but does not cache its messages: the account
+        # sync only caches INBOX + syncInBackground mailboxes (Mail 5.x). If a
+        # future Mail caches every discovered folder here, this test still
+        # passes but no longer exercises the sync-and-retry path.
+        _sync_mail_account(account_id, force=True)
+
+        mailboxes = _tool_payload(
+            await nc_mcp_client.call_tool(
+                "nc_mail_list_mailboxes", {"account_id": account_id}
+            )
+        )["results"]
+        subfolder = next((m for m in mailboxes if m["name"] == folder), None)
+        assert subfolder is not None, f"{folder} not discovered in {mailboxes}"
+
+        messages = _tool_payload(
+            await nc_mcp_client.call_tool(
+                "nc_mail_list_messages",
+                {"mailbox_id": subfolder["databaseId"], "limit": 10},
+            )
+        )["results"]
+        assert subject in [m["subject"] for m in messages]
+    finally:
+        # Don't leave probe folders behind on a persistent GreenMail.
+        imap = imaplib.IMAP4("localhost", 3143)
+        try:
+            imap.login(ADMIN_EMAIL, "greenmail-test-pw")
+            imap.delete(folder)
+            imap.delete(parent)
+        finally:
+            imap.logout()
+
+
+async def test_list_messages_iso_date_bounds(nc_mcp_client, provisioned_mail_account):
+    """GH #1876: ISO ``start:``/``end:`` values must not 500.
+
+    Mail binds both as integers against ``sent_at``; the client converts ISO
+    dates to Unix seconds before the request goes out.
+    """
+    message_id = await _seeded_message_id(nc_mcp_client, "Date bound probe")
+    account_id = await _first_account_id(nc_mcp_client)
+    mailboxes = _tool_payload(
+        await nc_mcp_client.call_tool(
+            "nc_mail_list_mailboxes", {"account_id": account_id}
+        )
+    )["results"]
+    inbox = next(m for m in mailboxes if m["name"].upper() == "INBOX")
+    today = datetime.now(UTC).date()
+
+    async def listed_ids(search_filter: str) -> list[int]:
+        results = _tool_payload(
+            await nc_mcp_client.call_tool(
+                "nc_mail_list_messages",
+                {
+                    "mailbox_id": inbox["databaseId"],
+                    "search_filter": search_filter,
+                    "limit": 100,
+                },
+            )
+        )["results"]
+        return [m["databaseId"] for m in results]
+
+    window = f"start:{today - timedelta(days=1)} end:{today}"
+    assert message_id in await listed_ids(window)
+    assert message_id not in await listed_ids(f"end:{today - timedelta(days=2)}")
+
+
+# Synthetic newsletter-style HTML (Deck card #1618): a layout table wrapping a
+# heading, a list, a remote image, a data table with a '|' in a cell, and a
+# Gmail-style quoted reply.
+_FORMATTED_HTML = """<html><head><style>p{color:#333}</style></head><body>
+<table width="100%"><tr><td align="center"><table width="600"><tr><td>
+<h1>Quarterly Update</h1>
+<p>Hello <b>team</b>, the <i>highlights</i>:</p>
+<ul><li><a href="https://example.com/report">Full report</a></li><li>Second point</li></ul>
+<img src="https://example.com/banner.png" alt="Banner art">
+<table><tr><th>Region</th><th>Total</th></tr>
+<tr><td>North | East</td><td>12</td></tr></table>
+<div class="gmail_quote"><div>On Monday, Alice wrote:<br></div>
+<blockquote class="gmail_quote"><div>First line<br>Second line</div></blockquote></div>
+</td></tr></table></td></tr></table>
+</body></html>"""
+
+
+async def test_html_mail_indexes_as_renderable_markdown(
+    nc_client, nc_mcp_client, provisioned_mail_account
+):
+    """The text indexed for an HTML mail keeps its structure as Markdown.
+
+    Goes through the same OCS ``get_message`` call the vector processor uses,
+    so the input is the Mail app's real sanitized HTML (image src rewriting,
+    attribute stripping) rather than the hand-written fixtures in
+    ``tests/unit/vector/test_mail_html.py``.
+    """
+    from nextcloud_mcp_server.vector.mail_content import build_mail_content
+
+    subject = f"Formatted mail probe {uuid.uuid4().hex[:8]}"
+    msg = EmailMessage()
+    msg["From"] = "sender@example.org"
+    msg["To"] = ADMIN_EMAIL
+    msg["Subject"] = subject
+    msg.set_content("plain alternative")
+    msg.add_alternative(_FORMATTED_HTML, subtype="html")
+    with smtplib.SMTP("localhost", 3025, timeout=15) as smtp:
+        smtp.send_message(msg)
+
+    listed = await _sync_and_fetch_message(nc_mcp_client, subject)
+    message = await nc_client.mail.get_message(int(listed["id"]))
+    assert message.get("hasHtmlBody"), message.keys()
+
+    content = build_mail_content(message)
+    header, _, body = content.partition("\n\n")
+    assert header.splitlines()[0] == subject
+    assert "From: sender@example.org" in header.splitlines()
+
+    assert "# Quarterly Update" in body
+    assert "**team**" in body
+    assert "*highlights*" in body
+    assert "- [Full report](https://example.com/report)" in body
+    assert "[image: Banner art]" in body
+    assert "![" not in body
+    assert "| Region | Total |" in body
+    assert "| North \\| East | 12 |" in body
+    assert "> First line" in body
+    assert "> Second line" in body
+    assert "color:#333" not in body

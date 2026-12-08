@@ -2,6 +2,9 @@
 
 set -euox pipefail
 
+# shellcheck source=../lib/occ.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../lib/occ.sh"
+
 echo "Installing and configuring notes app for testing..."
 
 # Check if development notes app is mounted at /opt/apps/notes
@@ -20,12 +23,12 @@ if [ -d /opt/apps/notes ]; then
     ln -sf /opt/apps/notes /var/www/html/custom_apps/notes
 
     echo "Enabling notes app from /opt/apps (development mode via symlink)"
-    php /var/www/html/occ app:enable notes
+    occ_retry app:enable notes
 elif [ -d /var/www/html/custom_apps/notes ]; then
     echo "notes app directory found in apps (already installed)"
-    php /var/www/html/occ app:enable notes
+    occ_retry app:enable notes
 else
     echo "notes app not found, installing from app store..."
-    php /var/www/html/occ app:install notes
-    php /var/www/html/occ app:enable notes
+    occ_retry app:install notes
+    occ_retry app:enable notes
 fi

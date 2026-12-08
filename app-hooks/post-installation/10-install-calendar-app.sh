@@ -2,11 +2,14 @@
 
 set -euox pipefail
 
+# shellcheck source=../lib/occ.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../lib/occ.sh"
+
 echo "Installing and configuring Calendar app..."
 
 # Enable calendar app
-php /var/www/html/occ app:enable calendar
-php /var/www/html/occ app:enable tasks
+occ_retry app:enable calendar
+occ_retry app:enable tasks
 
 # Wait for calendar app to be fully initialized
 echo "Waiting for calendar app to initialize..."

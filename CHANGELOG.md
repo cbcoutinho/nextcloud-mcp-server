@@ -5,6 +5,1641 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.248.0 (2026-12-07)
+
+### Feat
+
+- **vector**: index Collectives pages for semantic search
+
+### Fix
+
+- **search**: warn when a page's collective lookup fails
+
+## v0.247.0 (2026-12-07)
+
+### Feat
+
+- **collectives**: write page content without falling back to WebDAV
+
+### Fix
+
+- **collectives**: refuse a blank etag instead of force-overwriting
+- **collectives**: name the created page when its content write fails
+
+## v0.246.4 (2026-12-06)
+
+### Fix
+
+- **groups**: route GroupsClient through _make_request
+
+## v0.246.3 (2026-12-06)
+
+### Perf
+
+- **auth**: hash scopes in background token cache key
+
+## v0.246.2 (2026-12-05)
+
+### Fix
+
+- **auth**: drop per-user refresh locks once no caller holds them
+
+## v0.246.1 (2026-12-05)
+
+### Fix
+
+- **webdav**: stop the size-limit error from suggesting a synced client
+
+## v0.246.0 (2026-12-05)
+
+### Feat
+
+- **calendar**: change or cancel one occurrence of a recurring event
+
+## v0.245.0 (2026-12-04)
+
+### Feat
+
+- **collectives**: accept colourless tags and return page tag ids
+
+### Fix
+
+- **collectives**: return "" for a tag without a colour
+
+## v0.244.2 (2026-12-04)
+
+### Fix
+
+- **tag-exclusion**: warn when an EXCLUDED_TAGS tag cannot be found
+
+## v0.244.1 (2026-12-04)
+
+### Fix
+
+- **vector**: log tracebacks in the content-hash claim's fallbacks
+- **vector**: skip re-embedding Deck cards whose text is unchanged
+
+## v0.244.0 (2026-12-04)
+
+### Feat
+
+- **webdav**: add nc_webdav_diff_versions read-only version diff (#1985)
+
+### Fix
+
+- **webdav**: note an unverified current read in version diff (#1985)
+- **webdav**: map a vanished current file to changed_during_read in version diff (#1985)
+
+## v0.243.0 (2026-12-04)
+
+### Feat
+
+- **webdav**: add nc_webdav_grep_file for literal search in one text file
+
+### Fix
+
+- **webdav**: apply ALLOWED_TAGS policy in nc_webdav_grep_file
+- **webdav**: grep_file ends after-context at invalid UTF-8 past a limit
+- **webdav**: grep_file continuation hint and shared query check
+
+## v0.242.2 (2026-12-04)
+
+### Fix
+
+- **links**: follow the instance's pretty-URL setting for app routes
+- **elicitation**: link the Astrolabe personal settings section
+
+## v0.242.1 (2026-12-04)
+
+### Fix
+
+- **vector**: check shared Deck cards and notes tenant-wide before re-embedding
+
+## v0.242.0 (2026-12-04)
+
+### Feat
+
+- **deck**: add deck_update_board, deck_delete_board and deck_undo_delete_board tools
+
+### Fix
+
+- **deck**: carry over unset fields in DeckClient.update_board
+
+## v0.241.0 (2026-12-04)
+
+### Feat
+
+- **files**: ALLOWED_TAGS fail-closed tag allowlist for the file tools
+
+## v0.240.0 (2026-12-03)
+
+### Feat
+
+- **webdav**: nc_webdav_download_file and nc://Files/{file_id}/{etag} resource
+
+### Fix
+
+- **webdav**: cap nc://Files reads while they stream, keep the GET etag check
+
+### Refactor
+
+- **webdav**: share the path-to-file-info guard between the version and download tools
+
+## v0.239.0 (2026-12-03)
+
+### Feat
+
+- MCP_DISABLED_TOOLS removes individual MCP tools at startup
+
+## v0.238.1 (2026-12-03)
+
+### Fix
+
+- **document-viewer**: refuse files hidden by EXCLUDED_TAGS
+
+## v0.238.0 (2026-12-03)
+
+### BREAKING CHANGE
+
+- nc_notes_get_attachment now returns NoteAttachmentResponse
+(uri, note_id, filename, mime_type, size, encoding, content, message plus
+success/timestamp) instead of {uri, mimeType, data}.
+
+### Fix
+
+- **notes**: return note attachments byte for byte through MCP
+
+## v0.237.5 (2026-12-03)
+
+### Fix
+
+- **document-viewer**: show a no-preview file's indexed text in the main pane
+
+## v0.237.4 (2026-12-03)
+
+### Fix
+
+- **markdown**: cap quote nesting at 8 levels (review)
+- **markdown**: bound inline parsing, drop lookbehind, add renderer tests (review)
+- **record-viewer**: render records as markdown instead of a monospace pre
+
+## v0.237.3 (2026-12-03)
+
+### Fix
+
+- **calendar**: resolve calendar names with a literal % in their URI
+
+## v0.237.2 (2026-12-02)
+
+### Fix
+
+- **sar**: draw plain black boxes in redacted-original PDFs
+
+## v0.237.1 (2026-12-02)
+
+### Fix
+
+- **parse**: report a dead parse worker as worker_died, not oom
+
+## v0.237.0 (2026-12-02)
+
+### Feat
+
+- **apps**: record viewer for indexed notes, Deck cards, news and mail (ADR-043 §10)
+
+### Fix
+
+- **auth**: tools/list hides an any_scope tool from a caller holding none of its scopes
+- **apps**: bridge dispatches only own handlers and answers ping only with an id (round-3 review)
+- **apps**: any_scope floor, scope check first, justify the bridge's postMessage target (round-2 review)
+- **apps**: publish open_record's read scopes and check one per call; say when a passage is past the cut (round-1 review)
+
+## v0.236.0 (2026-12-02)
+
+### Feat
+
+- **sar**: export text-layer PDFs as the redacted original
+
+### Fix
+
+- **sar**: blank every image and fall back on text outside the visible page
+- **sar**: drop a failed item's spooled original at once; test hidden layers, page XMP and ActualText
+- **redaction**: strip page XMP, optional-content properties and layer names; pin ActualText
+- **sar**: export a PDF whose text layer has unmapped glyphs as text
+- **redaction**: strip annotations, forms, outline, links and actions from redacted PDFs
+- **redaction**: shrink a box's label to fit, or leave it off
+
+## v0.235.0 (2026-12-02)
+
+### Feat
+
+- **viewer**: text mode via read_document_text, and image rendering (ADR-043 §5)
+
+### Fix
+
+- **viewer**: read an empty file without a short-read error (round-2 review)
+- **viewer**: decode text as the indexer does; cap the downloaded size; count code points (round-1 review)
+
+## v0.234.0 (2026-12-02)
+
+### BREAKING CHANGE
+
+- preview_changes requires `etag`, and its data_b64 holds only
+the changed pages (mapped by the new `pages` field), not the whole PDF.
+
+### Feat
+
+- **viewer**: preview_changes returns only the changed pages (ADR-043 §5)
+
+### Fix
+
+- **viewer**: drop a preview that returns after another file was opened (round-3 review)
+- **viewer**: destroy a PDF loaded for a version replaced mid-load (round-2 review)
+- **viewer**: free the previous pdf.js document; tolerate draws on a destroyed one (round-1 review)
+
+## v0.233.1 (2026-12-02)
+
+### Fix
+
+- **contract**: pin single-user mode in the /mcp verifier
+
+## v0.233.0 (2026-12-01)
+
+### BREAKING CHANGE
+
+- read_document_bytes returns one page (at most 2 MiB from
+offset 0 by default) instead of the whole file. Callers read until
+offset + length reaches size. Hosts that need the old behaviour detect
+the paged tool by the `offset` property in its inputSchema.
+
+### Feat
+
+- **viewer**: paged, etag-guarded read_document_bytes (ADR-043 §5)
+
+### Fix
+
+- **viewer**: shrink mid-read is a conflict; short read errors; ASCII-only Content-Range total (round-2 review)
+- **viewer**: 416 reads as an empty page; unknown size falls back to the listed one (round-1 review)
+
+## v0.232.1 (2026-12-01)
+
+### Refactor
+
+- **redaction**: move the viewer's PDF helpers into redaction.pdf
+
+## v0.232.0 (2026-12-01)
+
+### Feat
+
+- **viewer**: page the passage list; the first page holds the focus (ADR-043 §5)
+
+### Fix
+
+- **viewer**: accurate page hint; stop paging if the cursor doesn't advance (round-3 review)
+- **viewer**: pass exclude_image_points at each chunk read (ADR-042 §4 guard)
+- **viewer**: stale index lists from the start; hint names real chunks (round-1 review)
+
+## v0.231.0 (2026-12-01)
+
+### Feat
+
+- **viewer**: focus a chunk by its offsets; focus_chunk is null on no match (ADR-043 §5)
+
+### Fix
+
+- **viewer**: no semicolon in open_document's description (metacharacter guard)
+
+## v0.230.0 (2026-12-01)
+
+### Feat
+
+- **viewer**: open documents without the vector index (ADR-043 §2)
+- **viewer**: can.save, serverTools check and deep link (ADR-043 §3, §6)
+- **apps**: app_tool / register_view with effect and view version (ADR-043 §2, §4)
+
+### Fix
+
+- **viewer**: page count from pdf.js for unindexed files; stricter own-module check (round-1 review)
+- **viewer**: link works in the fallback; readable can.save and launch text (round-1 review)
+- **apps**: review round 3 on app_tool (async-only in_place, server wiring test)
+- **apps**: review round 2 on app_tool (scope check first, owned _meta, utf-8 hash)
+- **apps**: review round 1 on app_tool (destructive_hint, hint conflicts, test isolation)
+
+### Refactor
+
+- **viewer**: split launch text and fallback out of their callers (Sonar S3776, round-2 review)
+- **apps**: move the document viewer into apps/document_viewer (ADR-043 §2)
+
+## v0.229.1 (2026-11-30)
+
+### Fix
+
+- **contacts**: match the address book home as a path suffix
+- **contacts**: list address book whose URI equals the username
+
+## v0.229.0 (2026-11-30)
+
+### Feat
+
+- **calendar**: let todos be created and updated with a recurrence rule
+
+### Fix
+
+- **calendar**: keep semicolons out of the todo recurrence descriptions
+
+## v0.228.0 (2026-11-29)
+
+### BREAKING CHANGE
+
+- /api/v1/search and /api/v1/vector-viz/search answer a
+path_prefixes folder that does not exist with 400
+{"error": "folder_not_found", "folders": [...]}, and a failed folder lookup
+with 503 {"error": "folder_lookup_failed"}, instead of returning
+text-matched results.
+- nc_semantic_search now rejects a path_prefixes entry that
+does not exist (or that Nextcloud refuses to resolve) with an MCP error,
+instead of returning files whose path merely shares words with it (GH #1982).
+
+### Fix
+
+- **api**: scope /api/v1 search path_prefixes to folder descendants only
+- **search**: fail a folder lookup error instead of falling back to text match
+- **search**: report an HTTP error resolving path_prefixes as an MCP error
+- **search**: only a network error degrades folder resolution to text match
+- **search**: scope path_prefixes to folder descendants only
+
+### Refactor
+
+- **api**: share the path_prefixes folder error responses
+
+## v0.227.2 (2026-11-29)
+
+### Fix
+
+- **docker**: clear High/Critical CVEs in the published image
+
+## v0.227.1 (2026-11-28)
+
+### Fix
+
+- **search**: run the shared-note Files check on 404 only
+- **notes**: harden the shared-note fallback against bad metadata
+- **notes**: read notes shared outside the recipient's Notes folder
+
+### Refactor
+
+- **search**: extract the shared-note Files check from _verify_notes
+
+## v0.227.0 (2026-11-27)
+
+### Feat
+
+- **nextcloud-client**: reusable split posting for long Deck comments
+
+## v0.226.3 (2026-11-27)
+
+### Fix
+
+- reject the three inputs the trust-boundary properties found
+
+## v0.226.2 (2026-11-26)
+
+### Fix
+
+- **talk**: accept a federated room's lastMessage without id or token
+
+### Refactor
+
+- **talk**: share a base model instead of narrowing TalkMessage
+
+## v0.226.1 (2026-11-26)
+
+### Fix
+
+- **vector**: scope the scan snapshot to its doc type
+- **vector**: read file points once per scan in local Qdrant mode
+
+## v0.226.0 (2026-11-26)
+
+### Feat
+
+- **activity**: read the activity stream for incremental change discovery
+
+### Fix
+
+- **activity**: drop semicolons from tool docs, scan message_rich for exclusion
+- **activity**: only blame the cursor for a 403 when one was sent
+- **activity**: check objects for exclusion regardless of object_type
+
+## v0.225.0 (2026-11-26)
+
+### Feat
+
+- **webdav**: name file versions as checkpoints
+- **webdav**: read historical file versions and richer version metadata
+
+### Fix
+
+- **webdav**: require an affirmed propstat status for a label write
+- **webdav**: refuse version labels XML cannot carry
+- **webdav**: tolerate minimal and malformed PROPPATCH success bodies
+- **webdav**: refuse an undeterminable current revision, normalize ETags in the race guard
+
+### Refactor
+
+- **webdav**: spell the XML Char ranges as code points
+
+## v0.224.0 (2026-11-26)
+
+### Feat
+
+- **vector**: index mail as Markdown the chunk viewer can render
+
+### Fix
+
+- **vector**: cap mail table colspan and floor markdownify at 1.0
+
+## v0.223.0 (2026-11-26)
+
+### Feat
+
+- **mail**: follow the account's editor mode and append its signature
+
+### Fix
+
+- **mail**: linear link regex, document is_html for literal tags
+- **mail**: no doubled signature separator, CRLF and self-linking URLs
+- **mail**: log unknown-account fallback, keep links and spacing in signatures
+- **mail**: drop markdownify from signature conversion, stricter HTML sniff
+
+## v0.222.0 (2026-11-26)
+
+### Feat
+
+- **lucarne**: file channels one by one and report Lucarne's own errors
+- **lucarne**: bound text parameters and document catalogue edits
+- **lucarne**: add tools to subscribe to a channel and add a video to a playlist
+- **lucarne**: add MCP tools for catalogues, channel filing and playlists
+
+### Fix
+
+- **lucarne**: request the Lucarne scopes upstream by default
+- **lucarne**: annotate the error context manager as a Generator
+
+## v0.221.3 (2026-11-26)
+
+### Fix
+
+- **search**: keep image hits through reranking
+
+## v0.221.2 (2026-11-25)
+
+### Fix
+
+- **server**: make the viewer's wasm fallback fetch observable (round-1 review)
+- **server**: give the document viewer pdf.js's wasm image decoders
+
+### Refactor
+
+- **server**: address round-2 review of the viewer wasm decoders
+
+## v0.221.1 (2026-11-25)
+
+### Fix
+
+- **docker**: ship the vendored pdf.js files in the image
+
+## v0.221.0 (2026-11-25)
+
+### BREAKING CHANGE
+
+- the app-only preview_redaction and save_redaction tools are
+removed; the viewer calls preview_changes and apply_changes. A host that
+allowlists the viewer's tool names must allow the new ones.
+
+### Feat
+
+- **server**: viewer tools publish their scopes in _meta
+- **server**: "Find personal data" in the document viewer (detect_personal_data)
+- **server**: document-first viewer layout; preview_changes/apply_changes replace the redaction tools
+
+### Fix
+
+- **server**: no semicolon in detect_personal_data's description
+- **server**: a detected term over the region limit drops its whole group (round-1 review)
+- **server**: an unhandled change kind fails instead of being dropped (round-1 review)
+- **server**: refuse to inline a script containing '<!--' too (round-4 review)
+- **server**: don't inline a vendored script that contains '</script' (round-3 review)
+- **scripts**: harden the pdf.js repin (round-2 review)
+- **scripts**: sync_pdfjs.py writes nothing until every file checks out
+- **server**: serve the document viewer's pdf.js inline, bump it to 6.5.438
+
+## v0.220.0 (2026-11-25)
+
+### Feat
+
+- **search**: configurable BM25 stemming languages, incl. mixed-script text
+- **whiteboard**: add tools to list and read whiteboards
+
+### Fix
+
+- **whiteboard**: say nothing about files that are not whiteboards
+
+### Refactor
+
+- **whiteboard**: resolve the SonarCloud findings
+
+## v0.219.1 (2026-11-25)
+
+### Fix
+
+- **webdav**: canonicalise paths in the EXCLUDED_TAGS guard
+
+## v0.219.0 (2026-11-25)
+
+### Feat
+
+- **server**: open_document MCP App viewer for reviewing redactions
+
+### Fix
+
+- **server**: keep image points out of the viewer's chunk list
+- **server**: choose redaction modes for images and line art explicitly
+- **server**: map redaction regions through the page rotation
+- **server**: report unreadable PDFs and failed saves as tool errors
+- **server**: import CallToolResult from mcp.types
+- **server**: make every save_redaction failure a tool error
+- **server**: check viewer file size and type before downloading
+- **server**: harden the redaction save path from review
+- **auth**: register public loopback DCR clients as native
+
+### Refactor
+
+- **server**: split open_document/save_redaction, guard non-PDF files
+
+## v0.218.1 (2026-11-24)
+
+### Fix
+
+- **links**: link Deck cards through Deck's /card/{id} redirect route
+
+## v0.218.0 (2026-11-23)
+
+### Feat
+
+- **ocr**: OCR standalone PNG/JPEG/WebP images behind DOCUMENT_OCR_IMAGES
+
+### Fix
+
+- **ocr**: pick the bytes-path tier processor by content type
+
+## v0.217.0 (2026-11-23)
+
+### Feat
+
+- **search**: match images in hybrid search (ADR-042 step 5)
+- **vector**: report image counts in sync status (ADR-042 step 4c)
+- **vector**: write image points at ingest (ADR-042 step 4b)
+- **vector**: exclude image points from every text read (ADR-042 step 4a)
+- **vector**: add the image named vector and image_vector_ready (ADR-042 step 3)
+
+### Fix
+
+- **search**: drop the semicolon from the search tool description
+- **search**: convert image hits safely; cache a failed image embedding
+- **vector**: keep the text figures when the image count fails
+- **vector**: drop failed placeholders from image_pending
+- **vector**: count images concurrently; pin the tool test's auth mode
+- **vector**: index an image even when its text extraction fails
+- **vector**: exclude image points from the document count explicitly
+- **vector**: resolve the provider inside the image-vector guard
+- **vector**: keep text search starting when image confirmation raises
+- **vector**: never report image_vector_ready without a width
+
+### Refactor
+
+- **search**: move query embedding out of search(); word the hit metric
+- **vector**: rebuild the worker's DocumentTask from its own fields
+- **vector**: split image-vector provisioning out of the readiness check
+
+## v0.216.0 (2026-11-22)
+
+### Feat
+
+- **observability**: log MCP client protocol version and capability extensions
+
+## v0.215.0 (2026-11-22)
+
+### Feat
+
+- **search**: calibrated relevance curves for non-bge rerankers
+
+### Fix
+
+- **search**: address review on relevance curves
+
+## v0.214.0 (2026-11-22)
+
+### Feat
+
+- **providers**: image embeddings through the embedding gateway (ADR-042)
+- **providers**: provider-agnostic image embedding capability (ADR-042)
+
+### Fix
+
+- **providers**: refuse a gateway response that drops or duplicates items
+- **providers**: pin the gateway image width at confirmation; pact invalid_image
+- **providers**: fail on a chunk that returns the wrong number of vectors
+- **providers**: keep model-level Bedrock ValidationExceptions retryable
+- **providers**: check image width per chunk; test index rebasing at max_batch > 1
+- **providers**: attribute every Bedrock image rejection to one image
+
+### Refactor
+
+- **providers**: use logger.exception for the catalogue read failure (Sonar S8572)
+- **providers**: address Sonar findings in the image capability
+
+## v0.213.5 (2026-11-22)
+
+### Fix
+
+- **lint**: update ty suppression code for lxml.etree under ty 0.0.107
+
+## v0.213.4 (2026-11-20)
+
+### Fix
+
+- **mail**: catch only InvalidSearchFilter for bad date bounds
+- **mail**: convert ISO start:/end: filter dates to Unix seconds
+
+## v0.213.3 (2026-11-18)
+
+### Fix
+
+- **auth**: don't forward the IdP id_token from the AS proxy token endpoint
+
+## v0.213.2 (2026-11-17)
+
+### Fix
+
+- **auth**: request every supported scope upstream by default
+
+## v0.213.1 (2026-11-17)
+
+### Fix
+
+- **observability**: load BM25 at startup and emit stable HTTP status keys
+
+## v0.213.0 (2026-11-16)
+
+### Feat
+
+- **gateway**: authenticate with a projected ServiceAccount token file
+
+### Fix
+
+- **gateway**: address Sonar findings on FileTokenProvider
+- **gateway**: diagnosable token-file failures and stable auth log labels
+
+## v0.212.0 (2026-11-15)
+
+### Feat
+
+- **db**: apply procrastinate 3.11's schema migration via Alembic
+
+### Fix
+
+- **deps**: update dependency procrastinate to >=3.11,<3.12
+
+## v0.211.1 (2026-11-11)
+
+### Fix
+
+- clear SonarCloud new-code security findings on master
+
+## v0.211.0 (2026-11-11)
+
+### BREAKING CHANGE
+
+- the Nextcloud client loggers are renamed from
+`nextcloud_mcp_server.client.*` to `nextcloud_client.*`; update any log
+filters, Loki queries or logging config that match the old names.
+- `nextcloud_mcp_server.client` is now the separate
+`nextcloud_client` package; import from `nextcloud_client` instead.
+- removed `NextcloudClient.from_env()` (use
+`nextcloud_mcp_server.http.nextcloud_client_from_env()`),
+`nextcloud_mcp_server.auth.BearerAuth` (now
+`nextcloud_mcp_server.client.auth.BearerAuth`), the
+`nextcloud_mcp_server.controllers` package and
+`nextcloud_mcp_server.models.users` (now
+`nextcloud_mcp_server.client.models.users`).
+
+### Feat
+
+- **client**: ship py.typed so downstream type checkers use the annotations
+- **client**: publish the Nextcloud clients as the nextcloud-client package
+
+### Refactor
+
+- **client**: decouple the Nextcloud clients from the server
+
+## v0.210.1 (2026-11-11)
+
+### Fix
+
+- **lint**: rename ty ignore rules for ty 0.0.100
+
+## v0.210.0 (2026-11-10)
+
+### Feat
+
+- **contacts**: write addresses (ADR) on create and update
+
+### Fix
+
+- **contacts**: log the post-update re-parse failure as a warning
+- **contacts**: reject a non-str/list ADR type instead of raising
+- **contacts**: keep contact data out of all contacts-client logs
+- **contacts**: keep address values out of logs, parse adr once
+- **contacts**: never let unusable adr input wipe addresses on update
+- **contacts**: warn on truncated ADR strings, log only rejected types
+- **contacts**: treat a None canonical key as absent before aliasing
+- **contacts**: keep a bare CR in ADR components on create
+
+## v0.209.0 (2026-11-10)
+
+### Feat
+
+- **search**: select hybrid, semantic, bm25 or exact on nc_semantic_search
+
+### Fix
+
+- **search**: reject an invalid fusion for every algorithm, and score_threshold with exact
+- **search**: note short exact pages; pin the exact metric label
+
+### Refactor
+
+- **search**: fold the exact branch into _exact_page (S3776)
+- **search**: extract exact paging and truncation from nc_semantic_search
+- **search**: one list of fusion modes; document context with exact
+
+## v0.208.1 (2026-11-09)
+
+### Fix
+
+- **classifier**: cap the image-reference pattern so untrusted text stays linear
+- **classifier**: end image references at a ')' before whitespace
+- **classifier**: ignore markdown markup when scoring text quality
+
+## v0.208.0 (2026-11-09)
+
+### Feat
+
+- **search**: exhaustive phrase match as algorithm "exact"
+
+### Fix
+
+- **search**: report exact truncation only when a document was cut
+- **sar**: compare title-free words on both sides of the subject check
+- **sar**: keep the subject's titled full name; ignore kept addresses as name words
+- **search**: bound exact scans by chunks; report a phrase-less excerpt index
+- **search**: refuse algorithm exact on the deprecated vector-viz endpoint
+- **sar**: keep the subject's name when detected with a title or alone
+
+### Refactor
+
+- **search**: split exact scan and index checks; document per-type caps
+
+## v0.207.3 (2026-11-09)
+
+### Fix
+
+- **mail**: type recipients as list[MailRecipient] only and validate addresses
+- **mail**: accept recipient arrays in send_message and save_draft
+
+## v0.207.2 (2026-11-09)
+
+### Fix
+
+- **classifier**: ignore TOC dot leaders when scoring text quality
+
+### Refactor
+
+- **registry**: move the verdict log into a helper and pin the #1802 repro
+
+## v0.207.1 (2026-11-08)
+
+### Fix
+
+- **config**: warn when DOCUMENT_PARSE_MEM_LIMIT_MB is too small for the parse worker
+
+### Refactor
+
+- **config**: move the parse mem-limit warning into a helper and pin its boundary
+
+## v0.207.0 (2026-11-08)
+
+### Feat
+
+- **tables**: read a view, read a single row, select columns
+
+### Fix
+
+- **tables**: drop semicolons from tool descriptions
+
+### Refactor
+
+- **tables**: address review nits (typing, tighter view test)
+
+## v0.206.1 (2026-11-08)
+
+### Fix
+
+- **documents**: pin OpenBLAS to one thread in the PDF parse worker
+
+## v0.206.0 (2026-11-07)
+
+### BREAKING CHANGE
+
+- tool calls carrying arguments absent from the tool's
+inputSchema now return an error (isError) instead of succeeding with the
+extra keys ignored.
+
+### Fix
+
+- **server**: reject unknown tool arguments instead of ignoring them
+
+## v0.205.4 (2026-11-07)
+
+### Fix
+
+- **config**: warn once per unrecognised boolean; clearer timestamp error
+- **config**: warn on unrecognised boolean spellings; review round 1
+- **auth**: refuse any backslash in _safe_next_url
+- **auth**: reject backslash open redirect in _safe_next_url
+
+### Refactor
+
+- consolidate scalar parsers; replace input-family parametrizes with properties
+
+## v0.205.3 (2026-11-06)
+
+### Fix
+
+- keep an escaped ; or , inside one N, ADR, NICKNAME or CATEGORIES component on read
+
+## v0.205.2 (2026-11-06)
+
+### Fix
+
+- log a malformed webhook event body at warning with its traceback
+- make four payload parsers total over the inputs they claim to accept
+- bind new_string as a lambda default in apply_edits (Sonar S1515)
+- a quote ending in CR must not match half a CRLF pair in apply_edits
+- keep CRLF pairs intact in apply_edits and make normalize_etag idempotent
+
+### Refactor
+
+- reject a non-string webhook event class up front and log parser failures with exc_info
+
+## v0.205.1 (2026-11-06)
+
+### Fix
+
+- **ci**: kill the orphaned apt-get between Playwright install attempts
+- log what was swallowed where a handler falls back silently
+
+## v0.205.0 (2026-11-06)
+
+### Feat
+
+- **calendar**: report truncation in list_events and apply min_duration_minutes
+
+### Fix
+
+- **calendar**: reject negative list_events limit, log when a listing is cut
+- **calendar**: raise bulk-operation match cap from 50 to BULK_EVENT_LIMIT
+- **calendar**: apply event filters before the limit and honour limit across calendars
+- **sar**: cap the shielded case-folder cleanup and log why it failed
+- **sar**: keep the 403 to refused writes and clean up on cancellation
+- **sar**: report a refused case-file write as 403 and remove the new folder
+
+### Refactor
+
+- **calendar**: drop unused _apply_event_filters, note intentional full scan
+
+## v0.204.3 (2026-11-05)
+
+### Fix
+
+- resolve ty 0.0.97 diagnostics
+
+## v0.204.2 (2026-11-05)
+
+### Fix
+
+- make scope-challenge exception handler sync (python:S7503)
+- migrate off decorators removed in Starlette 1.0
+- **deps**: update dependency starlette to v1
+
+## v0.204.1 (2026-11-02)
+
+### Fix
+
+- **auth**: find a positionally-passed Context in require_scopes
+- **auth**: gate nc://capabilities and guard every registered resource
+- **auth**: enforce OAuth scopes on MCP resources
+
+### Refactor
+
+- **server**: register nc://capabilities from one place
+
+## v0.204.0 (2026-11-01)
+
+### Feat
+
+- **contacts**: write structured name (vCard N) on create and update
+
+### Fix
+
+- **contacts**: ignore an empty n string instead of clearing family name
+- **contacts**: treat null name components as not supplied
+- **contacts**: space-join list-valued N components
+
+## v0.203.3 (2026-11-01)
+
+### Fix
+
+- **logging**: configure httpx2/httpcore2 loggers and keep legacy httpx
+
+### Refactor
+
+- replace httpx with httpx2
+
+## v0.203.2 (2026-11-01)
+
+### Fix
+
+- **tables**: parse the Tables row payload in TableRow instead of raw dicts
+- **mcp**: wrap raw list returns from calendar and tables tools
+
+## v0.203.1 (2026-11-01)
+
+### Fix
+
+- **calendar**: stop rebuilding a VTODO from the partial update dict on error
+
+## v0.203.0 (2026-10-29)
+
+### Feat
+
+- **mail**: add nc_mail_view_attachment to show image attachments
+- **webdav**: add nc_webdav_view_image to show images to vision models
+- **client**: add WebDAVClient.get_preview for Nextcloud file previews
+- **webdav**: add nc_webdav_edit_file and line-range reads
+- **mail**: add opt-in MAIL_DRAFT_MARK_AI_GENERATED for saved drafts
+- **mail**: add mail.draft scope and nc_mail_save_draft tool
+
+### Fix
+
+- bound image decode memory and concurrency
+- **webdav**: edit only plain text files and cap oversized single lines
+
+### Refactor
+
+- **mail**: split the raw attachment download from get_attachment
+- **mail**: always mark drafts as AI-generated and drop draft_id
+
+## v0.202.2 (2026-10-28)
+
+### Refactor
+
+- **api**: Astrolabe 0.47.1 still calls vector-viz; name the right release
+- **api**: name the two migration differences; pin the warn-once
+- **api**: deprecate POST /api/v1/vector-viz/search
+
+## v0.202.1 (2026-10-26)
+
+### Fix
+
+- **contract**: close GatewayProvider on the test's own event loop
+- **deps**: pin mcp to 2.3.x for the streamable-HTTP session idle timeout
+
+## v0.202.0 (2026-10-26)
+
+### Feat
+
+- **notes**: add nc_notes_list_notes tool with a total count
+
+### Fix
+
+- **notes**: drop semicolons from the list_notes description
+- **notes**: keep list_notes count visible under truncation and bound its output
+
+### Refactor
+
+- **notes**: validate list_notes limit and stream the count
+
+## v0.201.3 (2026-10-26)
+
+### Fix
+
+- **ci**: never cancel pact runs for master pushes
+
+## v0.201.2 (2026-10-24)
+
+### Fix
+
+- **auth**: stop reporting every failed AS-proxy refresh as invalid_grant
+
+### Refactor
+
+- **auth**: drop _is_absolute_http_url from the AS-proxy refresh path
+
+## v0.201.1 (2026-10-24)
+
+### Fix
+
+- **server**: default serverInfo.version in NextcloudMCPServer itself
+- **server**: advertise serverInfo.version in the MCP handshake
+
+## v0.201.0 (2026-10-24)
+
+### Feat
+
+- **deck**: refuse startdate/color on Deck < 1.18
+- **deck**: support card startdate and color (Deck 1.18)
+
+### Fix
+
+- **deck**: surface malformed card color as ToolError
+- **deck**: drop semicolons from card tool descriptions
+- **deck**: reject non-hex card colors
+
+### Refactor
+
+- **deck**: extract _isoformat for date carry-over (Sonar S3358)
+
+## v0.200.5 (2026-10-21)
+
+### Fix
+
+- **client**: don't read a streamed request body in the request log hook
+
+## v0.200.4 (2026-10-21)
+
+### Fix
+
+- **auth**: store rotated refresh tokens with the IdP's lifetime (fixes #411)
+
+## v0.200.3 (2026-10-21)
+
+### Fix
+
+- **search**: address review — error wording, label docs, pass-through tests
+- **search**: fail fast when the query cannot be embedded, run bm25 keyword-only
+
+### Refactor
+
+- **search**: bound the query embed with a context manager
+
+## v0.200.2 (2026-10-20)
+
+### Fix
+
+- **http**: merge caller headers via httpx.Headers in the factory
+- **client**: send OCS-APIRequest from the httpx client, not per call site
+
+### Refactor
+
+- **webdav**: hoist text/xml content type; document factory scope
+- **client**: make NEXTCLOUD_DEFAULT_HEADERS read-only; clarify mail JSON headers
+
+## v0.200.1 (2026-10-20)
+
+### Fix
+
+- **search**: harden batched file verification per review
+- **auth**: reject unparseable Basic headers with 401
+- **auth**: verify multi-user BasicAuth credentials in the middleware
+
+### Perf
+
+- **search**: verify file results per result instead of re-walking the tagged corpus
+
+## v0.200.0 (2026-10-20)
+
+### Feat
+
+- **talk**: filter talk_get_messages by thread
+- **talk**: support creating and posting into Talk threads
+
+### Fix
+
+- **ci**: keep release smoke test on Python 3.11 (project floor)
+- **ci**: pin Python to 3.14 and cap Renovate below 3.15
+- **lint**: satisfy ty 0.0.89
+- **talk**: drop semicolon from talk_get_messages description
+- **talk**: only map spreed's thread 404 to "thread not found"
+- **documents**: read text inside Word content controls (w:sdt)
+
+### Refactor
+
+- **documents**: split the docx block walk into helpers (cognitive complexity)
+- **talk**: move thread 404 handling out of configure_talk_tools
+
+## v0.199.4 (2026-10-12)
+
+### Fix
+
+- **logging**: render a None body argument as None, not its size
+- **logging**: never log Authorization credentials or tool-call bodies
+
+### Refactor
+
+- **logging**: extract per-argument rendering to cut complexity
+
+## v0.199.3 (2026-10-09)
+
+### Fix
+
+- **documents**: mark the worker-interrupt catch as intentional for Sonar
+- **documents**: contain a parse worker's KeyboardInterrupt
+
+## v0.199.2 (2026-10-09)
+
+### Fix
+
+- **mail**: only sync on MailboxNotCachedException, log, bound-test
+- **mail**: sync uncached mailboxes before listing messages
+
+## v0.199.1 (2026-10-08)
+
+### Fix
+
+- **calendar**: anchor UNTIL on the caller's offset; store absolute TRIGGER as UTC
+- **calendar**: store fixed-offset datetimes as UTC
+
+## v0.199.0 (2026-10-08)
+
+### BREAKING CHANGE
+
+- the semantic-search dependencies are no longer installed
+by default. Deployments using ENABLE_SEMANTIC_SEARCH / VECTOR_SYNC_ENABLED
+from PyPI must install `nextcloud-mcp-server[semantic]`. The Docker image
+is unaffected.
+
+### Feat
+
+- plugin entry points, with SAR as the first plugin
+
+### Fix
+
+- name the plugin when its tool or route registration fails
+- plugin load errors name the entry point; status survives a faulty plugin
+- harden plugin loading and keep stdio's tool set unchanged
+- hint at the documents extra only for types it would parse
+- guard semantic-only CLI paths on an install without the extra
+- address Sonar shelldre:S7688 in the login-flow client hook; doc oidc 2.5 + DCR
+- **auth**: work with Nextcloud oidc 2.5's stricter client auth and resource policy
+
+### Refactor
+
+- move plugin availability flags out of get_server_status
+- keep the semantic stack out of the core import path
+
+
+- move the semantic-search stack into a `semantic` extra
+
+## v0.198.5 (2026-10-06)
+
+### Fix
+
+- **sar**: render failed index rows, which carry no reason
+- **sar**: allow a blank reason per document on export
+
+### Refactor
+
+- **sar**: name the index reason fragment; assert the title survives
+
+## v0.198.4 (2026-10-06)
+
+### Fix
+
+- **webdav**: strip the -zstd content-coding suffix from etags
+
+## v0.198.3 (2026-10-01)
+
+### Fix
+
+- **storage**: disable psycopg auto-prepare on the Postgres engine
+
+## v0.198.2 (2026-10-01)
+
+### Fix
+
+- **vector-sync**: page SEARCH correctly and never delete on partial discovery
+
+## v0.198.1 (2026-09-30)
+
+### Fix
+
+- **auth**: accept any port on portless loopback CIMD redirect URIs
+
+## v0.198.0 (2026-09-28)
+
+### BREAKING CHANGE
+
+- SAR cases and redacted export are no longer served
+implicitly when vector sync and EMBEDDING_GATEWAY_URL are configured.
+Set SAR_ENABLED=true to keep them.
+
+### Feat
+
+- **sar**: SAR is opt-in per deployment via SAR_ENABLED
+
+## v0.197.1 (2026-09-27)
+
+### Fix
+
+- **redaction**: a detected job title is redacted whole, never split
+- **redaction**: role and relationship words are never names
+- **redaction**: a window never starts inside a word longer than the overlap
+- **redaction**: cut NER windows on whitespace, never mid-word
+
+## v0.197.0 (2026-09-27)
+
+### BREAKING CHANGE
+
+- /api/v1/status reports sar_available instead of
+sar_export_available, and the SAR tools and routes now require the
+sar.read or sar.write scope. Clients need to request them.
+- NerClient.detect() now takes the labels to request and
+returns (label, surface) pairs; detect_names() is replaced by
+detect_entities(), which returns (names, addresses). The gateway NER
+consumer pact now sends labels ["person", "address"] under the provider
+state "the gateway detects person names and addresses".
+
+### Feat
+
+- **sar**: sar.read and sar.write scopes; advertise sar_available
+- **sar**: case searches with the search page's filters, logged in the case
+- **redaction**: redact addresses and UK postcodes in SAR archives
+- **sar**: persisted SAR cases shared by Astrolabe and MCP agents (ADR-040)
+- **sar**: /api/v1/sar/exports for the Astrolabe app (ADR-040)
+- **sar**: redacted SAR export archives via sar_export_submit (ADR-040)
+- **redaction**: gateway NER client and person-name redaction core
+
+### Fix
+
+- **redaction**: keep only the subject's address or its leading part
+- **sar**: a case search's log entry is built before the search runs
+- **sar**: cap and dedupe the search log; case search needs semantic.read
+- **sar**: export what was locked, render off the event loop
+- **sar**: no lost updates when a case is edited concurrently
+- **sar**: no semicolons in SAR tool descriptions
+- **redaction**: number a bare token as the one person it belongs to
+- **sar**: refuse '.'/'..' segments in output_folder
+- **redaction**: an NER error never repeats the response's entity text
+- **redaction**: title-free name phrase is one form; validate NER_TIMEOUT_SECONDS
+- **redaction**: bool-first index guard in NerClient._parse; test bool index
+- **redaction**: order bool guard first for Sonar S2583; document sort key
+- **redaction**: address review round 1
+
+### Refactor
+
+- **sar**: split complex functions; 5xx on case creation is retryable
+- **redaction**: re-scope the core to SAR export archives (ADR-040)
+
+### Perf
+
+- **sar**: load case files concurrently when listing cases
+
+## v0.196.0 (2026-09-27)
+
+### BREAKING CHANGE
+
+- with VECTOR_SYNC_INDEXABLE_MIME_TYPES unset, tagged
+.msg, .txt, .md and .csv files are now indexed, as are ODF and legacy
+Office files when COLLABORA_URL is set, and whatever types an optional
+processor claims when one is configured (Unstructured, Tesseract,
+Docling, custom HTTP: images, EPUB, RTF, ...). Set the variable to keep
+the previous scope.
+
+### Feat
+
+- **vector-sync**: index every file type an enabled processor reads
+
+### Fix
+
+- **webdav**: reading a text file stays raw now that text has a processor
+
+## v0.195.5 (2026-09-27)
+
+### Fix
+
+- **calendar**: accept percent-encoded calendar names, report skipped calendars
+
+## v0.195.4 (2026-09-25)
+
+### Fix
+
+- **documents**: skip the RLIMIT_AS cap when the OS refuses it
+
+## v0.195.3 (2026-09-24)
+
+### Fix
+
+- **contacts**: drop only unparseable vCard properties, not the whole contact
+
+## v0.195.2 (2026-09-24)
+
+### Fix
+
+- **observability**: classify tool errors from the wire-shaped result
+
+### Refactor
+
+- **observability**: extract _is_tool_error to keep complexity in bounds
+
+## v0.195.1 (2026-09-23)
+
+### Fix
+
+- **webdav**: scope a range read's failed-parse fallback to the slice
+- **webdav**: reap the read-path parse worker, add page-range reads
+
+### Refactor
+
+- **pymupdf**: lift the one_shot check out of process_source
+
+## v0.195.0 (2026-09-19)
+
+### Feat
+
+- **processors**: read legacy and ODF office files via a shared Collabora service (ADR-039)
+- **vector-sync**: discover office and Outlook documents, not only PDFs
+
+### Fix
+
+- **vector-sync**: index only formats this build can read; webhook follows the setting
+- **vector-sync**: treat an empty indexable-MIME list as "index nothing"
+
+### Perf
+
+- **vector-sync**: expand each tagged folder's types concurrently
+
+## v0.194.0 (2026-09-19)
+
+### BREAKING CHANGE
+
+- parsing_metadata keys pptx_pictures_found and
+pptx_pictures_captioned (added in 0.193.0) are renamed to
+pictures_found and pictures_captioned.
+
+### Feat
+
+- **processors**: read .xlsx natively via openpyxl (ADR-038)
+- **processors**: read .docx natively via python-docx (ADR-038)
+
+### Fix
+
+- **xlsx**: order xl/media naturally so the caption cap takes the first pictures
+- **docx**: treat direct numbering as a list item; pin same-paragraph picture order
+- **config**: warn when OFFICE_CAPTION_* and PPTX_CAPTION_* are both set
+
+### Refactor
+
+- **ooxml**: share pptx picture captioning with the other OOXML readers
+
+## v0.193.1 (2026-09-18)
+
+### Fix
+
+- **calendar**: drop semicolon from create_meeting description
+- **calendar**: bind create_meeting events to a timezone (#1502)
+
+## v0.193.0 (2026-09-18)
+
+### Feat
+
+- **pptx**: caption raster pictures via docling-serve (ADR-037)
+
+### Fix
+
+- **pptx**: split the noqa comment from its explanation
+
+### Refactor
+
+- **pptx**: extract caption/assemble helpers out of process()
+
+## v0.192.0 (2026-09-18)
+
+### BREAKING CHANGE
+
+- nc_calendar_bulk_operations skips events that belong to a
+recurring series unless apply_to_series=true is passed; previously the whole
+series was updated or deleted.
+
+### Fix
+
+- **calendar**: bulk ops no longer rewrite a whole recurring series per occurrence
+- **calendar**: set ORGANIZER on events with attendees
+
+## v0.191.0 (2026-09-17)
+
+### Feat
+
+- **processors**: native PPTX reader via python-pptx
+- **docling**: auto-serve OOXML office formats (PPTX/DOCX/XLSX)
+
+### Fix
+
+- **processors**: harden PPTX reader against real-world decks
+
+## v0.190.1 (2026-09-17)
+
+### Fix
+
+- **deps**: bump pact installer sha256 and let renovate manage it
+
+## v0.190.0 (2026-09-17)
+
+### Feat
+
+- **auth**: accept CIMD client_ids and emit RFC 9207 iss (#1470)
+
+### Fix
+
+- **auth**: reject percent-encoded dot segments in a CIMD client_id
+- **auth**: close CIMD NAT64 SSRF gap and rate-limit document fetches
+- **webdav**: use snake_case ToolAnnotations hints on the tag tools
+
+### Refactor
+
+- **auth**: let a registered client win over CIMD resolution
+
+## v0.189.0 (2026-09-16)
+
+### Feat
+
+- **webdav**: add trash bin and file version tools
+
+### Fix
+
+- **webdav**: add OCS header to trash/version calls, skip a redundant fileid lookup
+- **webdav**: correct restore idempotency, refusals and numeric fields
+
+### Refactor
+
+- **webdav**: typed responses and exclusion guards for trash/versions
+
+## v0.188.1 (2026-09-15)
+
+### Fix
+
+- **contacts**: keep the mapper's photo default, opt out only in list/search
+- **contacts**: make photo payloads opt-in and add paging
+
+## v0.188.0 (2026-09-15)
+
+### Feat
+
+- **webdav**: expose file tags
+
+### Fix
+
+- **webdav**: apply @with_links to nc_webdav_find_by_tag_name
+
+### Refactor
+
+- **webdav**: typed responses and exclusion guards for the tag tools
+
+## v0.187.1 (2026-09-12)
+
+### Fix
+
+- **ingest**: count an empty download on the truncation panel
+- **ingest**: refuse empty document payloads instead of dead-lettering them
+
+### Refactor
+
+- **ocr**: name the no-filename log placeholder
+
+## v0.187.0 (2026-09-12)
+
+### Feat
+
+- **calendar**: implement nc_calendar_find_availability
+
+### Fix
+
+- **calendar**: reject an unknown availability timezone
+- **calendar**: refuse availability when a calendar cannot be read
+
+## v0.186.0 (2026-09-11)
+
+### Feat
+
+- **shopping_list**: add Nextcloud Shopping List app support
+
+### Fix
+
+- **shopping_list**: correct the duplicate-name claim in add_items
+- **tests**: classify tool annotations by the verb, not the app name
+
+### Refactor
+
+- **shopping_list**: give add_items a typed item schema
+
+## v0.185.5 (2026-09-11)
+
+### Fix
+
+- **calendar**: encode DAV URLs by one rule, not two
+- **calendar**: percent-encode DAV URLs built from decoded path segments
+
+### Refactor
+
+- **client**: move the DAV encoders into a shared module
+
+## v0.185.4 (2026-09-11)
+
+### Fix
+
+- **processors**: batch OCR is worker-only — stop the inline escalation loop
+
+## v0.185.3 (2026-09-09)
+
+### Fix
+
+- **deck**: send the attachment type on every id-addressed route
+- **deck**: link card attachments and stop hiding Files-share ones
+
+## v0.185.2 (2026-09-09)
+
+### Fix
+
+- **auth**: resolve the Login Flow caller's UID from Nextcloud, not IdP claims
+
+## v0.185.1 (2026-09-08)
+
+### Fix
+
+- **auth**: verify the Login Flow granter is the caller (GHSA-84qv-22q6-x82r)
+
+## v0.185.0 (2026-09-05)
+
+### BREAKING CHANGE
+
+- requires mcp>=2.1,<3 (protocol 2026-07-28). Server-initiated
+elicitation no longer reaches 2026-era clients — progressive consent degrades to
+message_only, with the login URL carried in the returned message. Deployments
+pinning mcp<2 must stay on the previous release.
+
+### Feat
+
+- **mcp**: migrate to python-sdk v2 (protocol 2026-07-28)
+
+### Fix
+
+- **errors**: restore the tool-failure message mcp 2.x withholds
+- **sharing**: a bare RuntimeError loses its message under mcp 2.x
+
+### Refactor
+
+- **semantic**: restore a dropped TODO and tighten the extracted signatures
+- **semantic**: type the two parameters the extraction left bare
+- **server**: decompose semantic.py and cookbook.py
+- **server**: lift deck tool registration to module level
+- **server**: lift notes + mail tool registration to module level
+
+## v0.184.5 (2026-09-04)
+
+### Fix
+
+- **auth**: poll pending login flow before reporting stored scopes
+
+## v0.184.4 (2026-09-04)
+
+### Perf
+
+- **calendar**: query calendars concurrently in cross-calendar search
+
+## v0.184.3 (2026-09-03)
+
+### Fix
+
+- **ocr**: compare batch-job provider prefixes case-insensitively
+- **ocr**: re-submit a batch job whose provider no longer matches the model
+- **ocr**: keep token-provider failures out of the batch-poll PENDING remap
+- **ocr**: treat a 429 on a batch poll as pending, honouring Retry-After
+- **ocr**: a batch poll with no answer is pending, not a dropped document
+
+### Refactor
+
+- **ocr**: extract the tracked-job lookup out of _process_batch
+
 ## v0.184.2 (2026-09-01)
 
 ### Perf

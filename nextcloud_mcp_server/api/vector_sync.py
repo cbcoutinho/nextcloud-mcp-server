@@ -14,7 +14,8 @@ routes precisely because the blast radius is global.
 
 import logging
 
-import httpx
+import httpx2
+from nextcloud_client.users import UsersClient
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -24,7 +25,6 @@ from nextcloud_mcp_server.api.management import (
     validate_token_and_get_user,
 )
 from nextcloud_mcp_server.auth.scope_authorization import ProvisioningRequiredError
-from nextcloud_mcp_server.client.users import UsersClient
 from nextcloud_mcp_server.vector.purge import purge_doc_types
 
 from ..http import nextcloud_httpx_client
@@ -100,7 +100,7 @@ async def purge_doc_types_route(request: Request) -> JSONResponse:
         # destructive admin route.
         async with nextcloud_httpx_client(
             base_url=nextcloud_host,
-            auth=httpx.BasicAuth(username, app_password),
+            auth=httpx2.BasicAuth(username, app_password),
             timeout=30.0,
         ) as client:
             users_client = UsersClient(client, username)

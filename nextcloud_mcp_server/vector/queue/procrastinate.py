@@ -36,7 +36,7 @@ from __future__ import annotations
 
 import logging
 import warnings
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from datetime import datetime, timedelta, timezone
 from types import TracebackType
 from typing import TYPE_CHECKING, Any
@@ -55,11 +55,10 @@ from procrastinate.jobs import Job, Status
 from procrastinate.manager import QUEUEING_LOCK_CONSTRAINT
 
 from ...config import get_procrastinate_conninfo, get_settings
-from .. import payload_keys
 from ..scanner import DocumentTask
 
 if TYPE_CHECKING:
-    from ...client import NextcloudClient
+    from nextcloud_client import NextcloudClient
 
 logger = logging.getLogger(__name__)
 
@@ -156,29 +155,15 @@ def tier_for_queue(queue: str | None) -> str:
 # the blueprint's task names in place (namespace prefixing), so a single shared
 # Blueprint cannot be added to more than one App — which the tests (in-memory +
 # real Postgres) and any re-init path require.
-async def process_document_task(
-    context: JobContext,
-    *,
-    user_id: str,
-    doc_id: str,
-    doc_type: str,
-    operation: str,
-    modified_at: int,
-    file_path: str | None = None,
-    metadata: dict[str, int | str] | None = None,
-    etag: str | None = None,
-    owner_id: str | None = None,
-    index_mode: str = payload_keys.INDEX_MODE_HYBRID,
-    size_bytes: int | None = None,
-    **_forward_compat: Any,
-) -> None:
+async def process_document_task(context: JobContext, **task_kwargs: Any) -> None:
     """Worker entry: rebuild the DocumentTask, resolve creds, run the pipeline.
 
     Payload contract: procrastinate invokes this as
-    ``await_func(**job.task_kwargs)``, so every :class:`DocumentTask` field must
-    be accepted here with a default (an older producer's payload omits new
-    fields) and ``**_forward_compat`` absorbs fields a newer producer adds, so a
-    version skew degrades to ignoring them rather than failing the job.
+    ``await_func(**job.task_kwargs)``. The task is rebuilt from the
+    :class:`DocumentTask` fields present in the payload, so a field an older
+    producer omits takes its dataclass default, and one a newer producer adds
+    is ignored: a version skew degrades instead of failing the job. A new
+    DocumentTask field therefore needs a default, and nothing here.
 
     Queue-aware (Deck #323): the tier this worker runs is the tier of the job's
     current queue. A low-quality parse raises ``EscalateError``, which the
@@ -198,19 +183,9 @@ async def process_document_task(
         else None
     )
 
-    task = DocumentTask(
-        user_id=user_id,
-        doc_id=doc_id,
-        doc_type=doc_type,
-        operation=operation,
-        modified_at=modified_at,
-        file_path=file_path,
-        metadata=metadata,
-        etag=etag,
-        owner_id=owner_id,
-        index_mode=index_mode,
-        size_bytes=size_bytes,
-    )
+    known = {f.name for f in fields(DocumentTask)}
+    task = DocumentTask(**{k: v for k, v in task_kwargs.items() if k in known})
+    user_id, doc_type, doc_id = task.user_id, task.doc_type, task.doc_id
     try:
         nc_client = await _resolve_client(user_id)
     except NotProvisionedError:
@@ -364,24 +339,10 @@ async def reclaim_stalled_ingest_jobs(context: JobContext, timestamp: int) -> No
 
 
 async def _resolve_client(user_id: str) -> NextcloudClient:
-    """Build an authenticated NextcloudClient for ``user_id`` in the worker.
+    """Build an authenticated NextcloudClient for ``user_id`` in the worker."""
+    from ..oauth_sync import resolve_background_client  # noqa: PLC0415
 
-    Single-user BasicAuth uses the shared env credentials; every multi-user mode
-    resolves the user's locally-stored app password (BasicAuth).
-    """
-    from ...client import NextcloudClient  # noqa: PLC0415
-    from ...config_validators import AuthMode, detect_auth_mode  # noqa: PLC0415
-
-    settings = get_settings()
-    if detect_auth_mode(settings) == AuthMode.SINGLE_USER_BASIC:
-        return NextcloudClient.from_env()
-
-    from ..oauth_sync import get_user_client_basic_auth  # noqa: PLC0415
-
-    host = settings.nextcloud_host
-    if not host:
-        raise ValueError("NEXTCLOUD_HOST is required for multi-user ingest")
-    return await get_user_client_basic_auth(user_id, host)
+    return await resolve_background_client(user_id)
 
 
 def _first_leaf(exc: BaseException) -> BaseException:
@@ -405,9 +366,9 @@ def _is_transient_infra_error(exc: BaseException) -> bool:
     infrastructure that should recover on its own. Imports are lazy: this only
     runs in the worker, and the module is also imported by the API pod to defer.
     """
-    import httpx  # noqa: PLC0415
+    import httpx2  # noqa: PLC0415
 
-    if isinstance(exc, (httpx.TimeoutException, httpx.ConnectError)):
+    if isinstance(exc, (httpx2.TimeoutException, httpx2.ConnectError)):
         return True
     try:
         import openai  # noqa: PLC0415
@@ -531,7 +492,7 @@ def _build_ingest_blueprint() -> Blueprint:
     # retry loop in process_document is disabled on this path via max_retries=1.
     # The task's default queue is the cheapest tier; the producer defers there
     # explicitly and the strategy hops a job up the ladder on a poor parse.
-    bp.task(  # type: ignore[no-matching-overload]  # ty: ignore[no-matching-overload]
+    bp.task(  # type: ignore[no-matching-overload]
         name="process_document",
         queue=DEFAULT_INGEST_QUEUE,
         pass_context=True,

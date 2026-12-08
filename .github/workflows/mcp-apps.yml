@@ -1,0 +1,100 @@
+name: MCP App view tests
+
+# Browser tests of the MCP App views in sunpeak's simulated Claude and ChatGPT
+# hosts (ADR-043 §9B). See tests/mcp_apps/README.md.
+
+on:
+  pull_request:
+    branches:
+      - master
+    paths:
+      - "tests/mcp_apps/**"
+      - "nextcloud_mcp_server/apps/**"
+      - ".github/workflows/mcp-apps.yml"
+  push:
+    branches:
+      - master
+    paths:
+      - "tests/mcp_apps/**"
+      - "nextcloud_mcp_server/apps/**"
+      - ".github/workflows/mcp-apps.yml"
+
+concurrency:
+  group: mcp-apps-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  views:
+    name: MCP App views (sunpeak)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: tests/mcp_apps
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Generate ephemeral TOKEN_ENCRYPTION_KEY
+        run: |
+          KEY=$(openssl rand -base64 32 | tr '+/' '-_')
+          echo "TOKEN_ENCRYPTION_KEY=${KEY}" >> "$GITHUB_ENV"
+
+      - name: Start single-user stack
+        uses: hoverkraft-tech/compose-action@2b5b9a275511b1f6f417d2095608d6290c10aec4 # v3.2.2
+        with:
+          compose-file: "./docker-compose.yml"
+          compose-flags: "--profile single-user"
+          up-flags: "--build"
+        env:
+          TOKEN_ENCRYPTION_KEY: ${{ env.TOKEN_ENCRYPTION_KEY }}
+
+      - name: Install test dependencies
+        # No lifecycle scripts: esbuild's binary comes from its optional
+        # platform package, so its postinstall isn't needed.
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Install Chromium
+        timeout-minutes: 10
+        # The locked Playwright from node_modules, not npx.
+        run: npm run browsers -- --with-deps
+
+      # The tests use the files Nextcloud's post-install puts in the admin's root.
+      - name: Wait for Nextcloud
+        working-directory: . # docker compose needs the repo root
+        run: |
+          for i in $(seq 1 60); do
+            curl -sSf http://localhost:8080/status.php 2>/dev/null | grep -q '"installed":true' && echo "ready" && exit 0
+            sleep 5
+          done
+          docker compose --profile single-user logs app
+          exit 1
+
+      - name: Wait for the MCP server
+        working-directory: . # docker compose needs the repo root
+        run: |
+          for i in $(seq 1 60); do
+            code=$(curl -o /dev/null -s -w "%{http_code}" http://localhost:8000/api/v1/status || true)
+            [ "$code" = "200" ] && echo "ready" && exit 0
+            sleep 5
+          done
+          docker compose --profile single-user logs mcp
+          exit 1
+
+      - name: Run view tests
+        run: npm test -- --reporter=line
+
+      - name: Upload Playwright report
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mcp-apps-playwright
+          path: tests/mcp_apps/test-results/
+          retention-days: 7
+
+      - name: MCP server logs
+        if: failure()
+        working-directory: .
+        run: docker compose --profile single-user logs mcp

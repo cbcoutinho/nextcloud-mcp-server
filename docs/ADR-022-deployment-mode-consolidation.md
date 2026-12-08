@@ -267,18 +267,20 @@ async def nc_auth_check_status(ctx: Context) -> ProvisionStatusResponse:
     """
     user_id = extract_user_from_mcp_token(ctx)
 
-    # Check for existing app password
-    existing = await storage.get_app_password_with_scopes(user_id)
-    if existing:
-        return ProvisionStatusResponse(
-            status="provisioned",
-            message="Access already provisioned.",
-            scopes=existing["scopes"],
-        )
-
-    # Get pending login flow session
+    # A pending login flow is polled BEFORE the stored app password is
+    # reported. nc_auth_update_scopes keeps the old password valid until the
+    # new one arrives (see "Re-auth Tool Implementation" below), so reporting
+    # it first would short-circuit every poll and the scope update could never
+    # complete (GH #1431).
     session = await storage.get_login_flow_session(user_id)
     if not session:
+        existing = await storage.get_app_password_with_scopes(user_id)
+        if existing:
+            return ProvisionStatusResponse(
+                status="provisioned",
+                message="Access already provisioned.",
+                scopes=existing["scopes"],
+            )
         return ProvisionStatusResponse(
             status="not_initiated",
             message="No provisioning in progress. Call nc_auth_provision_access first.",
@@ -362,7 +364,10 @@ The server checks client capabilities and falls back to a message-based approach
 ```python
 from mcp.types import ElicitResult, ElicitRequest
 
-async def handle_nextcloud_access(ctx: Context, user_id: str) -> ElicitResult | ProvisioningRequiredError:
+
+async def handle_nextcloud_access(
+    ctx: Context, user_id: str
+) -> ElicitResult | ProvisioningRequiredError:
     """Check if user needs to provision access, return elicitation or error with URL."""
 
     app_password = await storage.get_app_password_with_scopes(user_id)
@@ -432,33 +437,65 @@ After the user completes authentication in their browser:
 
 ### Re-Authentication for Scope Updates
 
-Users may need to update their authorized scopes after initial provisioning. The system supports **re-authentication** with scope merging.
+Users may need to update their authorized scopes after initial provisioning. The system supports **re-authentication** to widen or narrow the stored grant.
 
 #### Re-auth Scenarios
 
 | Scenario | Trigger | User Action Required |
 |----------|---------|----------------------|
 | **Initial provisioning** | User has no app password | Complete Login Flow v2 |
-| **Scope expansion** | Tool requires scope user hasn't authorized | Re-authenticate to add scopes |
-| **Scope reduction** | User wants to revoke specific scopes | Revoke and re-provision with fewer scopes |
+| **Scope expansion** | Tool requires a scope the stored grant does not carry | `nc_auth_update_scopes(add_scopes=[...])`, then complete Login Flow v2 |
+| **Scope reduction** | User wants to drop specific scopes | `nc_auth_update_scopes(remove_scopes=[...])`, then complete Login Flow v2 |
+| **Return to an unrestricted grant** | Stored allow-list has gone stale (see the 0.167.0 addendum) | Re-run `nc_auth_provision_access` |
 | **Token rotation** | Admin policy or user preference | Re-authenticate (new app password issued) |
 
-#### Scope Merging Behavior
+#### Scope Update Behavior
 
-When a user re-authenticates to add scopes:
+Both directions go through the same tool and the same Login Flow v2 re-run:
 
-1. **Existing scopes are preserved**: New scopes are merged with existing scopes
-2. **Old app password is revoked**: Nextcloud revokes the previous app password
-3. **New app password issued**: User authenticates via Login Flow v2
-4. **Merged scopes stored**: Both old and new scopes associated with new password
+1. **The new set is computed from the stored one**: `add_scopes` is unioned in,
+   `remove_scopes` subtracted. A NULL (unrestricted) grant is first materialised
+   as the full supported vocabulary, which is what makes narrowing possible at
+   all — and what makes that snapshot go stale later (0.167.0 addendum).
+2. **An unchanged set short-circuits**: the tool returns `unchanged` without
+   starting a flow. Adding to a NULL grant always lands here, because a NULL
+   grant already places no restriction; the denial in that case is on the OAuth
+   token, which this tool cannot widen.
+3. **New app password issued**: the user completes Login Flow v2.
+4. **New scopes stored**: `store_app_password_with_scopes()` upserts the new
+   password and the new list together, when `nc_auth_check_status` observes the
+   completed flow.
 
 ```
-Initial:    [notes:read]
-Request:    [calendar:read, calendar:write]
-Result:     [notes:read, calendar:read, calendar:write]
+Stored:     [notes.read]
+add_scopes: [calendar.read, calendar.write]
+Result:     [calendar.read, calendar.write, notes.read]
 ```
 
-**Note**: Scope reduction requires explicit revocation. Users cannot "downgrade" scopes without fully revoking and re-provisioning.
+**The previous app password stays valid until the new one lands.** Two
+corrections to what an earlier draft of this section claimed:
+
+- Nothing revokes the old password. Login Flow v2 *issues* a password; it does
+  not retire the previous one, and the server never calls Nextcloud's
+  app-password deletion API. The old credential remains usable in Nextcloud
+  until the user removes it under Settings → Security. Only the server's own
+  stored copy is replaced, by the upsert in step 4. The same is true of
+  *revocation*: `revoke_nextcloud_access` and
+  `DELETE /api/v1/users/{user_id}/app-password` both drop this server's stored
+  copy and nothing else — they end this server's access, not the credential's
+  validity. Retiring the credential itself is the user's action in Nextcloud,
+  which is what §"User Revocation" below refers to.
+- Scope reduction does **not** require revoking and re-provisioning.
+  `remove_scopes` has shipped; re-provisioning is the escape hatch for
+  returning to an *unrestricted* grant, not the mechanism for narrowing one.
+
+Keeping the old password alive is deliberate — the user keeps working while
+re-authenticating — but it makes the ordering inside `nc_auth_check_status`
+load-bearing: a pending flow session must be polled *before* the stored password
+is reported, or the update never lands. GH #1431 was exactly this. The sketch
+below still shows the original delete-then-create shape, where reporting the
+stored password first was harmless; treat the note above as authoritative where
+the two disagree.
 
 #### Re-auth Tool Implementation
 
@@ -508,7 +545,9 @@ async def nc_auth_update_scopes(
 
     # Revoke old app password (will be replaced)
     if existing:
-        await _revoke_nextcloud_app_password(existing["username"], existing["app_password"])
+        await _revoke_nextcloud_app_password(
+            existing["username"], existing["app_password"]
+        )
         await storage.delete_app_password(user_id)
 
     # Initiate new Login Flow v2 with merged scopes
@@ -856,13 +895,14 @@ def require_scopes(*required_scopes: str):
                 raise InsufficientScopeError(
                     list(missing),
                     f"Access denied to {func_name}: Missing scopes {missing}. "
-                    f"Re-provision with nc_auth_provision_access to request additional scopes."
+                    f"Re-provision with nc_auth_provision_access to request additional scopes.",
                 )
 
             logger.debug(f"App password scope check passed for {func_name}")
             return await func(*args, **kwargs)
 
         return wrapper
+
     return decorator
 ```
 
@@ -890,7 +930,7 @@ MODE_REQUIREMENTS: dict[AuthMode, ModeRequirements] = {
             "enable_semantic_search": ["qdrant_url OR qdrant_location"],
         },
         description="Single-user deployment with app password in environment. "
-                   "Suitable for personal instances and development.",
+        "Suitable for personal instances and development.",
     ),
     AuthMode.MULTI_USER: ModeRequirements(
         required=["nextcloud_host", "token_encryption_key", "token_storage_db"],
@@ -904,7 +944,7 @@ MODE_REQUIREMENTS: dict[AuthMode, ModeRequirements] = {
             "enable_semantic_search": ["qdrant_url OR qdrant_location"],
         },
         description="Multi-user deployment with per-user app passwords via Login Flow v2. "
-                   "App passwords acquired through browser-based authorization.",
+        "App passwords acquired through browser-based authorization.",
     ),
 }
 ```
@@ -1007,15 +1047,15 @@ All authentication and scope-related events are logged:
 
 ```python
 AUDIT_EVENTS = [
-    "login_flow_initiated",      # User started provisioning
-    "login_flow_completed",      # User completed provisioning
-    "login_flow_failed",         # Provisioning failed (timeout, rejection)
-    "login_flow_expired",        # Session expired before completion
-    "scope_enforcement_allowed", # Tool execution allowed
+    "login_flow_initiated",  # User started provisioning
+    "login_flow_completed",  # User completed provisioning
+    "login_flow_failed",  # Provisioning failed (timeout, rejection)
+    "login_flow_expired",  # Session expired before completion
+    "scope_enforcement_allowed",  # Tool execution allowed
     "scope_enforcement_denied",  # Tool execution denied (missing scopes)
-    "app_password_stored",       # App password saved
-    "app_password_deleted",      # App password revoked
-    "app_password_used",         # App password used for API call
+    "app_password_stored",  # App password saved
+    "app_password_deleted",  # App password revoked
+    "app_password_used",  # App password used for API call
 ]
 ```
 
@@ -1033,7 +1073,9 @@ async def handle_api_response(response: httpx.Response, user_id: str) -> None:
 
     if response.status_code == 401:
         # App password was revoked or invalidated by Nextcloud
-        logger.warning(f"App password invalid for user {user_id}, marking for re-provisioning")
+        logger.warning(
+            f"App password invalid for user {user_id}, marking for re-provisioning"
+        )
         await storage.mark_app_password_invalid(user_id)
         await audit_log("app_password_invalidated", user_id=user_id)
 
@@ -1056,9 +1098,7 @@ Abandoned Login Flow v2 sessions (where the user never completes browser authori
 ```python
 async def cleanup_expired_login_flow_sessions() -> int:
     """Remove expired login flow sessions. Returns count of rows deleted."""
-    result = await storage.delete_expired_login_flow_sessions(
-        cutoff=int(time.time())
-    )
+    result = await storage.delete_expired_login_flow_sessions(cutoff=int(time.time()))
     if result > 0:
         logger.info(f"Cleaned up {result} expired login flow sessions")
     return result
@@ -1097,8 +1137,12 @@ async def check_app_password_age(user_id: str) -> None:
 
     age_days = (time.time() - app_password_data["created_at"]) / 86400
     if age_days > settings.app_password_max_age_days:
-        logger.info(f"App password for user {user_id} exceeded max age ({age_days:.0f} days)")
-        await audit_log("app_password_rotation_triggered", user_id=user_id, age_days=age_days)
+        logger.info(
+            f"App password for user {user_id} exceeded max age ({age_days:.0f} days)"
+        )
+        await audit_log(
+            "app_password_rotation_triggered", user_id=user_id, age_days=age_days
+        )
 
         # Invalidate old password, same path as revocation
         await storage.mark_app_password_invalid(user_id)

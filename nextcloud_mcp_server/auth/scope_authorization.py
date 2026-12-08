@@ -1,5 +1,6 @@
 """Scope-based authorization for MCP tools."""
 
+import inspect
 import logging
 import time
 from functools import wraps
@@ -7,11 +8,12 @@ from typing import Any, Callable
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
-from mcp.server.fastmcp import Context
-from mcp.server.fastmcp.utilities.context_injection import find_context_parameter
+from mcp.server.mcpserver import Context
+from mcp.server.mcpserver.utilities.context_injection import find_context_parameter
 
 from nextcloud_mcp_server.auth.storage import get_shared_storage
 from nextcloud_mcp_server.config import get_settings
+from nextcloud_mcp_server.request_context import current_context
 
 logger = logging.getLogger(__name__)
 
@@ -94,34 +96,59 @@ def require_scopes(*required_scopes: str):
             ...
         ```
 
+    Handlers without a ``ctx`` parameter (static resources) are authorized
+    against the request Context the middleware publishes. Under OAuth, a call
+    with neither is denied, so unit tests calling ``.fn`` directly in login-flow
+    mode must pass ``ctx`` or set a request context.
+
     Raises:
         ScopeAuthorizationError: If required scopes are not present in the access token
     """
 
     def decorator(func: Callable) -> Callable:
         # Store scope requirements as function metadata for dynamic filtering
-        func._required_scopes = list(required_scopes)  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+        func._required_scopes = list(required_scopes)  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]
 
         # Get function name for logging (works for any callable)
         func_name = getattr(func, "__name__", repr(func))
 
-        # Find which parameter receives the Context (FastMCP injects it by name)
+        # Find which parameter receives the Context (MCPServer injects it by name)
         context_param_name = find_context_parameter(func)
+        signature = inspect.signature(func)
 
         @wraps(func)
         async def wrapper(*args: Any, **kwargs: Any) -> Any:
-            # Extract context from kwargs (where FastMCP injected it)
+            # MCPServer injects ctx by keyword; direct callers may pass it
+            # positionally, so bind instead of reading kwargs alone.
             ctx: Context | None = (
-                kwargs.get(context_param_name) if context_param_name else None
+                signature.bind_partial(*args, **kwargs).arguments.get(
+                    context_param_name
+                )
+                if context_param_name
+                else None
             )
 
             if ctx is None:
-                # No context parameter found - likely BasicAuth mode
-                # In BasicAuth mode, all operations are allowed
-                logger.debug(
-                    "No context parameter for %s - allowing (BasicAuth mode)", func_name
-                )
-                return await func(*args, **kwargs)
+                # No injected Context: static resources (the SDK refuses a ctx
+                # parameter on them) and direct calls. Recover the request's
+                # Context from the middleware contextvar rather than inferring
+                # BasicAuth from the signature — that inference let every
+                # resource bypass scopes (GHSA-29mh-jqx8-rg3v).
+                try:
+                    # No mcp argument: ctx.mcp_server is None, which is safe
+                    # because this wrapper only uses ctx for ctx.elicit().
+                    ctx = current_context()
+                except LookupError:
+                    if get_settings().enable_login_flow:
+                        raise InsufficientScopeError(
+                            list(required_scopes),
+                            f"Access denied to {func_name}: no request context "
+                            f"to authorize against.",
+                        ) from None
+                    logger.debug(
+                        "No context for %s - allowing (BasicAuth mode)", func_name
+                    )
+                    return await func(*args, **kwargs)
 
             # Resolve the verified token from the SDK auth contextvar. It is
             # never an attribute of RequestContext — reading it from there
@@ -402,7 +429,7 @@ def get_access_token_scopes(ctx: Context | None = None) -> set[str]:
     (``notes.read``) so they match tool ``@require_scopes`` decorators.
 
     Args:
-        ctx: FastMCP context object (unused, kept for compatibility)
+        ctx: MCPServer context object (unused, kept for compatibility)
 
     Returns:
         Set of scope strings, empty set if no token or no scopes
@@ -428,7 +455,7 @@ def check_scopes(ctx: Context, *required_scopes: str) -> tuple[bool, set[str]]:
     Utility function for manual scope checking without decorator.
 
     Args:
-        ctx: FastMCP context object
+        ctx: MCPServer context object
         *required_scopes: Variable number of required scope strings
 
     Returns:
@@ -536,6 +563,12 @@ def has_required_scopes(func: Callable, user_scopes: set[str]) -> bool:
         can_see = has_required_scopes(create_note, limited_user_scopes)  # False
         ```
     """
+    # A tool that needs any one of several scopes (apps.app_tool(any_scope=True))
+    # is visible when the user holds at least one of them.
+    any_of = getattr(func, "_any_scopes", None)
+    if any_of:
+        return bool(set(any_of) & user_scopes)
+
     required = get_required_scopes(func)
 
     # No scopes required → always allow
@@ -559,16 +592,16 @@ def discover_all_scopes(mcp) -> list[str]:
     for available scopes based on the actual tool implementations.
 
     Args:
-        mcp: FastMCP instance with registered tools
+        mcp: MCPServer instance with registered tools
 
     Returns:
         Sorted list of unique scope strings, including base OIDC scopes
 
     Example:
         ```python
-        from mcp.server.fastmcp import FastMCP
+        from mcp.server.mcpserver import MCPServer
 
-        mcp = FastMCP("My Server")
+        mcp = MCPServer("My Server")
 
         @mcp.tool()
         @require_scopes("notes.read")
@@ -610,7 +643,7 @@ def discover_all_scopes(mcp) -> list[str]:
     try:
         tools = mcp._tool_manager.list_tools()
     except AttributeError:
-        logger.warning("FastMCP instance does not have _tool_manager attribute")
+        logger.warning("MCPServer instance does not have _tool_manager attribute")
         return sorted(all_scopes)
 
     # Extract scopes from each tool

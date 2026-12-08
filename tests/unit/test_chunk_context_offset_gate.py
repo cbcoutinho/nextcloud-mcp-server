@@ -89,7 +89,7 @@ class TestOffsetFallbackGate:
             ) as mock_offset,
             patch.object(
                 context_module,
-                "_fetch_document_text",
+                "fetch_document_text",
                 new_callable=AsyncMock,
                 return_value=None,
             ),
@@ -252,7 +252,7 @@ class TestNullableChunkIndexPropagation:
             ),
             patch.object(
                 context_module,
-                "_fetch_document_text",
+                "fetch_document_text",
                 new_callable=AsyncMock,
                 return_value="x" * 500,
             ),

@@ -7,6 +7,8 @@ claims to be a probability when the mapping behind it is not one.
 """
 
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 from nextcloud_mcp_server.search.relevance import (
     RELEVANCE_CALIBRATED,
@@ -67,25 +69,25 @@ def test_the_rrf_scale_is_spread_across_the_range_not_crushed_at_zero():
 # --- properties a caller relies on --------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "kwargs",
-    [
-        {"rerank_score": 0.9},
-        {"rerank_score": 0.0},
-        {"rerank_score": -8.0},  # a reranker emitting logits
-        {"rerank_score": 250.0},
-        {"score": 0.0},
-        {"score": 1e9},  # unbounded raw BM25
-        {"score": 0.5, "fusion": "dbsf"},
-        {"score": 0.5, "algorithm": "semantic"},
-        {"rerank_score": 0.5, "rerank_model": "some/unfitted-model"},
-        {"rerank_score": 0.5, "rerank_model": None},
-    ],
+_signals = st.floats(allow_nan=True, allow_infinity=True)
+_contexts = st.fixed_dictionaries(
+    {
+        "fusion": st.sampled_from(["rrf", "dbsf"]),
+        "algorithm": st.sampled_from(["hybrid", "semantic", "bm25"]),
+        "rerank_model": st.sampled_from(
+            [_M3, f"local/{_M3}", "some/unfitted-model", None]
+        ),
+    }
 )
-def test_always_within_the_unit_interval(kwargs):
+
+
+@given(st.one_of(st.none(), _signals), _signals, _contexts)
+@example(-8.0, 0.02, {"fusion": "rrf", "algorithm": "hybrid", "rerank_model": _M3})
+@example(None, 1e9, {"fusion": "dbsf", "algorithm": "hybrid", "rerank_model": None})
+def test_always_within_the_unit_interval(rerank_score, score, context):
     """Every result carries a value in [0, 1] — no NaN, no overflow, no None —
     so a client never has to branch on whether the number exists."""
-    value, source = _rel(**kwargs)
+    value, source = relevance_for(rerank_score=rerank_score, score=score, **context)
 
     assert 0.0 <= value <= 1.0
     assert source in {
@@ -95,18 +97,29 @@ def test_always_within_the_unit_interval(kwargs):
     }
 
 
-def test_monotone_in_the_cross_encoder_score():
+_finite = st.floats(min_value=-1e6, max_value=1e6)
+
+
+@given(_finite, _finite, _contexts)
+def test_monotone_in_the_cross_encoder_score(a, b, context):
     """Ranking and relevance must never disagree: a caller sorting by either one
     gets the same order."""
-    values = [_rel(rerank_score=s)[0] for s in (0.0, 0.05, 0.2, 0.5, 0.9)]
+    lo, hi = sorted((a, b))
 
-    assert all(a <= b for a, b in zip(values, values[1:]))
+    assert (
+        relevance_for(rerank_score=lo, score=0.02, **context)[0]
+        <= relevance_for(rerank_score=hi, score=0.02, **context)[0]
+    )
 
 
-def test_monotone_in_the_fused_score():
-    values = [_rel(score=s)[0] for s in (0.0, 0.008, 0.017, 0.025, 0.033)]
+@given(_finite, _finite, _contexts)
+def test_monotone_in_the_fused_score(a, b, context):
+    lo, hi = sorted((a, b))
 
-    assert all(a <= b for a, b in zip(values, values[1:]))
+    assert (
+        relevance_for(rerank_score=None, score=lo, **context)[0]
+        <= relevance_for(rerank_score=None, score=hi, **context)[0]
+    )
 
 
 # --- source selection ---------------------------------------------------------
@@ -127,6 +140,75 @@ def test_the_gateway_provider_prefix_resolves_to_the_same_curve():
 
     assert bare == pytest.approx(prefixed)
     assert bare_src == prefixed_src == RELEVANCE_CALIBRATED
+
+
+# Every fitted non-bge reranker, as the gateway names it (Deck #1536).
+_GATEWAY_RERANKERS = [
+    "bedrock/amazon.rerank-v1:0",
+    "bedrock/cohere.rerank-v3-5:0",
+    "openrouter/cohere/rerank-v3.5",
+    "openrouter/cohere/rerank-4-pro",
+    "openrouter/voyageai/rerank-2.5",
+]
+
+
+@pytest.mark.parametrize("model", _GATEWAY_RERANKERS)
+def test_gateway_rerankers_resolve_to_a_calibrated_curve(model):
+    """The prefix strips to the curve's key; `openrouter/cohere/...` keeps its
+    org segment, so it needs its own key rather than reusing Bedrock's."""
+    prefixed = _rel(rerank_score=0.3, rerank_model=model)
+    bare = _rel(rerank_score=0.3, rerank_model=model.partition("/")[2])
+
+    assert prefixed[1] == RELEVANCE_CALIBRATED
+    assert prefixed == pytest.approx(bare)
+
+
+@pytest.mark.parametrize("model", _GATEWAY_RERANKERS)
+@given(a=st.floats(0, 1), b=st.floats(0, 1))
+def test_every_fitted_curve_is_monotone(model, a, b):
+    lo, hi = sorted((a, b))
+    assert (
+        _rel(rerank_score=lo, rerank_model=model)[0]
+        <= _rel(rerank_score=hi, rerank_model=model)[0]
+    )
+
+
+def test_amazon_low_raw_scale_is_not_reported_as_near_zero():
+    """The bug behind #1536: amazon's raw scores sit near 0.0015, which the
+    uncalibrated clamp showed as ~0% — an empty bar for a typical hit. Its
+    curve maps the fit mean to roughly the corpus base rate instead.
+
+    Deliberately tied to the shipped parameters: a refit moves this value and
+    should update the expectation consciously."""
+    value, _ = _rel(rerank_score=0.0015, rerank_model="bedrock/amazon.rerank-v1:0")
+
+    assert value == pytest.approx(0.18, abs=0.02)
+
+
+# Expected values computed from the fit script's full-precision output
+# (curves.json), not from the constants in relevance.py, so a mistyped
+# constant fails here. Refitting a curve means updating its row.
+@pytest.mark.parametrize(
+    ("model", "raw", "expected"),
+    [
+        ("bedrock/amazon.rerank-v1:0", 0.01, 0.315436),
+        ("bedrock/cohere.rerank-v3-5:0", 0.4, 0.483268),
+        ("openrouter/cohere/rerank-4-pro", 0.7, 0.109144),
+        ("openrouter/voyageai/rerank-2.5", 0.6, 0.407123),
+    ],
+)
+def test_shipped_constants_match_the_fit_output(model, raw, expected):
+    assert _rel(rerank_score=raw, rerank_model=model)[0] == pytest.approx(
+        expected, abs=1e-4
+    )
+
+
+def test_openrouter_cohere_v35_shares_the_bedrock_curve():
+    """Same model behind two routes; its scores matched Bedrock's to 0.0009
+    on every rescored pair, so one curve serves both."""
+    assert _rel(rerank_score=0.4, rerank_model="openrouter/cohere/rerank-v3.5") == _rel(
+        rerank_score=0.4, rerank_model="bedrock/cohere.rerank-v3-5:0"
+    )
 
 
 def test_an_unfitted_reranker_is_reported_uncalibrated_not_guessed():
@@ -191,6 +273,18 @@ def test_all_curves_share_one_fit_base_rate():
     assert relevance_fit_base_rate(RELEVANCE_CALIBRATED) == pytest.approx(
         relevance_fit_base_rate(RELEVANCE_ORDINAL)
     )
+
+
+def test_every_cross_encoder_curve_was_fitted_at_the_same_prevalence():
+    """relevance_fit_base_rate raises on disagreement; pin each curve
+    explicitly too, so adding a reranker fitted on a different pool fails
+    with its name rather than a generic ValueError."""
+    from nextcloud_mcp_server.search.relevance import _CROSS_ENCODER_CURVES
+
+    assert len(_CROSS_ENCODER_CURVES) > 1
+    for model, curve in _CROSS_ENCODER_CURVES.items():
+        assert curve.fit_base_rate == pytest.approx(0.178), model
+        assert curve.source == RELEVANCE_CALIBRATED, model
 
 
 def test_the_fit_base_rate_is_published_with_the_number():

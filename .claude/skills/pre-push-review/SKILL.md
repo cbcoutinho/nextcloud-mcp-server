@@ -68,7 +68,7 @@ If the user names a different base (e.g. `main`, a stacked branch), use that ins
 |---|---|
 | `nextcloud_mcp_server/auth/`, `*scope*`, `*token*`, `*verifier*` | **security-sensitive** (escalate B, J, K to blocking) |
 | `nextcloud_mcp_server/server/*.py` (new `@mcp.tool`) | **MCP surface** (D4, I1 mandatory) |
-| `nextcloud_mcp_server/client/*.py` | **client layer** (B1–B4, H1, retry/backoff) |
+| `packages/nextcloud-client/src/nextcloud_client/*.py` | **client layer** (B1–B4, H1, retry/backoff) |
 | `nextcloud_mcp_server/models/*.py` | **schema** (D1–D3, validators for PHP quirks) |
 | `nextcloud_mcp_server/search/`, `nextcloud_mcp_server/vector/` | **vector subsystem** (E*, F3, latency budget) |
 | Webhooks, `nextcloud_mcp_server/auth/webhook_*` | **webhook handler** (J3, J4, K1) |
@@ -85,15 +85,34 @@ run concurrently:
 ```bash
 uv run ruff check                                                    # lint
 uv run ruff format --check                                           # formatting
-uv run ty check -- nextcloud_mcp_server                              # types
-uv run pytest -m unit -n auto -x --no-header -q                      # unit tests (marker, not dir)
+uv run ty check -- nextcloud_mcp_server packages/nextcloud-client/src  # types
 ```
 
-If the diff touches `nextcloud_mcp_server/server/` or `tests/server/`, also run:
+**Run only the tests related to the change — never the whole suite.** GitHub CI is
+the authoritative runner for the full unit/smoke/integration suites; locally we only
+want fast feedback on what the diff touches.
+
+Pick the tests yourself from the diff — it's a judgment call, not a mechanical rule.
+Start with test files the diff adds or modifies, then the tests that exercise the
+changed *behaviour*: the test module mirroring the changed file, and tests that call
+the changed functions/classes/tools (grep for the symbol names, not the module path).
+Search all of `tests/` — many unit-marked tests live outside `tests/unit/`
+(`tests/client/`, `tests/test_models.py`, …).
+Narrow with `-k` or `file::test` node IDs when only part of a large test file is
+relevant. Run them under the `unit` marker (smoke/integration need the Docker stack —
+leave them to CI):
 
 ```bash
-uv run pytest -m smoke -x --no-header -q
+uv run pytest -m unit -x --no-header -q <selected files or node IDs>
 ```
+
+- **Nothing relevant found** → do **not** invoke pytest (no path args = whole suite).
+  Report "no related unit tests; relying on CI", and consider an F4 finding if the
+  diff adds behaviour without tests.
+- **Change is broad** (`tests/conftest.py`, pytest config, a widely used base class)
+  → run the changed tests plus a representative handful; don't widen to the suite.
+  Say in the report which tests you chose and that CI covers the rest.
+- Do **not** run `pytest -m unit` unscoped, `-m smoke`, or integration lanes here.
 
 **If any automated check fails: stop and report.** Don't run the checklist on top of a
 broken build — fixing the failures may eliminate findings or change the diff.
@@ -134,7 +153,7 @@ the review is purely negative.
 | Label | Meaning | Examples |
 |---|---|---|
 | 🔴 **blocking** | Must fix before push. Real bug, security issue, or violates an ADR/CLAUDE.md mandate. | Cache-hit bypass on auth gate; raw `List[Dict]` from MCP tool; missing `await` on async call; HMAC compare with strings instead of bytes. |
-| 🟡 **important** | Should fix. Not a bug today but a footgun that has caused review-rounds before. | Field description mismatches value; unbounded fan-out without semaphore; `int()` cast inside catch-all `except`; missing `openWorldHint=True`. |
+| 🟡 **important** | Should fix. Not a bug today but a footgun that has caused review-rounds before. | Field description mismatches value; unbounded fan-out without semaphore; `int()` cast inside catch-all `except`; missing `open_world_hint=True`. |
 | 🟢 **nit** | Polish. Not blocking, would be nice. | `Optional[X]` when surrounding file uses `X | None`; redundant regex anchors; missing test docstring; pluralization in error messages. |
 | 💡 **suggestion** | Alternative approach to consider. No fix expected. | "Could use `frozenset` here for O(1) lookup"; "Could centralise this rewrite in `_make_request`". |
 | 🎉 **praise** | Notable good pattern. Worth calling out for visibility. | Cache-hit AND cache-miss paths both enforce the gate; CI-guard test for registry exhaustiveness; explicit `*` keyword-only separator. |
@@ -184,7 +203,7 @@ PRs #733, #734, #735, #736, #737, #741, #745, #746, #747, #750.
 - **D1** — Public response models narrow, internal types may widen: if `SearchResult.id: int | str` for forward-compat, `SemanticSearchResult.id: int` and convert at the boundary with an explicit cast that fails loudly. (#750-r3)
 - **D2** — Field descriptions match the value: a field described as "unique documents" must hold a unique-document count, not a chunk count. Watch for `len(results)` assigned to a field whose docstring implies dedup. (#750-r1, #735)
 - **D3** — Symmetry between related fields: `verified_count` and `dropped_count` should count at the same granularity. (#750-r6)
-- **D4** — MCP tool annotations (ADR-017): tools that hit Nextcloud have `openWorldHint=True`. Read-only ops have `readOnlyHint=True`. Destructive ops have `destructiveHint=True` + `idempotentHint=True`. Create ops have `idempotentHint=False`. Update ops have `idempotentHint=False` (etag changes mean different inputs). (#741)
+- **D4** — MCP tool annotations (ADR-017): tools that hit Nextcloud have `open_world_hint=True`. Read-only ops have `read_only_hint=True`. Destructive ops have `destructive_hint=True` + `idempotent_hint=True`. Create ops have `idempotent_hint=False`. Update ops have `idempotent_hint=False` (etag changes mean different inputs). (#741)
 - **D5** — Keyword-only separators: use `*` in signatures with multiple optional params of the same/related types, e.g. `def __init__(self, *, password=None, token=None)` to prevent positional misuse. (#734)
 - **D6** — Defaults match documented constraints: if the docstring says "max 1000 characters", add `Field(max_length=1000)` — don't rely on the server returning 400. (#737)
 - **D7** — Create/update tools return `*Response` wrappers, not raw models: any new `@mcp.tool` returning a raw `BaseModel` (not `BaseResponse` subclass) is a finding. (#737, CLAUDE.md MCP Response Patterns)
@@ -205,7 +224,7 @@ PRs #733, #734, #735, #736, #737, #741, #745, #746, #747, #750.
 - **F2** — Fail-open paths have a test: any verifier or handler with a fail-open branch (non-numeric id, malformed payload) has a unit test that exercises it. (#750-r5, #750-r6)
 - **F3** — CI guard tests for registries: registries (e.g. `INDEXED_DOC_TYPES → verifier`) should have a test that the registry is exhaustive. (#750-r2)
 - **F4** — New public functions have tests: any new MCP tool, client method, or Pydantic model without a unit test is a 🟡 finding (or 🟢 if integration-only).
-- **F5** — `caplog` is logger-scoped: prefer `caplog.set_level(logging.WARNING, logger="nextcloud_mcp_server.client.notes")` over plain `caplog.at_level("WARNING")` to avoid false positives from other loggers. (#736)
+- **F5** — `caplog` is logger-scoped: prefer `caplog.set_level(logging.WARNING, logger="nextcloud_client.notes")` over plain `caplog.at_level("WARNING")` to avoid false positives from other loggers. (#736)
 - **F6** — Wire-through tests at the right layer: pure-unit tests on the leaf class are great, but a test that the parent (`NextcloudClient.from_env`) actually threads the param through is a common gap. (#734)
 - **F7** — Production-evidence regressions get a unit test: any bug found via CloudWatch / production logs (not in tests) needs a unit test added in the fix PR. (#746)
 - **F8** — Test docstring consistency: if 4 of 5 new tests have docstrings, give the 5th one too. (#735)
@@ -229,7 +248,7 @@ PRs #733, #734, #735, #736, #737, #741, #745, #746, #747, #750.
 
 ### I. MCP response patterns (CLAUDE.md)
 
-- **I1** — No raw `List[Dict]` from MCP tools: tools return Pydantic models inheriting from `BaseResponse`. FastMCP mangles raw lists into dicts with numeric string keys. **🔴 blocking when violated.**
+- **I1** — No raw `List[Dict]` from MCP tools: tools return Pydantic models inheriting from `BaseResponse`. MCPServer mangles raw lists into dicts with numeric string keys. **🔴 blocking when violated.**
 - **I2** — Co-author trailer in commits: each AI-assisted commit ends with `Co-Authored-By: Claude ...`. Missing trailer on AI-touched commits is a 🟢 note.
 
 ### J. Security & input validation
@@ -290,8 +309,7 @@ If a category has zero applicable findings, omit it from the punch list. Don't p
 - ruff: ✅ / ❌
 - format: ✅ / ❌
 - ty: ✅ / ❌
-- unit tests: ✅ / ❌ (X passed, Y failed)
-- smoke (if run): ✅ / ❌
+- related unit tests: ✅ / ❌ (X passed, Y failed)
 
 [If any check failed, stop here and report. Otherwise continue.]
 
@@ -299,9 +317,9 @@ If a category has zero applicable findings, omit it from the punch list. Don't p
 
 ### 🔴 Blocking (<count>)
 
-1. **[J1]** `nextcloud_mcp_server/client/talk.py:42` — Token interpolated into
+1. **[J1]** `packages/nextcloud-client/src/nextcloud_client/talk.py:42` — Token interpolated into
    URL before validation; path-traversal risk. Move `_validate_token(token)`
-   above the `httpx.URL(...)` call.
+   above the `httpx2.URL(...)` call.
 
 ### 🟡 Important (<count>)
 
@@ -350,7 +368,7 @@ If a category has zero applicable findings, omit it from the punch list. Don't p
 - ruff: ✅
 - format: ✅
 - ty: ✅
-- unit tests: ✅ (412 passed)
+- related unit tests: ✅ (412 passed)
 
 ## Findings
 

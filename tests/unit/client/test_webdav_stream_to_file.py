@@ -14,11 +14,11 @@ from __future__ import annotations
 
 import gzip
 
-import httpx
+import httpx2
 import pytest
-
-from nextcloud_mcp_server.client.webdav import (
+from nextcloud_client.webdav import (
     OversizeDownload,
+    UnexpectedContentType,
     WebDAVClient,
     _read_complete_body,
     _verify_content_length,
@@ -27,16 +27,16 @@ from nextcloud_mcp_server.client.webdav import (
 pytestmark = pytest.mark.unit
 
 
-def _response(body: bytes, headers: dict[str, str] | None = None) -> httpx.Response:
-    return httpx.Response(
+def _response(body: bytes, headers: dict[str, str] | None = None) -> httpx2.Response:
+    return httpx2.Response(
         200,
         content=body,
         headers=headers or {},
-        request=httpx.Request("GET", "https://nc/remote.php/dav/files/u/f.pdf"),
+        request=httpx2.Request("GET", "https://nc/remote.php/dav/files/u/f.pdf"),
     )
 
 
-def _client_over(http: httpx.AsyncClient) -> WebDAVClient:
+def _client_over(http: httpx2.AsyncClient) -> WebDAVClient:
     """A WebDAVClient over a caller-supplied transport, principal pre-resolved."""
     client = WebDAVClient(http, "u")
     client._principal_id = "u"
@@ -47,11 +47,11 @@ def _client_over(http: httpx.AsyncClient) -> WebDAVClient:
 def _client(body: bytes, headers: dict[str, str] | None = None) -> WebDAVClient:
     """A WebDAVClient whose transport streams ``body`` back in small chunks."""
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(200, content=body, headers=headers or {})
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, content=body, headers=headers or {})
 
-    transport = httpx.MockTransport(handler)
-    http = httpx.AsyncClient(transport=transport, base_url="https://nc")
+    transport = httpx2.MockTransport(handler)
+    http = httpx2.AsyncClient(transport=transport, base_url="https://nc")
     client = WebDAVClient(http, "u")
     # Principal discovery talks to the server; the transport above answers every
     # request identically, so short-circuit it.
@@ -81,9 +81,9 @@ def test_content_length_guard_matches_buffered_path(body, headers, raises):
     received = len(body)
 
     if raises:
-        with pytest.raises(httpx.RemoteProtocolError):
+        with pytest.raises(httpx2.RemoteProtocolError):
             _read_complete_body(buffered, "f.pdf")
-        with pytest.raises(httpx.RemoteProtocolError):
+        with pytest.raises(httpx2.RemoteProtocolError):
             _verify_content_length(streamed, received, "f.pdf")
     else:
         assert _read_complete_body(buffered, "f.pdf") == body
@@ -94,7 +94,7 @@ def test_content_length_guard_matches_buffered_path(body, headers, raises):
 def test_compressed_response_is_exempt_on_both_paths():
     """#1099: Content-Length is the compressed size, so it cannot be compared.
 
-    Uses genuinely gzipped content because httpx decodes the body transparently,
+    Uses genuinely gzipped content because httpx2 decodes the body transparently,
     so a fake content-encoding header would fail in the decoder rather than
     exercising the carve-out.
     """
@@ -150,7 +150,7 @@ async def test_short_read_raises_and_removes_partial_file(tmp_path):
 
     client = _client(b"short", {"content-length": "9999"})
 
-    with pytest.raises(httpx.RemoteProtocolError):
+    with pytest.raises(httpx2.RemoteProtocolError):
         await client.stream_to_file("/f.pdf", dest)
 
     assert not dest.exists()
@@ -166,7 +166,7 @@ async def test_streaming_compressed_response_skips_the_length_check(tmp_path):
         packed, {"content-length": str(len(packed)), "content-encoding": "gzip"}
     ).stream_to_file("/f.pdf", dest)
 
-    # httpx decodes transparently, so what lands on disk is the real document.
+    # httpx2 decodes transparently, so what lands on disk is the real document.
     assert dest.read_bytes() == raw
     assert written == len(raw)
 
@@ -200,6 +200,44 @@ async def test_max_bytes_fires_even_when_content_length_lies_small(tmp_path):
     assert not dest.exists()
 
 
+@pytest.mark.parametrize(
+    "content_type", ["application/x-board", "Application/X-Board; charset=utf-8"]
+)
+async def test_expected_type_allows_the_type_with_parameters(tmp_path, content_type):
+    """Case and parameters of the media type do not matter."""
+    dest = tmp_path / "out.bin"
+    client = _client(b"board", {"content-type": content_type})
+    await client.stream_to_file("f", dest, expected_type="application/x-board")
+    assert dest.read_bytes() == b"board"
+
+
+@pytest.mark.parametrize("headers", [{"content-type": "application/pdf"}, {}])
+async def test_unexpected_type_is_refused_before_the_body_is_read(tmp_path, headers):
+    """No byte of another kind of file is downloaded, however large it is."""
+    chunks_read = 0
+
+    async def body():
+        nonlocal chunks_read
+        for _ in range(100):
+            chunks_read += 1
+            yield b"x" * 1024
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(200, content=body(), headers=headers)
+
+    transport = httpx2.MockTransport(handler)
+    client = _client_over(
+        httpx2.AsyncClient(transport=transport, base_url="https://nc")
+    )
+    dest = tmp_path / "out.bin"
+    with pytest.raises(UnexpectedContentType):
+        await client.stream_to_file(
+            "f", dest, max_bytes=10, expected_type="application/x-board"
+        )
+    assert chunks_read == 0
+    assert not dest.exists()
+
+
 async def test_exactly_at_the_limit_is_allowed(tmp_path):
     body = b"x" * 100
     dest = tmp_path / "out.pdf"
@@ -218,7 +256,7 @@ def test_make_request_still_carries_the_429_retry():
     between ``@retry_on_429`` and ``_make_request``, silently moving the retry
     onto the wrong function. Nothing else in the suite would have caught that.
     """
-    from nextcloud_mcp_server.client.base import BaseNextcloudClient
+    from nextcloud_client.base import BaseNextcloudClient
 
     # functools.wraps preserves __name__, so the wrapper is only detectable by
     # the closure the decorator builds around the original function.
@@ -239,20 +277,20 @@ async def test_stream_retries_on_429_then_succeeds(tmp_path, mocker):
     body = b"%PDF-1.7 recovered"
     calls: list[int] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
+    def handler(request: httpx2.Request) -> httpx2.Response:
         calls.append(1)
         if len(calls) == 1:
-            return httpx.Response(429, content=b"slow down")
-        return httpx.Response(
+            return httpx2.Response(429, content=b"slow down")
+        return httpx2.Response(
             200, content=body, headers={"content-length": str(len(body))}
         )
 
-    http = httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), base_url="https://nc"
+    http = httpx2.AsyncClient(
+        transport=httpx2.MockTransport(handler), base_url="https://nc"
     )
     client = _client_over(http)
     # Don't actually wait out the backoff.
-    mocker.patch("nextcloud_mcp_server.client.base.anyio.sleep", new=mocker.AsyncMock())
+    mocker.patch("nextcloud_client.base.anyio.sleep", new=mocker.AsyncMock())
     dest = tmp_path / "out.pdf"
 
     written, _, _ = await client.stream_to_file("/f.pdf", dest)
@@ -263,17 +301,139 @@ async def test_stream_retries_on_429_then_succeeds(tmp_path, mocker):
 
 
 async def test_stream_gives_up_after_repeated_429(tmp_path, mocker):
-    def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(429, content=b"slow down")
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(429, content=b"slow down")
 
-    http = httpx.AsyncClient(
-        transport=httpx.MockTransport(handler), base_url="https://nc"
+    http = httpx2.AsyncClient(
+        transport=httpx2.MockTransport(handler), base_url="https://nc"
     )
     client = _client_over(http)
-    mocker.patch("nextcloud_mcp_server.client.base.anyio.sleep", new=mocker.AsyncMock())
+    mocker.patch("nextcloud_client.base.anyio.sleep", new=mocker.AsyncMock())
     dest = tmp_path / "out.pdf"
 
-    with pytest.raises(httpx.HTTPStatusError):
+    with pytest.raises(httpx2.HTTPStatusError):
         await client.stream_to_file("/f.pdf", dest)
 
     assert not dest.exists()
+
+
+# --- get_note_attachment(max_bytes=...): capped in-memory read ---------------
+
+
+async def _chunks(body: bytes, size: int = 4):
+    for i in range(0, len(body), size):
+        yield body[i : i + size]
+
+
+def _attachment_client(response: httpx2.Response, seen: list[str]) -> WebDAVClient:
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        seen.append(request.url.path)
+        return response
+
+    http = httpx2.AsyncClient(
+        transport=httpx2.MockTransport(handler), base_url="https://nc"
+    )
+    return _client_over(http)
+
+
+async def test_note_attachment_under_the_cap_returns_exact_bytes():
+    body = bytes(range(256))
+    seen: list[str] = []
+    client = _attachment_client(
+        httpx2.Response(
+            200,
+            content=_chunks(body),
+            headers={"content-type": "application/octet-stream"},
+        ),
+        seen,
+    )
+
+    content, mime_type = await client.get_note_attachment(7, "a.bin", max_bytes=256)
+
+    assert (content, mime_type) == (body, "application/octet-stream")
+    assert seen == ["/remote.php/dav/files/u/Notes/.attachments.7/a.bin"]
+
+
+async def test_note_attachment_cap_refuses_an_advertised_oversize():
+    """A Content-Length over the cap is refused before the body is read."""
+    client = _attachment_client(
+        httpx2.Response(200, content=b"x" * 11, headers={"content-length": "11"}),
+        [],
+    )
+
+    with pytest.raises(OversizeDownload, match="11 bytes") as exc:
+        await client.get_note_attachment(7, "a.bin", max_bytes=10)
+    assert exc.value.size == 11
+
+
+async def test_note_attachment_cap_holds_without_content_length():
+    """A chunked body (no Content-Length) is cut off once it passes the cap."""
+    client = _attachment_client(
+        httpx2.Response(200, content=_chunks(b"x" * 64)),
+        [],
+    )
+
+    with pytest.raises(OversizeDownload, match="exceeded 10 bytes"):
+        await client.get_note_attachment(7, "a.bin", max_bytes=10)
+
+
+async def test_note_attachment_cap_keeps_the_short_read_guard():
+    client = _attachment_client(
+        httpx2.Response(200, content=b"abc", headers={"content-length": "5"}),
+        [],
+    )
+
+    with pytest.raises(httpx2.RemoteProtocolError, match="Truncated download"):
+        await client.get_note_attachment(7, "a.bin", max_bytes=10)
+
+
+async def test_note_attachment_cap_keeps_http_errors():
+    client = _attachment_client(httpx2.Response(404), [])
+
+    with pytest.raises(httpx2.HTTPStatusError):
+        await client.get_note_attachment(7, "a.bin", max_bytes=10)
+
+
+# --- read_file_capped: the capped buffered read behind nc://Files reads -------
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected_etag"), [({"etag": '"abc123"'}, "abc123"), ({}, None)]
+)
+async def test_read_file_capped_returns_the_get_etag(headers, expected_etag):
+    """The etag of the GET itself, so a caller can spot a file that changed
+    after its PROPFIND."""
+    seen: list[str] = []
+    client = _attachment_client(
+        httpx2.Response(200, content=b"zip", headers=headers), seen
+    )
+
+    result = await client.read_file_capped("d/a.zip", 256)
+
+    assert result == (b"zip", "application/octet-stream", expected_etag)
+    assert seen == ["/remote.php/dav/files/u/d/a.zip"]
+
+
+async def test_read_file_capped_aborts_a_body_larger_than_its_listed_size():
+    """A file listed small that streams more than the cap is cut off mid-body.
+
+    The PROPFIND size can be stale or wrong and the GET may carry no
+    Content-Length, so only the bytes that arrive can enforce the cap. The
+    transfer stops at the first chunk over it, not after the whole body.
+    """
+    chunk = b"x" * 1024
+    chunks_read = 0
+
+    async def body():
+        nonlocal chunks_read
+        for _ in range(100):
+            chunks_read += 1
+            yield chunk
+
+    client = _attachment_client(httpx2.Response(200, content=body()), [])
+
+    with pytest.raises(OversizeDownload, match="exceeded 4096 bytes") as exc:
+        await client.read_file_capped("listed-small.zip", 4096)
+
+    assert chunks_read == 5
+    assert exc.value.size == 5 * 1024

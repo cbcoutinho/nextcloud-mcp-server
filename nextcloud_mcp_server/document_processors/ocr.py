@@ -34,19 +34,30 @@ from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING, Any
 
 import anyio
-import httpx
+import httpx2
 
 from nextcloud_mcp_server.config import Settings, get_settings
+from nextcloud_mcp_server.utils.parsing import split_csv
 
-from .base import DocumentProcessor, ProcessingResult, ProcessorError
+from .base import (
+    EMPTY_DOCUMENT_REASON,
+    DocumentProcessor,
+    ProcessingResult,
+    ProcessorError,
+)
 
 if TYPE_CHECKING:
-    # Annotation-only import (the runtime import is lazy, inside
-    # build_gateway_batch_client, to avoid a document_processors -> providers
-    # cycle at load).
+    # Annotation-only imports (the runtime imports are lazy — inside
+    # build_gateway_batch_client, and inside the batch methods — to avoid a
+    # document_processors -> providers cycle and to keep the vector/DB stack off
+    # this module's load path).
     from ..providers.gateway_batch import GatewayBatchOcrClient
+    from ..vector.batch_ocr_store import BatchOcrJob, BatchOcrJobStore
 
 logger = logging.getLogger(__name__)
+
+#: Log stand-in for a document handed over as bare bytes, with no filename.
+_UNNAMED = "<bytes>"
 
 # Connect timeout for the OCR backend request. The overall (read) timeout is
 # configurable via DOCUMENT_OCR_TIMEOUT_SECONDS and resolved per call.
@@ -58,6 +69,11 @@ _OCR_CONNECT_TIMEOUT_SECONDS = 10.0
 # into a ``BatchPending`` control-flow raise (same site as ``EscalateError``).
 OCR_BATCH_PENDING_KEY = "ocr_batch_pending"
 OCR_BATCH_RETRY_IN_KEY = "ocr_batch_retry_in"
+
+# Standalone image types the OCR tier claims when DOCUMENT_OCR_IMAGES is on
+# (#1882). Every backend accepts them: the gateway (surya/Mistral) and docling
+# natively, direct Mistral as an ``image_url`` chunk.
+OCR_IMAGE_MIME_TYPES = frozenset({"image/png", "image/jpeg", "image/webp"})
 
 # Ceiling on how long one batch-OCR poll may defer. The gateway's Retry-After is
 # honoured (floored at the poll interval), but capped here so a malformed header
@@ -292,8 +308,8 @@ class _GatewayOcrBackend(_OcrBackend):
         # honoured; a live tenant change still needs a restart because the backend
         # instance itself is cached for the pod's lifetime.
         ocr_timeout = get_settings().document_ocr_timeout_seconds
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(ocr_timeout, connect=_OCR_CONNECT_TIMEOUT_SECONDS)
+        async with httpx2.AsyncClient(
+            timeout=httpx2.Timeout(ocr_timeout, connect=_OCR_CONNECT_TIMEOUT_SECONDS)
         ) as client:
             resp = await client.post(self._url, json=payload, headers=headers)
             resp.raise_for_status()
@@ -328,15 +344,18 @@ class _MistralOcrBackend(_OcrBackend):
             f"data:{mime_type};base64,{base64.b64encode(content).decode('ascii')}"
         )
         # Apply DOCUMENT_OCR_TIMEOUT_SECONDS uniformly with the gateway backend.
-        # The Mistral SDK manages its own httpx client, so wrap the call in an
+        # The Mistral SDK manages its own httpx2 client, so wrap the call in an
         # anyio cancel-scope timeout rather than threading a per-request timeout
         # through the SDK; on expiry this raises TimeoutError, which the
         # OcrProcessor turns into a clean parse failure.
         ocr_timeout = get_settings().document_ocr_timeout_seconds
+        # Mistral OCR takes images as ``image_url`` chunks; ``document_url`` is
+        # for PDFs (and other documents) only.
+        kind = "image_url" if mime_type.startswith("image/") else "document_url"
         with anyio.fail_after(ocr_timeout):
             resp = await self._client.ocr.process_async(
                 model=self._model,
-                document={"type": "document_url", "document_url": data_url},
+                document={"type": kind, kind: data_url},
             )
         pages = [(p.index, p.markdown or "") for p in (resp.pages or [])]
         return _pages_to_text(pages)
@@ -469,6 +488,31 @@ def _reset_poll_batch_client() -> None:
     _poll_batch_client_lock = None
 
 
+def _job_is_stale_for_model(job_id: str, model: str) -> bool:
+    """Whether a tracked batch job was submitted under a provider we no longer use.
+
+    ``batch_ocr_jobs`` is keyed on ``(user_id, doc_id, doc_type, etag)`` — the
+    document's *content* version. Nothing in that key covers the *configuration*
+    version, so re-pointing ``DOCUMENT_OCR_MODEL`` at another provider leaves
+    every in-flight row intact, and the next poll of unchanged content (same
+    etag) replays the OLD provider's job id forever. Deck #1192: a tenant moved
+    from ``mistral/*`` to ``surya/surya-ocr-2`` and its re-index kept polling
+    ``/v1/ocr/batch/mistral/<job>`` — an OCR leg that config said it had left.
+
+    Both ids are namespaced ``<provider>/<rest>`` (the submit pact pins the job id
+    to ``[^/]+/.+``), so the provider segment is the comparison, case-insensitively
+    (``Mistral`` and ``mistral`` are one provider, not a config change). Fails OPEN
+    — an id carrying no usable provider segment (absent, or empty as in ``/rest``)
+    is not attributable to a provider, and a false "stale" re-submits, and re-pays
+    for, OCR on every single poll.
+    """
+    job_provider = job_id.split("/", 1)[0].lower() if "/" in job_id else ""
+    model_provider = model.split("/", 1)[0].lower() if "/" in model else ""
+    if not job_provider or not model_provider:
+        return False
+    return job_provider != model_provider
+
+
 async def poll_pending_batch_ocr(
     *, user_id: str, doc_id: str, etag: str, settings: Settings
 ) -> int | None:
@@ -494,6 +538,11 @@ async def poll_pending_batch_ocr(
     store = await BatchOcrJobStore.shared()
     job = await store.get(user_id=user_id, doc_id=doc_id, doc_type="file", etag=etag)
     if job is None:
+        return None
+    if _job_is_stale_for_model(job.job_id, settings.document_ocr_model):
+        # Submitted under a provider this instance no longer uses. Don't poll it:
+        # fall through so the normal path drops the row and re-submits under the
+        # configured model (which needs the file bytes anyway).
         return None
     client = await _get_poll_batch_client(settings)
     if client is None:
@@ -555,9 +604,7 @@ def build_ocr_backend(
     # docling is explicit-only: "auto" never selects it (it needs a self-hosted
     # URL that auto can't presume), so this branch omits "auto" deliberately.
     if provider == "docling" and settings.docling_api_url:
-        lang = [
-            s.strip() for s in (settings.docling_ocr_lang or "").split(",") if s.strip()
-        ]
+        lang = split_csv(settings.docling_ocr_lang)
         # VLM OCR is ~30-150s per page; the default 180s OCR timeout is often too
         # low. Warn (don't override) so the operator raises it deliberately (D3).
         if (
@@ -650,6 +697,10 @@ class OcrProcessor(DocumentProcessor):
 
     @property
     def supported_mime_types(self) -> set[str]:
+        # Read per call so tests (and set_override) can flip the flag.
+        settings = get_settings()
+        if settings.document_ocr_enabled and settings.document_ocr_images:
+            return {"application/pdf", *OCR_IMAGE_MIME_TYPES}
         return {"application/pdf"}
 
     async def process(
@@ -662,6 +713,25 @@ class OcrProcessor(DocumentProcessor):
             Callable[[float, float | None, str | None], Awaitable[None]] | None
         ) = None,
     ) -> ProcessingResult:
+        # An empty payload base64-encodes to "" and the gateway rejects the
+        # submission with 422 "document decodes to empty bytes" -- a permanent
+        # validation failure that dead-letters the document under the generic
+        # "error" reason, invisibly (card #1230). Refuse it locally under its own
+        # name instead, before any gateway round-trip. The ingest path also
+        # guards the download itself (``vector.processor.empty_download_result``);
+        # this is the backstop for every other caller of a processor.
+        if not content:
+            logger.warning(
+                "OCR skipped for %s: document has no bytes", filename or _UNNAMED
+            )
+            return ProcessingResult(
+                text="",
+                metadata={"parse_failed_reason": EMPTY_DOCUMENT_REASON},
+                processor=self.name,
+                success=False,
+                error="document is empty",
+            )
+
         settings = get_settings()
 
         # Batch mode (Deck #332): submit to the gateway's async Batch OCR job and
@@ -694,7 +764,7 @@ class OcrProcessor(DocumentProcessor):
         if backend is None:
             logger.warning(
                 "OCR requested for %s but no backend is configured (provider=%s)",
-                filename or "<bytes>",
+                filename or _UNNAMED,
                 settings.document_ocr_provider,
             )
             return ProcessingResult(
@@ -708,16 +778,16 @@ class OcrProcessor(DocumentProcessor):
             text, boundaries, block_spans = await backend.ocr(
                 content, content_type.split(";")[0].strip().lower()
             )
-        except (TimeoutError, httpx.TimeoutException):
+        except (TimeoutError, httpx2.TimeoutException):
             # Two timeout shapes reach here: the Mistral backend's
             # anyio.fail_after raises the builtin TimeoutError, while the gateway
-            # backend's httpx.Timeout raises httpx.ReadTimeout (a
-            # httpx.TimeoutException, NOT a TimeoutError). Catch both so a
+            # backend's httpx2.Timeout raises httpx2.ReadTimeout (a
+            # httpx2.TimeoutException, NOT a TimeoutError). Catch both so a
             # too-low DOCUMENT_OCR_TIMEOUT_SECONDS lands in its own reason bucket
             # rather than being conflated with provider errors.
             timeout = settings.document_ocr_timeout_seconds
             logger.warning(
-                "OCR timed out for %s after %.1fs", filename or "<bytes>", timeout
+                "OCR timed out for %s after %.1fs", filename or _UNNAMED, timeout
             )
             return ProcessingResult(
                 text="",
@@ -727,7 +797,7 @@ class OcrProcessor(DocumentProcessor):
                 error=f"OCR timed out after {timeout:.1f}s",
             )
         except Exception as e:
-            logger.warning("OCR failed for %s: %s", filename or "<bytes>", e)
+            logger.warning("OCR failed for %s: %s", filename or _UNNAMED, e)
             return ProcessingResult(
                 text="",
                 metadata={"parse_failed_reason": "error"},
@@ -771,6 +841,42 @@ class OcrProcessor(DocumentProcessor):
                     )
                     self._batch_client_resolved = True
         return self._batch_client
+
+    async def _live_tracked_job(
+        self,
+        store: "BatchOcrJobStore",
+        *,
+        user_id: str,
+        doc_id: str,
+        doc_type: str,
+        etag: str,
+        settings: Settings,
+        label: str,
+    ) -> "BatchOcrJob | None":
+        """The in-flight batch job for this document+version, or ``None`` to submit.
+
+        ``None`` also covers a tracked job whose provider we no longer use (Deck
+        #1192): its row is dropped here so the caller's submit branch re-submits
+        under the configured model instead of polling the old OCR leg for as long
+        as the content is unchanged.
+        """
+        job = await store.get(
+            user_id=user_id, doc_id=doc_id, doc_type=doc_type, etag=etag
+        )
+        if job is None:
+            return None
+        model = getattr(settings, self._model_setting)
+        if not _job_is_stale_for_model(job.job_id, model):
+            return job
+        logger.warning(
+            "batch OCR job %s was submitted under a different provider than the "
+            "configured model %s; re-submitting %s",
+            job.job_id,
+            model,
+            label,
+        )
+        await store.delete(user_id=user_id, doc_id=doc_id, doc_type=doc_type, etag=etag)
+        return None
 
     async def _process_batch(
         self,
@@ -828,8 +934,14 @@ class OcrProcessor(DocumentProcessor):
         mime = content_type.split(";")[0].strip().lower()
         poll_seconds = settings.document_ocr_batch_poll_seconds
 
-        job = await store.get(
-            user_id=user_id, doc_id=doc_id, doc_type=doc_type, etag=etag
+        job = await self._live_tracked_job(
+            store,
+            user_id=user_id,
+            doc_id=doc_id,
+            doc_type=doc_type,
+            etag=etag,
+            settings=settings,
+            label=filename or doc_id,
         )
         if job is None:
             # New submission. Drop any superseded-version rows for this doc first

@@ -8,18 +8,18 @@ the caller's actual read-modify-write cycle unguarded.
 
 Two things are pinned here: that the caller's ETag reaches the client
 unchanged, and that a stale one comes back as something the caller can act on.
-A bare ``DavPreconditionFailed`` reaches an MCP client as an httpx status error
+A bare ``DavPreconditionFailed`` reaches an MCP client as an httpx2 status error
 naming a CalDAV URL -- correct, and no help in deciding what to do next.
 """
 
 from __future__ import annotations
 
 import pytest
-from httpx import Request, Response
-from mcp.server.fastmcp import FastMCP
-from mcp.server.fastmcp.exceptions import ToolError
+from httpx2 import Request, Response
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from nextcloud_client.dav_errors import DavPreconditionFailed
 
-from nextcloud_mcp_server.client.dav_errors import DavPreconditionFailed
 from nextcloud_mcp_server.server.calendar import configure_calendar_tools
 
 pytestmark = pytest.mark.unit
@@ -27,7 +27,7 @@ pytestmark = pytest.mark.unit
 
 @pytest.fixture
 def calendar_tools():
-    mcp = FastMCP("test")
+    mcp = MCPServer("test")
     configure_calendar_tools(mcp)
     return mcp._tool_manager
 

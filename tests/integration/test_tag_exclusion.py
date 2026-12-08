@@ -20,22 +20,29 @@ assume.
 The MCP server layer is exercised by the unit tests (where
 ``EXCLUDED_TAGS`` is patched at the config layer); spinning up a fresh
 MCP container with a custom env var per integration test would not
-add coverage proportional to the cost.
+add coverage proportional to the cost. Where a test needs a tool call, it
+patches the setting and calls the tool function in-process with the real
+client instead.
 """
 
 import logging
 import uuid
+from types import SimpleNamespace
 
 import pytest
+from mcp.server.mcpserver import MCPServer
+from nextcloud_client import NextcloudClient
 
-from nextcloud_mcp_server.client import NextcloudClient
 from nextcloud_mcp_server.server.tag_exclusion import (
     get_excluded_file_paths,
     is_path_excluded,
 )
+from nextcloud_mcp_server.server.webdav import configure_webdav_tools
 
 logger = logging.getLogger(__name__)
 pytestmark = pytest.mark.integration
+
+TE = "nextcloud_mcp_server.server.tag_exclusion"
 
 
 @pytest.fixture
@@ -189,3 +196,120 @@ async def test_feature_disabled_returns_empty_set_against_real_server(
     excluded = await get_excluded_file_paths(nc_client.webdav)
 
     assert excluded == set()
+
+
+async def test_document_viewer_denies_excluded_files_by_id(
+    excluded_tag_environment, nc_client: NextcloudClient, mocker
+):
+    """The document viewer looks a file up by id (SEARCH on ``oc:fileid``),
+    not by path. Checks that the paths that lookup returns match the paths
+    the tag REPORT returns, so a tagged file and a file in a tagged folder
+    are denied by id while an untagged sibling still opens.
+
+    Calls the tool function with the real client rather than going through
+    an MCP container, for the reason in the module docstring.
+    """
+    from nextcloud_mcp_server.apps.document_viewer import (  # noqa: PLC0415
+        tools as dv,
+    )
+
+    env = excluded_tag_environment
+    mocker.patch(
+        "nextcloud_mcp_server.server.tag_exclusion.get_excluded_tag_names",
+        return_value=[env["tag_name"]],
+    )
+    mocker.patch.object(dv, "get_client", mocker.AsyncMock(return_value=nc_client))
+    ctx = mocker.MagicMock()
+
+    async def file_id(path: str) -> int:
+        info = await nc_client.webdav.get_file_info(path)
+        assert info is not None
+        return int(info["id"])
+
+    for path in (env["tagged_file"], env["tagged_dir_child"]):
+        fid = await file_id(path)
+        with pytest.raises(ValueError, match="Access denied"):
+            await dv.read_document_text(ctx=ctx, file_id=fid)
+
+    res = await dv.read_document_text(
+        ctx=ctx, file_id=await file_id(env["untagged_file"])
+    )
+    assert res.structured_content["text"] == "public"
+
+
+@pytest.fixture
+async def missing_tag_folder(nc_client: NextcloudClient):
+    """A per-run folder holding one file, plus a tag name that is never created."""
+    suffix = uuid.uuid4().hex[:8]
+    root = f"mcp_missing_tag_{suffix}"
+    file_path = f"{root}/notes.txt"
+
+    await nc_client.webdav.create_directory(root)
+    await nc_client.webdav.write_file(file_path, b"still visible", "text/plain")
+
+    yield SimpleNamespace(
+        tag_name=f"mcp-missing-tag-{suffix}",
+        root=root,
+        file_path=file_path,
+    )
+
+    try:
+        await nc_client.webdav.delete_resource(root)
+    except Exception as e:
+        logger.warning("failed to delete %s: %s", root, e)
+
+
+async def test_missing_excluded_tag_warns_and_fails_open(
+    missing_tag_folder, nc_client: NextcloudClient, mocker, caplog
+):
+    """An ``EXCLUDED_TAGS`` name the server does not know logs a warning and
+    leaves files visible.
+
+    The tag lookup runs a real PROPFIND against ``/systemtags/``, so this
+    checks that an absent tag comes back as ``None`` (the "not found"
+    warning) rather than as an error or a stray match. ``EXCLUDED_TAGS`` is
+    set by patching ``get_settings`` in the ``tag_exclusion`` module, as in
+    ``test_allowed_tags.py``, for the reason in the module docstring. The tag
+    is never created.
+    """
+    env = missing_tag_folder
+    mocker.patch(
+        f"{TE}.get_settings",
+        return_value=SimpleNamespace(excluded_tags=env.tag_name, allowed_tags=""),
+    )
+    mocker.patch(
+        "nextcloud_mcp_server.auth.scope_authorization.get_settings",
+        return_value=SimpleNamespace(enable_login_flow=False),
+    )
+    mocker.patch(
+        "nextcloud_mcp_server.server.webdav.get_client",
+        mocker.AsyncMock(return_value=nc_client),
+    )
+    mcp = MCPServer(name="test-missing-excluded-tag-integration")
+    configure_webdav_tools(mcp)
+    tools = {t.name: t.fn for t in mcp._tool_manager.list_tools()}
+    ctx = SimpleNamespace(request_context=SimpleNamespace())
+
+    with caplog.at_level(logging.WARNING, logger=TE):
+        listing = await tools["nc_webdav_list_directory"](ctx=ctx, path=env.root)
+        read = await tools["nc_webdav_read_file"](path=env.file_path, ctx=ctx)
+
+    # Fails open: the file is listed and read.
+    names = [f.path.rstrip("/").rsplit("/", 1)[-1] for f in listing.files]
+    assert names == ["notes.txt"]
+    assert read.content == "still visible"
+
+    # At least one "not found" warning names the tag, quoted as %r renders
+    # it. A tool call may resolve the tags more than once, so more than one
+    # record is fine. Matching "was not found" pins the ``tag is None``
+    # branch: the "lookup failed" warning does not say "not hidden", and the
+    # "has no id" warning does not say "was not found".
+    warnings = [
+        r.getMessage()
+        for r in caplog.records
+        if r.name == TE and r.levelno == logging.WARNING
+    ]
+    assert any(
+        repr(env.tag_name) in m and "was not found" in m and "not hidden" in m
+        for m in warnings
+    ), warnings

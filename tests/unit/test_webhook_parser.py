@@ -4,9 +4,17 @@ Payload examples are taken from real Nextcloud captures recorded in
 ``webhook-testing-findings.md``.
 """
 
-import pytest
+import string
 
-from nextcloud_mcp_server.vector.webhook_parser import extract_document_task
+import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
+
+from nextcloud_mcp_server.vector.webhook_parser import (
+    _indexable_suffixes,
+    extract_document_task,
+)
+from tests.strategies import json_values
 
 
 @pytest.mark.unit
@@ -97,7 +105,10 @@ def test_node_id_is_normalized_to_string():
 
 
 @pytest.mark.unit
-def test_path_outside_notes_returns_none():
+def test_markdown_outside_notes_is_left_to_the_scanner():
+    """Only the Notes folder holds notes. Elsewhere a .md is a text file, which
+    the polling scanner indexes when tagged: editors save .md files too often
+    to queue a discovery per write."""
     payload = {
         "user": {"uid": "admin"},
         "time": 1,
@@ -170,37 +181,137 @@ def test_node_deleted_event_without_id_returns_none():
     assert extract_document_task(payload) is None
 
 
+_EVENT_CLASSES = [
+    "OCP\\Files\\Events\\Node\\NodeCreatedEvent",
+    "OCP\\Files\\Events\\Node\\NodeWrittenEvent",
+    "OCP\\Files\\Events\\Node\\BeforeNodeDeletedEvent",
+    "OCA\\Deck\\Event\\CardCreatedEvent",
+    "OCA\\Deck\\Event\\CardUpdatedEvent",
+    "OCA\\Deck\\Event\\CardDeletedEvent",
+    "OCA\\Deck\\Event\\BoardUpdatedEvent",
+    "OCP\\SystemTag\\MapperEvent",
+]
+
+_ids = st.integers() | st.text() | json_values
+_paths = (
+    st.from_regex(
+        r"/[a-z]{1,5}/files/(Notes/)?[A-Za-z]{1,8}\.(md|pdf|txt)", fullmatch=True
+    )
+    | json_values
+)
+
+
+@st.composite
+def webhook_payloads(draw):
+    """Payloads shaped like Nextcloud's, with any field missing or wrong-typed:
+    the known event classes and plausible paths keep every parser branch hot."""
+    body = draw(
+        st.fixed_dictionaries(
+            {"class": st.sampled_from(_EVENT_CLASSES) | json_values},
+            optional={
+                "node": st.fixed_dictionaries({}, optional={"id": _ids, "path": _paths})
+                | json_values,
+                "card": st.fixed_dictionaries(
+                    {}, optional={"id": _ids, "stackId": _ids}
+                )
+                | json_values,
+                "objectType": st.just("files") | json_values,
+                "objectId": _ids,
+                "boardId": _ids,
+            },
+        )
+    )
+    return draw(
+        st.fixed_dictionaries(
+            {},
+            optional={
+                "event": st.just(body) | json_values,
+                "user": st.fixed_dictionaries(
+                    {}, optional={"uid": st.text() | json_values}
+                )
+                | json_values,
+                "time": st.integers() | st.floats() | json_values,
+            },
+        )
+    )
+
+
+_NOTE_CREATED = {
+    "class": "OCP\\Files\\Events\\Node\\NodeCreatedEvent",
+    "node": {"id": 1, "path": "/admin/files/Notes/foo.md"},
+}
+
+
 @pytest.mark.unit
-def test_missing_user_field_returns_none():
+@given(webhook_payloads())
+@example({})
+@example({"time": 1, "event": _NOTE_CREATED})  # no user
+@example({"user": {"uid": "admin"}, "time": "not-a-number", "event": _NOTE_CREATED})
+@example({"user": {"uid": "admin"}, "time": float("inf"), "event": _NOTE_CREATED})
+@example({"user": {"uid": "a"}, "event": {**_NOTE_CREATED, "node": [None]}})
+def test_any_payload_yields_a_faithful_task_or_none(payload):
+    """Total: a malformed payload is ignored, never an exception. A task is only
+    ever built from a well-formed envelope, and carries exactly its values.
+
+    Nearly every draw here yields ``None``; the ``return`` ends that (asserted:
+    no exception) branch. The task branch is exercised by
+    ``test_a_well_formed_note_event_yields_its_task``."""
+    task = extract_document_task(payload)
+
+    if task is None:
+        return
+    assert task.user_id == payload["user"]["uid"]
+    assert isinstance(task.user_id, str) and task.user_id
+    assert task.modified_at == int(payload.get("time", 0) or 0)
+    assert isinstance(task.doc_id, str)
+    assert task.operation in {"index", "delete"}
+
+
+_FILE_EVENT_CLASSES = [c for c in _EVENT_CLASSES if c.startswith("OCP\\Files\\")]
+
+
+@st.composite
+def note_payloads(draw):
+    """A well-formed file event for a note, and the task it must yield.
+
+    ``webhook_payloads`` makes every key optional and wrong-typed, so it almost
+    never draws a valid envelope: it proves totality, not faithfulness. This
+    strategy only draws the valid shape, so every example reaches the task branch.
+    """
+    uid = draw(st.from_regex(r"[a-z]{1,8}", fullmatch=True))
+    event_class = draw(st.sampled_from(_FILE_EVENT_CLASSES))
+    node_id = draw(st.integers() | st.text(min_size=1))
+    time = draw(st.integers(min_value=0, max_value=2**40))
+    name = draw(st.from_regex(r"[A-Za-z0-9 ]{1,12}", fullmatch=True))
     payload = {
-        "time": 1,
+        "user": {"uid": uid},
+        "time": time,
         "event": {
-            "class": "OCP\\Files\\Events\\Node\\NodeCreatedEvent",
-            "node": {"id": 1, "path": "/admin/files/Notes/foo.md"},
+            "class": event_class,
+            "node": {"id": node_id, "path": f"/{uid}/files/Notes/{name}.md"},
         },
     }
-
-    assert extract_document_task(payload) is None
-
-
-@pytest.mark.unit
-def test_empty_payload_returns_none():
-    assert extract_document_task({}) is None
+    operation = "delete" if event_class.endswith("BeforeNodeDeletedEvent") else "index"
+    return payload, (uid, str(node_id), operation, time)
 
 
 @pytest.mark.unit
-def test_non_numeric_time_field_returns_none():
-    """A malformed ``time`` field must not raise ValueError out of the parser."""
-    payload = {
-        "user": {"uid": "admin"},
-        "time": "not-a-number",
-        "event": {
-            "class": "OCP\\Files\\Events\\Node\\NodeCreatedEvent",
-            "node": {"id": 1, "path": "/admin/files/Notes/foo.md"},
-        },
-    }
+@given(note_payloads())
+def test_a_well_formed_note_event_yields_its_task(case):
+    """A file event on a note always yields a task carrying the payload's
+    user, node id and time, with the operation its event class implies."""
+    payload, (uid, doc_id, operation, time) = case
 
-    assert extract_document_task(payload) is None
+    task = extract_document_task(payload)
+
+    assert task is not None
+    assert (task.user_id, task.doc_id, task.doc_type, task.operation) == (
+        uid,
+        doc_id,
+        "note",
+        operation,
+    )
+    assert task.modified_at == time
 
 
 @pytest.mark.unit
@@ -380,14 +491,150 @@ def test_indexable_file_suffix_is_case_insensitive():
 
 @pytest.mark.unit
 def test_non_indexable_file_event_returns_none():
-    """Vector sync only indexes PDFs, so other file types stay ignored — no
-    reconcile job for every image or spreadsheet saved on the instance."""
+    """Types outside VECTOR_SYNC_INDEXABLE_MIME_TYPES stay ignored — no
+    reconcile job for every image saved on the instance."""
     payload = {
         "user": {"uid": "alice"},
         "time": 1,
         "event": {
             "class": "OCP\\Files\\Events\\Node\\NodeWrittenEvent",
             "node": {"id": 10, "path": "/alice/files/Photos/holiday.jpg"},
+        },
+    }
+
+    assert extract_document_task(payload) is None
+
+
+def _file_written(path: str) -> dict:
+    return {
+        "user": {"uid": "alice"},
+        "time": 1,
+        "event": {
+            "class": "OCP\\Files\\Events\\Node\\NodeWrittenEvent",
+            "node": {"id": 12, "path": path},
+        },
+    }
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "name",
+    ["contract.docx", "sheet.xlsx", "deck.pptx", "mail.msg"],
+)
+def test_readable_files_are_indexable_by_default(name):
+    task = extract_document_task(_file_written(f"/alice/files/Docs/{name}"))
+
+    assert task is not None
+    assert task.doc_type == "file"
+
+
+@pytest.mark.unit
+def test_webhook_suffixes_follow_the_indexable_mime_setting(monkeypatch):
+    """Narrowing VECTOR_SYNC_INDEXABLE_MIME_TYPES narrows the webhook too, so
+    the push path never enqueues a type the scanner would not discover."""
+    from nextcloud_mcp_server import config  # noqa: PLC0415
+
+    monkeypatch.setattr(
+        config,
+        "get_settings",
+        lambda: config.Settings(vector_sync_indexable_mime_types="application/pdf"),
+    )
+
+    assert extract_document_task(_file_written("/alice/files/Docs/a.docx")) is None
+    assert extract_document_task(_file_written("/alice/files/Docs/a.pdf")) is not None
+
+
+# Texts rather than ``st.from_regex``, and the folder depth drawn first rather
+# than ``st.lists``: both make the number of draws vary with the value, so
+# Hypothesis's mutations often outgrew the example and discarded it.
+#: ``[A-Za-z0-9 _-]{1,10}``
+_segments = st.text(
+    string.ascii_letters + string.digits + " _-", min_size=1, max_size=10
+)
+#: ``[a-z]{1,8}``
+_uids = st.text(string.ascii_lowercase, min_size=1, max_size=8)
+
+
+@st.composite
+def _folders(draw) -> str:
+    """Folders under a user's files root, ``Notes`` included: a non-markdown
+    file there is an ordinary file, not a note. Up to three deep."""
+    depth = draw(st.integers(0, 3))
+    return "/".join(draw(_segments | st.just("Notes")) for _ in range(depth))
+
+
+def _file_path(uid: str, folder: str, name: str, suffix: str) -> str:
+    return "/".join(p for p in (f"/{uid}/files", folder, f"{name}{suffix}") if p)
+
+
+@st.composite
+def indexable_file_payloads(draw):
+    """A well-formed file event for an indexable, non-note file, and the
+    reconcile task it must yield. The suffix comes from the indexable MIME
+    setting (default config), in any letter case."""
+    suffixes = _indexable_suffixes()
+    assert suffixes, "the default config indexes at least one file type"
+    uid = draw(_uids)
+    event_class = draw(st.sampled_from(_FILE_EVENT_CLASSES))
+    node_id = draw(st.integers() | st.text(min_size=1))
+    time = draw(st.integers(min_value=0, max_value=2**40))
+    recase = draw(st.sampled_from([str.lower, str.upper, str.title]))
+    suffix = recase(draw(st.sampled_from(suffixes)))
+    path = _file_path(uid, draw(_folders()), draw(_segments), suffix)
+    payload = {
+        "user": {"uid": uid},
+        "time": time,
+        "event": {"class": event_class, "node": {"id": node_id, "path": path}},
+    }
+    operation = "delete" if event_class.endswith("BeforeNodeDeletedEvent") else "index"
+    return payload, (uid, str(node_id), operation, time)
+
+
+@pytest.mark.unit
+@given(indexable_file_payloads())
+def test_an_indexable_file_event_yields_a_reconcile_task(case):
+    """Any indexable suffix (case-insensitive), in any folder (Notes/
+    included), yields a file task with ``file_path=None``, so the processor
+    resolves tag membership."""
+    payload, (uid, doc_id, operation, time) = case
+
+    task = extract_document_task(payload)
+
+    assert task is not None
+    assert (task.user_id, task.doc_id, task.doc_type, task.operation) == (
+        uid,
+        doc_id,
+        "file",
+        operation,
+    )
+    assert task.modified_at == time
+    assert task.file_path is None
+
+
+#: Suffixes vector sync does not index. ``.md`` is excluded because under
+#: ``Notes/`` it is a note.
+_ignored_suffixes = (
+    st.text(string.ascii_letters + string.digits, min_size=1, max_size=5)
+    .map(".{}".format)
+    .filter(lambda s: s.lower() not in _indexable_suffixes() and s.lower() != ".md")
+)
+
+
+@pytest.mark.unit
+@given(
+    event_class=st.sampled_from(_FILE_EVENT_CLASSES),
+    folder=_folders(),
+    name=_segments,
+    suffix=_ignored_suffixes,
+)
+def test_a_non_indexable_file_event_is_ignored(event_class, folder, name, suffix):
+    """No reconcile job for every image or archive saved on the instance."""
+    payload = {
+        "user": {"uid": "alice"},
+        "time": 1,
+        "event": {
+            "class": event_class,
+            "node": {"id": 1, "path": _file_path("alice", folder, name, suffix)},
         },
     }
 

@@ -4,14 +4,10 @@
     "config:best-practices",
     "mergeConfidence:all-badges"
   ],
-  "dependencyDashboard": true,
+  "dependencyDashboard": {
+    "enabled": true
+  },
   "packageRules": [
-    {
-      "matchPackageNames": [
-        "pillow"
-      ],
-      "allowedVersions": "<12.0.0"
-    },
     {
       "description": "pymupdf and pymupdf4llm are released in lockstep — update them together",
       "matchDatasources": ["pypi"],
@@ -20,10 +16,6 @@
     },
     {
       "description": "Pin each Nextcloud matrix entry to its own major version",
-      "matchDepNames": ["nextcloud-32"],
-      "allowedVersions": "/^32\\./"
-    },
-    {
       "matchDepNames": ["nextcloud-33"],
       "allowedVersions": "/^33\\./"
     },
@@ -32,13 +24,42 @@
       "allowedVersions": "/^34\\./"
     },
     {
-      "description": "Pin docker-compose.yml Nextcloud image to 32.x",
+      "description": "Pin docker-compose.yml Nextcloud image to 33.x",
       "matchPackageNames": ["docker.io/library/nextcloud"],
       "matchFileNames": ["docker-compose.yml"],
-      "allowedVersions": "/^32\\./"
+      "allowedVersions": "/^33\\./"
+    },
+    {
+      "description": "Cap Python at 3.14 until psycopg-binary ships cp315 wheels — 3.15 broke bump-version",
+      "matchPackageNames": ["python", "actions/python-versions", "docker.io/library/python"],
+      "allowedVersions": "<3.15"
+    },
+    {
+      "description": "pdf.js in the open_document viewer (cdnjs <script> pins); both tags bump together",
+      "matchManagers": ["html"],
+      "matchDepNames": ["pdf.js"],
+      "groupName": "pdf.js",
+      "prBodyNotes": [
+        "cdnjs publishes no SRI hashes for pdf.js 4+, so this bump leaves stale `integrity` attributes. The `pdf.js repin` workflow (`.github/workflows/pdfjs-repin.yml`) fixes that on this branch: it runs `scripts/sync_pdfjs.py --repin`, which moves the wasm image-decoder pins (`openjpeg.wasm`, `jbig2.wasm` from pdfjs-dist on jsDelivr) to the same version, re-downloads the pinned files, rewrites the hashes and refreshes `nextcloud_mcp_server/apps/document_viewer/vendor/pdfjs/`, then commits the result. Review that commit's hashes; nothing else is needed."
+      ]
     }
   ],
+  "gitIgnoredAuthors": ["41898282+github-actions[bot]@users.noreply.github.com"],
+  "html": {
+    "enabled": true,
+    "managerFilePatterns": ["/^nextcloud_mcp_server/apps/document_viewer/view\\.html$/"]
+  },
   "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Trivy scanner version in the image-scan workflow, so the scanner and its vulnerability matching don't go stale",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/image-scan\\.yml$/"
+      ],
+      "matchStrings": [
+        "#\\s?renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\n\\s*version: (?<currentValue>\\S+)"
+      ]
+    },
     {
       "customType": "regex",
       "description": "Nextcloud version matrix pins in CI — each entry gets a version-specific dep name",
@@ -55,15 +76,14 @@
     },
     {
       "customType": "regex",
-      "description": "Unified pact CLI version pinned in .github/scripts/install-pact-cli.sh (note: PACT_INSTALLER_SHA256 next to it must be bumped by hand)",
+      "description": "Unified pact CLI version + installer SHA256 pinned in .github/scripts/install-pact-cli.sh — github-release-attachments bumps the digest alongside the version",
       "managerFilePatterns": [
         "/^\\.github/scripts/install-pact-cli\\.sh$/"
       ],
       "matchStrings": [
-        "PACT_CLI_VERSION=\"(?<currentValue>v[^\"]+)\""
+        "#\\s?renovate: datasource=github-release-attachments depName=(?<depName>\\S+)\\n[A-Z_]+VERSION=\"(?<currentValue>[^\"]+)\"\\n[A-Z_]+SHA256=\"(?<currentDigest>[a-f0-9]+)\""
       ],
-      "depNameTemplate": "pact-foundation/pact-cli",
-      "datasourceTemplate": "github-releases"
+      "datasourceTemplate": "github-release-attachments"
     }
   ]
 }

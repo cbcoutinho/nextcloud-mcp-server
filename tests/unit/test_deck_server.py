@@ -1,8 +1,8 @@
 from datetime import datetime, timezone
 
 import pytest
-
-from nextcloud_mcp_server.models.deck import (
+from mcp.server.mcpserver.exceptions import ToolError
+from nextcloud_client.models.deck import (
     DeckACL,
     DeckAssignedUser,
     DeckBoard,
@@ -15,6 +15,7 @@ from nextcloud_mcp_server.models.deck import (
     DeckStack,
     DeckUser,
 )
+
 from nextcloud_mcp_server.server.deck import (
     _SHARE_TYPE_DECK,
     _append_archived_cards,
@@ -200,13 +201,13 @@ def test_validate_positive_length_accepts_positive():
 
 def test_validate_positive_length_rejects_zero():
     """Zero would wipe descriptions to a single ellipsis — reject at the boundary."""
-    with pytest.raises(ValueError, match="must be positive"):
+    with pytest.raises(ToolError, match="must be positive"):
         _validate_positive_length(0)
 
 
 def test_validate_positive_length_rejects_negative():
     """Negative values produce surprising slice semantics — reject at the boundary."""
-    with pytest.raises(ValueError, match="must be positive"):
+    with pytest.raises(ToolError, match="must be positive"):
         _validate_positive_length(-10)
 
 

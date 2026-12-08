@@ -12,6 +12,7 @@ already in Nextcloud. See tests/unit/test_api_no_whole_file_reads.py.
 All endpoints require OAuth bearer token authentication via UnifiedTokenVerifier.
 """
 
+import functools
 import logging
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -27,6 +28,7 @@ from nextcloud_mcp_server.api.management import (
     _sanitize_error_for_client,
     _validate_query_string,
     select_search_algorithm,
+    supported_search_types,
     validate_token_and_get_user,
 )
 from nextcloud_mcp_server.config import Settings, get_settings
@@ -34,26 +36,27 @@ from nextcloud_mcp_server.observability.metrics import (
     record_search_request,
     record_search_stage,
 )
-from nextcloud_mcp_server.providers import get_provider
 from nextcloud_mcp_server.search import (
     GRANULARITY_CHUNK,
     GRANULARITY_DOCUMENT,
     VALID_GRANULARITIES,
-    BM25HybridSearchAlgorithm,
     SearchAlgorithm,
-    SemanticSearchAlgorithm,
 )
 from nextcloud_mcp_server.search.access_filter import (
     AccessibleScope,
+    FolderLookupError,
+    FolderNotFoundError,
     list_accessible_owners,
     list_accessible_scope,
     normalize_path_prefixes,
+    resolve_prefix_folder_ids,
 )
-from nextcloud_mcp_server.search.bm25_hybrid import search_method_label
+from nextcloud_mcp_server.search.algorithms import QueryEmbeddingUnavailable
 from nextcloud_mcp_server.search.context import (
     get_chunk_bbox_and_page_from_qdrant,
     get_chunk_with_context,
 )
+from nextcloud_mcp_server.search.exact import ExactMatchAlgorithm
 from nextcloud_mcp_server.search.relevance import (
     RELEVANCE_ORDINAL,
     filter_by_relevance,
@@ -67,6 +70,11 @@ from nextcloud_mcp_server.search.rerank import (
     effective_pool_size,
     rerank_available,
     rerank_results,
+)
+from nextcloud_mcp_server.search.selection import (
+    build_search_algorithm,
+    normalize_fusion,
+    search_algorithm_label,
 )
 from nextcloud_mcp_server.search.verification import verify_search_results
 from nextcloud_mcp_server.usage.search import record_search_usage
@@ -85,23 +93,56 @@ logger = logging.getLogger(__name__)
 _NEXTCLOUD_HOST_NOT_CONFIGURED = "Nextcloud host not configured"
 
 
+@functools.cache
+def _warn_vector_viz_deprecated() -> None:
+    # Once per process: an older Astrolabe calls this on every search. Ongoing
+    # use is counted by the surface="http_viz" search metric.
+    logger.warning(
+        "POST /api/v1/vector-viz/search is deprecated and will be removed; "
+        "use POST /api/v1/search with include_pca=true (Astrolabe releases after 0.47.1 do)"
+    )
+
+
 def _search_algorithm_label(algorithm: str, fusion: str) -> str:
     """The ``algorithm`` label for search metrics.
 
     Shared by every ``record_search_request`` call site so success and error
-    samples land on the SAME series. Normalising in one place and using the raw
-    value in another fragments ``astrolabe_search_requests_total`` into
-    non-comparable series and quietly breaks "error rate by algorithm" — exactly
-    the surface drift these metrics exist to prevent.
-
-    Matches the MCP tool's ``search_method`` convention
-    (``bm25_hybrid_<fusion>``) so the two entrypoints stay comparable.
+    samples land on the SAME series, and with the MCP tool (via
+    ``search_algorithm_label``) so the two entrypoints stay comparable.
     """
-    if algorithm == "semantic":
-        return algorithm
-    # Shared helper: clamps an unrecognised fusion so a caller-supplied string
-    # can never reach a Prometheus label from either surface.
-    return search_method_label(fusion)
+    return search_algorithm_label(algorithm, fusion)
+
+
+def _folder_error_response(e: FolderNotFoundError | FolderLookupError) -> JSONResponse:
+    """400 for a missing ``path_prefixes`` folder, 503 for a failed lookup."""
+    if isinstance(e, FolderNotFoundError):
+        return JSONResponse(
+            {"error": "folder_not_found", "folders": e.folders}, status_code=400
+        )
+    # 503: Nextcloud could not answer the lookup, retrying may succeed. The
+    # message carries only the folder and a fixed reason, no upstream detail.
+    return JSONResponse(
+        {"error": "folder_lookup_failed", "message": str(e)}, status_code=503
+    )
+
+
+def _embedding_unavailable_response(e: QueryEmbeddingUnavailable) -> JSONResponse:
+    """503 for a search whose query could not be embedded in time.
+
+    A distinct ``code`` rather than the generic 500, so a client can tell "the
+    embedding service is down, keyword search still works" apart from a fault —
+    the same choice Astrolabe makes for its own ``search_timeout``. The message
+    is ours (no upstream detail), so it is safe to return as-is.
+    """
+    logger.warning("Search failed fast: %s", e.__cause__ or e)
+    return JSONResponse(
+        {
+            "error": "Embedding service unavailable",
+            "code": "embedding_unavailable",
+            "message": str(e),
+        },
+        status_code=503,
+    )
 
 
 def _unsupported_search_type_response(e: UnsupportedSearchType) -> JSONResponse:
@@ -193,24 +234,6 @@ def _reranked_label(rerank: bool, outcome: str) -> str:
     return "false"
 
 
-def _rerank_sort_key(result: Any) -> tuple[bool, float]:
-    """Order reranked results, keeping unscored rows at the tail.
-
-    Rows the reranker did not score sort behind every scored row rather than
-    being compared against them. They are different scales — a cross-encoder
-    score spans [0, 1] while ``.score`` is a rank artifact (~2/k for RRF) or an
-    unbounded raw BM25 value — so ranking them against each other lets an
-    UNSCORED row outrank a genuinely reranked one purely by scale (a raw BM25
-    8.5 beats every possible rerank score). Unscored rows are exactly the ones
-    ``rerank_results`` appends in retrieval order to sit at the tail, so this
-    preserves that placement instead of shuffling them back into the middle.
-    """
-    return (
-        result.rerank_score is not None,
-        result.rerank_score if result.rerank_score is not None else result.score,
-    )
-
-
 def _build_search_algorithm(
     requested_algorithm: str | None,
     settings: Settings,
@@ -237,32 +260,26 @@ def _build_search_algorithm(
     malformed-but-plausible body. Callers must use the returned value.
     """
     algorithm = select_search_algorithm(requested_algorithm, settings)
-    # Normalize before the branch so every caller gets a usable value, including
-    # the dense-only path where fusion is moot but still reaches metric labels.
-    fusion = fusion if fusion in ("rrf", "dbsf") else "rrf"
-    if algorithm == "semantic":
-        return (
-            SemanticSearchAlgorithm(score_threshold=score_threshold),
-            algorithm,
-            fusion,
-        )
-    # Both "bm25" and "hybrid" run BM25HybridSearchAlgorithm — it fuses dense
-    # semantic + sparse BM25; keyword-only documents contribute via the sparse
-    # side of the same query.
-    return (
-        BM25HybridSearchAlgorithm(score_threshold=score_threshold, fusion=fusion),
-        algorithm,
-        fusion,
+    fusion = normalize_fusion(fusion)
+    search_algo = build_search_algorithm(
+        algorithm, score_threshold=score_threshold, fusion=fusion
     )
+    return search_algo, algorithm, fusion
 
 
 async def _search_with_acl(
     request: Request,
     user_id: str,
-    execute: Callable[[AccessibleScope | None], Awaitable[list]],
+    execute: Callable[[AccessibleScope | None, list[str] | None], Awaitable[list]],
+    path_prefixes: list[str] | None = None,
 ) -> tuple[list, int]:
-    """Resolve the caller's Nextcloud client, run ``execute(scope)``, and
-    verify-on-read — shared by the /api/v1 search endpoints.
+    """Resolve the caller's Nextcloud client, run
+    ``execute(scope, folder_ids)``, and verify-on-read — shared by the /api/v1
+    search endpoints.
+
+    ``folder_ids`` are ``path_prefixes`` resolved to folder fileids, so the
+    folder scope is exact containment (GH #1982). A missing folder raises
+    ``FolderNotFoundError`` and a failed lookup ``FolderLookupError``.
 
     The OAuth bearer only authenticates Astrolabe → MCP Server; MCP Server →
     Nextcloud uses the provisioned app password. When the caller never
@@ -301,21 +318,35 @@ async def _search_with_acl(
     except NotProvisionedError:
         logger.debug("User %s not provisioned; self-only unverified search", user_id)
         retrieve_start = anyio.current_time()
-        results = await execute(None)
+        # shortcut: no client to resolve folders with, so the folder scope stays
+        # the loose file_path text match; provisioning is the upgrade.
+        if path_prefixes:
+            logger.debug(
+                "User %s not provisioned; path_prefixes use the file_path text match",
+                user_id,
+            )
+        results = await execute(None, None)
         record_search_stage("http", "retrieve", anyio.current_time() - retrieve_start)
     else:
         async with nc_client:
             # Expand to owners who shared content with the caller (same as the
             # MCP tool path) so shared documents are searchable.
             scope = await list_accessible_scope(nc_client.sharing, user_id)
+            folder_ids = (
+                await resolve_prefix_folder_ids(
+                    nc_client.webdav, path_prefixes=path_prefixes
+                )
+                if path_prefixes
+                else []
+            )
             retrieve_start = anyio.current_time()
-            results = await execute(scope)
+            results = await execute(scope, folder_ids)
             record_search_stage(
                 "http", "retrieve", anyio.current_time() - retrieve_start
             )
             # Verify-on-read (ADR-019): drop documents the caller can no longer
             # access (e.g. a revoked share). Eviction runs inline — this
-            # Starlette route has no FastMCP lifespan task group.
+            # Starlette route has no MCPServer lifespan task group.
             verify_start = anyio.current_time()
             results, dropped = await verify_search_results(nc_client, results)
             record_search_stage("http", "verify", anyio.current_time() - verify_start)
@@ -365,7 +396,8 @@ async def unified_search(request: Request) -> JSONResponse:
             "score": 0.85,
             "path": "/path/to/file.txt",  // for files
             "board_id": 1,  // for deck cards
-            "card_id": 42
+            "card_id": 42,
+            "collective_id": 9  // for Collectives pages
         }],
         "total_found": 150,
         "algorithm_used": "hybrid"
@@ -518,6 +550,18 @@ async def unified_search(request: Request) -> JSONResponse:
         except UnsupportedSearchType as e:
             return _unsupported_search_type_response(e)
 
+        # An exact match is a set, not a ranking: always one row per document,
+        # and nothing for a reranker to order.
+        exact = algorithm == "exact"
+        if exact and rerank:
+            return JSONResponse(
+                {"error": "rerank does not apply to the exact algorithm"},
+                status_code=400,
+            )
+        if exact:
+            granularity = GRANULARITY_DOCUMENT
+        exact_total = 0
+
         # Only the hybrid algorithm implements grouping. The dense-only path
         # would accept the kwarg and silently ignore it, returning several
         # chunks of one document to a caller that asked for one row per
@@ -570,9 +614,12 @@ async def unified_search(request: Request) -> JSONResponse:
             else search_limit
         )
 
-        async def _execute(scope: AccessibleScope | None) -> list:
+        async def _execute(
+            scope: AccessibleScope | None, folder_ids: list[str] | None
+        ) -> list:
             """Run the search across requested doc_types with the given access
             scope (None ⇒ self-only)."""
+            nonlocal exact_total, rerank_outcome
             owners = scope.owners if scope else None
             # Narrow the owner branch to the subtrees actually shared with the
             # caller; see access_filter.build_ownership_filter.
@@ -593,6 +640,7 @@ async def unified_search(request: Request) -> JSONResponse:
                                 modified_after=modified_after,
                                 modified_before=modified_before,
                                 path_prefixes=path_prefixes,
+                                path_prefix_folder_ids=folder_ids,
                             )
                         )
                 # Sort, then cap to a fixed over-fetch budget before the result
@@ -602,8 +650,9 @@ async def unified_search(request: Request) -> JSONResponse:
                 # with len(doc_types). 2x leaves headroom for verify-on-read
                 # drops before pagination, matching the nc_semantic_search
                 # pattern.
-                results.sort(key=lambda r: r.score, reverse=True)
-                results = results[: max(search_limit * 2, rerank_pool)]
+                if not exact:
+                    results.sort(key=lambda r: r.score, reverse=True)
+                    results = results[: max(search_limit * 2, rerank_pool)]
             else:
                 results = await search_algo.search(
                     query=query,
@@ -615,11 +664,23 @@ async def unified_search(request: Request) -> JSONResponse:
                     modified_after=modified_after,
                     modified_before=modified_before,
                     path_prefixes=path_prefixes,
+                    path_prefix_folder_ids=folder_ids,
                 )
+            if exact:
+                # Every match, in a stable order so pages do not overlap. Cut
+                # to the page BEFORE verify-on-read: verifying is a Nextcloud
+                # round-trip per document, and an exact match can hold
+                # thousands. total_found therefore counts indexed matches; a
+                # stale one only shortens its page, and export re-checks
+                # access to every file anyway.
+                results.sort(
+                    key=lambda r: (r.doc_type, (r.title or "").casefold(), r.id)
+                )
+                exact_total = len(results)
+                return results[offset : offset + limit]
             # Rerank inside the closure, i.e. BEFORE verify-on-read runs in
             # _search_with_acl, and after the per-doc_type merge so one pass
             # covers every type.
-            nonlocal rerank_outcome
             if rerank:
                 results, rerank_outcome = await rerank_results(
                     results, query, settings=settings, surface="http"
@@ -635,14 +696,19 @@ async def unified_search(request: Request) -> JSONResponse:
                 results = results[:unreranked_budget]
             return results
 
-        all_results, dropped_count = await _search_with_acl(request, user_id, _execute)
+        all_results, dropped_count = await _search_with_acl(
+            request, user_id, _execute, path_prefixes
+        )
 
-        # Sort by rerank score when present, retrieval score otherwise —
-        # without this the re-sort would silently undo the rerank ordering,
-        # since .score deliberately still holds the retrieval score. See
-        # _rerank_sort_key for why unscored rows are kept at the tail rather
-        # than compared against reranked ones.
-        sorted_results = sorted(all_results, key=_rerank_sort_key, reverse=True)
+        # A reranked pool is already in its final order (verify-on-read keeps
+        # order). Re-sorting it would undo that: .score still holds the
+        # retrieval score, and rerank_results keeps image hits in their
+        # retrieval slot, a placement no sort key can reproduce.
+        sorted_results = (
+            all_results
+            if rerank_outcome == RERANK_APPLIED
+            else sorted(all_results, key=lambda r: r.score, reverse=True)
+        )
 
         # Relevance cut, applied BEFORE pagination so a page fills with rows
         # that qualify rather than returning a short page of whatever survived.
@@ -670,6 +736,10 @@ async def unified_search(request: Request) -> JSONResponse:
         if rerank:
             total_found = min(total_found, unreranked_budget)
         paginated_results = sorted_results[offset : offset + limit]
+        if exact:
+            # Already this page (see _execute); the count is every match.
+            total_found = exact_total
+            paginated_results = sorted_results
 
         # Format results for Unified Search
         formatted_results = []
@@ -708,8 +778,11 @@ async def unified_search(request: Request) -> JSONResponse:
             if include_chunks and result.excerpt:
                 result_data["excerpt"] = result.excerpt
 
-            # Include navigation metadata from result.metadata
+            # Include navigation metadata from result.metadata: whole, as
+            # vector-viz/search returns it (Astrolabe's result list reads it
+            # there), and the common fields flattened as before.
             if result.metadata:
+                result_data["metadata"] = result.metadata
                 # File path and mimetype for files
                 if "path" in result.metadata:
                     result_data["path"] = result.metadata["path"]
@@ -721,6 +794,9 @@ async def unified_search(request: Request) -> JSONResponse:
                     result_data["board_id"] = result.metadata["board_id"]
                 if "card_id" in result.metadata:
                     result_data["card_id"] = result.metadata["card_id"]
+                # Collectives page navigation
+                if "collective_id" in result.metadata:
+                    result_data["collective_id"] = result.metadata["collective_id"]
 
                 # Calendar event metadata
                 if "calendar_id" in result.metadata:
@@ -761,19 +837,20 @@ async def unified_search(request: Request) -> JSONResponse:
             # a caller can always tell which ordering it received.
             "reranked": rerank_outcome == RERANK_APPLIED,
         }
+        if isinstance(search_algo, ExactMatchAlgorithm):  # narrows the type; exact
+            # The match stopped at MAX_EXACT_DOCUMENTS: total_found is a floor.
+            response_data["truncated"] = search_algo.truncated
 
         # Optional PCA coordinates. PCA plots the result chunks around the query's
         # dense embedding. Keyword-only result chunks (``keyword-index`` tag) carry
         # no dense vector, so compute_pca_coordinates places them at the origin
         # (they can't be positioned) — the hybrid chunks still plot normally.
-        if include_pca and len(paginated_results) >= 2:
+        # Plotted only when the search itself embedded the query: a keyword
+        # (bm25) search has no embedding, and embedding one here would put the
+        # embedding service back on the path that search exists to avoid.
+        query_embedding = search_algo.query_embedding
+        if include_pca and len(paginated_results) >= 2 and query_embedding is not None:
             try:
-                if search_algo.query_embedding is not None:
-                    query_embedding = search_algo.query_embedding
-                else:
-                    provider = get_provider()
-                    query_embedding = await provider.embed(query)
-
                 pca_data = await compute_pca_coordinates(
                     paginated_results, query_embedding
                 )
@@ -809,6 +886,17 @@ async def unified_search(request: Request) -> JSONResponse:
 
         return JSONResponse(response_data)
 
+    except (FolderNotFoundError, FolderLookupError) as e:
+        return _folder_error_response(e)
+    except QueryEmbeddingUnavailable as e:
+        record_search_request(
+            surface="http",
+            algorithm=_search_algorithm_label(algorithm, fusion),
+            granularity=granularity,
+            reranked="false",
+            status="error",
+        )
+        return _embedding_unavailable_response(e)
     except Exception as e:
         # exception() over error(): keeps the traceback and satisfies Sonar
         # python:S8572 (logging.error with the exception object in an except).
@@ -832,6 +920,14 @@ async def unified_search(request: Request) -> JSONResponse:
 async def vector_search(request: Request) -> JSONResponse:
     """POST /api/v1/vector-viz/search - Vector search for visualization.
 
+    DEPRECATED: use ``POST /api/v1/search`` with ``include_pca: true``, which
+    serves the same filters plus ``granularity`` and ``offset``. Two
+    differences a migrating caller hits: ``include_pca`` defaults to false
+    there (true here), and the plot comes back nested under ``pca_data``
+    rather than as top-level ``coordinates_3d``/``query_coords``/
+    ``pca_variance``. Kept for Astrolabe releases that still call it;
+    removed once the ``http_viz`` search metric shows no traffic.
+
     Executes semantic search and returns results with optional PCA coordinates
     for 2D visualization.
 
@@ -848,6 +944,7 @@ async def vector_search(request: Request) -> JSONResponse:
 
     Requires OAuth bearer token for user filtering.
     """
+    _warn_vector_viz_deprecated()
     settings = get_settings()
     if not settings.vector_sync_enabled:
         return JSONResponse(
@@ -956,6 +1053,16 @@ async def vector_search(request: Request) -> JSONResponse:
             )
         except UnsupportedSearchType as e:
             return _unsupported_search_type_response(e)
+        # This deprecated endpoint has no offset and verifies every result, so
+        # an exact match (thousands of documents) is served by /api/v1/search
+        # only. Its callers predate "exact" and never send it.
+        if algorithm == "exact":
+            return _unsupported_search_type_response(
+                UnsupportedSearchType(
+                    algorithm,
+                    [a for a in supported_search_types(settings) if a != "exact"],
+                )
+            )
 
         # Capability gate after the query and algorithm checks, matching
         # /api/v1/search so an unsupported algorithm still wins over an
@@ -979,7 +1086,9 @@ async def vector_search(request: Request) -> JSONResponse:
             else limit
         )
 
-        async def _execute(scope: AccessibleScope | None) -> list:
+        async def _execute(
+            scope: AccessibleScope | None, folder_ids: list[str] | None
+        ) -> list:
             """Run the search across requested doc_types with the given access
             scope (None ⇒ self-only)."""
             owners = scope.owners if scope else None
@@ -1002,6 +1111,7 @@ async def vector_search(request: Request) -> JSONResponse:
                                 modified_after=modified_after,
                                 modified_before=modified_before,
                                 path_prefixes=path_prefixes,
+                                path_prefix_folder_ids=folder_ids,
                             )
                         )
                 # Sort merged results by score and limit
@@ -1018,6 +1128,7 @@ async def vector_search(request: Request) -> JSONResponse:
                     modified_after=modified_after,
                     modified_before=modified_before,
                     path_prefixes=path_prefixes,
+                    path_prefix_folder_ids=folder_ids,
                 )
             # Rerank inside the closure, i.e. BEFORE verify-on-read runs in
             # _search_with_acl, and after the per-doc_type merge so one pass
@@ -1027,7 +1138,6 @@ async def vector_search(request: Request) -> JSONResponse:
                 results, rerank_outcome = await rerank_results(
                     results, query, settings=settings, surface="http_viz"
                 )
-                results = sorted(results, key=_rerank_sort_key, reverse=True)
             # Relevance cut before the trim, so a filtered request still fills
             # up to `limit` with qualifying rows instead of returning whatever
             # is left of the top `limit`. Runs with or without reranking.
@@ -1052,7 +1162,9 @@ async def vector_search(request: Request) -> JSONResponse:
                 results = results[:limit]
             return results
 
-        all_results, dropped_count = await _search_with_acl(request, user_id, _execute)
+        all_results, dropped_count = await _search_with_acl(
+            request, user_id, _execute, path_prefixes
+        )
 
         # Format results for PHP client
         formatted_results = []
@@ -1112,15 +1224,11 @@ async def vector_search(request: Request) -> JSONResponse:
         # plots chunks around the query's dense embedding; keyword-only chunks
         # (``keyword-index`` tag) have no dense vector and are placed at the origin
         # by compute_pca_coordinates while hybrid chunks plot normally.
-        if include_pca and len(all_results) >= 2:
+        # Plotted only when the search itself embedded the query; see
+        # unified_search. A keyword (bm25) search gets the empty plot below.
+        query_embedding = search_algo.query_embedding
+        if include_pca and len(all_results) >= 2 and query_embedding is not None:
             try:
-                # Get query embedding from search algorithm or generate it
-                if search_algo.query_embedding is not None:
-                    query_embedding = search_algo.query_embedding
-                else:
-                    provider = get_provider()
-                    query_embedding = await provider.embed(query)
-
                 pca_data = await compute_pca_coordinates(all_results, query_embedding)
                 response_data["coordinates_3d"] = pca_data["coordinates_3d"]
                 response_data["query_coords"] = pca_data["query_coords"]
@@ -1131,7 +1239,7 @@ async def vector_search(request: Request) -> JSONResponse:
                 response_data["coordinates_3d"] = []
                 response_data["query_coords"] = []
         elif include_pca:
-            # Not enough results for PCA
+            # Not enough results for PCA, or no query embedding to plot around
             response_data["coordinates_3d"] = []
             response_data["query_coords"] = []
 
@@ -1160,6 +1268,17 @@ async def vector_search(request: Request) -> JSONResponse:
 
         return JSONResponse(response_data)
 
+    except (FolderNotFoundError, FolderLookupError) as e:
+        return _folder_error_response(e)
+    except QueryEmbeddingUnavailable as e:
+        record_search_request(
+            surface="http_viz",
+            algorithm=_search_algorithm_label(algorithm, fusion),
+            granularity=GRANULARITY_CHUNK,
+            reranked="false",
+            status="error",
+        )
+        return _embedding_unavailable_response(e)
     except Exception as e:
         # The client only ever sees a sanitized message, so without this the
         # traceback is lost entirely and a 500 leaves no trace anywhere.

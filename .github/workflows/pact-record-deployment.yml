@@ -37,6 +37,9 @@ env:
   PACT_BROKER: ${{ secrets.PACT_BROKER }}
   PACT_USERNAME: ${{ secrets.PACT_USERNAME }}
   PACT_PASSWORD: ${{ secrets.PACT_PASSWORD }}
+  # Pact FFI/CLI phones home to Google Analytics after each run; that stalls
+  # ~30s per IP where egress is filtered. Off fleet-wide (Deck #1735).
+  PACT_DO_NOT_TRACK: "true"
 
 jobs:
   record-deployment:
@@ -53,7 +56,7 @@ jobs:
 
       - name: Join tailnet
         if: ${{ env.PACT_BROKER != '' }}
-        uses: tailscale/github-action@306e68a486fd2350f2bfc3b19fcd143891a4a2d8 # v4
+        uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4
         with:
           oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}

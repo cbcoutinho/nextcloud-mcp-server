@@ -19,12 +19,13 @@ import logging
 import threading
 import time
 from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from typing import Any
 
-from mcp import types
 from mcp.server.auth.middleware.auth_context import get_access_token
-from mcp.server.fastmcp import FastMCP
-from mcp.server.lowlevel.server import request_ctx
+from mcp.server.context import CallNext, ServerRequestContext
+from mcp.server.mcpserver import MCPServer
+from nextcloud_client import instrumentation as _nc_instrumentation
 from prometheus_client import (
     REGISTRY,
     Counter,
@@ -35,7 +36,11 @@ from prometheus_client import (
 from prometheus_client.core import GaugeHistogramMetricFamily
 from prometheus_client.registry import Collector
 
-from nextcloud_mcp_server.observability.tracing import trace_operation
+from nextcloud_mcp_server.observability.tracing import (
+    add_span_attribute,
+    trace_nextcloud_api_call,
+    trace_operation,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -92,10 +97,19 @@ mcp_tool_errors_total = Counter(
 # Baseline for the mcp python-sdk 1.x -> 2.x (protocol 2026-07-28) upgrade,
 # whose two most consequential changes are silent: elicitation loses its
 # back-channel, and an MCPError raised in a tool stops becoming
-# CallToolResult(isError=True) and becomes a JSON-RPC error instead. Neither
+# CallToolResult(is_error=True) and becomes a JSON-RPC error instead. Neither
 # raises, neither shows up in existing metrics. These four record the fleet
 # composition and delivery semantics so the change is visible as a step in a
 # graph rather than a bug report.
+#
+# Post-upgrade, what each of the two now reads as:
+#   - elicitation: mcp_elicitation_total{outcome="message_only",
+#     reason="no_back_channel"} rising against reason="accepted" is 2026-era
+#     clients arriving. There is no back-channel to restore; the login URL
+#     travels in the returned message instead.
+#   - MCPError: NextcloudMCPServer.call_tool maps it back to ToolError, so
+#     mcp_tool_outcomes_total{outcome="protocol_error"} should stay at zero.
+#     A non-zero reading means something bypassed that boundary.
 
 mcp_client_sessions_total = Counter(
     "mcp_client_sessions_total",
@@ -118,7 +132,7 @@ mcp_elicitation_total = Counter(
 mcp_tool_outcomes_total = Counter(
     "mcp_tool_outcomes_total",
     "How the MCP SDK delivered each tool call: success | tool_error "
-    "(CallToolResult.isError, the model sees the message) | protocol_error "
+    "(CallToolResult.is_error, the model sees the message) | protocol_error "
     "(JSON-RPC error, the model does not). tool_name here is the tool's "
     "*registered* MCP name, while mcp_tool_calls_total uses the decorated "
     "function's __name__. Every tool function is named after the tool it "
@@ -289,6 +303,25 @@ vector_sync_dead_lettered_documents = Gauge(
     "Documents parked as permanently-failed (dead-letter tombstones in Qdrant)",
 )
 
+# ADR-042 §6: a score floor that is too high silently removes every image from
+# every result. These separate "floor too high" (image points indexed, hits flat
+# at zero) from "no images indexed" (both zero). Labelled by image model only,
+# never per query or per user.
+vector_sync_image_points = Gauge(
+    "mcp_vector_sync_image_points",
+    "Files with an image embedding in the vector store (ADR-042)",
+)
+image_search_queries_total = Counter(
+    "mcp_image_search_queries_total",
+    "Hybrid search calls that ran the image prefetch, one per doc_type searched",
+    ["model"],
+)
+image_search_hits_total = Counter(
+    "mcp_image_search_hits_total",
+    "Image results returned (cleared the floor and made the cut), summed",
+    ["model"],
+)
+
 # Dense-vector RAM footprint of the collection — the real cost driver for hybrid
 # search (billing is on source bytes, not vector RAM). Two views published by the
 # periodic vector_sync metrics task so operators can watch the "density risk"
@@ -436,7 +469,7 @@ document_parse_mode_total = Counter(
 document_escalation_total = Counter(
     "astrolabe_document_escalation_total",
     "Total document parse escalations between tiers",
-    # reason: low_confidence | empty_text | corrupt_glyphs | unsupported | error | forced
+    # reason: low_confidence | empty_text | corrupt_glyphs | image | unsupported | error | forced
     ["from_tier", "to_tier", "reason"],
 )
 
@@ -466,7 +499,8 @@ document_escalation_suppressed_total = Counter(
 document_parse_failed_total = Counter(
     "astrolabe_document_parse_failed_total",
     "Document parses that failed in the isolated worker (process killed)",
-    ["reason"],  # reason: timeout | oom | error | unreadable
+    # reason: timeout | oom | worker_died | interrupted | error | unreadable
+    ["reason"],
 )
 
 # Documents dead-lettered after a terminal parse failure: the failing tier had
@@ -481,8 +515,8 @@ document_dead_lettered_total = Counter(
     "astrolabe_document_dead_lettered_total",
     "Documents dead-lettered by a terminal parse failure (no escalation tier) "
     "or by repeated index failures",
-    # reason: a parse-failure reason (timeout | oom | error | oversize |
-    # unreadable | unsupported_type) OR a vector.processor._drop_reason value
+    # reason: a parse-failure reason (timeout | oom | worker_died | interrupted |
+    # error | oversize | unreadable | unsupported_type) OR a vector.processor._drop_reason value
     # (timeout | connection | rate_limit | server | qdrant | other) for the
     # repeated-index-failure path. Keep in step with record_document_dead_lettered's
     # docstring below and with _drop_reason.
@@ -754,8 +788,10 @@ document_scan_truncated_total = Counter(
 
 document_download_truncated_total = Counter(
     "astrolabe_document_download_truncated_total",
-    "Times a WebDAV GET returned fewer bytes than Content-Length (truncated/"
-    "poisoned connection; raised as a retryable transport error, see #965)",
+    "Times a WebDAV GET returned fewer bytes than it should have -- short of "
+    "Content-Length (truncated/poisoned connection, #965) or empty for a file "
+    "the scanner measured as non-empty (card #1230). Raised as a retryable "
+    "transport error in both cases",
 )
 
 # =============================================================================
@@ -777,7 +813,8 @@ document_download_truncated_total = Counter(
 search_requests_total = Counter(
     "astrolabe_search_requests_total",
     "Total semantic searches, by entrypoint and configuration",
-    # surface: mcp | http — algorithm: bm25_hybrid_rrf | bm25_hybrid_dbsf | semantic
+    # surface: mcp | http — algorithm: bm25_hybrid_rrf | bm25_hybrid_dbsf | bm25
+    #   | semantic (bm25 = keyword-only, HTTP surfaces)
     # granularity: chunk | document — reranked: true | false | unavailable
     # status: success | error
     ["surface", "algorithm", "granularity", "reranked", "status"],
@@ -1105,21 +1142,19 @@ def _minor_version(version: object) -> str:
     return ".".join(_client_label(version, 32).split(".")[:2])
 
 
-def record_client_session() -> None:
+def record_client_session(ctx: ServerRequestContext | None) -> None:
     """Record the calling MCP client's identity and capabilities, once per session.
 
-    Reads the SDK's per-request contextvar rather than taking a ``Context``, so
-    it works in every deployment mode (single-user, multi-user BasicAuth, Login
-    Flow v2, OAuth) and for every tool, including the auth/oauth tools that
-    carry no ``@instrument_tool``.
+    Takes the SDK's ``ServerRequestContext`` (v2 removed the ``request_ctx``
+    contextvar that v1 read instead), so it works in every deployment mode
+    (single-user, multi-user BasicAuth, Login Flow v2, OAuth) and for every
+    tool, including the auth/oauth tools that carry no ``@instrument_tool``.
 
     Never raises: instrumentation must not be able to fail a tool call.
     """
-    try:
-        ctx = request_ctx.get()
-    except LookupError:
+    if ctx is None:
         # Legitimate outside a request (startup, direct calls in tests), but this
-        # function is only wired into the CallToolRequest handler, where a missing
+        # function is only wired into the tools/call middleware, where a missing
         # request context means the wiring is wrong.
         _warn_once(
             "no_request_ctx",
@@ -1213,7 +1248,7 @@ def record_elicitation(prompt: str, outcome: str, reason: str = "none") -> None:
 
 
 # Redaction is by key *substring*, case-insensitively: the arguments reaching
-# the CallToolRequest handler are unvalidated client input (FastMCP registers it
+# the CallToolRequest handler are unvalidated client input (MCPServer registers it
 # with validate_input=False), so a caller can send "password" to a tool that
 # declares no such parameter, and a tool that does take one may call it
 # "access_token" or "clientSecret".
@@ -1229,13 +1264,46 @@ _SENSITIVE_ARG_SUBSTRINGS = (
 )
 
 # Arguments that say nothing about how the tool is being used: the injected
-# FastMCP Context and the concurrency etag every update tool carries.
+# MCPServer Context and the concurrency etag every update tool carries.
 _UNINTERESTING_ARGS = ("ctx", "etag")
+
+# Free-text bodies (note/file content, mail and Talk messages) are logged by
+# size only (#1644): logs often have other readers and retention than the
+# Nextcloud data they came from. Substring match, for the same reason as above.
+_BODY_ARG_SUBSTRINGS = (
+    "content",
+    "body",
+    "message",
+    "text",
+    "description",
+    "comment",
+    "instructions",
+    "ingredients",
+    "notes",
+    "value",
+)
 
 # Per value first, so one huge argument (a file body, a note) cannot fill the
 # whole budget and hide every other argument.
 _MAX_ARG_VALUE_CHARS = 200
 _MAX_ARGS_CHARS = 1000
+
+
+def _render_arg(key: str, value: Any) -> str:
+    """One argument value: redacted, size-only for a body, else a capped repr."""
+    lowered = key.lower()
+    if any(s in lowered for s in _SENSITIVE_ARG_SUBSTRINGS):
+        return repr("[redacted]")
+    # None and numbers pass through, so "message_id": 42 stays useful.
+    if any(s in lowered for s in _BODY_ARG_SUBSTRINGS) and not (
+        value is None or isinstance(value, int | float)
+    ):
+        size = len(value) if isinstance(value, str) else len(repr(value))
+        return f"<{size} chars>"
+    rendered = repr(value)
+    if len(rendered) > _MAX_ARG_VALUE_CHARS:
+        rendered = rendered[:_MAX_ARG_VALUE_CHARS] + "…"
+    return rendered
 
 
 def _sanitize_tool_args(arguments: Mapping[str, Any] | None) -> str | None:
@@ -1248,25 +1316,22 @@ def _sanitize_tool_args(arguments: Mapping[str, Any] | None) -> str | None:
     if not arguments:
         return None
 
-    parts = []
-    for key, value in arguments.items():
-        if key in _UNINTERESTING_ARGS:
-            continue
-        if any(s in key.lower() for s in _SENSITIVE_ARG_SUBSTRINGS):
-            rendered = repr("[redacted]")
-        else:
-            rendered = repr(value)
-            if len(rendered) > _MAX_ARG_VALUE_CHARS:
-                rendered = rendered[:_MAX_ARG_VALUE_CHARS] + "…"
-        parts.append(f"{key!r}: {rendered}")
-
+    parts = [
+        f"{key!r}: {_render_arg(key, value)}"
+        for key, value in arguments.items()
+        if key not in _UNINTERESTING_ARGS
+    ]
     if not parts:
         return None
     return ("{" + ", ".join(parts) + "}")[:_MAX_ARGS_CHARS]
 
 
 def _log_tool_call(
-    req: types.CallToolRequest, tool_name: str, outcome: str, started: float
+    requested_name: str,
+    arguments: Mapping[str, Any] | None,
+    tool_name: str,
+    outcome: str,
+    started: float,
 ) -> None:
     """Emit the one structured line per tool call that Loki queries.
 
@@ -1284,17 +1349,17 @@ def _log_tool_call(
         "duration_ms": int((time.perf_counter() - started) * 1000),
     }
 
-    if req.params.name != tool_name:
+    if requested_name != tool_name:
         # Kept out of the metric label to bound cardinality, kept here because a
         # client sending an unregistered name is exactly what you want to see.
-        fields["mcp_tool_requested"] = req.params.name[:100]
+        fields["mcp_tool_requested"] = requested_name[:100]
 
-    args = _sanitize_tool_args(req.params.arguments)
+    args = _sanitize_tool_args(arguments)
     if args:
         fields["mcp_tool_args"] = args
 
     # None in BasicAuth / single-user / stdio, where there is no OAuth identity.
-    # Deliberately not extract_user_id_from_token(): that raises McpError on a
+    # Deliberately not extract_user_id_from_token(): that raises MCPError on a
     # token without a sub claim, which would turn logging into a tool failure.
     token = get_access_token()
     if token:
@@ -1312,22 +1377,34 @@ def _log_tool_call(
     )
 
 
-def instrument_call_tool_outcomes(mcp: FastMCP) -> None:
-    """Wrap the low-level CallToolRequest handler to record how the SDK replied.
+def _is_tool_error(result: Any) -> bool:
+    """Whether a ``tools/call`` result is a tool error, in either shape.
+
+    The runner serializes the handler's result to the wire dict INSIDE the
+    middleware chain, so what a middleware sees is normally ``{"isError": true}``,
+    not a ``CallToolResult`` — reading only ``.is_error`` logged every failure as
+    success. Both shapes are accepted, as the SDK's own ``_otel.py`` does.
+    """
+    if isinstance(result, Mapping):
+        return result.get("isError") is True
+    return getattr(result, "is_error", False) is True
+
+
+def instrument_call_tool_outcomes(mcp: MCPServer) -> None:
+    """Append a middleware that records how the SDK replied to ``tools/call``.
 
     The tool_error/protocol_error distinction is made *inside* the SDK, one
-    frame above ``FastMCP.call_tool``: the handler either returns
-    ``CallToolResult(isError=True)`` or lets an exception escape into
-    ``_handle_request``, which turns it into a JSON-RPC error. This is the only
-    place that can observe which happened.
+    frame above ``MCPServer.call_tool``: the handler either returns
+    ``CallToolResult(is_error=True)`` or lets an exception escape into the
+    dispatcher, which turns it into a JSON-RPC error. A middleware is the only
+    place that can observe which happened — mcp 2.x removed the
+    ``request_handlers`` dict this used to patch.
 
     Doing the same classification inside ``instrument_tool`` by inspecting the
     exception type would merely re-encode our current belief about the SDK, so
     the metric would read identically before and after the 2.x upgrade and
     detect nothing — which is the one thing this metric exists to do.
     """
-    server = mcp._mcp_server
-    original = server.request_handlers[types.CallToolRequest]
 
     def _tool_label(name: str) -> str:
         """Reduce a requested tool name to a registered one, or "unknown".
@@ -1349,29 +1426,34 @@ def instrument_call_tool_outcomes(mcp: FastMCP) -> None:
             logger.debug("Could not consult the tool registry", exc_info=True)
         return "unknown"
 
-    async def handler(req: types.CallToolRequest) -> types.ServerResult:
-        record_client_session()
-        tool_name = _tool_label(req.params.name)
+    async def middleware(ctx: ServerRequestContext, call_next: CallNext) -> Any:
+        if ctx.method != "tools/call":
+            return await call_next(ctx)
+
+        record_client_session(ctx)
+        params: Mapping[str, Any] = ctx.params or {}
+        requested = params.get("name")
+        requested = requested if isinstance(requested, str) else ""
+        arguments = params.get("arguments")
+        arguments = arguments if isinstance(arguments, Mapping) else None
+        tool_name = _tool_label(requested)
         started = time.perf_counter()
         try:
-            result = await original(req)
+            result = await call_next(ctx)
         except Exception:
             # Deliberately Exception, not BaseException: anyio cancellation is
             # not a protocol error and must not poison this signal.
             mcp_tool_outcomes_total.labels(
                 tool_name=tool_name, outcome="protocol_error"
             ).inc()
-            _log_tool_call(req, tool_name, "protocol_error", started)
+            _log_tool_call(requested, arguments, tool_name, "protocol_error", started)
             raise
-        # v1 wraps the result in the ServerResult RootModel; v2 returns the
-        # CallToolResult directly.
-        is_error = bool(getattr(getattr(result, "root", result), "isError", False))
-        outcome = "tool_error" if is_error else "success"
+        outcome = "tool_error" if _is_tool_error(result) else "success"
         mcp_tool_outcomes_total.labels(tool_name=tool_name, outcome=outcome).inc()
-        _log_tool_call(req, tool_name, outcome, started)
+        _log_tool_call(requested, arguments, tool_name, outcome, started)
         return result
 
-    server.request_handlers[types.CallToolRequest] = handler
+    mcp.middleware.append(middleware)
 
 
 def record_nextcloud_api_call(
@@ -1608,6 +1690,17 @@ def update_vector_sync_dead_lettered_documents(count: int) -> None:
     vector_sync_dead_lettered_documents.set(count)
 
 
+def update_vector_sync_image_points(count: int) -> None:
+    """Set the indexed-image-points gauge."""
+    vector_sync_image_points.set(count)
+
+
+def record_image_search(model: str, hits: int) -> None:
+    """Count one image-prefetch search and the image results it returned."""
+    image_search_queries_total.labels(model=model).inc()
+    image_search_hits_total.labels(model=model).inc(hits)
+
+
 def update_vector_sync_estimated_vector_bytes(byte_estimate: float) -> None:
     """Set the deterministic dense-vector RAM-footprint gauge (from hybrid chunks)."""
     vector_sync_estimated_vector_bytes.set(byte_estimate)
@@ -1716,7 +1809,7 @@ def record_document_escalation(from_tier: str, to_tier: str, reason: str) -> Non
     Args:
         from_tier: Tier that could not satisfactorily parse the document
         to_tier: Tier the document was escalated to
-        reason: low_confidence | empty_text | corrupt_glyphs | unsupported | error | forced
+        reason: low_confidence | empty_text | corrupt_glyphs | image | unsupported | error | forced
     """
     document_escalation_total.labels(
         from_tier=from_tier, to_tier=to_tier, reason=reason
@@ -1741,7 +1834,8 @@ def record_document_parse_failed(reason: str) -> None:
     """Record a hard parse failure from the isolated worker.
 
     Args:
-        reason: ``timeout`` | ``oom`` | ``error`` (from the isolated worker);
+        reason: ``timeout`` | ``oom`` | ``worker_died`` | ``interrupted`` |
+            ``error`` (from the isolated worker);
             ``unreadable`` -- the engine could not open the bytes as a document
             at all, i.e. the file's content does not match the mime type its
             extension claimed. Distinguished from ``error`` on purpose: it means
@@ -1770,11 +1864,12 @@ def record_document_ingest_size(doc_type: str, size_bytes: int) -> None:
 
 
 def record_document_ingest_rejected(doc_type: str, reason: str) -> None:
-    """Record a document rejected before parsing (currently ``oversize``).
+    """Record a document rejected before parsing (``oversize``, ``empty_document``).
 
-    Paired with :func:`record_document_ingest_size` so "what fraction of this
-    tenant's corpus is over cap" is a ratio of two metrics rather than an
-    investigation.
+    ``oversize`` is paired with :func:`record_document_ingest_size` so "what
+    fraction of this tenant's corpus is over cap" is a ratio of two metrics
+    rather than an investigation. ``empty_document`` has no such pairing —
+    there is no size to observe, which is the whole reason it was rejected.
     """
     document_ingest_rejected_total.labels(doc_type=doc_type, reason=reason).inc()
 
@@ -1801,7 +1896,8 @@ def record_document_dead_lettered(reason: str) -> None:
 
     Args:
         reason: for a **terminal parse failure** — ``timeout`` | ``oom`` |
-            ``error`` (the reason carried from the isolated worker),
+            ``worker_died`` | ``interrupted`` | ``error`` (the reason carried
+            from the isolated worker),
             ``oversize`` (rejected by the pre-parse size guard, which no tier can
             ever parse), ``unreadable`` (the bytes are not a document the engine
             can open -- no tier will do better, so it is terminal on the first
@@ -2143,3 +2239,38 @@ def instrument_tool(func):
                 raise
 
     return wrapper
+
+
+class _ServerInstrumentation(_nc_instrumentation.Instrumentation):
+    """Feeds the Nextcloud clients' hooks into the server's metrics and traces.
+
+    The clients call only no-op hooks, which keeps them free of prometheus and
+    OpenTelemetry. The instance is installed below at import, because every
+    server entrypoint imports this module, as the clients did before the hooks
+    existed.
+    """
+
+    def on_api_call(
+        self, app: str, method: str, status_code: int, duration: float
+    ) -> None:
+        record_nextcloud_api_call(app, method, status_code, duration)
+        # Called inside the trace_api_call span; 0 means no response arrived.
+        if status_code:
+            add_span_attribute("http.response.status_code", status_code)
+
+    def on_api_retry(self, app: str, reason: str) -> None:
+        record_nextcloud_api_retry(app, reason)
+
+    def on_download_truncated(self) -> None:
+        document_download_truncated_total.inc()
+
+    def on_scan_truncated(self) -> None:
+        document_scan_truncated_total.inc()
+
+    def trace_api_call(
+        self, app: str, method: str, path: str | None = None
+    ) -> AbstractContextManager[object]:
+        return trace_nextcloud_api_call(app, method, path)
+
+
+_nc_instrumentation.hooks = _ServerInstrumentation()

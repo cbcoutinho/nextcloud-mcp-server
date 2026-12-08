@@ -28,12 +28,14 @@ one user untagging a shared file would evict it for everyone still reading it.
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING
+import time
+from typing import TYPE_CHECKING, Any
 
 from qdrant_client.models import FieldCondition, Filter, MatchValue
 
 if TYPE_CHECKING:
     from nextcloud_mcp_server.vector.folder_ancestors import FileIdResolver
+    from nextcloud_mcp_server.vector.scan_snapshot import IndexSnapshot
 
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.vector import payload_keys
@@ -78,6 +80,8 @@ async def find_indexed_content(
     etag: str,
     embedding_identity: str,
     index_mode: str = payload_keys.INDEX_MODE_HYBRID,
+    image_identity: str | None = None,
+    snapshot: IndexSnapshot | None = None,
 ) -> dict | None:
     """Return a real point's payload if this exact content is already indexed.
 
@@ -96,32 +100,51 @@ async def find_indexed_content(
     point is a hit (hybrid ⊇ keyword — never downgrade/strip the dense vector
     while any user holds the hybrid tag). Same-mode is a hit as before.
 
+    ``image_identity`` (ADR-042 §3) is the image model the document's points
+    must carry, or None when the document takes no part in that rule. Every
+    point of an in-scope document carries it, written or skipped, so whichever
+    matching point the ``limit=1`` lookup below returns can be compared.
+
+    ``snapshot`` (local mode, GH #1941) answers the lookup from the scanner's
+    one-pass read instead of a per-document scroll.
+
     Returns the payload dict (including ``acl_principals``) on a hit, else None.
     """
     if not etag:
         return None
-    qdrant_client = await get_qdrant_client()
-    settings = get_settings()
-    points, _ = await qdrant_client.scroll(
-        collection_name=settings.get_collection_name(),
-        scroll_filter=Filter(
-            must=[
-                FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
-                FieldCondition(key="doc_type", match=MatchValue(value=doc_type)),
-                FieldCondition(key="etag", match=MatchValue(value=etag)),
-                get_placeholder_filter(),
-            ]
-        ),
-        limit=1,
-        with_payload=True,
-        with_vectors=False,
-    )
-    if not points:
+    if snapshot is not None and snapshot.answers(doc_type):
+        found = snapshot.real_by_etag.get((doc_id, etag))
+    else:
+        qdrant_client = await get_qdrant_client()
+        settings = get_settings()
+        points, _ = await qdrant_client.scroll(
+            collection_name=settings.get_collection_name(),
+            scroll_filter=Filter(
+                must=[
+                    FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
+                    FieldCondition(key="doc_type", match=MatchValue(value=doc_type)),
+                    FieldCondition(key="etag", match=MatchValue(value=etag)),
+                    get_placeholder_filter(),
+                ]
+            ),
+            limit=1,
+            with_payload=True,
+            with_vectors=False,
+        )
+        found = (points[0].payload or {}) if points else None
+    if found is None:
         return None
-    payload = dict(points[0].payload or {})
+    payload = dict(found)
     if payload.get(payload_keys.EMBEDDING_IDENTITY) != embedding_identity:
         # Existing vectors were produced by a different embedding model — a
         # re-embed is required, so this content is not reusable as-is.
+        return None
+    if (
+        image_identity is not None
+        and payload.get(payload_keys.IMAGE_EMBEDDING_IDENTITY) != image_identity
+    ):
+        # No image point yet (feature just enabled) or one from another image
+        # model: re-embed once.
         return None
     # Monotonic keyword→hybrid upgrade: a hybrid claim cannot reuse sparse-only
     # keyword points (they lack the dense vector), so force a reprocess. Every
@@ -157,7 +180,282 @@ async def existing_principals(doc_id: str, doc_type: str) -> list[str]:
     )
     if not points:
         return []
-    return list(dict(points[0].payload or {}).get(ACL_PRINCIPALS_KEY) or [])
+    return _recorded_readers(dict(points[0].payload or {}))
+
+
+def _recorded_readers(payload: dict) -> list[str]:
+    """The readers a real point records: its ``acl_principals``.
+
+    Points written before ``acl_principals`` existed carry only the indexer's
+    ``user_id``; that user is their one reader, so a re-index or a claim keeps
+    them instead of silently dropping them from the set.
+    """
+    principals = list(payload.get(ACL_PRINCIPALS_KEY) or [])
+    if not principals and payload.get("user_id"):
+        principals = [user_principal(str(payload["user_id"]))]
+    return principals
+
+
+# Text doc types whose ids are instance-global AND can be visible to more than
+# one user: a Deck card on a shared board, a note in a shared folder mounted
+# inside a user's Notes folder (its id is the Nextcloud fileid), a Collectives
+# page (also a fileid, readable by every member of the collective). Their chunk and
+# placeholder point ids are user-agnostic, so they take the tenant-wide version
+# check below instead of the per-user one. News items and mail messages are not
+# listed: their ids are per-user database rows (each user's feed subscription
+# and mail account stores its own copy), so two users never share one.
+SHARED_TEXT_DOC_TYPES = frozenset({"deck_card", "note", "collective_page"})
+
+# Outcomes of ``claim_shared_version``.
+VERSION_CLAIMED = "claimed"
+VERSION_IN_FLIGHT = "in_flight"
+VERSION_NEEDS_INDEX = "needs_index"
+
+
+async def _shared_document_state(
+    doc_id: str, doc_type: str
+) -> tuple[dict | None, dict | None]:
+    """Tenant-wide ``(real point payload, placeholder payload)`` for a document.
+
+    No ``user_id`` filter: the points are shared by every reader, so whoever
+    indexed or queued the document last is irrelevant to whether it is current.
+    """
+    qdrant_client = await get_qdrant_client()
+    collection = get_settings().get_collection_name()
+    real_points, _ = await qdrant_client.scroll(
+        collection_name=collection,
+        scroll_filter=_document_filter(doc_id, doc_type, real_only=True),
+        limit=1,
+        with_payload=True,
+        with_vectors=False,
+    )
+    placeholder_points, _ = await qdrant_client.scroll(
+        collection_name=collection,
+        scroll_filter=Filter(
+            must=[
+                FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
+                FieldCondition(key="doc_type", match=MatchValue(value=doc_type)),
+                FieldCondition(key="is_placeholder", match=MatchValue(value=True)),
+            ]
+        ),
+        limit=1,
+        with_payload=True,
+        with_vectors=False,
+    )
+    real = dict(real_points[0].payload or {}) if real_points else None
+    placeholder = (
+        dict(placeholder_points[0].payload or {}) if placeholder_points else None
+    )
+    return real, placeholder
+
+
+# Upper bound on the chunks read to confirm a document's text is complete. A
+# Deck card or note longer than this is re-embedded on every lastModified bump,
+# which is the behaviour before content hashes existed.
+_MAX_CHUNKS_CHECKED = 256
+
+
+async def _text_unchanged(doc_id: str, doc_type: str, content_hash: str) -> bool:
+    """Whether every chunk of the document was embedded from ``content_hash``.
+
+    One real point carrying the hash is not enough: an index run that failed
+    between upsert batches, or a prune that did not finish, leaves chunks of
+    another version (or gaps) beside it. The document counts as unchanged only
+    when chunk indexes ``0..total_chunks-1`` are all present, each with this
+    hash and the current embedding model, and nothing else is. Filters only on
+    indexed fields; the comparison runs here. Any lookup error counts as
+    "changed", so the document is embedded again.
+    """
+    try:
+        qdrant_client = await get_qdrant_client()
+        points, next_offset = await qdrant_client.scroll(
+            collection_name=get_settings().get_collection_name(),
+            scroll_filter=_document_filter(doc_id, doc_type, real_only=True),
+            limit=_MAX_CHUNKS_CHECKED,
+            with_payload=[
+                payload_keys.CONTENT_HASH,
+                payload_keys.EMBEDDING_IDENTITY,
+                "chunk_index",
+                "total_chunks",
+            ],
+            with_vectors=False,
+        )
+    except Exception as exc:  # noqa: BLE001 — degrade to "embed it again"
+        logger.warning(
+            "Chunk lookup failed for %s_%s (%s); embedding it again",
+            doc_type,
+            doc_id,
+            exc,
+            exc_info=True,
+        )
+        return False
+    if next_offset is not None:
+        logger.debug(
+            "%s_%s has more than %d chunks; embedding it again",
+            doc_type,
+            doc_id,
+            _MAX_CHUNKS_CHECKED,
+        )
+        return False
+    if not points:
+        return False
+    identity = build_embedding_identity(get_settings())
+    payloads = [dict(p.payload or {}) for p in points]
+    total = payloads[0].get("total_chunks")
+    return (
+        isinstance(total, int)
+        and all(
+            p.get(payload_keys.CONTENT_HASH) == content_hash
+            and p.get(payload_keys.EMBEDDING_IDENTITY) == identity
+            and p.get("total_chunks") == total
+            for p in payloads
+        )
+        and sorted(p.get("chunk_index", -1) for p in payloads) == list(range(total))
+    )
+
+
+async def _refresh_claimed(
+    doc_id: str,
+    doc_type: str,
+    user_id: str,
+    real: dict,
+    refresh: dict[str, Any],
+    modified_at: int | None,
+) -> None:
+    """Bring a claimed document's payload up to date without embedding it.
+
+    Writes, in one ``set_payload`` on every real chunk, the ``refresh`` fields
+    that differ from the stored payload, ``modified_at`` when given, and
+    ``user_id``'s principal when it is missing. Writes nothing in the steady
+    state. A failure is logged and left to the next scan, which retries.
+    """
+    update = {k: v for k, v in refresh.items() if real.get(k) != v}
+    if modified_at is not None:
+        update["modified_at"] = modified_at
+    # Read-modify-write, as add_principal did before: two readers claiming at
+    # the same moment can drop one principal, which that reader's next scan
+    # adds back.
+    readers = _recorded_readers(real)
+    if user_principal(user_id) not in readers:
+        update[ACL_PRINCIPALS_KEY] = sorted(set(readers) | {user_principal(user_id)})
+    if not update:
+        return
+    try:
+        qdrant_client = await get_qdrant_client()
+        await qdrant_client.set_payload(
+            collection_name=get_settings().get_collection_name(),
+            payload=update,
+            points=_document_filter(doc_id, doc_type, real_only=True),
+            wait=True,
+        )
+    except Exception as exc:  # noqa: BLE001 — non-fatal; next scan retries
+        logger.warning(
+            "Failed to update %s on %s_%s for user:%s (%s); the next scan retries",
+            sorted(update),
+            doc_type,
+            doc_id,
+            user_id,
+            exc,
+            exc_info=True,
+        )
+        return
+    logger.debug(
+        "Updated %s on %s_%s without embedding it again",
+        sorted(update),
+        doc_type,
+        doc_id,
+    )
+
+
+async def claim_shared_version(
+    doc_id: str,
+    doc_type: str,
+    user_id: str,
+    modified_at: int,
+    *,
+    stale_after: float | None = None,
+    now: float | None = None,
+    content_hash: str | None = None,
+    refresh: dict[str, Any] | None = None,
+) -> str:
+    """Tenant-wide freshness check for a shared text document (Deck card, note).
+
+    The per-user check (``query_document_metadata`` filtered on ``user_id``)
+    cannot work for these types: their points are user-agnostic, so a reader
+    whose scan finds the document indexed under another user's ``user_id``
+    re-queued it and took the stamp over, and the other reader then did the
+    same — the document was embedded again on every scan.
+
+    ``content_hash`` is the hash of the text the caller would embed
+    (``text_content.content_hash``). Moving a Deck card gives every card in the
+    target list a new ``lastModified`` with the same text, so a newer
+    ``modified_at`` alone does not mean the document changed: when the stored
+    points carry this hash on every chunk, the document is claimed and the new
+    ``modified_at`` is stored instead of embedding it again. Points written
+    before the hash existed carry none and take the ``modified_at`` rule.
+
+    ``refresh`` holds payload fields that can change without the text changing
+    (a card's ``board_id``/``stack_id``/``stack_title``/``duedate``). On a claim,
+    those that differ from the stored payload are rewritten in place.
+
+    Returns:
+        ``VERSION_CLAIMED`` when a real point already covers ``modified_at``
+        (or carries ``content_hash`` on every chunk) under the current
+        embedding model. ``user_id`` is added to the point's
+        ``acl_principals`` (a no-op when already present) so the document
+        stays searchable for them without embedding it again.
+
+        ``VERSION_IN_FLIGHT`` when a placeholder for this version (or newer),
+        younger than ``stale_after`` seconds, shows someone already queued it.
+
+        ``VERSION_NEEDS_INDEX`` otherwise, including when the lookup fails
+        (same fail-open behaviour as the per-user check).
+
+    ``stale_after=None`` ignores placeholders (the processor's race guard
+    only claims).
+    """
+    try:
+        real, placeholder = await _shared_document_state(doc_id, doc_type)
+    except Exception as exc:  # noqa: BLE001 — degrade to "index it"
+        logger.warning(
+            "Shared version lookup failed for %s_%s (%s); queuing for indexing",
+            doc_type,
+            doc_id,
+            exc,
+        )
+        return VERSION_NEEDS_INDEX
+
+    if real is not None and real.get(
+        payload_keys.EMBEDDING_IDENTITY
+    ) == build_embedding_identity(get_settings()):
+        fresh = real.get("modified_at", 0) >= modified_at
+        if fresh or (
+            content_hash is not None
+            and real.get(payload_keys.CONTENT_HASH) == content_hash
+            and await _text_unchanged(doc_id, doc_type, content_hash)
+        ):
+            await _refresh_claimed(
+                doc_id,
+                doc_type,
+                user_id,
+                real,
+                refresh or {},
+                # Same text under a newer lastModified: record the new time so
+                # the next scan takes the cheap branch above.
+                None if fresh else modified_at,
+            )
+            return VERSION_CLAIMED
+
+    if (
+        stale_after is not None
+        and placeholder is not None
+        and placeholder.get("modified_at", 0) >= modified_at
+    ):
+        current = time.time() if now is None else now
+        if current - placeholder.get("queued_at", 0) <= stale_after:
+            return VERSION_IN_FLIGHT
+        logger.debug("Stale placeholder for %s_%s; requeuing", doc_type, doc_id)
+    return VERSION_NEEDS_INDEX
 
 
 async def add_principal(
@@ -311,6 +609,8 @@ async def claim_existing_index(
     current_path: str | None = None,
     webdav: FileIdResolver | None = None,
     folder_ancestor_cache: dict[str, str | None] | None = None,
+    image_identity: str | None = None,
+    snapshot: IndexSnapshot | None = None,
 ) -> bool:
     """Tenant-wide dedup claim: skip reprocessing if content is already indexed.
 
@@ -339,7 +639,13 @@ async def claim_existing_index(
     embedding_identity = build_embedding_identity(get_settings())
     try:
         existing = await find_indexed_content(
-            doc_id, doc_type, etag, embedding_identity, index_mode
+            doc_id,
+            doc_type,
+            etag,
+            embedding_identity,
+            index_mode,
+            image_identity,
+            snapshot=snapshot,
         )
     except Exception as exc:  # noqa: BLE001 — degrade to "process normally"
         logger.warning(
@@ -510,9 +816,18 @@ async def release_document_for_user(
             doc_id,
         )
     else:
+        update: dict = {ACL_PRINCIPALS_KEY: remaining}
+        stamped = dict(points[0].payload or {}).get("user_id")
+        if doc_type in SHARED_TEXT_DOC_TYPES and stamped == user_id:
+            # The leaver is the indexer stamp, which the search filter's
+            # ``user_id`` branch matches on its own. Hand the stamp to a reader
+            # who remains, so the card or note stops matching the leaver's
+            # searches. Files keep theirs: ``owner_id`` pins their path.
+            heir = remaining[0].removeprefix("user:")
+            update.update({"user_id": heir, "owner_id": heir})
         await qdrant_client.set_payload(
             collection_name=collection,
-            payload={ACL_PRINCIPALS_KEY: remaining},
+            payload=update,
             points=_document_filter(doc_id, doc_type, real_only=True),
             wait=True,
         )

@@ -1,16 +1,17 @@
 """Helper functions for accessing context in MCP tools."""
 
 import logging
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
-from httpx import BasicAuth
-from mcp.server.fastmcp import Context
+from httpx2 import BasicAuth
+from mcp.server.mcpserver import Context
+from nextcloud_client import NextcloudClient
 
 from nextcloud_mcp_server.auth.context_helper import get_client_from_context
 from nextcloud_mcp_server.auth.scope_authorization import ProvisioningRequiredError
 from nextcloud_mcp_server.auth.storage import get_shared_storage
-from nextcloud_mcp_server.client import NextcloudClient
 from nextcloud_mcp_server.config import get_settings
+from nextcloud_mcp_server.http import nextcloud_client_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -63,7 +64,7 @@ async def get_client(ctx: Context) -> NextcloudClient:
     if settings.enable_multi_user_basic_auth:
         return _get_client_from_basic_auth(ctx)
 
-    lifespan_ctx = ctx.request_context.lifespan_context
+    lifespan_ctx: Any = ctx.request_context.lifespan_context
 
     # Login Flow v2 multi-user mode: app password is REQUIRED for NC API access
     # OAuth token is only used for MCP session identity, not NC API calls
@@ -151,6 +152,7 @@ def _get_client_from_basic_auth(ctx: Context) -> NextcloudClient:
         username=username,
         auth=BasicAuth(username, password),
         password=password,
+        **nextcloud_client_kwargs(),
     )
 
 
@@ -222,4 +224,5 @@ async def _get_client_from_login_flow(
         auth_username=login_name,
         auth=BasicAuth(login_name, app_password),
         password=app_password,
+        **nextcloud_client_kwargs(),
     )

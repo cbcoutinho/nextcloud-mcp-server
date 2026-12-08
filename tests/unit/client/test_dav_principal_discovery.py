@@ -2,12 +2,11 @@
 
 from types import SimpleNamespace
 
-import httpx
+import httpx2
 import pytest
 from caldav.lib import error as caldav_error
-
-from nextcloud_mcp_server.client.contacts import ContactsClient
-from nextcloud_mcp_server.client.webdav import WebDAVClient
+from nextcloud_client.contacts import ContactsClient
+from nextcloud_client.webdav import WebDAVClient
 
 pytestmark = pytest.mark.unit
 
@@ -15,11 +14,11 @@ pytestmark = pytest.mark.unit
 _APP_PW = "app-pw"  # NOSONAR(S2068)
 
 
-def _http_response(content: bytes = b"", status_code: int = 207) -> httpx.Response:
-    return httpx.Response(
+def _http_response(content: bytes = b"", status_code: int = 207) -> httpx2.Response:
+    return httpx2.Response(
         status_code,
         content=content,
-        request=httpx.Request("PROPFIND", "https://cloud.example.org/remote.php/dav/"),
+        request=httpx2.Request("PROPFIND", "https://cloud.example.org/remote.php/dav/"),
     )
 
 
@@ -106,13 +105,13 @@ def _calendar_multistatus(principal_id: str) -> str:
 </d:multistatus>"""
 
 
-def _request_error() -> httpx.RequestError:
-    request = httpx.Request("PROPFIND", "https://cloud.example.org/remote.php/dav/")
-    return httpx.RequestError("temporary DAV discovery failure", request=request)
+def _request_error() -> httpx2.RequestError:
+    request = httpx2.Request("PROPFIND", "https://cloud.example.org/remote.php/dav/")
+    return httpx2.RequestError("temporary DAV discovery failure", request=request)
 
 
 async def test_webdav_public_method_discovers_divergent_principal(mocker):
-    client = WebDAVClient(mocker.AsyncMock(spec=httpx.AsyncClient), "alice")
+    client = WebDAVClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "alice")
     client._make_request = mocker.AsyncMock(
         side_effect=[
             _http_response(_principal_body("alice_1234")),
@@ -131,7 +130,7 @@ async def test_webdav_public_method_discovers_divergent_principal(mocker):
 
 
 def test_webdav_search_scope_uses_discovered_principal(mocker):
-    client = WebDAVClient(mocker.AsyncMock(spec=httpx.AsyncClient), "alice")
+    client = WebDAVClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "alice")
     client._principal_id = "alice_1234"
 
     body = client._build_search_xml(
@@ -146,7 +145,7 @@ def test_webdav_search_scope_uses_discovered_principal(mocker):
 
 
 async def test_webdav_equal_principal_keeps_username_path(mocker):
-    client = WebDAVClient(mocker.AsyncMock(spec=httpx.AsyncClient), "alice")
+    client = WebDAVClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "alice")
     file_response = _http_response(b"hello", status_code=200)
     file_response.headers["content-type"] = "text/plain"
     client._make_request = mocker.AsyncMock(
@@ -162,7 +161,7 @@ async def test_webdav_equal_principal_keeps_username_path(mocker):
 
 
 async def test_webdav_discovery_failure_falls_back_to_username(mocker):
-    client = WebDAVClient(mocker.AsyncMock(spec=httpx.AsyncClient), "alice")
+    client = WebDAVClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "alice")
     file_response = _http_response(b"fallback", status_code=200)
     file_response.headers["content-type"] = "text/plain"
     client._make_request = mocker.AsyncMock(
@@ -178,7 +177,7 @@ async def test_webdav_discovery_failure_falls_back_to_username(mocker):
 
 
 async def test_webdav_successful_discovery_is_cached_per_instance(mocker):
-    client = WebDAVClient(mocker.AsyncMock(spec=httpx.AsyncClient), "alice")
+    client = WebDAVClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "alice")
     client._make_request = mocker.AsyncMock(
         side_effect=[
             _http_response(_principal_body("alice_1234")),
@@ -199,7 +198,7 @@ async def test_webdav_successful_discovery_is_cached_per_instance(mocker):
 
 
 async def test_webdav_principal_href_is_unquoted(mocker):
-    client = WebDAVClient(mocker.AsyncMock(spec=httpx.AsyncClient), "alice")
+    client = WebDAVClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "alice")
     file_response = _http_response(b"mailbox", status_code=200)
     file_response.headers["content-type"] = "text/plain"
     client._make_request = mocker.AsyncMock(
@@ -220,7 +219,7 @@ async def test_webdav_principal_href_is_unquoted(mocker):
 
 
 async def test_webdav_missing_principal_href_falls_back_without_caching(mocker):
-    client = WebDAVClient(mocker.AsyncMock(spec=httpx.AsyncClient), "alice")
+    client = WebDAVClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "alice")
     first_file = _http_response(b"fallback", status_code=200)
     first_file.headers["content-type"] = "text/plain"
     second_file = _http_response(b"discovered", status_code=200)
@@ -249,7 +248,7 @@ async def test_webdav_missing_principal_href_falls_back_without_caching(mocker):
 
 
 async def test_carddav_public_method_discovers_divergent_principal(mocker):
-    client = ContactsClient(mocker.AsyncMock(spec=httpx.AsyncClient), "alice")
+    client = ContactsClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "alice")
     client._make_request = mocker.AsyncMock(
         side_effect=[
             _http_response(_principal_body("alice_1234")),
@@ -268,12 +267,62 @@ async def test_carddav_public_method_discovers_divergent_principal(mocker):
     )
 
 
+def _addressbook_response(href: str, displayname: str) -> str:
+    return f"""
+    <d:response>
+        <d:href>{href}</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:displayname>{displayname}</d:displayname>
+                <d:getctag>ctag-{displayname}</d:getctag>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>"""
+
+
+@pytest.mark.parametrize(
+    ("username", "home"),
+    [
+        ("alice", "/remote.php/dav/addressbooks/users/alice"),
+        ("alice", "/nextcloud/remote.php/dav/addressbooks/users/alice"),
+        ("alice", "https://cloud.example/remote.php/dav/addressbooks/users/alice"),
+        (
+            "alice@example.com",
+            "/remote.php/dav/addressbooks/users/alice%40example.com",
+        ),
+    ],
+    ids=["exact", "subdirectory", "absolute-url", "percent-encoded"],
+)
+async def test_carddav_lists_addressbook_named_after_user(mocker, username, home):
+    """GH #1998: only the home collection is skipped, not a same-named child."""
+    recent = "z-app-generated--contactsinteraction--recent"
+    body = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<d:multistatus xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/">'
+        + _addressbook_response(f"{home}/", "Home")
+        + _addressbook_response(f"{home}/alice/", "Alice")
+        + _addressbook_response(f"{home}/{recent}/", "Recent")
+        + "\n</d:multistatus>"
+    ).encode()
+    client = ContactsClient(mocker.AsyncMock(spec=httpx2.AsyncClient), username)
+    client._make_request = mocker.AsyncMock(
+        side_effect=[
+            _http_response(_principal_body(username)),
+            _http_response(body),
+        ]
+    )
+
+    addressbooks = await client.list_addressbooks()
+
+    assert [a["name"] for a in addressbooks] == ["alice", recent]
+    assert [a["display_name"] for a in addressbooks] == ["Alice", "Recent"]
+
+
 def _calendar_client_with_principal(
     mocker, principal_id: str, *, calendar_home_id: str | None = None
 ):
-    mock_dav_client = mocker.patch(
-        "nextcloud_mcp_server.client.calendar.AsyncDAVClient"
-    )
+    mock_dav_client = mocker.patch("nextcloud_client.calendar.AsyncDAVClient")
     dav_client = mock_dav_client.return_value
     principal = SimpleNamespace(
         url=f"https://cloud.example.org/remote.php/dav/principals/users/{principal_id}/"
@@ -288,7 +337,7 @@ def _calendar_client_with_principal(
         return_value=mocker.Mock(raw=_calendar_multistatus(response_id))
     )
 
-    from nextcloud_mcp_server.client.calendar import CalendarClient
+    from nextcloud_client.calendar import CalendarClient
 
     client = CalendarClient("https://cloud.example.org", "alice", password=_APP_PW)
     return client, dav_client
@@ -324,9 +373,7 @@ async def test_caldav_prefers_discovered_calendar_home_set(mocker):
 
 
 async def test_caldav_uses_async_safe_calendar_home_property_lookup(mocker):
-    mock_dav_client = mocker.patch(
-        "nextcloud_mcp_server.client.calendar.AsyncDAVClient"
-    )
+    mock_dav_client = mocker.patch("nextcloud_client.calendar.AsyncDAVClient")
     dav_client = mock_dav_client.return_value
 
     class AsyncPrincipal:
@@ -344,7 +391,7 @@ async def test_caldav_uses_async_safe_calendar_home_property_lookup(mocker):
         return_value=mocker.Mock(raw=_calendar_multistatus("calendar_home_5678"))
     )
 
-    from nextcloud_mcp_server.client.calendar import CalendarClient
+    from nextcloud_client.calendar import CalendarClient
 
     client = CalendarClient("https://cloud.example.org", "alice", password=_APP_PW)
 
@@ -357,9 +404,7 @@ async def test_caldav_uses_async_safe_calendar_home_property_lookup(mocker):
 
 
 async def test_caldav_falls_back_to_calendar_home_property_when_lookup_empty(mocker):
-    mock_dav_client = mocker.patch(
-        "nextcloud_mcp_server.client.calendar.AsyncDAVClient"
-    )
+    mock_dav_client = mocker.patch("nextcloud_client.calendar.AsyncDAVClient")
     dav_client = mock_dav_client.return_value
 
     class Principal:
@@ -379,7 +424,7 @@ async def test_caldav_falls_back_to_calendar_home_property_when_lookup_empty(moc
         return_value=mocker.Mock(raw=_calendar_multistatus("calendar_home_5678"))
     )
 
-    from nextcloud_mcp_server.client.calendar import CalendarClient
+    from nextcloud_client.calendar import CalendarClient
 
     client = CalendarClient("https://cloud.example.org", "alice", password=_APP_PW)
 
@@ -468,7 +513,7 @@ async def test_caldav_event_operations_use_discovered_home_url(mocker):
         )
     )
     mock_calendar = mocker.patch(
-        "nextcloud_mcp_server.client.calendar.AsyncCalendar",
+        "nextcloud_client.calendar.AsyncCalendar",
         return_value=fake_calendar,
     )
 

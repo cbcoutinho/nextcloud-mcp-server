@@ -1,59 +1,76 @@
-"""Centralized HTTP client factory for Nextcloud connections.
+"""Nextcloud HTTP factories configured from the server's settings.
 
 All outbound connections to Nextcloud (API calls, OIDC endpoints) should use
-these factories to ensure consistent SSL/TLS configuration from environment
-variables (NEXTCLOUD_VERIFY_SSL, NEXTCLOUD_CA_BUNDLE).
+these factories, so they get consistent TLS settings from the environment
+(NEXTCLOUD_VERIFY_SSL, NEXTCLOUD_CA_BUNDLE, NEXTCLOUD_HTTP_KEEPALIVE). They wrap
+the configuration-free factories in ``nextcloud_client.http``.
 """
 
-from typing import Any
+import logging
+import ssl
+from typing import Any, TypedDict
 
-import httpx
+import httpx2
+from nextcloud_client import NextcloudClient
+from nextcloud_client.http import nextcloud_httpx_client as _nextcloud_httpx_client
 
-from .config import get_nextcloud_http_keepalive, get_nextcloud_ssl_verify
+from .config import (
+    cfg,
+    get_nextcloud_http_keepalive,
+    get_nextcloud_ssl_verify,
+    get_settings,
+)
+
+logger = logging.getLogger(__name__)
 
 
-def nextcloud_httpx_client(**kwargs: Any) -> httpx.AsyncClient:
-    """Create an httpx.AsyncClient with Nextcloud SSL settings applied.
+class NextcloudClientKwargs(TypedDict):
+    verify: bool | ssl.SSLContext
+    keepalive: bool
 
-    Reads NEXTCLOUD_VERIFY_SSL and NEXTCLOUD_CA_BUNDLE from the environment
-    via ``get_nextcloud_ssl_verify()``. Caller-supplied ``verify`` kwarg
-    takes precedence if explicitly provided.
 
-    Args:
-        **kwargs: Forwarded to ``httpx.AsyncClient()``.
+def nextcloud_client_kwargs() -> NextcloudClientKwargs:
+    """The configured TLS and keep-alive settings for a ``NextcloudClient``.
 
-    Returns:
-        Configured ``httpx.AsyncClient``.
+    Every server-side ``NextcloudClient(...)`` / ``NextcloudClient.from_token(...)``
+    splats this in. The client defaults to verifying TLS against the system CAs
+    with keep-alive on, so a missed call site ignores ``NEXTCLOUD_VERIFY_SSL``,
+    ``NEXTCLOUD_CA_BUNDLE`` and ``NEXTCLOUD_HTTP_KEEPALIVE``.
+
+    Both settings are read eagerly. That is correct because a client builds its
+    transport once per lifetime.
+    """
+    return {
+        "verify": get_nextcloud_ssl_verify(),
+        "keepalive": get_nextcloud_http_keepalive(),
+    }
+
+
+def nextcloud_httpx_client(**kwargs: Any) -> httpx2.AsyncClient:
+    """``nextcloud_client.http.nextcloud_httpx_client`` with the configured TLS settings.
+
+    A caller-supplied ``verify`` kwarg takes precedence.
     """
     kwargs.setdefault("verify", get_nextcloud_ssl_verify())
-    return httpx.AsyncClient(**kwargs)
+    return _nextcloud_httpx_client(**kwargs)
 
 
-def nextcloud_httpx_transport(**kwargs: Any) -> httpx.AsyncHTTPTransport:
-    """Create an httpx.AsyncHTTPTransport with Nextcloud SSL settings applied.
+def nextcloud_client_from_env() -> NextcloudClient:
+    """The single-user ``NextcloudClient`` from settings and env credentials.
 
-    Used by ``NextcloudClient`` which wraps the transport in
-    ``AsyncDisableCookieTransport``.
-
-    When ``NEXTCLOUD_HTTP_KEEPALIVE=false`` the transport is built with
-    ``Limits(max_keepalive_connections=0)`` so every request opens a fresh
-    connection instead of reusing a pooled keep-alive one. This prevents a
-    truncated/desynced response from poisoning a pooled connection and
-    silently returning empty bytes on later reads (see #965). A
-    caller-supplied ``limits`` kwarg takes precedence.
-
-    Both ``get_nextcloud_ssl_verify()`` and ``get_nextcloud_http_keepalive()``
-    are read eagerly here. That is correct because a transport is built once per
-    client lifetime; a future refactor that builds transports per-request would
-    turn these into per-request ``get_settings()`` calls and should cache them.
-
-    Args:
-        **kwargs: Forwarded to ``httpx.AsyncHTTPTransport()``.
-
-    Returns:
-        Configured ``httpx.AsyncHTTPTransport``.
+    NEXTCLOUD_HOST is read through settings (dynaconf), so a value set only in
+    settings.toml is honoured. The credentials stay env/Secret-sourced.
     """
-    kwargs.setdefault("verify", get_nextcloud_ssl_verify())
-    if not get_nextcloud_http_keepalive():
-        kwargs.setdefault("limits", httpx.Limits(max_keepalive_connections=0))
-    return httpx.AsyncHTTPTransport(**kwargs)
+    logger.info("Creating NC Client using settings + env vars")
+    host = get_settings().nextcloud_host
+    if not host:
+        raise ValueError("NEXTCLOUD_HOST must be set to build a client from env")
+    username = cfg("NEXTCLOUD_USERNAME")
+    password = cfg("NEXTCLOUD_PASSWORD")
+    return NextcloudClient(
+        base_url=host,
+        username=username,
+        auth=httpx2.BasicAuth(username, password),
+        password=password,
+        **nextcloud_client_kwargs(),
+    )

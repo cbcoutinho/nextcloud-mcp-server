@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Record viewer</title>
+<!--
+  MCP App view (io.modelcontextprotocol/ui, apps spec 2026-01-26) for nextcloud-mcp-server's
+  open_record tool (ADR-043 §10): an indexed note, Deck card, news item or mail message as
+  text, with the passage open_record's focus offsets point at marked. Read-only, no external
+  scripts. The host bridge is apps/_shared/bridge.js, inlined by the server.
+  Host requests it uses: ui/open-link (Open in Nextcloud), ui/notifications/size-changed.
+-->
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: var(--color-background-primary, #ffffff);
+    --panel: var(--color-background-secondary, #f6f7f9);
+    --border: var(--color-border-primary, #dfe3e8);
+    --fg: var(--color-text-primary, #1d2329);
+    --muted: var(--color-text-secondary, #67707b);
+    --accent: #0082c9;      /* Nextcloud blue */
+    --danger: #d64545;
+    --radius: var(--border-radius-md, 6px);
+    --font: var(--font-sans, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif);
+    --h: 560px;
+  }
+  :root[data-theme="dark"] {
+    --bg: var(--color-background-primary, #171a1f);
+    --panel: var(--color-background-secondary, #1f242b);
+    --border: var(--color-border-primary, #343b45);
+    --fg: var(--color-text-primary, #e6e9ef);
+    --muted: var(--color-text-secondary, #9aa3b2);
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  html, body { margin: 0; }
+  body {
+    height: var(--h); display: flex; flex-direction: column; overflow: hidden;
+    background: var(--bg); color: var(--fg); font: 13.5px/1.45 var(--font);
+  }
+  button {
+    font: inherit; border-radius: var(--radius); border: 1px solid var(--border);
+    background: var(--bg); color: var(--fg); padding: 4px 10px; cursor: pointer; white-space: nowrap;
+  }
+  button:hover { border-color: var(--accent); }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  #bar { display: flex; align-items: center; gap: 8px; padding: 6px 8px; border-bottom: 1px solid var(--border); background: var(--panel); min-height: 42px; }
+  #bar .t { min-width: 0; flex: 1; display: flex; align-items: baseline; gap: 8px; }
+  #title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #kind { color: var(--muted); font-size: 12px; flex: none; }
+  #status { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #status.err { color: var(--danger); }
+  #pane { flex: 1; overflow: auto; padding: 12px; }
+  .md { margin: 0 auto; max-width: 900px; padding: 4px 20px; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: var(--radius); overflow-wrap: anywhere; }
+  .md.plain { white-space: pre-wrap; padding: 16px; }
+  .md h1, .md h2, .md h3, .md h4, .md h5, .md h6 { margin: 16px 0 8px; line-height: 1.25; }
+  .md h1 { font-size: 1.5em; } .md h2 { font-size: 1.3em; } .md h3 { font-size: 1.15em; } .md h4, .md h5, .md h6 { font-size: 1em; }
+  .md p, .md ul, .md ol, .md blockquote, .md pre, .md div.table { margin: 8px 0; }
+  .md ul, .md ol { padding-left: 24px; }
+  .md blockquote { padding: 0 12px; border-left: 3px solid var(--border); color: var(--muted); }
+  .md code { font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--panel); border-radius: 3px; padding: 0 3px; }
+  .md pre { background: var(--panel); padding: 10px; border-radius: var(--radius); overflow: auto; white-space: pre-wrap; }
+  .md pre code { padding: 0; background: none; }
+  .md hr { border: 0; border-top: 1px solid var(--border); margin: 16px 0; }
+  .md div.table { overflow-x: auto; }
+  .md table { border-collapse: collapse; }
+  .md th, .md td { border: 1px solid var(--border); padding: 4px 8px; text-align: left; vertical-align: top; }
+  .md a { color: var(--accent); }
+  .md em.img { color: var(--muted); }
+  .md div.mark { background: rgba(0,130,201,.12); outline: 2px solid var(--accent); border-radius: 2px; margin: 0 -8px; padding: 0 8px; }
+</style>
+</head>
+<body>
+<div id="bar">
+  <div class="t"><span id="title">Record viewer</span><span id="kind"></span><output id="status">Waiting for the host…</output></div>
+  <button id="openLink" hidden>Open in Nextcloud</button>
+</div>
+<div id="pane"><div class="md" id="text" hidden></div></div>
+<script src="../_shared/bridge.js"></script>
+<script src="../_shared/markdown.js"></script>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const KINDS = { note: "Note", deck_card: "Deck card", news_item: "News item", mail_message: "Mail" };
+let hostCaps = {};
+
+function setStatus(text, err = false) { const s = $("status"); s.textContent = text; s.title = text; s.className = err ? "err" : ""; }
+
+function applyContext(c) {
+  const root = document.documentElement;
+  if (c.theme) root.dataset.theme = c.theme;
+  for (const [k, v] of Object.entries(c.styles?.variables || {})) if (v) root.style.setProperty(k, v);
+  const dims = c.containerDimensions || {};
+  root.style.setProperty("--h", (dims.height || Math.min(dims.maxHeight || 560, 560)) + "px");
+}
+
+// Records are markdown (notes, cards, mail bodies via html_to_markdown). The passage's
+// offsets count code points, like the server's Python str indexes; mdRender widens the
+// mark to whole lines so the passage's blocks still render.
+function openLink(url) {
+  mcpBridge.request("ui/open-link", { url }).catch((err) => setStatus(err.message, true));
+}
+function render(sc) {
+  $("title").textContent = sc.title || "";
+  $("kind").textContent = KINDS[sc.doc_type] || sc.doc_type || "";
+  const view = $("text");
+  view.classList.remove("plain");
+  const f = sc.focus;
+  mdRender.render(view, sc.text || "", { mark: f, onLink: hostCaps.openLinks ? openLink : null });
+  view.hidden = false;
+  const link = hostCaps.openLinks && sc.deep_link;
+  $("openLink").hidden = !link;
+  if (link) $("openLink").dataset.url = sc.deep_link;
+  const notes = [(sc.size ?? 0) + " characters"];
+  if (sc.truncated) notes.push("only the start is shown");
+  if (!f && sc.text != null) notes.push("no passage marked");
+  setStatus(notes.join(" · "));
+  // Centre the mark in the pane only; scrollIntoView would also scroll the host page.
+  const m = view.querySelector("div.mark");
+  if (m) { const p = $("pane"); p.scrollTop = m.offsetTop - p.offsetTop - p.clientHeight / 2 + m.offsetHeight / 2; }
+}
+
+function onToolResult(result) {
+  const sc = result?.structuredContent;
+  if (result?.isError || !sc) {
+    // No structured result (an error, or a host that drops it): show the text the model got.
+    $("text").classList.add("plain");
+    $("text").textContent = (result?.content || []).map((c) => c.text || "").join("\n");
+    $("text").hidden = false;
+    setStatus(result?.isError ? "Could not open the item." : "Opened without the record view's data.", !!result?.isError);
+    return;
+  }
+  render(sc);
+}
+
+$("openLink").onclick = () => openLink($("openLink").dataset.url);
+
+new ResizeObserver(() => {
+  mcpBridge.notify("ui/notifications/size-changed", { width: document.body.offsetWidth, height: document.body.offsetHeight });
+}).observe(document.body);
+
+let ctx = {};
+mcpBridge.connect(
+  { name: "nextcloud-record-viewer", version: "0.1.0" },
+  { availableDisplayModes: ["inline"] },
+  {
+    "ui/notifications/tool-input": (p) => setStatus("Opening " + (KINDS[p.arguments?.doc_type] || "item") + " " + (p.arguments?.doc_id ?? "") + "…"),
+    "ui/notifications/tool-result": onToolResult,
+    "ui/notifications/tool-cancelled": (p) => setStatus("Cancelled: " + (p.reason || ""), true),
+    "ui/notifications/host-context-changed": (p) => applyContext(Object.assign(ctx, p)),
+  },
+  (init) => {
+    ctx = init.hostContext || {};
+    hostCaps = init.hostCapabilities || {};
+    applyContext(ctx);
+  },
+).catch((err) => setStatus("Host handshake failed: " + err.message, true));
+</script>
+</body>
+</html>
