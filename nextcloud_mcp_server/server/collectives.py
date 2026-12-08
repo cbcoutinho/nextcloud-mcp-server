@@ -74,7 +74,9 @@ async def _page_policy(client: "NextcloudClient") -> FileAccessPolicy | None:
     try:
         return await configured_file_access_policy(client.webdav)
     except Exception as e:
-        logger.warning("EXCLUDED_TAGS / ALLOWED_TAGS lookup failed: %s", e)
+        logger.warning(
+            "EXCLUDED_TAGS / ALLOWED_TAGS lookup failed: %s", e, exc_info=True
+        )
         raise ToolError(
             "EXCLUDED_TAGS / ALLOWED_TAGS could not be checked, so the call was "
             "refused. Nothing was changed."
@@ -145,7 +147,10 @@ async def _check_collective_pages(
         ]
     except Exception as e:
         logger.warning(
-            "Could not list the pages of collective %s: %s", collective_id, e
+            "Could not list the pages of collective %s: %s",
+            collective_id,
+            e,
+            exc_info=True,
         )
         raise ToolError(
             f"The pages of collective {collective_id} could not be listed, so "

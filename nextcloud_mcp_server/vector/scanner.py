@@ -2148,6 +2148,7 @@ async def scan_collective_pages(
                                 scan_id,
                                 doc_id,
                                 e,
+                                exc_info=True,
                             )
                     continue
                 if path is None:
