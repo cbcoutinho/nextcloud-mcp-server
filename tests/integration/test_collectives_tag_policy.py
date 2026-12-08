@@ -1,10 +1,19 @@
-"""EXCLUDED_TAGS on a Collectives page, against a real Nextcloud with Collectives.
+"""EXCLUDED_TAGS / ALLOWED_TAGS on Collectives pages, against a real Nextcloud.
 
-Two pages are created and indexed through the MCP server; one page's ``.md``
-file is then tagged with a fresh system tag. With that tag in
-``EXCLUDED_TAGS``, ``collectives_get_page`` refuses the tagged page and still
-reads the other, and search verification drops the tagged page from the
-``collective_page`` results ``nc_semantic_search`` returned.
+A page's tags come from two sources: system tags on its ``.md`` file, and its
+Collectives tags. In one collective, pages are created and indexed through the
+MCP server, then tagged with fresh names:
+
+- one page's file gets an excluded system tag, another page gets a
+  Collectives tag with the excluded name. With that name in
+  ``EXCLUDED_TAGS``, ``collectives_get_page`` refuses both (and
+  ``collectives_remove_tag`` / ``collectives_trash_page`` refuse the
+  Collectives-tagged one), search verification drops both from the
+  ``collective_page`` results ``nc_semantic_search`` returned, and an
+  untagged page still reads;
+- one page's file gets an allowed system tag, another page a Collectives tag
+  with the allowed name. With that name in ``ALLOWED_TAGS`` both read, and the
+  untagged page is not found.
 
 ``EXCLUDED_TAGS`` is patched at the config layer, as in
 ``test_tag_exclusion.py``: the MCP container keeps its own environment, so the
@@ -57,7 +66,18 @@ async def _wait_until_searchable(nc_mcp_client, term: str) -> bool:
     return False
 
 
-async def test_excluded_tag_hides_a_collectives_page(
+async def _tag_page_file(nc_client: NextcloudClient, cid: int, page_id: int, tag):
+    """Assign system tag *tag* to the page's ``.md`` file; return the file id."""
+    raw = await nc_client.collectives.get_page(cid, page_id)
+    path = page_file_path(PageInfo(**raw))
+    assert path is not None
+    info = await nc_client.webdav.get_file_info(path)
+    assert info is not None
+    await nc_client.webdav.assign_tag_to_file(info["id"], tag["id"])
+    return info["id"]
+
+
+async def test_tags_from_either_source_hide_or_admit_a_collectives_page(
     nc_mcp_client, nc_client: NextcloudClient, mocker
 ):
     status = await nc_mcp_client.call_tool("nc_get_vector_sync_status", {})
@@ -71,24 +91,29 @@ async def test_excluded_tag_hides_a_collectives_page(
         pytest.skip("Collectives app not available")
 
     suffix = uuid.uuid4().hex[:12]
-    hidden_term, open_term = f"vexlorn{suffix}", f"brindal{suffix}"
-    tag_name = f"mcp-no-ai-{suffix}"
+    terms = {
+        "SysHidden": f"vexlorn{suffix}",
+        "ColHidden": f"quandrel{suffix}",
+        "Open": f"brindal{suffix}",
+        "SysAllowed": f"tormish{suffix}",
+        "ColAllowed": f"pellwick{suffix}",
+    }
+    excluded_name, allowed_name = f"mcp-no-ai-{suffix}", f"mcp-ai-ok-{suffix}"
     collective = await _call(
         nc_mcp_client,
         "collectives_create_collective",
         {"name": f"Tag Policy {suffix[-8:]}"},
     )
     cid = collective["id"]
-    tag = None
-    tagged_file_id = None
+    tagged_files: list[tuple[int, int]] = []  # (file id, system tag id)
     try:
         pages = await _call(
             nc_mcp_client, "collectives_get_pages", {"collective_id": cid}
         )
         landing_id = next(p["id"] for p in pages["pages"] if p["parentId"] == 0)
-        created = {}
-        for title, term in (("Hidden", hidden_term), ("Open", open_term)):
-            created[title] = await _call(
+        ids: dict[str, int] = {}
+        for title, term in terms.items():
+            created = await _call(
                 nc_mcp_client,
                 "collectives_create_page",
                 {
@@ -98,32 +123,51 @@ async def test_excluded_tag_hides_a_collectives_page(
                     "content": f"The ingest worker logs {term} on restart.",
                 },
             )
-        for term in (hidden_term, open_term):
-            if not await _wait_until_searchable(nc_mcp_client, term):
+            ids[title] = created["id"]
+
+        # Collectives tags (Collectives 3.1.0+), set through the MCP server
+        # while it runs with no tag policy.
+        col_tags = {}
+        for name in (excluded_name, allowed_name):
+            made = await nc_mcp_client.call_tool(
+                "collectives_create_tag",
+                {"collective_id": cid, "name": name, "color": ""},
+            )
+            if made.is_error:
+                pytest.skip("Collectives tags not available")
+            col_tags[name] = json.loads(made.content[0].text)["id"]
+        for title, name in (("ColHidden", excluded_name), ("ColAllowed", allowed_name)):
+            await _call(
+                nc_mcp_client,
+                "collectives_assign_tag",
+                {"collective_id": cid, "page_id": ids[title], "tag_id": col_tags[name]},
+            )
+
+        for title in ("SysHidden", "ColHidden"):
+            if not await _wait_until_searchable(nc_mcp_client, terms[title]):
                 pytest.skip(f"pages not indexed within {INDEX_TIMEOUT_SECONDS}s")
+        found_results = []
+        for title in ("SysHidden", "ColHidden"):
+            found = await _call(
+                nc_mcp_client,
+                "nc_semantic_search",
+                {
+                    "query": terms[title],
+                    "doc_types": ["collective_page"],
+                    "limit": 10,
+                },
+            )
+            assert any(r["id"] == ids[title] for r in found["results"])
+            found_results.extend(found["results"])
 
-        found = await _call(
-            nc_mcp_client,
-            "nc_semantic_search",
-            {"query": hidden_term, "doc_types": ["collective_page"], "limit": 10},
-        )
-        hidden_id = created["Hidden"]["id"]
-        open_id = created["Open"]["id"]
-        assert any(r["id"] == hidden_id for r in found["results"])
+        # System tags on the page files.
+        for title, name in (("SysHidden", excluded_name), ("SysAllowed", allowed_name)):
+            tag = await nc_client.webdav.get_or_create_tag(
+                name=name, user_visible=True, user_assignable=True
+            )
+            file_id = await _tag_page_file(nc_client, cid, ids[title], tag)
+            tagged_files.append((file_id, tag["id"]))
 
-        # Tag the hidden page's markdown file with a fresh system tag.
-        raw = await nc_client.collectives.get_page(cid, hidden_id)
-        path = page_file_path(PageInfo(**raw))
-        assert path is not None
-        info = await nc_client.webdav.get_file_info(path)
-        assert info is not None
-        tag = await nc_client.webdav.get_or_create_tag(
-            name=tag_name, user_visible=True, user_assignable=True
-        )
-        tagged_file_id = info["id"]
-        await nc_client.webdav.assign_tag_to_file(tagged_file_id, tag["id"])
-
-        mocker.patch(f"{TE}.get_excluded_tag_names", return_value=[tag_name])
         mocker.patch(
             "nextcloud_mcp_server.auth.scope_authorization.get_settings",
             return_value=SimpleNamespace(enable_login_flow=False),
@@ -137,14 +181,33 @@ async def test_excluded_tag_hides_a_collectives_page(
         tools = {t.name: t.fn for t in mcp._tool_manager.list_tools()}
         ctx = SimpleNamespace(request_context=SimpleNamespace())
 
-        with pytest.raises(ToolError, match="excluded tag"):
-            await tools["collectives_get_page"](
-                ctx=ctx, collective_id=cid, page_id=hidden_id
+        async def read(title: str):
+            return await tools["collectives_get_page"](
+                ctx=ctx, collective_id=cid, page_id=ids[title]
             )
-        readable = await tools["collectives_get_page"](
-            ctx=ctx, collective_id=cid, page_id=open_id
-        )
-        assert open_term in (readable.content or "")
+
+        # --- EXCLUDED_TAGS: either source hides the page ---
+        mocker.patch(f"{TE}.get_excluded_tag_names", return_value=[excluded_name])
+        for title in ("SysHidden", "ColHidden"):
+            with pytest.raises(ToolError, match="excluded tag"):
+                await read(title)
+        assert terms["Open"] in ((await read("Open")).content or "")
+
+        # Removing the Collectives tag that hides the page must not un-hide it.
+        with pytest.raises(ToolError, match="excluded tag"):
+            await tools["collectives_remove_tag"](
+                ctx=ctx,
+                collective_id=cid,
+                page_id=ids["ColHidden"],
+                tag_id=col_tags[excluded_name],
+            )
+        with pytest.raises(ToolError, match="excluded tag"):
+            await tools["collectives_trash_page"](
+                ctx=ctx, collective_id=cid, page_id=ids["ColHidden"]
+            )
+        raw = await nc_client.collectives.get_page(cid, ids["ColHidden"])
+        assert col_tags[excluded_name] in (raw.get("tags") or [])
+        assert not raw.get("trashTimestamp")
 
         results = [
             SearchResult(
@@ -155,11 +218,11 @@ async def test_excluded_tag_hides_a_collectives_page(
                 score=float(r.get("score") or 0.5),
                 metadata={"collective_id": cid},
             )
-            for r in found["results"]
+            for r in found_results
             if r.get("doc_type") == "collective_page"
         ] + [
             SearchResult(
-                id=str(open_id),
+                id=str(ids["Open"]),
                 doc_type="collective_page",
                 title="Open",
                 excerpt="",
@@ -171,13 +234,22 @@ async def test_excluded_tag_hides_a_collectives_page(
             nc_client, results, evict_on_missing=False, max_concurrent=5
         )
         kept_ids = {r.id for r in kept}
-        assert str(hidden_id) not in kept_ids
-        assert str(open_id) in kept_ids
+        assert str(ids["SysHidden"]) not in kept_ids
+        assert str(ids["ColHidden"]) not in kept_ids
+        assert str(ids["Open"]) in kept_ids
+
+        # --- ALLOWED_TAGS: an allowed name from either source admits the page ---
+        mocker.patch(f"{TE}.get_excluded_tag_names", return_value=[])
+        mocker.patch(f"{TE}.get_allowed_tag_names", return_value=[allowed_name])
+        for title in ("SysAllowed", "ColAllowed"):
+            assert terms[title] in ((await read(title)).content or "")
+        with pytest.raises(ToolError, match="File not found"):
+            await read("Open")
     finally:
         mocker.stopall()
-        if tag is not None and tagged_file_id is not None:
+        for file_id, tag_id in tagged_files:
             try:
-                await nc_client.webdav.remove_tag_from_file(tagged_file_id, tag["id"])
+                await nc_client.webdav.remove_tag_from_file(file_id, tag_id)
             except Exception as e:
                 logger.warning("failed to untag page file: %s", e)
         await nc_mcp_client.call_tool(
