@@ -268,6 +268,52 @@ class SaveDraftResponse(BaseResponse):
         description="The Mail app's confirmation that the draft was written to "
         "IMAP, e.g. 'Message moved to IMAP'",
     )
+    attachments: list[str] = Field(
+        default_factory=list,
+        description="File names of the attachments on the saved draft, as the "
+        "Mail app stored them",
+    )
+    message_id: int | None = Field(
+        None,
+        description="Database id of the saved draft in the Drafts mailbox "
+        "(usable with nc_mail_update_draft), or null when it could not be "
+        "identified with certainty; 'message' then says why",
+    )
+    message: str = Field(description="Human-readable summary")
+
+
+class UpdateDraftResponse(BaseResponse):
+    """Response model for replacing a draft with a revised one (nothing is sent)."""
+
+    account_id: int = Field(description="Mail account the draft belongs to")
+    old_message_id: int = Field(
+        description="Database id of the draft that was replaced"
+    )
+    old_draft_deleted: bool = Field(
+        description="Whether the old draft was removed from the Drafts mailbox "
+        "(moved to trash). False means both drafts now exist; see 'warnings'"
+    )
+    message_id: int | None = Field(
+        None,
+        description="Database id of the new draft, or null when it could not be "
+        "identified with certainty; 'message' then says why",
+    )
+    subject: str = Field(description="Subject of the new draft")
+    attachments: list[str] = Field(
+        default_factory=list,
+        description="File names of the attachments on the new draft, as the "
+        "Mail app stored them",
+    )
+    move_result: str | None = Field(
+        None,
+        description="The Mail app's confirmation that the new draft was written "
+        "to IMAP, e.g. 'Message moved to IMAP'",
+    )
+    warnings: list[str] = Field(
+        default_factory=list,
+        description="Things the caller should know about, e.g. that the old "
+        "draft could not be deleted",
+    )
     message: str = Field(description="Human-readable summary")
 
 

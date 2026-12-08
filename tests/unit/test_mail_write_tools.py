@@ -16,7 +16,7 @@ import httpx2
 import pytest
 from mcp.server.mcpserver import MCPServer
 from mcp.shared.exceptions import MCPError
-from nextcloud_client.mail import InvalidSearchFilter
+from nextcloud_client.mail import DraftAttachmentsMissing, InvalidSearchFilter
 from pydantic import ValidationError
 
 from nextcloud_mcp_server.models.auth import ALL_SUPPORTED_SCOPES
@@ -280,6 +280,7 @@ async def test_save_draft_parses_recipients_and_returns_a_typed_response(
         is_html=False,
         cc=[{"email": "bob@example.com"}],
         bcc=None,
+        attachments=None,
     )
     fake_mail.send_message.assert_not_awaited()
 
@@ -345,10 +346,24 @@ def test_save_draft_requires_only_the_draft_scope(mail_tools):
     assert list(mail_tools["nc_mail_save_draft"].fn._required_scopes) == ["mail.draft"]
 
 
+DRAFT_TOOLS = ("nc_mail_save_draft", "nc_mail_update_draft")
+
+
+def test_update_draft_requires_only_the_draft_scope(mail_tools):
+    """Revising a draft stands on mail.draft alone, like saving one."""
+    assert list(mail_tools["nc_mail_update_draft"].fn._required_scopes) == [
+        "mail.draft"
+    ]
+
+
 def test_no_other_mail_tool_accepts_the_draft_scope(mail_tools):
-    """mail.draft must not open up sending, moving or deleting mail."""
+    """mail.draft must not open up sending, moving or deleting mail.
+
+    nc_mail_update_draft deletes a message, but only the draft it verified
+    to be in the Drafts mailbox (see the update tests below).
+    """
     for name, tool in mail_tools.items():
-        if name != "nc_mail_save_draft":
+        if name not in DRAFT_TOOLS:
             assert "mail.draft" not in tool.fn._required_scopes, name
 
 
@@ -710,3 +725,585 @@ async def test_unknown_account_falls_back_with_a_warning(mail_tools, fake_mail, 
     kwargs = fake_mail.save_draft.await_args.kwargs
     assert (kwargs["body"], kwargs["is_html"]) == ("Hi", False)
     assert "not in the account list" in caplog.text
+
+
+# --- Draft attachments and ids ------------------------------------------------
+
+
+def _saved_with_attachments(*names: str) -> dict:
+    """``save_draft``'s result when Mail stored attachments named ``names``."""
+    saved = _saved_draft()
+    saved["draft"]["attachments"] = [
+        {"id": i, "type": "local", "fileName": name} for i, name in enumerate(names)
+    ]
+    return saved
+
+
+def _drafts_account(**overrides) -> dict:
+    return {
+        "id": 1,
+        "emailAddress": "me@example.com",
+        "editorMode": "plaintext",
+        "signature": "Me",
+        "draftsMailboxId": 9,
+        **overrides,
+    }
+
+
+def _listed(database_id: int, subject: str, date: int = 1_700_000_000) -> dict:
+    """A Drafts listing entry as ``MessagesController::index`` returns it."""
+    return {"databaseId": database_id, "subject": subject, "dateInt": date}
+
+
+async def test_save_draft_attaches_files_by_path(mail_tools, fake_mail):
+    """Files paths become Mail's ``cloud`` attachments, resolved from the Files root."""
+    fake_mail.save_draft.return_value = _saved_with_attachments("a.pdf", "b.png")
+
+    result = await _call(
+        mail_tools["nc_mail_save_draft"],
+        account_id=1,
+        to=[],
+        subject="s",
+        body="b",
+        attachments=["/Documents/a.pdf", "Photos/b.png"],
+    )
+
+    assert fake_mail.save_draft.await_args.kwargs["attachments"] == [
+        {"type": "cloud", "fileName": "/Documents/a.pdf"},
+        {"type": "cloud", "fileName": "Photos/b.png"},
+    ]
+    assert result.attachments == ["a.pdf", "b.png"]
+
+
+def test_save_draft_rejects_an_empty_attachment_path(mail_tools):
+    with pytest.raises(ValidationError):
+        _validated(
+            mail_tools["nc_mail_save_draft"],
+            account_id=1,
+            to=[],
+            subject="s",
+            body="b",
+            attachments=[""],
+        )
+
+
+async def test_save_draft_names_the_files_mail_left_out(mail_tools, fake_mail):
+    """Mail drops an unreadable file silently; the tool must not."""
+    fake_mail.save_draft.side_effect = DraftAttachmentsMissing(["/missing.pdf"])
+    kwargs = _validated(
+        mail_tools["nc_mail_save_draft"],
+        account_id=1,
+        to=[],
+        subject="s",
+        body="b",
+        attachments=["/ok.pdf", "/missing.pdf"],
+    )
+    save_draft = mail_tools["nc_mail_save_draft"].fn
+    ctx = _ctx()
+    with pytest.raises(MCPError) as exc_info:
+        await save_draft(ctx=ctx, **kwargs)
+
+    message = str(exc_info.value)
+    assert "'/missing.pdf'" in message
+    assert "'/ok.pdf'" not in message
+    assert "discarded" in message
+    assert "Nothing was sent" in message
+
+
+async def test_save_draft_returns_the_id_of_the_one_new_draft(mail_tools, fake_mail):
+    """The id that appears in the Drafts listing after the save is the draft's."""
+    fake_mail.list_accounts.return_value = [_drafts_account()]
+    fake_mail.save_draft.return_value = _saved_draft()
+    fake_mail.list_messages.side_effect = [
+        [_listed(5, "Offer"), _listed(6, "Other")],
+        [_listed(12, "Offer"), _listed(5, "Offer"), _listed(6, "Other")],
+    ]
+
+    result = await _call(
+        mail_tools["nc_mail_save_draft"],
+        account_id=1,
+        to=[],
+        subject="Offer",
+        body="b",
+        include_signature=False,
+        is_html=False,
+    )
+
+    assert result.message_id == 12
+    fake_mail.sync_mailbox.assert_awaited_once_with(9)
+    assert fake_mail.list_messages.await_args.args == (9,)
+    assert "could not be determined" not in result.message
+
+
+async def test_save_draft_gives_no_id_when_two_new_drafts_match(mail_tools, fake_mail):
+    """Two candidates: return no id rather than guess."""
+    fake_mail.list_accounts.return_value = [_drafts_account()]
+    fake_mail.save_draft.return_value = _saved_draft()
+    fake_mail.list_messages.side_effect = [
+        [],
+        [_listed(12, "Offer"), _listed(13, "Offer")],
+    ]
+
+    result = await _call(
+        mail_tools["nc_mail_save_draft"], account_id=1, to=[], subject="Offer", body="b"
+    )
+
+    assert result.message_id is None
+    assert "2 new drafts" in result.message
+    assert result.message.endswith("Nothing was sent.")
+
+
+async def test_save_draft_gives_no_id_for_a_full_oldest_first_listing(
+    mail_tools, fake_mail
+):
+    """Mail sorts by the user's preference; a full oldest-first page may miss it."""
+    fake_mail.list_accounts.return_value = [_drafts_account()]
+    fake_mail.save_draft.return_value = _saved_draft()
+    oldest_first = [_listed(i, "x", date=1_000 + i) for i in range(100)]
+    fake_mail.list_messages.side_effect = [
+        oldest_first,
+        [*oldest_first[1:], _listed(200, "Offer", date=5_000)],
+    ]
+
+    result = await _call(
+        mail_tools["nc_mail_save_draft"], account_id=1, to=[], subject="Offer", body="b"
+    )
+
+    assert result.message_id is None
+    assert "oldest first" in result.message
+
+
+async def test_save_draft_survives_a_failed_lookup(mail_tools, fake_mail, caplog):
+    """The draft is saved by then: a lookup failure is a note, not an error."""
+    fake_mail.list_accounts.return_value = [_drafts_account()]
+    fake_mail.save_draft.return_value = _saved_draft()
+    fake_mail.list_messages.return_value = []
+    fake_mail.sync_mailbox.side_effect = httpx2.ConnectError("boom")
+    caplog.set_level(logging.WARNING, logger="nextcloud_mcp_server.server.mail")
+
+    result = await _call(
+        mail_tools["nc_mail_save_draft"], account_id=1, to=[], subject="Offer", body="b"
+    )
+
+    assert result.success is True
+    assert result.message_id is None
+    assert "looking it up failed" in result.message
+    assert "Could not look up the new draft" in caplog.text
+
+
+# --- nc_mail_update_draft -------------------------------------------------------
+
+_PLAIN_SOURCE = (
+    "From: me@example.com\r\n"
+    "Subject: Offer\r\n"
+    "MIME-Version: 1.0\r\n"
+    "Content-Type: text/plain; charset=UTF-8\r\n"
+    "Content-Transfer-Encoding: quoted-printable\r\n"
+    "\r\n"
+    "Hello J=C3=BCrgen,\r\n"
+    "the offer is attached.\r\n"
+)
+
+
+def _source(content_type: str, payload: str) -> str:
+    return (
+        "From: me@example.com\r\nSubject: Offer\r\nMIME-Version: 1.0\r\n"
+        f"Content-Type: {content_type}\r\n\r\n{payload}"
+    )
+
+
+def _old_draft(**overrides) -> dict:
+    """``get_message_body`` for draft 77, in Drafts mailbox 9 of account 1."""
+    return {
+        "databaseId": 77,
+        "accountId": 1,
+        "mailboxId": 9,
+        "uid": 501,
+        "subject": "Offer",
+        "hasHtmlBody": False,
+        "body": "display-ready, never reused",
+        "to": [{"label": "Alice", "email": "alice@example.com"}],
+        "cc": [],
+        "bcc": [{"label": "audit@example.com", "email": "audit@example.com"}],
+        "attachments": [
+            {"id": "2", "fileName": "offer.pdf"},
+            {"id": "3", "fileName": "terms.pdf"},
+        ],
+        "inlineAttachments": [],
+        **overrides,
+    }
+
+
+@pytest.fixture
+def old_draft(fake_mail):
+    """Set ``fake_mail`` up with draft 77 and a Drafts listing that finds 88."""
+    fake_mail.get_message_body.return_value = _old_draft()
+    fake_mail.get_message_raw.return_value = _PLAIN_SOURCE
+    fake_mail.list_accounts.return_value = [_drafts_account()]
+    fake_mail.save_draft.return_value = _saved_with_attachments(
+        "offer.pdf", "terms.pdf"
+    )
+    fake_mail.list_messages.side_effect = [
+        [_listed(77, "Offer")],
+        [_listed(88, "Offer"), _listed(77, "Offer")],
+    ]
+    return fake_mail
+
+
+async def _update(mail_tools, **arguments):
+    return await _call(mail_tools["nc_mail_update_draft"], **arguments)
+
+
+async def test_update_draft_refuses_a_message_outside_drafts(mail_tools, old_draft):
+    """The tool deletes the message it revises, so only drafts may be passed."""
+    old_draft.get_message_body.return_value = _old_draft(mailboxId=3)  # INBOX
+    kwargs = _validated(
+        mail_tools["nc_mail_update_draft"], message_id=77, subject="Changed"
+    )
+    update = mail_tools["nc_mail_update_draft"].fn
+    ctx = _ctx()
+    with pytest.raises(MCPError) as exc_info:
+        await update(ctx=ctx, **kwargs)
+
+    message = str(exc_info.value)
+    assert "not in the Drafts mailbox" in message
+    assert "Nothing was changed" in message
+    old_draft.save_draft.assert_not_awaited()
+    old_draft.delete_message.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "account",
+    [
+        pytest.param(_drafts_account(draftsMailboxId=None), id="no-drafts-mailbox"),
+        pytest.param(_drafts_account(id=2), id="account-not-listed"),
+    ],
+)
+async def test_update_draft_refuses_when_drafts_cannot_be_verified(
+    mail_tools, old_draft, account
+):
+    old_draft.list_accounts.return_value = [account]
+    kwargs = _validated(mail_tools["nc_mail_update_draft"], message_id=77, subject="x")
+    update = mail_tools["nc_mail_update_draft"].fn
+    ctx = _ctx()
+    with pytest.raises(MCPError, match="Nothing was changed"):
+        await update(ctx=ctx, **kwargs)
+
+    old_draft.save_draft.assert_not_awaited()
+    old_draft.delete_message.assert_not_awaited()
+
+
+async def test_update_draft_reports_an_unknown_message(mail_tools, old_draft):
+    """Mail answers 403 for an id it does not know."""
+    request = httpx2.Request("GET", "http://test.local/apps/mail/api/messages/77/body")
+    old_draft.get_message_body.side_effect = httpx2.HTTPStatusError(
+        "403", request=request, response=httpx2.Response(403, request=request)
+    )
+    kwargs = _validated(mail_tools["nc_mail_update_draft"], message_id=77, subject="x")
+    update = mail_tools["nc_mail_update_draft"].fn
+    ctx = _ctx()
+    with pytest.raises(MCPError, match="Message 77 not found"):
+        await update(ctx=ctx, **kwargs)
+
+    old_draft.delete_message.assert_not_awaited()
+
+
+async def test_update_draft_without_changes_is_an_error(mail_tools, old_draft):
+    update = mail_tools["nc_mail_update_draft"].fn
+    ctx = _ctx()
+    with pytest.raises(MCPError, match="No changes given"):
+        await update(message_id=77, ctx=ctx)
+
+    assert old_draft.mock_calls == []
+
+
+async def test_update_draft_saves_then_deletes_the_old_draft(mail_tools, old_draft):
+    """Order matters: the old draft may only go once the new one is on IMAP."""
+    result = await _update(mail_tools, message_id=77, subject="Offer v2")
+
+    names = [c[0] for c in old_draft.mock_calls]
+    assert names.index("save_draft") < names.index("delete_message")
+    old_draft.delete_message.assert_awaited_once_with(77)
+    assert result.old_message_id == 77
+    assert result.old_draft_deleted is True
+    assert result.warnings == []
+    assert result.subject == "Offer v2"
+    assert result.message.endswith("Nothing was sent.")
+    old_draft.send_message.assert_not_awaited()
+
+
+async def test_update_draft_keeps_what_is_not_given(mail_tools, old_draft):
+    """Body from the stored source, recipients and attachments from the draft."""
+    await _update(mail_tools, message_id=77, subject="Offer v2")
+
+    kwargs = old_draft.save_draft.await_args.kwargs
+    assert kwargs["account_id"] == 1
+    assert kwargs["subject"] == "Offer v2"
+    # Decoded from quoted-printable, with LF line ends; not the display body.
+    assert kwargs["body"] == "Hello Jürgen,\nthe offer is attached.\n"
+    assert kwargs["is_html"] is False
+    assert kwargs["to"] == [{"email": "alice@example.com", "label": "Alice"}]
+    assert kwargs["cc"] is None
+    assert kwargs["bcc"] == [{"email": "audit@example.com"}]
+    assert kwargs["attachments"] == [
+        {
+            "type": "message-attachment",
+            "mailboxId": 9,
+            "uid": 501,
+            "id": "2",
+            "fileName": "offer.pdf",
+        },
+        {
+            "type": "message-attachment",
+            "mailboxId": 9,
+            "uid": 501,
+            "id": "3",
+            "fileName": "terms.pdf",
+        },
+    ]
+
+
+async def test_update_draft_removes_and_adds_attachments(mail_tools, old_draft):
+    old_draft.save_draft.return_value = _saved_with_attachments("offer.pdf", "new.pdf")
+
+    result = await _update(
+        mail_tools,
+        message_id=77,
+        remove_attachments=["terms.pdf"],
+        add_attachments=["/Documents/new.pdf"],
+    )
+
+    specs = old_draft.save_draft.await_args.kwargs["attachments"]
+    assert [(s["type"], s["fileName"]) for s in specs] == [
+        ("message-attachment", "offer.pdf"),
+        ("cloud", "/Documents/new.pdf"),
+    ]
+    assert result.attachments == ["offer.pdf", "new.pdf"]
+
+
+async def test_update_draft_refuses_an_unknown_attachment_to_remove(
+    mail_tools, old_draft
+):
+    """A typo must not quietly keep the attachment the user wanted gone."""
+    kwargs = _validated(
+        mail_tools["nc_mail_update_draft"],
+        message_id=77,
+        remove_attachments=["term.pdf"],
+    )
+    update = mail_tools["nc_mail_update_draft"].fn
+    ctx = _ctx()
+    with pytest.raises(MCPError, match="no attachment named 'term.pdf'"):
+        await update(ctx=ctx, **kwargs)
+
+    old_draft.save_draft.assert_not_awaited()
+
+
+async def test_update_draft_leaves_the_old_draft_when_attachments_go_missing(
+    mail_tools, old_draft
+):
+    old_draft.save_draft.side_effect = DraftAttachmentsMissing(["/gone.pdf"])
+    kwargs = _validated(
+        mail_tools["nc_mail_update_draft"],
+        message_id=77,
+        add_attachments=["/gone.pdf"],
+    )
+    update = mail_tools["nc_mail_update_draft"].fn
+    ctx = _ctx()
+    with pytest.raises(MCPError) as exc_info:
+        await update(ctx=ctx, **kwargs)
+
+    message = str(exc_info.value)
+    assert "'/gone.pdf'" in message
+    assert "old draft is unchanged" in message
+    old_draft.delete_message.assert_not_awaited()
+
+
+async def test_update_draft_keeps_the_old_draft_when_the_save_fails(
+    mail_tools, old_draft
+):
+    old_draft.save_draft.side_effect = httpx2.ConnectError("boom")
+    kwargs = _validated(mail_tools["nc_mail_update_draft"], message_id=77, body="new")
+    update = mail_tools["nc_mail_update_draft"].fn
+    ctx = _ctx()
+    with pytest.raises(MCPError, match="Nothing was changed. Nothing was sent."):
+        await update(ctx=ctx, **kwargs)
+
+    old_draft.delete_message.assert_not_awaited()
+
+
+async def test_update_draft_warns_when_the_old_draft_cannot_be_deleted(
+    mail_tools, old_draft
+):
+    """The revision is saved: report both drafts instead of failing."""
+    request = httpx2.Request("DELETE", "http://test.local/apps/mail/api/messages/77")
+    old_draft.delete_message.side_effect = httpx2.HTTPStatusError(
+        "500", request=request, response=httpx2.Response(500, request=request)
+    )
+
+    result = await _update(mail_tools, message_id=77, subject="Offer v2")
+
+    assert result.success is True
+    assert result.old_draft_deleted is False
+    assert result.message_id is None  # the old subject no longer matches
+    assert len(result.warnings) == 1
+    assert "message_id 77" in result.warnings[0]
+    assert "both drafts now exist" in result.warnings[0]
+    assert "still there" in result.message
+
+
+async def test_update_draft_returns_the_new_id(mail_tools, old_draft):
+    """The replaced draft is never taken for the new one, even with its subject."""
+    result = await _update(mail_tools, message_id=77, body="new text")
+
+    assert result.message_id == 88
+    assert old_draft.list_messages.await_args.args == (9,)
+
+
+async def test_update_draft_warning_names_both_ids(mail_tools, old_draft):
+    request = httpx2.Request("DELETE", "http://test.local/apps/mail/api/messages/77")
+    old_draft.delete_message.side_effect = httpx2.HTTPStatusError(
+        "500", request=request, response=httpx2.Response(500, request=request)
+    )
+
+    result = await _update(mail_tools, message_id=77, body="new text")
+
+    assert "message_id 77" in result.warnings[0]
+    assert "message_id 88" in result.warnings[0]
+
+
+async def test_update_draft_reuses_a_stored_html_body(mail_tools, old_draft):
+    """The HTML alternative is kept as stored, not the sanitized display body."""
+    html_part = "<html><body><p>Hi <b>there</b></p></body></html>"
+    old_draft.get_message_body.return_value = _old_draft(hasHtmlBody=True)
+    old_draft.get_message_raw.return_value = _source(
+        'multipart/alternative; boundary="b"',
+        "--b\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nHi there\r\n"
+        f"--b\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n{html_part}\r\n"
+        "--b--\r\n",
+    )
+
+    await _update(mail_tools, message_id=77, subject="x")
+
+    kwargs = old_draft.save_draft.await_args.kwargs
+    assert kwargs["body"].strip() == html_part
+    assert kwargs["is_html"] is True
+
+
+async def test_update_draft_keeps_non_ascii_in_an_8bit_body(mail_tools, old_draft):
+    """Mail stores UTF-8 drafts as 8bit; umlauts must survive the reuse."""
+    old_draft.get_message_body.return_value = _old_draft()
+    old_draft.get_message_raw.return_value = (
+        "From: me@example.com\r\nSubject: Offer\r\nMIME-Version: 1.0\r\n"
+        "Content-Type: text/plain; charset=UTF-8\r\n"
+        "Content-Transfer-Encoding: 8bit\r\n\r\nBitte löschen, Grüße\r\n"
+    )
+
+    await _update(mail_tools, message_id=77, subject="x")
+
+    kwargs = old_draft.save_draft.await_args.kwargs
+    assert kwargs["body"].strip() == "Bitte löschen, Grüße"
+    assert "�" not in kwargs["body"]
+
+
+@pytest.mark.parametrize(
+    ("source", "reason"),
+    [
+        pytest.param(None, "no source", id="no-source"),
+        pytest.param(
+            _source("text/plain; charset=UTF-8; format=flowed", "soft \r\nbreak\r\n"),
+            "format=flowed",
+            id="flowed",
+        ),
+        pytest.param(
+            _source("text/html; charset=UTF-8", '<img src="cid:logo@x">'),
+            "inline images",
+            id="cid",
+        ),
+        pytest.param(
+            _source("application/pkcs7-mime; smime-type=enveloped-data", "AAAA"),
+            "no plain-text or HTML body",
+            id="encrypted",
+        ),
+    ],
+)
+async def test_update_draft_refuses_a_body_it_cannot_keep(
+    mail_tools, old_draft, source, reason
+):
+    """Without ``body``, a draft whose stored body would not survive is refused."""
+    old_draft.get_message_raw.return_value = source
+    kwargs = _validated(mail_tools["nc_mail_update_draft"], message_id=77, subject="x")
+    update = mail_tools["nc_mail_update_draft"].fn
+    ctx = _ctx()
+    with pytest.raises(MCPError) as exc_info:
+        await update(ctx=ctx, **kwargs)
+
+    message = str(exc_info.value)
+    assert reason in message
+    assert "Pass body" in message
+    old_draft.save_draft.assert_not_awaited()
+    old_draft.delete_message.assert_not_awaited()
+
+
+async def test_update_draft_with_a_new_body_skips_the_source(mail_tools, old_draft):
+    """A given body keeps the draft's format: plain text is converted for HTML."""
+    old_draft.get_message_body.return_value = _old_draft(hasHtmlBody=True)
+
+    await _update(mail_tools, message_id=77, body="a & b\nc")
+
+    old_draft.get_message_raw.assert_not_awaited()
+    kwargs = old_draft.save_draft.await_args.kwargs
+    assert kwargs["body"] == "a &amp; b<br>c"
+    assert kwargs["is_html"] is True
+
+
+async def test_update_draft_refuses_a_format_change_without_a_body(
+    mail_tools, old_draft
+):
+    kwargs = _validated(mail_tools["nc_mail_update_draft"], message_id=77, is_html=True)
+    update = mail_tools["nc_mail_update_draft"].fn
+    ctx = _ctx()
+    with pytest.raises(MCPError, match="is_html differs"):
+        await update(ctx=ctx, **kwargs)
+
+    old_draft.save_draft.assert_not_awaited()
+
+
+async def test_update_draft_appends_the_signature_only_on_request(
+    mail_tools, old_draft
+):
+    await _update(mail_tools, message_id=77, body="Hi")
+    assert old_draft.save_draft.await_args.kwargs["body"] == "Hi"
+
+    old_draft.list_messages.side_effect = None
+    old_draft.list_messages.return_value = []
+    await _update(mail_tools, message_id=77, body="Hi", include_signature=True)
+    assert old_draft.save_draft.await_args.kwargs["body"] == "Hi\n\n-- \nMe"
+
+
+async def test_update_draft_warns_about_dropped_inline_images(mail_tools, old_draft):
+    old_draft.get_message_body.return_value = _old_draft(
+        hasHtmlBody=True, inlineAttachments=[{"id": "4", "fileName": "logo.png"}]
+    )
+
+    result = await _update(mail_tools, message_id=77, body="<p>new</p>")
+
+    assert any("inline image" in w for w in result.warnings)
+    specs = old_draft.save_draft.await_args.kwargs["attachments"]
+    assert "logo.png" not in [s["fileName"] for s in specs]
+
+
+def test_update_draft_annotations_and_description(mail_tools):
+    """It replaces a draft (destructive) and cannot be retried with the same id."""
+    tool = mail_tools["nc_mail_update_draft"]
+
+    assert tool.title == "Update Mail Draft"
+    assert tool.annotations.read_only_hint is not True
+    assert tool.annotations.destructive_hint is True
+    assert tool.annotations.idempotent_hint is False
+    assert tool.annotations.open_world_hint is True
+    assert "WITHOUT sending" in tool.description
+
+
+def test_update_draft_has_no_ai_marker_parameter(mail_tools):
+    params = mail_tools["nc_mail_update_draft"].parameters["properties"]
+    assert not any("ai" in name.split("_") for name in params)
