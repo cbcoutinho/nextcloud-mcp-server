@@ -33,6 +33,8 @@ services:
     volumes:
       - nextcloud:/var/www/html
       - ./app-hooks:/docker-entrypoint-hooks.d:ro
+      # Also serve Nextcloud at /nextcloud for the `subpath` tests (GH #2100).
+      - ./tests/fixtures/apache-subpath.conf:/etc/apache2/conf-enabled/nextcloud-subpath.conf:ro
       # oidc and astrolabe install from the app store. To develop against an
       # unreleased build, mount it in a local docker-compose.override.yml, e.g.
       # ./third_party/oidc:/opt/apps/oidc:ro (outside /var/www/html to avoid

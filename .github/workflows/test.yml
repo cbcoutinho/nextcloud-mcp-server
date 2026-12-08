@@ -169,6 +169,7 @@ jobs:
         nextcloud_version:
           - "33"
           - "34"
+          - "35"
         mode:
           - "single-user"
           - "multi-user-basic"
@@ -176,6 +177,13 @@ jobs:
           - "keycloak"
           - "ldap"
           - "login-flow-ldap"
+          - "subpath"
+        # The subfolder (/nextcloud) lane (GH #2100) runs on one version only.
+        exclude:
+          - nextcloud_version: "33"
+            mode: "subpath"
+          - nextcloud_version: "34"
+            mode: "subpath"
         include:
           # Version-specific image pins — Renovate updates these via customManagers in renovate.json
           # Each entry is pinned to its major version (e.g., NC 33 only gets 33.x updates)
@@ -193,6 +201,8 @@ jobs:
           # green on a re-run.
           - nextcloud_version: "34"
             nextcloud_image: "docker.io/library/nextcloud:34.0.6@sha256:143c5910670b7364debbbbe99a82924d96dfe0a5fcc00c2c8639b366ffc4916c"
+          - nextcloud_version: "35"
+            nextcloud_image: "docker.io/library/nextcloud:35.0.3@sha256:8b59ac6b521409e84ae084429f1cc9e4b381aa39d836ac38f7a03e9fb913fd9f"
 
           # Mode-specific properties
           - mode: single-user
@@ -269,6 +279,18 @@ jobs:
             wait-port: 8004
             mcp-internal-url: "http://mcp-login-flow:8004"
             needs-playwright: true
+            extra-args: ""
+
+          # Nextcloud served from a subfolder (GH #2100): the `app` container
+          # also serves it at /nextcloud through an Apache Alias
+          # (tests/fixtures/apache-subpath.conf), and the `subpath` tests point
+          # a client there. NC 35 only (see `exclude`).
+          - mode: subpath
+            profile: single-user
+            markers: "subpath"
+            wait-port: 8000
+            mcp-internal-url: "http://mcp:8000"
+            needs-playwright: false
             extra-args: ""
 
     name: integration (${{ matrix.mode }} / nc${{ matrix.nextcloud_version }})
