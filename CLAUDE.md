@@ -668,7 +668,9 @@ card (Deck board 11) — never leave the gap silent.
 Known gaps (tracked on board 11):
 
 - Provider verification currently covers only the **public** endpoints
-  (`/api/v1/status`, `/api/v1/vector-sync/status`). The authenticated surface
+  (`/api/v1/status`, `/api/v1/vector-sync/status`) and the webhook ingress
+  (`POST /webhooks/nextcloud`, state `the webhook ingress is configured`; the
+  verifier sends `PACT_WEBHOOK_SECRET` as the bearer). The authenticated surface
   (`/search`, `/apps`, `/chunk-context`,
   `/vector-sync/purge`, per-user app-password/session routes) is **unverified**
   pending the ADR-029 phase-4 Bearer-token/provider-state hook.
