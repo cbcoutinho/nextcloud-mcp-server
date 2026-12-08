@@ -118,7 +118,8 @@ Use the authenticated **SonarQube CLI** (`sonar`, on `PATH` via
     Server code builds clients with `**nextcloud_client_kwargs()` or
     `nextcloud_client_from_env()` (both in `nextcloud_mcp_server/http.py`). A
     bare `NextcloudClient(...)` in server code ignores `NEXTCLOUD_VERIFY_SSL`,
-    `NEXTCLOUD_CA_BUNDLE` and `NEXTCLOUD_HTTP_KEEPALIVE`.
+    `NEXTCLOUD_CA_BUNDLE`, `NEXTCLOUD_HTTP_KEEPALIVE` and
+    `NEXTCLOUD_HTTP_MAX_CONNECTIONS`.
   - Metrics and traces go through `nextcloud_client.instrumentation.hooks` (no-op by
     default). `observability/metrics.py` installs the server's implementation.
     Add a hook method rather than importing `observability` from a client.

@@ -50,24 +50,41 @@ def nextcloud_httpx_client(**kwargs: Any) -> httpx2.AsyncClient:
     return httpx2.AsyncClient(**kwargs)
 
 
+#: Default cap on open connections in one Nextcloud transport. A transport is
+#: shared by every client on the event loop (see ``loop_shared``), so this caps
+#: the whole process, not one user: httpx2's own default (100 connections, 20
+#: kept alive) would queue concurrent users on the pool timeout.
+DEFAULT_MAX_CONNECTIONS = 200
+
+
 def nextcloud_httpx_transport(
-    *, keepalive: bool = True, **kwargs: Any
+    *,
+    keepalive: bool = True,
+    max_connections: int = DEFAULT_MAX_CONNECTIONS,
+    **kwargs: Any,
 ) -> httpx2.AsyncHTTPTransport:
     """Create an httpx2.AsyncHTTPTransport for Nextcloud.
 
-    With ``keepalive=False`` the transport is built with
-    ``Limits(max_keepalive_connections=0)``, so every request opens a fresh
-    connection instead of reusing a pooled keep-alive one. This stops a
-    truncated or desynced response from poisoning a pooled connection and
-    silently returning empty bytes on later reads (see #965). A
+    The pool opens up to ``max_connections`` connections and, with keep-alive
+    on, may keep every one of them for reuse. With ``keepalive=False`` the
+    transport is built with ``max_keepalive_connections=0``, so every request
+    opens a fresh connection instead of reusing a pooled keep-alive one. This
+    stops a truncated or desynced response from poisoning a pooled connection
+    and silently returning empty bytes on later reads (see #965). A
     caller-supplied ``limits`` kwarg takes precedence.
 
     Args:
         keepalive: Whether pooled connections may be reused.
+        max_connections: Cap on open connections in the pool.
         **kwargs: Forwarded to ``httpx2.AsyncHTTPTransport()``.
     """
-    if not keepalive:
-        kwargs.setdefault("limits", httpx2.Limits(max_keepalive_connections=0))
+    kwargs.setdefault(
+        "limits",
+        httpx2.Limits(
+            max_connections=max_connections,
+            max_keepalive_connections=max_connections if keepalive else 0,
+        ),
+    )
     return httpx2.AsyncHTTPTransport(**kwargs)
 
 
@@ -90,6 +107,12 @@ def loop_shared(key: Hashable, make: Callable[[], T]) -> T:
     request. The key carries every setting the pool was built with. Without
     a running loop (a client built in sync code) there is nothing to share
     with, so the caller gets a fresh one.
+
+    shortcut: pools are never evicted while their loop lives. In production
+    the key is stable (the server caches its TLS settings), so this is one
+    pool per setting. A path that rebuilds an ``SSLContext`` each time
+    (``_clear_settings_caches`` in tests, a CLI override) leaves the old pool
+    behind until the loop ends.
     """
     # asyncio, not anyio: pooled connections belong to an asyncio loop, and
     # anyio exposes no loop object to key on. Under another anyio backend no
@@ -120,7 +143,9 @@ class Unclosable:
         return getattr(self._session, name)
 
     async def close(self) -> None:
-        pass
+        # The shared pool outlives every per-request client.
+        return None
 
     async def aclose(self) -> None:
-        pass
+        # The shared pool outlives every per-request client.
+        return None

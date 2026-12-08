@@ -6,6 +6,7 @@ import inspect
 import logging
 import re
 import ssl
+import time
 import uuid
 from http.cookiejar import DefaultCookiePolicy
 from typing import Any
@@ -45,12 +46,18 @@ logger = logging.getLogger(__name__)
 # the win is already had after a handful run in parallel.
 CALENDAR_FANOUT = 8
 
-# Calendar home per (base URL, credential identity), discovered once per process.
-# A client is built per request in the multi-user modes, so without this every
-# tool call repeated the two sequential principal PROPFINDs before its own
-# requests. The home of an account does not move; a discovery that falls back
-# to the username path is not kept, so it is tried again on the next client.
-_CALENDAR_HOMES: dict[tuple[str, str], str] = {}
+# Calendar home per (base URL, credential identity), with the time it was
+# discovered. A client is built per request in the multi-user modes, so without
+# this every tool call repeated the two sequential principal PROPFINDs before
+# its own requests. A discovery that falls back to the username path is not
+# kept, so it is tried again on the next client.
+_CALENDAR_HOMES: dict[tuple[str, str], tuple[str, float]] = {}
+
+# How long a discovered calendar home is reused, in seconds. A home can move
+# when an account's UID changes (a user_ldap remap, or a user deleted and
+# recreated through user_oidc); after this long the next client discovers it
+# again instead of using the old home until a restart.
+CALENDAR_HOME_TTL = 300.0
 
 # Per-calendar event cap when computing availability. The default listing cap
 # of 50 is fine for "show me what's on", but availability has to see *every*
@@ -613,6 +620,11 @@ class CalendarClient:
             ),
             lambda: Unclosable(own),
         )
+        # caldav replaces this session in one place: the HTTP/2 retry after a
+        # 401 (``await self.close(); self._create_session()``) gives this one
+        # client a session of its own, neither shared nor cookie-refusing. It
+        # only happens when multiplexing was auto-detected, and only for that
+        # client.
         # Same rule as AsyncDisableCookieTransport on the httpx2 client: every
         # request already authenticates, and a Nextcloud session cookie makes
         # the server answer this client's requests one at a time (PHP holds the
@@ -682,8 +694,9 @@ class CalendarClient:
         """Discover and cache the authenticated user's CalDAV calendar home."""
         if self._principal_resolved:
             return
-        if (known := _CALENDAR_HOMES.get(self._home_key)) is not None:
-            self._calendar_home_url = known
+        known = _CALENDAR_HOMES.get(self._home_key)
+        if known is not None and time.monotonic() - known[1] < CALENDAR_HOME_TTL:
+            self._calendar_home_url = known[0]
             self._principal_resolved = True
             return
 
@@ -698,7 +711,7 @@ class CalendarClient:
             if calendar_home_url:
                 self._calendar_home_url = calendar_home_url
                 self._principal_resolved = True
-                _CALENDAR_HOMES[self._home_key] = calendar_home_url
+                _CALENDAR_HOMES[self._home_key] = (calendar_home_url, time.monotonic())
                 return
 
             principal_url = getattr(principal, "url", None)
@@ -710,7 +723,10 @@ class CalendarClient:
                     f"{self.base_url}/remote.php/dav/calendars/{principal_id}/"
                 )
                 self._principal_resolved = True
-                _CALENDAR_HOMES[self._home_key] = self._calendar_home_url
+                _CALENDAR_HOMES[self._home_key] = (
+                    self._calendar_home_url,
+                    time.monotonic(),
+                )
         except (caldav_error.DAVError, httpx2.HTTPError, ValueError) as e:
             logger.warning(
                 "CalDAV principal discovery failed; using username path: %s", e

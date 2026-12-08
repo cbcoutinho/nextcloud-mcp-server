@@ -111,6 +111,7 @@ _DEFAULTS: dict[str, Any] = {
     "nextcloud_verify_ssl": True,
     "nextcloud_ca_bundle": None,
     "nextcloud_http_keepalive": True,
+    "nextcloud_http_max_connections": 200,
     "nextcloud_mcp_server_url": None,
     "nextcloud_resource_uri": None,
     "nextcloud_public_issuer_url": None,
@@ -798,6 +799,7 @@ _dynaconf = Dynaconf(
         Validator("INGEST_TRANSIENT_MAX_ATTEMPTS", gte=1),
         Validator("INGEST_RECLAIM_RETRY_DELAY_SECONDS", gte=0),
         Validator("OIDC_DISCOVERY_MAX_ATTEMPTS", gte=1),
+        Validator("NEXTCLOUD_HTTP_MAX_CONNECTIONS", gte=1),
         Validator("OIDC_DISCOVERY_BACKOFF_BASE", gte=0),
         Validator("OIDC_DISCOVERY_BACKOFF_MAX", gte=0),
         Validator("OFFICE_CAPTION_MAX_IMAGES", gte=0),
@@ -1317,6 +1319,11 @@ class Settings:
     # precedent and prevents a truncated/desynced response from poisoning a
     # pooled connection on flaky CDN/WAN paths (see #965).
     nextcloud_http_keepalive: bool = True
+
+    # Cap on open connections in the Nextcloud httpx2 pool. One pool serves
+    # every client on the event loop, so this caps the whole process across
+    # users, not a single client (NEXTCLOUD_HTTP_MAX_CONNECTIONS).
+    nextcloud_http_max_connections: int = 200
 
     # Postgres connection pool sizing — DEPRECATED, retained for
     # backward compatibility. The psycopg engine switched to NullPool
@@ -2741,6 +2748,17 @@ def get_nextcloud_http_keepalive() -> bool:
     return get_settings().nextcloud_http_keepalive
 
 
+@functools.cache
+def get_nextcloud_http_max_connections() -> int:
+    """Return the cap on open connections in the shared Nextcloud pool.
+
+    One pool serves every Nextcloud client on the event loop, so this caps
+    concurrent requests to Nextcloud for the whole process
+    (NEXTCLOUD_HTTP_MAX_CONNECTIONS, default 200).
+    """
+    return get_settings().nextcloud_http_max_connections
+
+
 def _clear_settings_caches() -> None:
     """Drop memoized settings/SSL/keepalive so the next read re-resolves dynaconf.
 
@@ -2750,6 +2768,7 @@ def _clear_settings_caches() -> None:
     _build_settings.cache_clear()
     get_nextcloud_ssl_verify.cache_clear()
     get_nextcloud_http_keepalive.cache_clear()
+    get_nextcloud_http_max_connections.cache_clear()
     # _warn_unknown_env_vars is deliberately NOT cleared: it is a once-per-process
     # advisory, and re-arming it here would re-log the same warning on every CLI
     # override and every test reload.

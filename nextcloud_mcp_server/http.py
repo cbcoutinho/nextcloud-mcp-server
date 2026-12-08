@@ -2,7 +2,8 @@
 
 All outbound connections to Nextcloud (API calls, OIDC endpoints) should use
 these factories, so they get consistent TLS settings from the environment
-(NEXTCLOUD_VERIFY_SSL, NEXTCLOUD_CA_BUNDLE, NEXTCLOUD_HTTP_KEEPALIVE). They wrap
+(NEXTCLOUD_VERIFY_SSL, NEXTCLOUD_CA_BUNDLE, NEXTCLOUD_HTTP_KEEPALIVE,
+NEXTCLOUD_HTTP_MAX_CONNECTIONS). They wrap
 the configuration-free factories in ``nextcloud_client.http``.
 """
 
@@ -17,6 +18,7 @@ from nextcloud_client.http import nextcloud_httpx_client as _nextcloud_httpx_cli
 from .config import (
     cfg,
     get_nextcloud_http_keepalive,
+    get_nextcloud_http_max_connections,
     get_nextcloud_ssl_verify,
     get_settings,
 )
@@ -27,22 +29,25 @@ logger = logging.getLogger(__name__)
 class NextcloudClientKwargs(TypedDict):
     verify: bool | ssl.SSLContext
     keepalive: bool
+    max_connections: int
 
 
 def nextcloud_client_kwargs() -> NextcloudClientKwargs:
-    """The configured TLS and keep-alive settings for a ``NextcloudClient``.
+    """The configured TLS and connection-pool settings for a ``NextcloudClient``.
 
     Every server-side ``NextcloudClient(...)`` / ``NextcloudClient.from_token(...)``
     splats this in. The client defaults to verifying TLS against the system CAs
     with keep-alive on, so a missed call site ignores ``NEXTCLOUD_VERIFY_SSL``,
-    ``NEXTCLOUD_CA_BUNDLE`` and ``NEXTCLOUD_HTTP_KEEPALIVE``.
+    ``NEXTCLOUD_CA_BUNDLE``, ``NEXTCLOUD_HTTP_KEEPALIVE`` and
+    ``NEXTCLOUD_HTTP_MAX_CONNECTIONS``.
 
-    Both settings are read eagerly. That is correct because a client builds its
+    The settings are read eagerly. That is correct because a client builds its
     transport once per lifetime.
     """
     return {
         "verify": get_nextcloud_ssl_verify(),
         "keepalive": get_nextcloud_http_keepalive(),
+        "max_connections": get_nextcloud_http_max_connections(),
     }
 
 

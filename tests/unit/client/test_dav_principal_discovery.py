@@ -492,6 +492,27 @@ async def test_caldav_discovered_home_is_reused_by_the_next_client_of_the_same_a
     ] * 2
 
 
+async def test_caldav_discovered_home_is_discovered_again_after_the_ttl(mocker):
+    """A home can move (user_ldap remap, user_oidc recreate): the cache expires."""
+    from nextcloud_client import calendar
+
+    clock = mocker.patch.object(calendar.time, "monotonic", return_value=1000.0)
+    client, dav_client = _calendar_client_with_principal(mocker, "alice_1234")
+    await client.list_calendars()
+
+    clock.return_value = 1000.0 + calendar.CALENDAR_HOME_TTL - 1
+    await calendar.CalendarClient(
+        "https://cloud.example.org", "alice", password=_APP_PW
+    ).list_calendars()
+    assert dav_client.get_principal.await_count == 1
+
+    clock.return_value = 1000.0 + calendar.CALENDAR_HOME_TTL
+    await calendar.CalendarClient(
+        "https://cloud.example.org", "alice", password=_APP_PW
+    ).list_calendars()
+    assert dav_client.get_principal.await_count == 2
+
+
 async def test_caldav_discovered_home_is_not_shared_with_another_account(mocker):
     client, dav_client = _calendar_client_with_principal(mocker, "alice_1234")
     await client.list_calendars()
