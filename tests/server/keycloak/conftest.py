@@ -157,6 +157,19 @@ async def divergent_email_user(
         "the browser leg have to be the same user."
     )
 
+    # Every bearer request makes user_oidc (--bearer-provisioning=1) re-sync
+    # the account's email from the Keycloak claim, and mcp-keycloak sends one
+    # the first time it sees a token, to resolve its Nextcloud UID (#1326).
+    # Let that happen now, while the token is cached server-side, rather than
+    # after the alias is set: it would reset the alias before the browser
+    # logs in with it.
+    async with create_mcp_client_session(
+        url=KEYCLOAK_MCP_URL,
+        token=keycloak_service_oauth_token,
+        client_name="Keycloak MCP (token warm-up)",
+    ):
+        pass
+
     original_email = (await nc_client.users.get_user_details(uid)).email
     email = f"divprincipal_{uuid.uuid4().hex[:8]}@example.com"
 

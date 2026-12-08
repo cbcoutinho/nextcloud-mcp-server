@@ -193,21 +193,17 @@ async def _get_client_from_login_flow(
             "Call nc_auth_provision_access to complete Login Flow."
         )
 
-    # ``login_name`` is the Nextcloud loginName returned by Login Flow v2
-    # (``app_data["username"]``) — this is the actual Nextcloud username used for
-    # both DAV/API path construction (e.g. ``/remote.php/dav/files/<login_name>/``)
-    # and app-password authentication.  Falls back to ``user_id`` for legacy rows
-    # stored before the loginName column was populated, or when Nextcloud itself is
-    # the OIDC IdP and the sub claim equals the NC username.
-    #
-    # Why ``login_name`` and not ``user_id`` for the DAV path:
-    # When an external OIDC provider (e.g. Keycloak) is configured to use
-    # ``preferred_username`` as the Nextcloud user identifier, the OIDC ``sub``
-    # claim is a UUID (e.g. "a1b2c3d4-…") while the actual Nextcloud username
-    # (e.g. "dmartel") is stored as the Login Flow v2 ``loginName``.  Using
-    # ``user_id`` (the UUID) as the DAV path segment produces a 404; using
-    # ``login_name`` (the NC username) is always correct because Nextcloud itself
-    # sets this field during Login Flow v2.
+    # Two identities, as in vector/oauth_sync.py:
+    # - ``user_id`` is the Nextcloud UID: UnifiedTokenVerifier resolves it from
+    #   Nextcloud for every token (#1326), and the grant ownership check proved
+    #   the app password belongs to it. It is ``client.username``, which search
+    #   filters, share scope and verify-on-read key on, like the indexer.
+    # - ``login_name`` is what the user typed at the Nextcloud login during
+    #   Login Flow v2 (an email, an LDAP login, ...). Nextcloud authenticates the
+    #   app password against it, so it is only the credential. Using it as the
+    #   identity made search miss everything for email logins.
+    # DAV paths need neither: the client discovers the principal (#980).
+    # Falls back to ``user_id`` for legacy rows stored without a loginName.
     login_name = app_data.get("username") or user_id
     app_password = app_data["app_password"]
 
@@ -220,7 +216,7 @@ async def _get_client_from_login_flow(
 
     return NextcloudClient(
         base_url=nextcloud_host,
-        username=login_name,
+        username=user_id,
         auth_username=login_name,
         auth=BasicAuth(login_name, app_password),
         password=app_password,

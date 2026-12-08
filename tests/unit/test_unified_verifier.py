@@ -21,6 +21,18 @@ from nextcloud_mcp_server.config import Settings
 pytestmark = pytest.mark.unit
 
 
+@pytest.fixture(autouse=True)
+def _no_nextcloud_uid_lookup():
+    """Keep the #1326 OCS lookup off the network: by default Nextcloud "cannot
+    answer", so tokens keep their raw claim. TestCanonicalUidResolution
+    patches over this with real answers."""
+    with patch(
+        "nextcloud_mcp_server.auth.unified_verifier.ocs_whoami",
+        new=AsyncMock(return_value=None),
+    ):
+        yield
+
+
 @pytest.fixture
 def base_settings():
     """Create base settings for testing."""
@@ -538,6 +550,130 @@ class TestAccessTokenCreation:
             verifier._client_id_from_claims({"client_id": 42, "azp": "nextcloud"})
             == "nextcloud"
         )
+
+
+class TestCanonicalUidResolution:
+    """Regression tests for #1326.
+
+    An external IdP's `sub` need not equal the UID `user_oidc` gives the
+    account (`--unique-uid=1` hashes it). The verifier asks Nextcloud via
+    `grant_ownership.ocs_whoami`, whose HTTP edge cases are covered in
+    `test_grant_ownership.py`; these tests pin what the verifier does with
+    its answer.
+    """
+
+    RAW_SUB = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
+    TOKEN = "opaque-token-12345"
+
+    def _introspection(self, **extra):
+        return {
+            "active": True,
+            "sub": self.RAW_SUB,
+            "aud": ["test-client-id"],
+            "client_id": "test-client-id",
+            "scope": "openid profile",
+            "exp": int(time.time() + 3600),
+            **extra,
+        }
+
+    def _whoami(self, uid):
+        return patch(
+            "nextcloud_mcp_server.auth.unified_verifier.ocs_whoami",
+            new=AsyncMock(return_value=uid),
+        )
+
+    async def test_mcp_path_stores_canonical_uid_not_raw_sub(self, base_settings):
+        """On master `resource` is the raw UUID, so every downstream lookup
+        (Qdrant filters, app passwords) misses."""
+        verifier = UnifiedTokenVerifier(base_settings)
+        introspection = self._introspection(preferred_username=self.RAW_SUB)
+
+        with (
+            self._whoami("alice") as whoami,
+            patch.object(verifier, "_introspect_token", return_value=introspection),
+        ):
+            result = await verifier._verify_mcp_audience(self.TOKEN)
+
+        assert result is not None
+        assert result.resource == "alice"
+        whoami.assert_awaited_once_with(bearer=self.TOKEN)
+
+        # The cache hit path rebuilds the token from this entry, and must not
+        # keep a stale raw preferred_username next to the resolved sub.
+        cached, _ = verifier._token_cache[
+            hashlib.sha256(self.TOKEN.encode()).hexdigest()
+        ]
+        assert cached["sub"] == "alice"
+        assert "preferred_username" not in cached
+        assert verifier._get_cached_token(self.TOKEN).resource == "alice"
+
+    async def test_mcp_path_falls_back_to_raw_claim_briefly(self, base_settings):
+        """Nextcloud unreachable: the token stays valid under its raw claim
+        (pre-#1326 behaviour), but the cache entry expires after
+        userinfo_cache_ttl, not at the token's exp, so a transient failure
+        cannot pin a possibly wrong identity for the token's lifetime."""
+        verifier = UnifiedTokenVerifier(base_settings)
+        introspection = self._introspection()
+
+        with (
+            self._whoami(None),
+            patch.object(verifier, "_introspect_token", return_value=introspection),
+        ):
+            result = await verifier._verify_mcp_audience(self.TOKEN)
+
+        assert result is not None
+        assert result.resource == self.RAW_SUB
+        _, cache_exp = verifier._token_cache[
+            hashlib.sha256(self.TOKEN.encode()).hexdigest()
+        ]
+        assert cache_exp <= time.time() + verifier.userinfo_cache_ttl
+        assert cache_exp < introspection["exp"]
+
+    @pytest.fixture
+    def mgmt_allowlisted(self, monkeypatch):
+        monkeypatch.setenv("ALLOWED_MGMT_CLIENT", "test-client-id")
+        from nextcloud_mcp_server.config import _reload_config
+
+        _reload_config()
+
+    async def test_management_path_stores_canonical_uid(
+        self, base_settings, mgmt_allowlisted
+    ):
+        verifier = UnifiedTokenVerifier(base_settings)
+
+        with (
+            self._whoami("alice") as whoami,
+            patch.object(
+                verifier, "_introspect_token", return_value=self._introspection()
+            ),
+        ):
+            first = await verifier.verify_token_for_management_api(self.TOKEN)
+            second = await verifier.verify_token_for_management_api(self.TOKEN)
+
+        assert first.resource == "alice"
+        assert second.resource == "alice"
+        # The second call is a cache hit: one lookup per token, not per request.
+        whoami.assert_awaited_once()
+
+    async def test_management_path_re_resolves_after_fallback(
+        self, base_settings, mgmt_allowlisted
+    ):
+        verifier = UnifiedTokenVerifier(base_settings)
+        verifier.userinfo_cache_ttl = 0  # the fallback entry is already stale
+        whoami = AsyncMock(side_effect=[None, "alice"])
+
+        with (
+            patch("nextcloud_mcp_server.auth.unified_verifier.ocs_whoami", new=whoami),
+            patch.object(
+                verifier, "_introspect_token", return_value=self._introspection()
+            ),
+        ):
+            first = await verifier.verify_token_for_management_api(self.TOKEN)
+            second = await verifier.verify_token_for_management_api(self.TOKEN)
+
+        assert first.resource == self.RAW_SUB
+        assert second.resource == "alice"
+        assert whoami.await_count == 2
 
 
 class TestVerifyTokenFlow:

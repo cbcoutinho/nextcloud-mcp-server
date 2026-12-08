@@ -42,6 +42,7 @@ from nextcloud_mcp_server.auth.cimd import (
     validate_cimd_client,
 )
 from nextcloud_mcp_server.auth.client_registry import get_client_registry
+from nextcloud_mcp_server.auth.grant_ownership import ocs_whoami
 from nextcloud_mcp_server.auth.storage import RefreshTokenStorage
 from nextcloud_mcp_server.auth.token_broker import refresh_token_lifetime
 from nextcloud_mcp_server.auth.token_utils import (
@@ -957,7 +958,12 @@ async def oauth_callback_nextcloud(request: Request):
             status_code=400,
         )
 
-    user_id = userinfo["sub"]
+    # Key storage on Nextcloud's UID, as UnifiedTokenVerifier does for every
+    # later request: behind user_oidc it differs from the IdP's sub (#1326).
+    nc_access_token = token_data.get("access_token")
+    user_id = (
+        nc_access_token and await ocs_whoami(bearer=nc_access_token)
+    ) or userinfo["sub"]
     username = userinfo.get("preferred_username") or userinfo.get("email")
     logger.info(
         "Flow 2: User %s (sub=%s) provisioned resource access", username, user_id

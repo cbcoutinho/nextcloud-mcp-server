@@ -119,6 +119,60 @@ mismatches across them.
 | **Astrolabe** | Only if Astrolabe is installed | Used by the Astrolabe Nextcloud app for its own per-user OAuth flow against the MCP server. Its `client_id` must be listed in `ALLOWED_MGMT_CLIENT` (the management API matches it against the token's `client_id` claim), but **not** in `ALLOWED_MCP_CLIENTS` — Astrolabe never uses the MCP server's AS proxy, and `/mcp` authorizes by audience + `sub` rather than by client identity. See [ADR-005 → *Client Identity Is Not an Authorization Gate on `/mcp`*](ADR-005-token-audience-validation.md#client-identity-is-not-an-authorization-gate-on-mcp). |
 | **MCP client** (e.g. Claude.ai, Claude Code) | Optional | The MCP server supports RFC 7591 Dynamic Client Registration, so MCP clients are auto-registered on first connect. Only register a static client if your IdP rejects DCR-issued clients or your MCP client cannot do DCR (see [#752 thread](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/752#issuecomment-4362197279) for the Claude Code workarounds). When pre-allowlisting static MCP clients, set `ALLOWED_MCP_CLIENTS` — see [`auth/client_registry.py`](../nextcloud_mcp_server/auth/client_registry.py) for the format. Hosted clients that support Client ID Metadata Documents (ChatGPT, Claude) need neither: set `CIMD_ALLOWED_HOSTS` (e.g. `claude.ai,chatgpt.com`) and the AS proxy fetches their `client_id` URL instead — see [`auth/cimd.py`](../nextcloud_mcp_server/auth/cimd.py). When the IdP has no DCR and no static client is configured, `registration_endpoint` is omitted from the AS metadata. |
 
+#### Mapping IdP users to Nextcloud accounts (`user_oidc`)
+
+The IdP's `sub` is usually **not** the user's Nextcloud UID. `user_oidc` decides
+the UID, and with its default `--unique-uid=1` the UID is a hash of the provider
+and `sub`. The MCP server therefore doesn't read the UID from a token claim. For
+each new token it asks Nextcloud who the token belongs to
+(`GET /ocs/v2.php/cloud/user` with the bearer token), and keys search filters,
+app passwords, refresh tokens and sessions on the answer. The answer is cached
+with the token, so this costs one request per token, not per call.
+
+Any `user_oidc` UID mapping works, as long as Nextcloud accepts the IdP's
+bearer tokens:
+
+```bash
+php occ user_oidc:provider keycloak \
+    --check-bearer=1 \
+    --bearer-provisioning=1 \
+    ...
+```
+
+- `--check-bearer=1` is **required**. Without it Nextcloud can't say who a
+  token belongs to, and the server falls back to the token's `sub` (or
+  `preferred_username`), which is the wrong account whenever it differs from
+  the UID.
+- `--bearer-provisioning=1` lets a user who has never logged in to the
+  Nextcloud web UI get their account on first use. Without it their first
+  lookup fails in the same way.
+
+Checked against Keycloak with a standard (UUID) `sub`:
+
+| `user_oidc` mapping | Nextcloud UID | Resolved by the server |
+|---|---|---|
+| default, `--unique-uid=1` | hash of provider + `sub` | ✅ |
+| `--mapping-uid=preferred_username --unique-uid=0` | the username | ✅ |
+| `--mapping-uid=email --unique-uid=0` | the email address | ✅ |
+| `--mapping-uid=sub --unique-uid=0` | the `sub` | ✅ (UID and `sub` agree) |
+
+**Symptom of a broken setup:** OAuth works and tools run, but semantic search
+finds nothing and the user is asked to provision again. The server logs:
+
+```
+Could not resolve the Nextcloud UID for a validated token; using its sub/preferred_username claim for now (#1326)
+```
+
+Fix the provider's `--check-bearer` setting rather than the UID mapping.
+**Never change `--mapping-uid` or `--unique-uid` on an existing install**:
+existing users get new UIDs and lose their files, shares and indexed data.
+
+**Upgrading from a release before this resolution existed:** users whose UID
+differs from their `sub` (the default `--unique-uid=1` setups included) had
+their app password and refresh token stored under the `sub`. The server now
+looks them up under the UID, so those users are asked to provision once more.
+The old rows are no longer read.
+
 #### Scopes the IdP must advertise on the MCP-server client
 
 Standard OIDC scopes (`openid`, `profile`, `email`) are not enough on their own —
@@ -282,6 +336,12 @@ configured to accept the IdP's bearer tokens** (`user_oidc --check-bearer=1`, as
 ADR-002 already requires). Without it the caller's UID cannot be established and
 provisioning fails closed. Note that no token claim can substitute: with
 `user_oidc --unique-uid` the Nextcloud UID is a hash of the IdP `sub`.
+
+Once stored, the `loginName` is used only as the app password's credential.
+Everything that identifies the user (search filters, share scope, verify-on-read,
+the background indexer) uses the canonical UID. Users can therefore complete
+Login Flow with whatever Nextcloud accepts at its login screen: their UID, an
+email address, or an LDAP login.
 
 A grant that does not match — or that cannot be verified at all — is refused:
 nothing is stored, and the app password it produced is revoked. Both the browser
