@@ -598,7 +598,7 @@ class TestCanonicalUidResolution:
     async def test_falls_back_to_claimed_uid_on_network_error(self, base_settings):
         verifier = UnifiedTokenVerifier(base_settings)
         mock_client, _ = self._mock_ocs_client(
-            side_effect=httpx.ConnectError("connection refused")
+            side_effect=httpx2.ConnectError("connection refused")
         )
 
         with patch(
@@ -619,7 +619,9 @@ class TestCanonicalUidResolution:
         `NEXTCLOUD_HOST` raising `httpx.InvalidURL`, which is not a
         `RequestError`)."""
         verifier = UnifiedTokenVerifier(base_settings)
-        mock_client, _ = self._mock_ocs_client(side_effect=httpx.InvalidURL("bad host"))
+        mock_client, _ = self._mock_ocs_client(
+            side_effect=httpx2.InvalidURL("bad host")
+        )
 
         with patch(
             "nextcloud_mcp_server.auth.unified_verifier.nextcloud_httpx_client",

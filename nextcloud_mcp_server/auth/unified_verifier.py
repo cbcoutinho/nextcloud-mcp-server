@@ -1083,10 +1083,7 @@ class UnifiedTokenVerifier(TokenVerifier):
             async with nextcloud_httpx_client(timeout=10.0) as client:
                 response = await client.get(
                     f"{nextcloud_host.rstrip('/')}/ocs/v2.php/cloud/user",
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "OCS-APIRequest": "true",
-                    },
+                    headers={"Authorization": f"Bearer {token}"},
                     params={"format": "json"},
                 )
         except Exception as e:
