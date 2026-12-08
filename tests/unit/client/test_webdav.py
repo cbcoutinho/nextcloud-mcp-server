@@ -1002,44 +1002,172 @@ async def test_get_note_attachment_raises_on_truncated_body(mocker):
         await client.get_note_attachment(123, "doc.pdf")
 
 
+def _recording_client(base_url: str, requests: list[httpx2.Request]):
+    """A real http client on ``base_url`` that records every request it sends."""
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(201, headers={"etag": '"new-etag"'})
+
+    return nextcloud_httpx_client(
+        base_url=base_url, transport=httpx2.MockTransport(handler)
+    )
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("method", ["move_resource", "copy_resource"])
 @pytest.mark.parametrize(
-    ("destination", "expected_suffix"),
+    ("base_url", "destination", "expected_suffix"),
     [
         # '#' would otherwise be read as a URL fragment and truncate (card 309).
-        ("b/new #1.pdf", "/b/new%20%231.pdf"),
+        ("https://nc.example.com", "b/new #1.pdf", "/b/new%20%231.pdf"),
         # Non-ASCII would otherwise blow up on the ASCII-only header with
         # "'ascii' codec can't encode characters" (discussion #1337).
         (
+            "https://nc.example.com",
             "b/30-39 \ud55c\uad6d\ub300\ud559\uad50/x.txt",
             "/b/30-39%20%ED%95%9C%EA%B5%AD%EB%8C%80%ED%95%99%EA%B5%90/x.txt",
+        ),
+        # Subpath install combined with a name that needs encoding: the
+        # subpath is prefixed and the name is still encoded exactly once.
+        (
+            "https://nc.example.com/cloud",
+            "Reports/Plan #2 (draft).txt",
+            "/Reports/Plan%20%232%20%28draft%29.txt",
         ),
     ],
 )
 async def test_move_copy_encode_destination_header(
-    mocker, method, destination, expected_suffix
+    method, base_url, destination, expected_suffix
 ):
     """MOVE/COPY carry the target in a header, so it needs the same encoding
     the request URL gets for free from httpx2."""
-    mock_http_client = AsyncMock()
-    client = WebDAVClient(mock_http_client, "testuser")
-    client._principal_discovered = True
+    requests: list[httpx2.Request] = []
+    async with _recording_client(base_url, requests) as http:
+        client = WebDAVClient(http, "testuser")
+        client._principal_discovered = True
+        await getattr(client, method)("a/old.pdf", destination)
 
-    mock_response = AsyncMock()
-    mock_response.status_code = 201
-    mock_response.headers = {"etag": '"new-etag"'}
-    mock_response.raise_for_status = mocker.Mock()
-    mock_http_client.request = AsyncMock(return_value=mock_response)
-
-    await getattr(client, method)("a/old.pdf", destination)
-
-    call = mock_http_client.request.call_args
+    (request,) = requests
+    prefix = httpx2.URL(base_url).raw_path.decode().rstrip("/")
     # Source is the request path; destination is the header.
-    assert call[0][1] == "/remote.php/dav/files/testuser/a/old.pdf"
-    header = call.kwargs["headers"]["Destination"]
+    assert request.url.raw_path.decode() == (
+        f"{prefix}/remote.php/dav/files/testuser/a/old.pdf"
+    )
+    header = request.headers["Destination"]
     header.encode("ascii")  # headers are ASCII-only; unencoded paths raise here
-    assert header.endswith(expected_suffix)
+    assert "%25" not in header  # encoded once, not twice
+    assert header == f"{prefix}/remote.php/dav/files/testuser{expected_suffix}"
+
+
+# ============= Subpath installs (Nextcloud served below the domain root) =============
+#
+# httpx2 merges the base_url path into request URLs, but not into headers.
+# sabre/dav answers 403 "out of base uri" for a Destination or If: URI without
+# the subpath, so the client has to add it to every header that names a resource.
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("method", ["move_resource", "copy_resource"])
+async def test_move_copy_destination_carries_base_url_subpath(method):
+    requests: list[httpx2.Request] = []
+    async with _recording_client("https://nc.example.com/cloud", requests) as http:
+        client = WebDAVClient(http, "testuser")
+        client._principal_discovered = True
+        await getattr(client, method)("a/old.txt", "Archive 2026/new.txt")
+
+    (request,) = requests
+    assert request.url.raw_path.decode().startswith("/cloud/remote.php/dav/files/")
+    assert request.headers["Destination"].startswith("/cloud/remote.php/dav/files/")
+    assert request.headers["Destination"] == (
+        "/cloud/remote.php/dav/files/testuser/Archive%202026/new.txt"
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("method", ["move_resource", "copy_resource"])
+async def test_destination_precondition_uri_carries_base_url_subpath(method):
+    requests: list[httpx2.Request] = []
+    async with _recording_client("https://nc.example.com/cloud", requests) as http:
+        client = WebDAVClient(http, "testuser")
+        client._principal_discovered = True
+        await getattr(client, method)(
+            "a/old.txt", "b/new #1.txt", overwrite=True, if_destination_match="e1"
+        )
+
+    (request,) = requests
+    destination = request.headers["Destination"]
+    assert destination == "/cloud/remote.php/dav/files/testuser/b/new%20%231.txt"
+    assert request.headers["If"] == f'<{destination}> (["e1"])'
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "base_url", ["https://nc.example.com", "https://nc.example.com/"]
+)
+@pytest.mark.parametrize("method", ["move_resource", "copy_resource"])
+async def test_root_install_destination_is_unchanged(base_url, method):
+    requests: list[httpx2.Request] = []
+    async with _recording_client(base_url, requests) as http:
+        client = WebDAVClient(http, "testuser")
+        client._principal_discovered = True
+        await getattr(client, method)("a/old.txt", "b/new.txt")
+
+    (request,) = requests
+    assert request.headers["Destination"] == "/remote.php/dav/files/testuser/b/new.txt"
+
+
+@pytest.mark.unit
+async def test_restore_from_trash_destination_carries_base_url_subpath():
+    requests: list[httpx2.Request] = []
+    async with _recording_client("https://nc.example.com/cloud", requests) as http:
+        client = WebDAVClient(http, "testuser")
+        client._principal_discovered = True
+        await client.restore_from_trash("doc.txt.d1700000000")
+
+    (request,) = requests
+    assert request.method == "MOVE"
+    assert request.url.raw_path.decode().startswith("/cloud/remote.php/dav/trashbin/")
+    assert request.headers["Destination"] == (
+        "/cloud/remote.php/dav/trashbin/testuser/restore/doc.txt.d1700000000"
+    )
+
+
+@pytest.mark.unit
+async def test_restore_version_destination_carries_base_url_subpath():
+    requests: list[httpx2.Request] = []
+    async with _recording_client("https://nc.example.com/cloud", requests) as http:
+        client = WebDAVClient(http, "testuser")
+        client._principal_discovered = True
+        await client.restore_version("doc.txt", "1700000000", file_id=42)
+
+    (request,) = requests
+    assert request.method == "MOVE"
+    assert request.url.raw_path.decode().startswith("/cloud/remote.php/dav/versions/")
+    assert request.headers["Destination"] == (
+        "/cloud/remote.php/dav/versions/testuser/restore/target"
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("base_url", "expected"),
+    [
+        ("https://nc.example.com", "/remote.php/dav/x"),
+        ("https://nc.example.com/", "/remote.php/dav/x"),
+        ("https://nc.example.com/cloud", "/cloud/remote.php/dav/x"),
+        ("https://nc.example.com/cloud/", "/cloud/remote.php/dav/x"),
+        # The base path is used as httpx2 holds it, already encoded once.
+        ("https://nc.example.com/my%20cloud", "/my%20cloud/remote.php/dav/x"),
+    ],
+)
+async def test_dav_header_uri_prefixes_base_url_path(base_url, expected):
+    async with nextcloud_httpx_client(
+        base_url=base_url,
+        transport=httpx2.MockTransport(lambda request: httpx2.Response(500)),
+    ) as http:
+        client = WebDAVClient(http, "testuser")
+        assert client._dav_header_uri("/remote.php/dav/x") == expected
 
 
 @pytest.mark.unit

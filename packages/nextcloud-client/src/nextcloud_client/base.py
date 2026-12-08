@@ -11,6 +11,7 @@ from urllib.parse import unquote
 
 import anyio
 from httpx2 import (
+    URL,
     AsyncClient,
     ConnectError,
     ConnectTimeout,
@@ -505,6 +506,26 @@ class BaseNextcloudClient(ABC):
     def _principal_or_username(self) -> str:
         """Return the discovered DAV principal id, falling back to username."""
         return getattr(self, "_principal_id", None) or self.username
+
+    def _dav_header_uri(self, path: str) -> str:
+        """Return ``path`` as the absolute URI a DAV *header* must carry.
+
+        Request URLs are merged with the http client's ``base_url`` by httpx2,
+        so a Nextcloud served from a subpath (``https://host/nextcloud``) keeps
+        its prefix there. Headers that name a resource (``Destination``, the
+        tagged-list ``If:``) get no such merge, and sabre/dav rejects a URI
+        outside its base URI with 403 "out of base uri". This prepends the
+        ``base_url`` path, as httpx2 holds it (already percent-encoded, so not
+        encoded again), without scheme or host: sabre only compares the path,
+        and leaving the host out avoids leaking an internal hostname behind a
+        reverse proxy. ``path`` must already be encoded (see ``_webdav_path``).
+        On a root install the result equals ``path``.
+        """
+        base_url = getattr(self._client, "base_url", None)
+        prefix = ""
+        if isinstance(base_url, URL):
+            prefix = base_url.raw_path.decode("ascii").split("?", 1)[0].rstrip("/")
+        return prefix + path
 
     @staticmethod
     def _resolve_url(url: str) -> str:

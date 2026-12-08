@@ -29,6 +29,8 @@ NEXTCLOUD_PASSWORD=your_app_password \
   uvx nextcloud-mcp-server run --transport stdio
 ```
 
+`NEXTCLOUD_HOST` may include a subpath when Nextcloud is not served from the domain root, for example `https://example.com/nextcloud`.
+
 Or add it directly to your MCP client configuration (e.g. `claude_desktop_config.json` or `.claude/settings.json`):
 
 ```json
