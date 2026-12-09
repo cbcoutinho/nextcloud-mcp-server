@@ -172,6 +172,35 @@ keywords for the mailbox silently ignore it.
 
 There is **no bulk flag endpoint** in the Mail app; call the tool per message.
 
+### Fresh listings
+
+The Mail app answers listings from its database cache, which its background
+job refreshes only for INBOX and the mailboxes set to sync in the background,
+and only every 15 minutes to 6 hours depending on when the web UI was last
+used. A draft saved a minute ago, or a message deleted in another client, may
+therefore be missing or still listed.
+
+`nc_mail_list_messages` asks Mail to fetch the mailbox's changes from IMAP
+before it reads the first page, as the web UI does when a mailbox is opened
+(`POST /apps/mail/api/mailboxes/{id}/sync` with `init=false` and the ids of
+the cached page). It waits up to 5 seconds; `force_sync=true` waits up to 120.
+`sync_status` in the answer tells how fresh the results are:
+
+| `sync_status` | Meaning |
+|---|---|
+| `synced` | Changes fetched; the results are current |
+| `initial_sync` | The mailbox had no cache yet and was loaded now |
+| `timed_out` | Mail did not finish in time; results come from the cache (`notice` says what to do) |
+| `busy` | Another sync of the mailbox was running; results come from the cache |
+| `skipped` | `sync=false`, or a later page (only the first page syncs, so paging stays consistent) |
+
+A mailbox Mail has never cached has nothing to fall back on: if its first load
+does not finish in time, the tool fails with an error that says so and names
+`force_sync=true`, instead of returning an empty list. Mail keeps what it
+loaded, so a retry continues where the last one stopped. Mail also counts the
+sync as use of the app, which keeps its background sync of the account at the
+15-minute interval.
+
 ### Filtering messages
 
 `nc_mail_list_messages` accepts the Mail app's own filter grammar in
