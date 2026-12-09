@@ -400,7 +400,7 @@ async def test_sync_mailbox_changes_sends_what_the_web_ui_sends(mocker):
     )
 
     client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
-    result = await client.sync_mailbox_changes(16, [7, 9], timeout=5.0)
+    result = await client.sync_mailbox_changes(16, [7, 9], deadline=5.0)
 
     assert result == "synced"
     call = mock_make_request.call_args
@@ -425,7 +425,7 @@ async def test_sync_mailbox_changes_reports_why_it_did_not_sync(
     mocker.patch.object(MailClient, "_make_request", side_effect=error)
 
     client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
-    assert await client.sync_mailbox_changes(16, [], timeout=5.0) == expected
+    assert await client.sync_mailbox_changes(16, [], deadline=5.0) == expected
 
 
 async def test_sync_mailbox_changes_raises_other_failures(mocker):
@@ -433,7 +433,7 @@ async def test_sync_mailbox_changes_raises_other_failures(mocker):
 
     client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
     with pytest.raises(httpx2.HTTPStatusError):
-        await client.sync_mailbox_changes(16, [], timeout=5.0)
+        await client.sync_mailbox_changes(16, [], deadline=5.0)
 
 
 async def test_get_message_unwraps_full_message(mocker):

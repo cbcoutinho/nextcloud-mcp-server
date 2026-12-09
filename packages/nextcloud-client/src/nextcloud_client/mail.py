@@ -446,7 +446,7 @@ class MailClient(BaseNextcloudClient):
         mailbox_id: int,
         known_ids: list[int],
         *,
-        timeout: float,
+        deadline: float,
     ) -> MailboxSyncResult:
         """Fetch what changed on IMAP since Mail last looked at a mailbox.
 
@@ -463,7 +463,7 @@ class MailClient(BaseNextcloudClient):
             mailbox_id: The mailbox database ID.
             known_ids: Database ids of the cached messages to check, normally
                 the page the caller is about to return.
-            timeout: Seconds to wait for Mail's answer. A sync that takes
+            deadline: Seconds to wait for Mail's answer. A sync that takes
                 longer is not retried; Mail finishes it on its own.
 
         Returns:
@@ -475,7 +475,7 @@ class MailClient(BaseNextcloudClient):
                 f"{self.API_BASE}/mailboxes/{mailbox_id}/sync",
                 json={"ids": known_ids, "init": False},
                 headers=self._API_JSON_HEADERS,
-                timeout=timeout,
+                timeout=deadline,
             )
         except TimeoutException:
             return "timed_out"

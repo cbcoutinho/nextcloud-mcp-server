@@ -4,7 +4,7 @@ import html
 import logging
 import mimetypes
 import re
-from collections.abc import Generator
+from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from typing import Annotated
 
@@ -364,40 +364,9 @@ async def nc_mail_list_messages(
                     "read the cache the first page synced."
                 )
         else:
-            try:
-                messages_data = await read_page(sync_if_uncached=False)
-            except MailboxNotCachedError:
-                if not await client.mail.sync_mailbox(mailbox_id, deadline=budget):
-                    raise MCPError(
-                        code=-1,
-                        message=_not_cached_message(mailbox_id, budget, force_sync),
-                    ) from None
-                messages_data = await read_page(sync_if_uncached=False)
-                sync_status = "initial_sync"
-            else:
-                known_ids = [
-                    m["databaseId"]
-                    for m in messages_data
-                    if isinstance(m.get("databaseId"), int)
-                ]
-                try:
-                    result = await client.mail.sync_mailbox_changes(
-                        mailbox_id, known_ids, timeout=budget
-                    )
-                except (HTTPStatusError, RequestError):
-                    # The cached page is still an answer: a failed sync (IMAP
-                    # unreachable, Mail 5xx) must not turn it into an error.
-                    logger.warning(
-                        "Sync of mailbox %s failed; answering from the cache",
-                        mailbox_id,
-                        exc_info=True,
-                    )
-                    result = "failed"
-                if result == "synced":
-                    messages_data = await read_page(sync_if_uncached=False)
-                    sync_status = "synced"
-                else:
-                    sync_status, notice = _stale_notice(result, budget, force_sync)
+            messages_data, sync_status, notice = await _read_first_page_synced(
+                client, mailbox_id, read_page, budget, force_sync
+            )
         messages = [MailMessageSummary(**m) for m in messages_data]
         return ListMessagesResponse(
             results=messages,
@@ -421,6 +390,56 @@ async def nc_mail_list_messages(
             code=-1,
             message=f"Failed to list messages: {e.response.status_code}",
         )
+
+
+async def _read_first_page_synced(
+    client: NextcloudClient,
+    mailbox_id: int,
+    read_page: Callable[..., Awaitable[list[dict]]],
+    budget: float,
+    force_sync: bool,
+) -> tuple[list[dict], ListSyncStatus, str | None]:
+    """Read the first page after asking Mail to fetch the mailbox's changes.
+
+    Returns the page, its ``sync_status`` and ``notice``.
+    """
+    try:
+        messages_data = await read_page(sync_if_uncached=False)
+    except MailboxNotCachedError:
+        if not await client.mail.sync_mailbox(mailbox_id, deadline=budget):
+            raise MCPError(
+                code=-1,
+                message=_not_cached_message(mailbox_id, budget, force_sync),
+            ) from None
+        return await read_page(sync_if_uncached=False), "initial_sync", None
+
+    known_ids = [
+        m["databaseId"] for m in messages_data if isinstance(m.get("databaseId"), int)
+    ]
+    result = await _sync_changes(client, mailbox_id, known_ids, budget)
+    if result == "synced":
+        return await read_page(sync_if_uncached=False), "synced", None
+    sync_status, notice = _stale_notice(result, budget, force_sync)
+    return messages_data, sync_status, notice
+
+
+async def _sync_changes(
+    client: NextcloudClient, mailbox_id: int, known_ids: list[int], budget: float
+) -> str:
+    """``sync_mailbox_changes``, with any failure reported as ``"failed"``."""
+    try:
+        return await client.mail.sync_mailbox_changes(
+            mailbox_id, known_ids, deadline=budget
+        )
+    except (HTTPStatusError, RequestError):
+        # The cached page is still an answer: a failed sync (IMAP unreachable,
+        # Mail 5xx) must not turn it into an error.
+        logger.warning(
+            "Sync of mailbox %s failed; answering from the cache",
+            mailbox_id,
+            exc_info=True,
+        )
+        return "failed"
 
 
 def _not_cached_message(mailbox_id: int, budget: float, force_sync: bool) -> str:

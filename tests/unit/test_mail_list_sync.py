@@ -80,7 +80,7 @@ async def test_syncs_the_page_and_reads_it_again(list_messages, mail):
     assert response.sync_status == "synced"
     assert response.notice is None
     mail.sync_mailbox_changes.assert_awaited_once_with(
-        16, [2, 1], timeout=SYNC_TIMEOUT_SECONDS
+        16, [2, 1], deadline=SYNC_TIMEOUT_SECONDS
     )
     for call in mail.list_messages.await_args_list:
         assert call.kwargs["sync_if_uncached"] is False
@@ -116,7 +116,7 @@ async def test_force_sync_waits_longer(list_messages, mail):
 
     await list_messages(16, _ctx(), sync=False, force_sync=True)
 
-    assert mail.sync_mailbox_changes.await_args.kwargs["timeout"] == (
+    assert mail.sync_mailbox_changes.await_args.kwargs["deadline"] == (
         FORCE_SYNC_TIMEOUT_SECONDS
     )
 
