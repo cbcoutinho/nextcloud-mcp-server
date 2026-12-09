@@ -1,8 +1,8 @@
 """Whether optional features are configured, answerable without importing them.
 
 The status endpoint, DCR scope registration and tool registration all need to
-know whether optional features such as reranking are on. The modules that *implement* those
-features pull in the optional semantic stack (qdrant-client, provider SDKs), so
+know whether optional features such as reranking are on. The modules that
+*implement* those features pull in the optional semantic stack (qdrant-client, provider SDKs), so
 the settings-only predicates live here, where the core server can import them
 on an install without that stack. Everything in this module depends on settings
 alone.

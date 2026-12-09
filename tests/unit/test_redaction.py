@@ -224,6 +224,20 @@ def test_sar_settings_read_env_and_validate(monkeypatch):
         sar_plugin.sar_settings.cache_clear()
 
 
+def test_empty_env_vars_count_as_unset(monkeypatch):
+    """A bare ``SAR_ENABLED=`` / ``NER_THRESHOLD=`` from a compose passthrough
+    falls back to the default instead of failing validation."""
+    sar_plugin.sar_settings.cache_clear()
+    monkeypatch.setenv("SAR_ENABLED", "")
+    monkeypatch.setenv("NER_THRESHOLD", "")
+    try:
+        ner = sar_plugin.sar_settings()
+        assert ner.sar_enabled is False
+        assert ner.ner_threshold == pytest.approx(0.5)
+    finally:
+        sar_plugin.sar_settings.cache_clear()
+
+
 def test_sar_is_off_by_default(monkeypatch):
     monkeypatch.delenv("SAR_ENABLED", raising=False)
     sar_plugin.sar_settings.cache_clear()

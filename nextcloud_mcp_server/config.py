@@ -952,9 +952,10 @@ def plugin_setting(name: str, default: Any = None) -> Any:
 
     Plugins can't declare keys in ``_DEFAULTS``, and dynaconf drops env vars it
     doesn't know (``ignore_unknown_envvars``), so the env var is read directly.
-    Env values are strings; parse them (e.g. with a pydantic model).
+    An empty env var (a bare ``NAME=`` from a compose passthrough) counts as
+    unset. Env values are strings; parse them (e.g. with a pydantic model).
     """
-    if name in os.environ:
+    if os.environ.get(name):
         return os.environ[name]
     return _dynaconf.get(name, default)
 

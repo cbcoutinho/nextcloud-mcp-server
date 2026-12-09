@@ -125,14 +125,13 @@ def register_auth_tools(mcp: MCPServer) -> None:
         requested_scopes = scopes
 
         # Validate requested scopes
-        invalid_scopes = [
-            s for s in (requested_scopes or []) if s not in supported_scopes()
-        ]
+        supported = supported_scopes()
+        invalid_scopes = [s for s in (requested_scopes or []) if s not in supported]
         if invalid_scopes:
             return ProvisionAccessResponse(
                 status="error",
                 message=f"Invalid scopes: {', '.join(invalid_scopes)}. "
-                f"Valid scopes: {', '.join(sorted(supported_scopes()))}",
+                f"Valid scopes: {', '.join(sorted(supported))}",
                 success=False,
             )
 
@@ -487,7 +486,8 @@ def register_auth_tools(mcp: MCPServer) -> None:
             set(previous_scopes) if previous_scopes else set(supported_scopes())
         )
         if add_scopes:
-            invalid = [s for s in add_scopes if s not in supported_scopes()]
+            supported = supported_scopes()
+            invalid = [s for s in add_scopes if s not in supported]
             if invalid:
                 return UpdateScopesResponse(
                     status="error",

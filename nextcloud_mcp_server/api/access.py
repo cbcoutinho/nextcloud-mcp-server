@@ -127,13 +127,14 @@ async def update_user_scopes(request: Request) -> JSONResponse:
         )
 
     # Validate scopes
-    invalid = [s for s in scopes if s not in supported_scopes()]
+    supported = supported_scopes()
+    invalid = [s for s in scopes if s not in supported]
     if invalid:
         return JSONResponse(
             {
                 "success": False,
                 "error": f"Invalid scopes: {', '.join(invalid)}",
-                "valid_scopes": sorted(supported_scopes()),
+                "valid_scopes": sorted(supported),
             },
             status_code=400,
         )
