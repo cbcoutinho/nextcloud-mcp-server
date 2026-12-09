@@ -18,6 +18,8 @@ from nextcloud_mcp_server.search.access_filter import build_ownership_filter
 from nextcloud_mcp_server.utils.validation import is_valid_nextcloud_doc_id
 from nextcloud_mcp_server.vector.collective_content import (
     COLLECTIVE_ID_KEY,
+    CollectivePageDenied,
+    CollectivePagePolicyUnavailable,
     fetch_collective_page,
 )
 from nextcloud_mcp_server.vector.html_processor import html_to_markdown
@@ -891,8 +893,15 @@ async def fetch_document_text(
             if collective_id is None:
                 logger.debug("No collective_id indexed for page %s", doc_id)
                 return None
-            # Same helper as the processor, so chunk offsets line up.
-            _, text = await fetch_collective_page(nc_client, collective_id, int(doc_id))
+            # Same helper as the processor, so chunk offsets line up. It applies
+            # EXCLUDED_TAGS / ALLOWED_TAGS before reading the page file.
+            try:
+                _, text = await fetch_collective_page(
+                    nc_client, collective_id, int(doc_id)
+                )
+            except (CollectivePageDenied, CollectivePagePolicyUnavailable) as e:
+                logger.info("No context for collective_page %s: %s", doc_id, e)
+                return None
             return text
         elif doc_type == "mail_message":
             # Mail message IDs are positive ASCII integers (MySQL AUTO_INCREMENT).

@@ -1,10 +1,15 @@
 """Pydantic models for Nextcloud Collectives app."""
 
+import logging
 import re
+from collections.abc import Iterable
+from typing import Any, Protocol
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from .base import BaseResponse, StatusResponse
+
+logger = logging.getLogger(__name__)
 
 #: Shared wording for the deep links. Populated by ``links.with_links``; see
 #: ADR-035.
@@ -22,8 +27,11 @@ PAGE_URL_DESCRIPTION = (
 #: Shared wording for how Collectives tags relate to Nextcloud system tags.
 COLLECTIVES_TAGS_NOTE = (
     "Collectives tags belong to the Collectives app and are separate from "
-    "Nextcloud system (file) tags: they do not hide a page from EXCLUDED_TAGS / "
-    "ALLOWED_TAGS and do not trigger indexing (vector_sync_tag / keyword-index)."
+    "Nextcloud system (file) tags, but EXCLUDED_TAGS / ALLOWED_TAGS count both: "
+    "a page is hidden when a system tag on its file or folders, or one of its "
+    "Collectives tags, has an excluded name, and admitted by an allowed name "
+    "from either source. Collectives tags do not trigger indexing "
+    "(vector_sync_tag / keyword-index)."
 )
 PAGE_TAGS_DESCRIPTION = (
     "IDs of the Collectives tags on this page. Resolve them to names and colours "
@@ -95,6 +103,94 @@ def page_file_path(page: PageInfo) -> str | None:
         return None
     parts = [page.collectivePath, page.filePath, page.fileName]
     return "/".join(p.strip("/") for p in parts if p)
+
+
+def page_record_path(raw_page: object) -> str | None:
+    """:func:`page_file_path` of a raw page record; ``None`` when unusable."""
+    if not isinstance(raw_page, dict):
+        return None
+    try:
+        return page_file_path(PageInfo(**raw_page))
+    except ValidationError:
+        return None
+
+
+class CollectiveTagsUnavailable(Exception):
+    """A collective's tag list could not be fetched (callers fail closed)."""
+
+
+class _HasCollectives(Protocol):
+    """A Nextcloud client, or the search layer's protocol for one."""
+
+    @property
+    def collectives(self) -> Any: ...
+
+
+def page_tag_ids(raw_page: object) -> list[int]:
+    """The Collectives tag IDs on a raw page record (``tags``); malformed ones skipped."""
+    tags = raw_page.get("tags") if isinstance(raw_page, dict) else None
+    if not isinstance(tags, list):
+        return []
+    ids: list[int] = []
+    for tag in tags:
+        try:
+            ids.append(int(tag))
+        except (TypeError, ValueError):
+            continue
+    return ids
+
+
+class CollectiveTagNames:
+    """Resolves Collectives tag IDs to names, one tag-list fetch per collective.
+
+    Make one per tool call or scan. The tag list of a collective is fetched
+    the first time a page of it carries tags, and never for a page without
+    tags. IDs that no longer resolve (deleted tags) are ignored. A failed
+    fetch is remembered for the collective, so it is not retried per page.
+    """
+
+    def __init__(self, client: _HasCollectives) -> None:
+        self._client = client
+        self._names: dict[int, dict[int, str] | None] = {}
+
+    async def names(self, collective_id: int, tag_ids: Iterable[int]) -> list[str]:
+        """The names of *tag_ids* in collective *collective_id*.
+
+        Raises:
+            CollectiveTagsUnavailable: If the tag list cannot be fetched.
+        """
+        ids = list(tag_ids)
+        if not ids:
+            return []
+        if collective_id not in self._names:
+            self._names[collective_id] = await self._fetch(collective_id)
+        by_id = self._names[collective_id]
+        if by_id is None:
+            raise CollectiveTagsUnavailable(
+                f"Collectives tags of collective {collective_id} could not be listed"
+            )
+        return [by_id[i] for i in ids if i in by_id]
+
+    async def _fetch(self, collective_id: int) -> dict[int, str] | None:
+        try:
+            raw_tags = await self._client.collectives.get_tags(collective_id)
+        except Exception as e:
+            logger.warning(
+                "Could not list the Collectives tags of collective %s: %s",
+                collective_id,
+                e,
+                exc_info=True,
+            )
+            return None
+        by_id: dict[int, str] = {}
+        for tag in raw_tags if isinstance(raw_tags, list) else []:
+            if not isinstance(tag, dict) or not isinstance(tag.get("name"), str):
+                continue
+            try:
+                by_id[int(tag["id"])] = tag["name"]
+            except (KeyError, TypeError, ValueError):
+                continue
+        return by_id
 
 
 class CollectiveTag(BaseModel):

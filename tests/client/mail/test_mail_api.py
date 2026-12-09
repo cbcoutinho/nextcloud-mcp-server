@@ -37,6 +37,7 @@ from nextcloud_client.http import nextcloud_httpx_client
 from nextcloud_client.mail import (
     DraftAttachmentsMissing,
     InvalidSearchFilter,
+    MailboxNotCachedError,
     MailClient,
     cloud_attachment,
     message_attachment,
@@ -322,6 +323,121 @@ async def test_sync_mailbox_stops_after_max_rounds(mocker):
     client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
     await client.sync_mailbox(2, max_rounds=3)
     assert mock_make_request.call_count == 3
+
+
+async def test_list_messages_can_leave_the_initial_sync_to_the_caller(mocker):
+    """sync_if_uncached=False raises instead of syncing, so the caller can run
+    the initial sync under its own time budget."""
+    mock_make_request = mocker.patch.object(
+        MailClient, "_make_request", side_effect=_http_error(400, _NOT_CACHED_BODY)
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    with pytest.raises(MailboxNotCachedError) as exc_info:
+        await client.list_messages(2, sync_if_uncached=False)
+
+    assert exc_info.value.mailbox_id == 2
+    assert mock_make_request.call_count == 1
+
+
+async def test_sync_mailbox_reports_completion(mocker):
+    mocker.patch.object(
+        MailClient,
+        "_make_request",
+        side_effect=[
+            create_mock_response(status_code=202, json_data={}),
+            create_mock_response(status_code=200, json_data={}),
+        ],
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    assert await client.sync_mailbox(2) is True
+
+
+async def test_sync_mailbox_bounds_each_round_by_the_deadline(mocker):
+    """With a deadline, every round waits at most for what is left of it, and
+    a timeout ends the sync as incomplete instead of raising."""
+    mock_make_request = mocker.patch.object(
+        MailClient,
+        "_make_request",
+        side_effect=[
+            create_mock_response(status_code=202, json_data={}),
+            httpx2.ReadTimeout("slow"),
+        ],
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    assert await client.sync_mailbox(2, deadline=5.0) is False
+
+    timeouts = [c.kwargs["timeout"] for c in mock_make_request.call_args_list]
+    assert len(timeouts) == 2
+    assert all(0 < t <= 5.0 for t in timeouts)
+    assert timeouts[1] <= timeouts[0]
+
+
+async def test_sync_mailbox_starts_no_round_after_the_deadline(mocker):
+    mock_make_request = mocker.patch.object(MailClient, "_make_request")
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    assert await client.sync_mailbox(2, deadline=0) is False
+    mock_make_request.assert_not_called()
+
+
+async def test_sync_mailbox_without_deadline_raises_timeouts(mocker):
+    """Without a deadline the old behaviour stays: a timeout is an error."""
+    mocker.patch.object(
+        MailClient, "_make_request", side_effect=httpx2.ReadTimeout("slow")
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    with pytest.raises(httpx2.TimeoutException):
+        await client.sync_mailbox(2)
+
+
+async def test_sync_mailbox_changes_sends_what_the_web_ui_sends(mocker):
+    """An incremental sync (init=false) with the ids of the known messages,
+    so Mail can also drop the ones that vanished."""
+    mock_make_request = mocker.patch.object(
+        MailClient,
+        "_make_request",
+        return_value=create_mock_response(json_data={"newMessages": []}),
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    result = await client.sync_mailbox_changes(16, [7, 9], deadline=5.0)
+
+    assert result == "synced"
+    call = mock_make_request.call_args
+    assert call.args == ("POST", "/apps/mail/api/mailboxes/16/sync")
+    assert call.kwargs["json"] == {"ids": [7, 9], "init": False}
+    assert call.kwargs["timeout"] == 5.0
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (httpx2.ReadTimeout("slow"), "timed_out"),
+        # MailboxLockedException: another sync holds the mailbox.
+        (_http_error(409), "busy"),
+        # MailboxNotCachedException on the sync route.
+        (_http_error(428), "not_cached"),
+    ],
+)
+async def test_sync_mailbox_changes_reports_why_it_did_not_sync(
+    mocker, error, expected
+):
+    mocker.patch.object(MailClient, "_make_request", side_effect=error)
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    assert await client.sync_mailbox_changes(16, [], deadline=5.0) == expected
+
+
+async def test_sync_mailbox_changes_raises_other_failures(mocker):
+    mocker.patch.object(MailClient, "_make_request", side_effect=_http_error(403))
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    with pytest.raises(httpx2.HTTPStatusError):
+        await client.sync_mailbox_changes(16, [], deadline=5.0)
 
 
 async def test_get_message_unwraps_full_message(mocker):

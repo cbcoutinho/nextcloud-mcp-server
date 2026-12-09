@@ -619,7 +619,10 @@ Nextcloud (ADR-029, *Upstream Nextcloud apps*).
         it publishes all four read scopes, since a host mints each call's
         token from the published set and Astrolabe lists no viewer tool that
         publishes none. It checks only the scope the call's `doc_type` needs
-        (`app_tool(..., any_scope=True)`).
+        (`app_tool(..., any_scope=True)`). Deck card #2239 added
+        `collective_page` (scope `collectives.read`, `deep_link` to the
+        page's Collectives route); Astrolabe reads the `doc_type` enum to
+        decide whether a page opens here or natively.
       - SAR case review.
       - Search-results map (PCA coordinates already exist).
       - Deck board.

@@ -81,6 +81,19 @@ config (`astrolabe.enabled_sync_presets`); with none enabled, no listener fires.
 | `notes_sync` | Node created/written/deleted under `…/files/Notes/` | Notes (`.md`) |
 | `files_sync` | Node created/written/deleted anywhere, plus SystemTag changes (NC 32+) | Notes, tagged PDFs, and index-tag changes |
 | `deck_sync` | Deck card created/updated/deleted, board updated | Deck cards (board updates are reconciled by the scanner) |
+| `collectives_sync` | Node created/written/renamed on a Collectives mount, marked with `event.collective` | Collectives pages (`collective_page`) |
+
+Markdown files reach the webhook path only as Notes (under `…/files/Notes/`)
+or as Collectives pages. A Collectives event carries `event.collective.source
+= "collectives"` (and `event.collective.id` when Astrolabe can read it); the
+server turns a marked `.md` outside an `.attachments.<id>` folder into a
+`collective_page` task for the editing user, and resolves a missing collective
+id itself. A burst of saves to one page is coalesced into one task after
+`VECTOR_SYNC_WEBHOOK_COALESCE_SECONDS` (default 5) of quiet. No delete event is
+sent: trashed pages, moves to another collective and renames out of a
+collective are removed by the scanner's grace-period delete. Every other
+Markdown file is left to the polling scanner, because editors save it on every
+few keystrokes.
 
 Every preset maps to a doc type vector sync actually indexes; the receiver
 ignores anything else it is handed. Files are indexed only when they carry an

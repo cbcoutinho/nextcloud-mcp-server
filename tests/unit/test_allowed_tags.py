@@ -638,6 +638,60 @@ async def test_whiteboard_tools(settings, client, mocker):
     client.webdav.stream_to_file.assert_not_called()
 
 
+WHITEBOARD_WRITES = {
+    "create": lambda t, path: t["nc_whiteboard_create"](path=path, ctx=CTX),
+    "add": lambda t, path: t["nc_whiteboard_add_elements"](
+        path=path, etag="e1", elements=[], ctx=CTX
+    ),
+    "update": lambda t, path: t["nc_whiteboard_update_elements"](
+        path=path, etag="e1", changes=[], ctx=CTX
+    ),
+    "delete": lambda t, path: t["nc_whiteboard_delete_elements"](
+        path=path, etag="e1", ids=["box"], ctx=CTX
+    ),
+}
+
+
+@pytest.mark.parametrize("write", list(WHITEBOARD_WRITES))
+@pytest.mark.parametrize(
+    ("path", "message"),
+    [
+        ("Brainstorm.whiteboard", "File not found"),
+        (f"{EXCLUDED_DIR}/old.whiteboard", "excluded tag"),
+    ],
+)
+async def test_whiteboard_writes_refuse_denied_boards(
+    settings, client, write, path, message
+):
+    tools = _tools(configure_whiteboard_tools)
+    with pytest.raises(ToolError, match=message):
+        await WHITEBOARD_WRITES[write](tools, path)
+    client.webdav.stream_to_file.assert_not_called()
+    client.webdav.write_file.assert_not_called()
+
+
+async def test_whiteboard_create_inside_an_allowed_folder(settings, client):
+    tools = _tools(configure_whiteboard_tools)
+    client.webdav.write_file.return_value = {"status_code": 201, "etag": '"e1"'}
+    result = await tools["nc_whiteboard_create"](
+        path=f"{ALLOWED_DIR}/new.whiteboard", ctx=CTX
+    )
+    assert result.etag == '"e1"'
+    client.webdav.write_file.assert_awaited_once()
+
+
+async def test_whiteboard_create_denied_when_the_allowlist_lookup_fails(
+    settings, client
+):
+    client.webdav.get_tag_by_name.side_effect = RuntimeError("lookup down")
+    tools = _tools(configure_whiteboard_tools)
+    with pytest.raises(ToolError, match="File not found"):
+        await tools["nc_whiteboard_create"](
+            path=f"{ALLOWED_DIR}/new.whiteboard", ctx=CTX
+        )
+    client.webdav.write_file.assert_not_called()
+
+
 async def test_activity_naming_a_denied_file_is_dropped(settings, client):
     tools = _tools(configure_activity_tools)
     base = {

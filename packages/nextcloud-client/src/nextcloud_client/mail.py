@@ -26,14 +26,15 @@ some setups it returns HTTP 200 with an empty, non-JSON body (see GH #989).
 import base64
 import logging
 import re
+import time
 from collections import Counter
 from datetime import UTC, date, datetime, timedelta
 from email.message import Message
 from pathlib import PurePosixPath
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
-from httpx2 import HTTPStatusError, RequestError, Response
+from httpx2 import HTTPStatusError, RequestError, Response, TimeoutException
 
 from .base import BaseNextcloudClient
 from .ocs import (
@@ -174,6 +175,40 @@ def missing_attachments(
             label = spec.get("fileName")
             missing.append(label if isinstance(label, str) and label else name)
     return missing
+
+
+class MailboxNotCachedError(Exception):
+    """Mail has never copied this mailbox from IMAP into its cache.
+
+    Raised by :meth:`MailClient.list_messages` with ``sync_if_uncached=False``,
+    so the caller can run the initial sync under its own time budget.
+    """
+
+    def __init__(self, mailbox_id: int):
+        super().__init__(f"Mailbox {mailbox_id} is not cached yet")
+        self.mailbox_id = mailbox_id
+
+
+#: Outcome of :meth:`MailClient.sync_mailbox_changes`.
+#:
+#: * ``synced`` -- Mail applied what IMAP reported.
+#: * ``timed_out`` -- no answer within the time budget. Mail keeps working on
+#:   the request; the cache may still be behind.
+#: * ``busy`` -- another sync of the mailbox holds its lock (HTTP 409).
+#: * ``not_cached`` -- the mailbox has no cache to update yet (HTTP 428).
+MailboxSyncResult = Literal["synced", "timed_out", "busy", "not_cached"]
+
+
+def _is_not_cached_error(error: HTTPStatusError) -> bool:
+    """True for Mail's answer to listing a mailbox it has never synced.
+
+    Mail answers 400 with ``MailboxNotCachedException`` in the body. 400 is
+    overloaded (bad filter/cursor too), so the exception type decides.
+    """
+    return (
+        error.response.status_code == 400
+        and "MailboxNotCachedException" in error.response.text
+    )
 
 
 def _to_epoch(token: str, value: str) -> str:
@@ -419,6 +454,7 @@ class MailClient(BaseNextcloudClient):
         search_filter: str | None = None,
         limit: int = 20,
         view: str | None = None,
+        sync_if_uncached: bool = True,
     ) -> list[dict[str, Any]]:
         """List messages in a mailbox.
 
@@ -432,9 +468,16 @@ class MailClient(BaseNextcloudClient):
                     ``end:`` values are converted to Unix seconds.
             limit: Max messages to return (clamped to 1‑100).
             view: ``"singleton"`` or ``"threaded"`` (default is threaded).
+            sync_if_uncached: Run the initial sync and retry when Mail has never
+                cached the mailbox (default). ``False`` raises
+                :class:`MailboxNotCachedError` instead.
 
         Returns:
             List of message summary dicts.
+
+        Raises:
+            MailboxNotCachedError: The mailbox is not cached and
+                ``sync_if_uncached`` is false.
         """
         params: dict[str, Any] = {
             "mailboxId": mailbox_id,
@@ -454,43 +497,117 @@ class MailClient(BaseNextcloudClient):
             # never synced from IMAP. Background sync only covers INBOX, so
             # subfolders stay uncached until opened in the web UI (GH #1636).
             # Do what the UI does — run the initial sync — and retry once.
-            # 400 is overloaded (bad filter/cursor too), so match the exception
-            # type Mail's error middleware puts in the body.
-            if (
-                e.response.status_code != 400
-                or "MailboxNotCachedException" not in e.response.text
-            ):
+            if not _is_not_cached_error(e):
                 raise
+            if not sync_if_uncached:
+                raise MailboxNotCachedError(mailbox_id) from e
             logger.debug("Mailbox %s not cached; running initial sync", mailbox_id)
             await self.sync_mailbox(mailbox_id)
             data = await self._api_get("/messages", params=params)
         return data if isinstance(data, list) else []
 
-    async def sync_mailbox(self, mailbox_id: int, max_rounds: int = 20) -> None:
+    async def sync_mailbox(
+        self,
+        mailbox_id: int,
+        max_rounds: int = 20,
+        *,
+        deadline: float | None = None,
+    ) -> bool:
         """Run Mail's initial IMAP→DB sync for a mailbox so it can be listed.
 
         Uses ``POST /index.php/apps/mail/api/mailboxes/{id}/sync`` with
         ``init=true``. A large mailbox is cached in chunks: Mail answers 202
-        until the initial sync completes, so repeat until it stops.
+        until the initial sync completes, so repeat until it stops. Mail keeps
+        the chunks it has written, so a later call continues where this one
+        stopped.
 
         Args:
             mailbox_id: The mailbox database ID.
             max_rounds: Upper bound on 202 retries.
+            deadline: Optional time budget in seconds for all rounds together.
+                Each request is sent with what is left of it as its timeout,
+                and no new round starts once it is spent. A request re-sent
+                after a connect failure reuses that timeout, so the budget can
+                be overrun by a slow connect.
+
+        Returns:
+            True once Mail reports the initial sync complete, False when the
+            rounds or the time budget ran out first.
         """
+        ends_at = None if deadline is None else time.monotonic() + deadline
         for _ in range(max_rounds):
-            response = await self._make_request(
-                "POST",
-                f"{self.API_BASE}/mailboxes/{mailbox_id}/sync",
-                json={"init": True},
-                headers=self._API_JSON_HEADERS,
-            )
+            kwargs: dict[str, Any] = {}
+            if ends_at is not None:
+                remaining = ends_at - time.monotonic()
+                if remaining <= 0:
+                    return False
+                kwargs["timeout"] = remaining
+            try:
+                response = await self._make_request(
+                    "POST",
+                    f"{self.API_BASE}/mailboxes/{mailbox_id}/sync",
+                    json={"init": True},
+                    headers=self._API_JSON_HEADERS,
+                    **kwargs,
+                )
+            except TimeoutException:
+                if ends_at is None:
+                    raise
+                return False
             if response.status_code != 202:
-                return
+                return True
         logger.warning(
             "Initial sync of mailbox %s still incomplete after %d rounds",
             mailbox_id,
             max_rounds,
         )
+        return False
+
+    async def sync_mailbox_changes(
+        self,
+        mailbox_id: int,
+        known_ids: list[int],
+        *,
+        deadline: float,
+    ) -> MailboxSyncResult:
+        """Fetch what changed on IMAP since Mail last looked at a mailbox.
+
+        This is the request the Mail web UI sends when a mailbox is opened:
+        ``POST /index.php/apps/mail/api/mailboxes/{id}/sync`` with
+        ``init=false`` and the database ids of the messages it shows. Mail
+        adds new messages to its cache, and updates or removes the *known*
+        ones whose flags changed or that vanished. Messages outside
+        ``known_ids`` are left to Mail's background sync. Mail also records
+        the call as use of the app, which keeps its background sync of the
+        account at the shorter interval.
+
+        Args:
+            mailbox_id: The mailbox database ID.
+            known_ids: Database ids of the cached messages to check, normally
+                the page the caller is about to return.
+            deadline: Seconds to wait for Mail's answer. A sync that takes
+                longer is not retried; Mail finishes it on its own.
+
+        Returns:
+            One of :data:`MailboxSyncResult`.
+        """
+        try:
+            await self._make_request(
+                "POST",
+                f"{self.API_BASE}/mailboxes/{mailbox_id}/sync",
+                json={"ids": known_ids, "init": False},
+                headers=self._API_JSON_HEADERS,
+                timeout=deadline,
+            )
+        except TimeoutException:
+            return "timed_out"
+        except HTTPStatusError as e:
+            if e.response.status_code == 409:
+                return "busy"
+            if e.response.status_code == 428:
+                return "not_cached"
+            raise
+        return "synced"
 
     async def get_message(self, message_id: int) -> dict[str, Any]:
         """Get a single message with full body content and metadata.

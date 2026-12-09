@@ -1921,7 +1921,12 @@ def record_ingest_dropped(reason: str) -> None:
 
     Args:
         reason: ``connection`` | ``timeout`` | ``rate_limit`` | ``server`` |
-            ``qdrant`` | ``other`` (classified from the terminal exception).
+            ``qdrant`` | ``other`` (classified from the terminal exception),
+            or a pre-index skip: ``admin_disabled`` (source disabled by the
+            admin) | ``collective_unresolved`` (a Collectives page whose
+            collective could not be found) | ``tag_policy_denied`` (a
+            Collectives page EXCLUDED_TAGS / ALLOWED_TAGS deny) |
+            ``tag_policy_unavailable`` (that policy could not be resolved).
     """
     vector_ingest_dropped_total.labels(reason=reason).inc()
 

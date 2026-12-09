@@ -82,7 +82,7 @@
 <script>
 "use strict";
 const $ = (id) => document.getElementById(id);
-const KINDS = { note: "Note", deck_card: "Deck card", news_item: "News item", mail_message: "Mail" };
+const KINDS = { note: "Note", deck_card: "Deck card", news_item: "News item", mail_message: "Mail", collective_page: "Collectives page" };
 let hostCaps = {};
 
 function setStatus(text, err = false) { const s = $("status"); s.textContent = text; s.title = text; s.className = err ? "err" : ""; }

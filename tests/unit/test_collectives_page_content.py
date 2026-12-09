@@ -51,12 +51,17 @@ def no_pretty_urls(mocker):
     )
 
 
-@pytest.fixture(autouse=True)
-def no_tag_policy(mocker):
+@pytest.fixture
+def exclude_collective(mocker, client):
+    """EXCLUDED_TAGS set, its one tag on the collective folder."""
     mocker.patch(
-        "nextcloud_mcp_server.server.collectives.get_excluded_file_paths",
-        AsyncMock(return_value=set()),
+        "nextcloud_mcp_server.server.tag_exclusion.get_settings",
+        return_value=SimpleNamespace(excluded_tags="no-ai", allowed_tags=""),
     )
+    client.webdav.get_tag_by_name.return_value = {"id": 7}
+    client.webdav.get_files_by_tag.return_value = [
+        {"path": "Collectives/Example", "is_directory": True}
+    ]
 
 
 @pytest.fixture
@@ -288,12 +293,7 @@ async def test_update_refuses_blank_etag(tools, client, ctx, etag):
     client.webdav.write_file.assert_not_awaited()
 
 
-async def test_update_respects_excluded_tags(tools, client, ctx, mocker):
-    mocker.patch(
-        "nextcloud_mcp_server.server.collectives.get_excluded_file_paths",
-        AsyncMock(return_value={"Collectives/Example"}),
-    )
-
+async def test_update_respects_excluded_tags(tools, client, ctx, exclude_collective):
     with pytest.raises(ToolError, match="excluded tag"):
         await tools["collectives_update_page_content"](
             ctx=ctx, collective_id=4, page_id=12, content="New"
@@ -302,13 +302,8 @@ async def test_update_respects_excluded_tags(tools, client, ctx, mocker):
 
 
 async def test_update_edits_check_excluded_tags_before_reading(
-    tools, client, ctx, mocker
+    tools, client, ctx, exclude_collective
 ):
-    mocker.patch(
-        "nextcloud_mcp_server.server.collectives.get_excluded_file_paths",
-        AsyncMock(return_value={"Collectives/Example"}),
-    )
-
     with pytest.raises(ToolError, match="excluded tag"):
         await tools["collectives_update_page_content"](
             ctx=ctx,
