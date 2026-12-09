@@ -1457,10 +1457,10 @@ async def nc_mail_send_draft(
     earlier message (``database_id`` of that message): Mail sets
     ``In-Reply-To`` and ``References`` from its Message-ID.
 
-    The draft is checked first and the message staged; if Mail cannot attach
+    The draft is checked first and the message staged. If Mail cannot attach
     every attachment, the staged message is removed and nothing is sent. If
     sending fails, the staged message is removed as well, so it is not sent
-    later. After sending, the draft is moved to trash; if that fails, the call
+    later. After sending, the draft is moved to trash. If that fails, the call
     still succeeds and ``warnings`` says so.
 
     Args:
