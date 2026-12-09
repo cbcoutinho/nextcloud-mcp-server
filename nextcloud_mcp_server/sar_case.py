@@ -30,8 +30,6 @@ from typing import Literal
 import anyio
 from anyio.abc import TaskGroup
 from httpx2 import HTTPStatusError
-from nextcloud_client import NextcloudClient
-from nextcloud_client.webdav import like_predicate
 from pydantic import ValidationError
 
 from nextcloud_mcp_server.models.sar import (
@@ -48,6 +46,7 @@ from nextcloud_mcp_server.models.sar import (
     SarQueryIn,
     SarQueryLog,
 )
+from nextcloud_mcp_server.plugin_api import NextcloudClient, like_predicate
 from nextcloud_mcp_server.providers.ner import NerClient
 from nextcloud_mcp_server.sar_export import (
     ExportError,
