@@ -233,8 +233,8 @@ allowlist. A host may still add one later; nothing here requires it.
 
 - **When the plugin API lands, core drops SAR and redaction.** That
   `BREAKING CHANGE:` commit lands only together with `plugins/sar/` and the
-  `PLUGINS` build argument (#2264), so no published release has SAR neither in
-  core nor a way to install it. The core
+  `PLUGINS` build argument (#2264), so every published release has SAR either in
+  core or as an installable plugin. The core
   document viewer becomes a read-only viewer: `open_document`,
   `read_document_chunks`, `read_document_bytes` and `read_document_text` stay.
   `detect_personal_data`, `preview_changes`, the save-a-redacted-copy flow, the
