@@ -289,14 +289,14 @@ async def nc_mail_list_messages(
     * ``synced`` -- the results are current.
     * ``initial_sync`` -- the mailbox had no cache yet and was loaded now.
     * ``timed_out`` / ``busy`` -- Mail did not finish in time, or another
-      sync was running. The results come from the cache and may be behind;
+      sync was running. The results come from the cache and may be behind,
       ``notice`` says what to do.
     * ``skipped`` -- ``sync`` was false, or a later page was read (only the
       first page syncs, so paging stays consistent).
 
     A mailbox Mail has never cached has no results to fall back on. If its
     first load does not finish in time, the call fails with an error saying
-    so instead of returning an empty list; call again with
+    so instead of returning an empty list. Call again with
     ``force_sync=true`` to wait longer. Mail keeps what it loaded, so a
     retry continues where the last one stopped.
 
