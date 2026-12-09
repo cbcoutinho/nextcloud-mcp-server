@@ -39,8 +39,21 @@ does not grant sending, and `mail.send` does not grant saving drafts. Granting
 and prepare replies that a person reviews and sends.
 
 `mail.draft` does include one deletion: `nc_mail_update_draft` moves the draft
-it replaces to trash. It refuses any message outside its account's Drafts
-mailbox, so it cannot be used to delete other mail.
+it replaces to trash. This is deliberate, since replacing is the only way to
+change an IMAP draft, and it is limited to drafts an assistant wrote. The tool
+refuses any message that is not both:
+
+- in its account's Drafts mailbox, so it cannot be used to delete other mail,
+  and
+- marked as AI-generated (`X-AI-Generated: 1`), which every draft
+  `nc_mail_save_draft` saves carries. A draft the user wrote, or one where they
+  unticked "Mark as AI generated", is theirs: `mail.draft` cannot change or
+  trash it. Mail reports the marker since 5.12; on older versions every draft
+  is refused.
+
+Revising a draft therefore never needs `mail.write`, and granting `mail.draft`
+never exposes the user's own drafts to deletion. The replaced draft goes to the
+account's trash, not straight to expunge.
 
 ### Recipients
 
@@ -129,9 +142,11 @@ record, so the tool replaces the draft the way mail clients save an edit:
 
 1. Load the message (`GET /apps/mail/api/messages/{id}/body`) and check that
    it is in the Drafts mailbox of its account (`mailboxId` equals the
-   account's `draftsMailboxId`). Anything else is refused before any change,
-   so the tool cannot delete other mail even though `mail.draft` does not
-   include `mail.write`.
+   account's `draftsMailboxId`) and carries the AI-generated marker
+   (`hasAiGeneratedHeader`, Mail 5.12+). Anything else is refused before any
+   change, so the tool cannot delete other mail or a draft the user wrote,
+   even though `mail.draft` does not include `mail.write` (see
+   [Scopes](#scopes)).
 2. Save a new draft with the changes, through the same two calls as
    `nc_mail_save_draft`.
 3. Only once the new draft is on IMAP, delete the old one

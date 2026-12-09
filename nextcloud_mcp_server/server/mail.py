@@ -861,6 +861,12 @@ async def _load_draft(
     database. Anything else is refused before any change, without echoing the
     message's content, so the replacing tool can never be used to delete (or
     read) other mail.
+
+    The draft must also carry Mail's AI marker (``X-AI-Generated: 1``, read
+    back as ``hasAiGeneratedHeader`` since Mail 5.12.0). ``mail.draft`` only
+    covers drafts an assistant wrote: a draft a person wrote, or one whose
+    marker the person removed, is theirs and is refused, as is every draft on
+    a Mail too old to report the marker.
     """
     try:
         message = await client.mail.get_message_body(message_id)
@@ -892,6 +898,13 @@ async def _load_draft(
         raise _nothing_changed(
             f"Message {message_id} is not in the Drafts mailbox of account "
             f"{account_id}; nc_mail_update_draft only replaces drafts."
+        )
+    if message.get("hasAiGeneratedHeader") is not True:
+        raise _nothing_changed(
+            f"Draft {message_id} is not marked as AI-generated (or Nextcloud "
+            "Mail is older than 5.12), so it is the user's own; "
+            "nc_mail_update_draft only replaces drafts an assistant saved. "
+            "Save a new draft with nc_mail_save_draft instead."
         )
     return message, account, mailbox_id
 
@@ -980,8 +993,11 @@ async def nc_mail_update_draft(
     is stored is the old one deleted (moved to the account's trash). The new
     draft gets a new ``message_id``.
 
-    Only drafts can be revised: ``message_id`` must be a message in its
-    account's Drafts mailbox. Anything else is refused, and nothing changes.
+    Only drafts an assistant saved can be revised: ``message_id`` must be a
+    message in its account's Drafts mailbox that carries the AI-generated
+    marker. Every draft nc_mail_save_draft writes carries it, on Nextcloud
+    Mail 5.12 or later. A draft the user wrote, or whose marker they
+    removed, is refused, as is any other message, and nothing changes.
 
     Every field you omit is kept from the old draft: subject, body and its
     format, To/Cc/Bcc and attachments. Recipients you pass replace that list

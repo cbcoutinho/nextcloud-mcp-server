@@ -921,6 +921,7 @@ def _old_draft(**overrides) -> dict:
         "uid": 501,
         "subject": "Offer",
         "hasHtmlBody": False,
+        "hasAiGeneratedHeader": True,
         "body": "display-ready, never reused",
         "to": [{"label": "Alice", "email": "alice@example.com"}],
         "cc": [],
@@ -968,6 +969,34 @@ async def test_update_draft_refuses_a_message_outside_drafts(mail_tools, old_dra
     message = str(exc_info.value)
     assert "not in the Drafts mailbox" in message
     assert "Nothing was changed" in message
+    old_draft.save_draft.assert_not_awaited()
+    old_draft.delete_message.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        pytest.param({"hasAiGeneratedHeader": False}, id="user-written"),
+        pytest.param({"hasAiGeneratedHeader": None}, id="mail-before-5.12"),
+    ],
+)
+async def test_update_draft_refuses_a_draft_not_marked_ai_generated(
+    mail_tools, old_draft, marker
+):
+    """mail.draft covers the drafts an assistant saved, not the user's own."""
+    old_draft.get_message_body.return_value = _old_draft(**marker)
+    kwargs = _validated(
+        mail_tools["nc_mail_update_draft"], message_id=77, subject="Changed"
+    )
+    update = mail_tools["nc_mail_update_draft"].fn
+    ctx = _ctx()
+    with pytest.raises(MCPError) as exc_info:
+        await update(ctx=ctx, **kwargs)
+
+    message = str(exc_info.value)
+    assert "not marked as AI-generated" in message
+    assert "Nothing was changed" in message
+    old_draft.get_message_raw.assert_not_awaited()
     old_draft.save_draft.assert_not_awaited()
     old_draft.delete_message.assert_not_awaited()
 
