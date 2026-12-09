@@ -212,7 +212,7 @@ services:
   # tests exercise SAR export redaction (ADR-040) without a model. It detects
   # only the synthetic names hard-coded in tests/fixtures/ner_stub.py.
   ner-stub:
-    image: docker.io/library/python:3.14-alpine@sha256:0d239dfb0c2f8baf78e6b8276b9eb43e9b43dd8619d634c72e3d17b63ef4bf14
+    image: docker.io/library/python:3.14-alpine@sha256:612257d84643cd0004760235eac1b33ca0b4b7d45910a9644033020e9a316487
     restart: always
     command: ["python", "/stub/ner_stub.py"]
     volumes:
