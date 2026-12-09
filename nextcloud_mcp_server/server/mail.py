@@ -197,6 +197,17 @@ async def _compose_body(
     if is_html is not None and not include_signature:
         return body, is_html
     account = await _find_account(client, account_id)
+    return _format_for_account(account, account_id, body, is_html, include_signature)
+
+
+def _format_for_account(
+    account: dict[str, Any] | None,
+    account_id: int,
+    body: str,
+    is_html: bool | None,
+    include_signature: bool,
+) -> tuple[str, bool]:
+    """:func:`_compose_body` for an account already fetched (``None``: not listed)."""
     if account is None:
         # Mail rejects an unknown account on the write itself; this only picks
         # the defaults the request goes out with.
@@ -251,6 +262,10 @@ def _int_field(data: dict[str, Any], key: str) -> int | None:
 # draft just saved (the listing maximum). The new draft carries the newest
 # Date header, so on Mail's default newest-first listing it is on this page.
 _DRAFT_LOOKUP_LIMIT = 100
+
+# Sync rounds the lookup waits for a Drafts mailbox Mail is still caching
+# (sync_mailbox's own default is 20).
+_DRAFT_SYNC_ROUNDS = 2
 
 # Appended to a response when the new draft's id is unknown.
 _FIND_IT_YOURSELF = (
@@ -326,7 +341,11 @@ class _NewDraftLookup:
                 )
             if self._mailbox_id is None:
                 return None, "the account reports no Drafts mailbox"
-            await self._client.mail.sync_mailbox(self._mailbox_id)
+            # Few rounds: a Drafts mailbox still in its first sync is the
+            # rare case, and an unlisted draft only leaves its id unknown.
+            await self._client.mail.sync_mailbox(
+                self._mailbox_id, max_rounds=_DRAFT_SYNC_ROUNDS
+            )
             listed = await self._ids_with_subject(self._mailbox_id)
         except (HTTPStatusError, RequestError, ValueError) as e:
             # Fail-open: the draft is already saved; only its id is unknown.
@@ -734,10 +753,14 @@ async def nc_mail_save_draft(
 
     client = await get_client(ctx)
     try:
-        body, is_html = await _compose_body(
-            client, account_id, body, is_html, include_signature
+        # One account fetch serves both the body format and the draft lookup.
+        account = await _find_account(client, account_id)
+        body, is_html = _format_for_account(
+            account, account_id, body, is_html, include_signature
         )
-        lookup = _NewDraftLookup(client, account_id, subject)
+        lookup = _NewDraftLookup(
+            client, account_id, subject, _drafts_mailbox_id(account)
+        )
         await lookup.snapshot()
         result = await client.mail.save_draft(
             account_id=account_id,

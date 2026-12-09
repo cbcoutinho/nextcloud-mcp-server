@@ -755,6 +755,28 @@ def _listed(database_id: int, subject: str, date: int = 1_700_000_000) -> dict:
     return {"databaseId": database_id, "subject": subject, "dateInt": date}
 
 
+async def test_save_draft_fetches_the_account_once(mail_tools, fake_mail):
+    """The body format and signature, and the draft lookup, share one
+    account fetch."""
+    fake_mail.list_accounts.return_value = [_drafts_account(editorMode="richtext")]
+    fake_mail.save_draft.return_value = _saved_draft()
+    fake_mail.list_messages.side_effect = [[], [_listed(12, "Offer")]]
+
+    result = await _call(
+        mail_tools["nc_mail_save_draft"],
+        account_id=1,
+        to=[],
+        subject="Offer",
+        body="Hi",
+    )
+
+    fake_mail.list_accounts.assert_awaited_once()
+    kwargs = fake_mail.save_draft.await_args.kwargs
+    assert kwargs["is_html"] is True
+    assert "Me" in kwargs["body"]
+    assert result.message_id == 12
+
+
 async def test_save_draft_attaches_files_by_path(mail_tools, fake_mail):
     """Files paths become Mail's ``cloud`` attachments, resolved from the Files root."""
     fake_mail.save_draft.return_value = _saved_with_attachments("a.pdf", "b.png")
@@ -830,7 +852,10 @@ async def test_save_draft_returns_the_id_of_the_one_new_draft(mail_tools, fake_m
     )
 
     assert result.message_id == 12
-    fake_mail.sync_mailbox.assert_awaited_once_with(9)
+    # Bounded: a Drafts mailbox in its first sync must not stall the save.
+    fake_mail.sync_mailbox.assert_awaited_once_with(9, max_rounds=2)
+    # One account fetch serves the body format and the lookup.
+    fake_mail.list_accounts.assert_awaited_once()
     assert fake_mail.list_messages.await_args.args == (9,)
     assert "could not be determined" not in result.message
 
