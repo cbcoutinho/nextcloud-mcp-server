@@ -119,6 +119,7 @@ async def test_draft_scope_alone_is_enough_to_update_a_draft(tools, fake_mail):
         "accountId": 1,
         "mailboxId": 9,
         "uid": 5,
+        "hasAiGeneratedHeader": True,
         "subject": "Hi",
         "attachments": [],
     }
