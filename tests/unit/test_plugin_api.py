@@ -96,3 +96,52 @@ def test_type_checking_imports_match_the_lazy_names():
 def test_unknown_names_raise_attribute_error():
     with pytest.raises(AttributeError, match="no_such_name"):
         plugin_api.no_such_name  # noqa: B018
+
+
+# The stable surface (ADR-044 §5). Removing or renaming a name is a
+# BREAKING CHANGE: update this set only together with a `BREAKING CHANGE:`
+# footer. Adding one is fine.
+EXPORTED = {
+    "BaseResponse",
+    "Launch",
+    "MAX_PATH_PREFIXES",
+    "NextcloudClient",
+    "NotProvisionedError",
+    "Plugin",
+    "SemanticSearchResponse",
+    "Settings",
+    "TokenProvider",
+    "app_tool",
+    "authenticate",
+    "background_task_group",
+    "build_gateway_token_provider",
+    "gateway_v1_url",
+    "get_client",
+    "get_settings",
+    "indexed_chunks",
+    "inline_pdfjs",
+    "inline_shared",
+    "instrument_tool",
+    "like_predicate",
+    "list_accessible_owners",
+    "normalize_path_prefixes",
+    "page_image_coverage",
+    "plugin_setting",
+    "pymupdf_serialized",
+    "register_view",
+    "require_scopes",
+    "resolve_background_client",
+    "sanitize_error_for_client",
+    "semantic_search",
+    "unified_search",
+}
+
+
+def test_no_exported_name_disappears():
+    """An accidental removal from plugin_api fails CI (ADR-044 §5)."""
+    missing = EXPORTED - set(plugin_api.__all__)
+    assert not missing, (
+        f"plugin_api no longer exports {sorted(missing)}: a BREAKING CHANGE "
+        "for plugins. Restore them, or update EXPORTED with a BREAKING CHANGE: "
+        "footer."
+    )

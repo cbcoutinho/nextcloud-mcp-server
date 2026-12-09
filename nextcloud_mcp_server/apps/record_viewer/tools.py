@@ -10,7 +10,7 @@ indexer built it, so chunk offsets from the index point into it.
 
 import logging
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Literal, get_args
 
 from mcp.server.mcpserver import Context
 from mcp.types import CallToolResult, TextContent
@@ -65,6 +65,12 @@ RECORD_URI = register_view(
     title="Open Record",
     effect="read",
     any_scope=True,
+    launch={
+        "placement": "record_action",
+        "label": "Open",
+        "icon": "text-box-search-outline",
+        "applies_to": {"doc_types": list(get_args(RecordType))},
+    },
 )
 async def open_record(
     ctx: Context,

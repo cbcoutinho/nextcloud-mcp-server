@@ -2167,6 +2167,36 @@ Collectives tags.
 
 ---
 
+## Plugins
+
+A plugin is an optional feature installed as a Python package next to the
+server (ADR-044). The server loads every installed plugin at startup and, for
+each one whose own settings turn it on, adds its MCP tools, its MCP App views,
+its HTTP routes and its OAuth scopes. `/api/v1/status` reports
+`<name>_available` for each installed plugin.
+
+**Everything a plugin adds is named after it**: view URIs `ui://<name>/…`, tool
+names `<name>_…` and scopes `<name>.…` (`sar.read`, `sar_case_list`). The
+server refuses to start, naming the plugin, when:
+
+- a plugin registers a view, tool or scope outside its namespace, or adds a
+  tool to a view it doesn't own;
+- a plugin's name prefixes a core tool (a plugin named `nc` against
+  `nc_notes_get_note`), or another plugin's name (`ex` and `ex_tra`).
+
+A startup failure after installing or upgrading a plugin therefore points at the
+plugin, not at your configuration. `MCP_DISABLED_TOOLS` applies to plugin tools
+like any other.
+
+### Entry points for hosts (`nextcloud-mcp/launch`)
+
+An MCP App view's launch tool can carry `_meta["nextcloud-mcp/launch"]`, which
+tells a host such as Astrolabe where to offer it: `navigation` (a page of its
+own), `file_action` (on a file) or `record_action` (on a note, Deck card, mail
+message, …). Core's `open_document` (`file_action`) and `open_record`
+(`record_action`) publish it. Hosts that don't read the key keep working. See
+ADR-043 §4 for the key's fields.
+
 ## Loading Environment Variables
 
 After creating your `.env` file, load the environment variables:

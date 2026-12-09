@@ -101,7 +101,7 @@ become views of the SAR plugin (§7).
 | `available(settings)` | startup, status | whether the feature is configured and usable |
 | `settings` *(new, from PR #1627)* | startup | the plugin's own settings model, read from the environment; its validation can fail startup, but only when the plugin is configured (§2, *Settings*) |
 | `scopes` | startup | OAuth scopes, added to the supported set (scope registry, PR #1627) and offered through DCR only while available |
-| `views(registry)` *(new)* | startup, **before** `build_apps` | calls `register_view` / `app_tool` for the plugin's views |
+| `views()` *(new)* | startup, **before** `build_apps` | calls `plugin_api.register_view` / `app_tool` for the plugin's views; run once per process |
 | `register_tools(mcp)` | startup | plain MCP tools |
 | `routes()` | startup | optional HTTP routes beside the management API, for non-MCP integrations |
 

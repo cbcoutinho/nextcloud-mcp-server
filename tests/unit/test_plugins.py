@@ -1,7 +1,6 @@
 """Plugin loading via the ``nextcloud_mcp_server.plugins`` entry-point group."""
 
 from importlib.metadata import EntryPoint
-from types import SimpleNamespace
 
 import pytest
 from mcp.server.mcpserver import MCPServer
@@ -75,7 +74,7 @@ def test_only_available_plugins_register_tools(monkeypatch):
         plugins, "load_plugins", lambda: (make("on", True), make("off", False))
     )
 
-    register_plugin_tools(SimpleNamespace(), settings=None)  # ty: ignore[invalid-argument-type]
+    register_plugin_tools(MCPServer("t"), settings=None)  # ty: ignore[invalid-argument-type]
 
     assert registered == ["on"]
 
@@ -114,26 +113,28 @@ def test_plugin_scopes_join_the_vocabulary(monkeypatch):
     assert supported_scopes() == CORE_SCOPES | {"extra.read"}
 
 
-@pytest.mark.parametrize("scope", ["notes.read", "Extra.read", "extra", "x.y.z"])
+@pytest.mark.parametrize(
+    "scope", ["notes.read", "Extra.read", "extra", "x.y.z", "other.read"]
+)
 def test_plugin_scopes_must_be_well_formed_and_its_own(monkeypatch, scope):
     """Withholding a plugin's scopes from DCR must never withhold a core one."""
     monkeypatch.setattr(
         plugins, "_TEST_PLUGIN", _with_scopes("extra", scope), raising=False
     )
     _install(monkeypatch, extra="nextcloud_mcp_server.plugins:_TEST_PLUGIN")
-    with pytest.raises(ValueError, match="malformed or already taken"):
+    with pytest.raises(ValueError, match="malformed, not 'extra.<action>'"):
         load_plugins()
 
 
 def test_two_plugins_cannot_share_a_scope(monkeypatch):
-    monkeypatch.setattr(plugins, "_A", _with_scopes("a", "x.read"), raising=False)
-    monkeypatch.setattr(plugins, "_B", _with_scopes("b", "x.read"), raising=False)
+    monkeypatch.setattr(plugins, "_A", _with_scopes("x", "x.read"), raising=False)
+    monkeypatch.setattr(plugins, "_B", _with_scopes("y", "x.read"), raising=False)
     _install(
         monkeypatch,
         a="nextcloud_mcp_server.plugins:_A",
         b="nextcloud_mcp_server.plugins:_B",
     )
-    with pytest.raises(ValueError, match="'b'"):
+    with pytest.raises(ValueError, match="'y'"):
         load_plugins()
 
 
@@ -178,6 +179,6 @@ def test_a_failing_plugin_is_named_at_registration(monkeypatch):
     monkeypatch.setattr(plugins, "load_plugins", lambda: (broken,))
 
     with pytest.raises(RuntimeError, match="'broken' failed to register its tools"):
-        register_plugin_tools(SimpleNamespace(), settings=None)  # ty: ignore[invalid-argument-type]
+        register_plugin_tools(MCPServer("t"), settings=None)  # ty: ignore[invalid-argument-type]
     with pytest.raises(RuntimeError, match="'broken' failed to build its routes"):
         plugins.plugin_routes(settings=None)  # ty: ignore[invalid-argument-type]
