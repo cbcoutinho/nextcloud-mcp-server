@@ -94,6 +94,15 @@ a. You are legally entitled to grant the above license. If your employer(s)
 b. Each of Your Contributions is Your original creation (see Section 7 for
    submissions on behalf of others).
 
+   A Contribution made with the help of software tools, including AI coding
+   assistants, is Your original creation for the purposes of this Agreement
+   where You directed the work, reviewed the result and chose to submit it,
+   and the terms of any tool You used allow You to submit its output under
+   this Agreement. This clarification does not narrow the representations in
+   paragraphs (a) and (c): where You are aware that tool output reproduces
+   third-party material, You identify it as described in paragraph (c) and
+   Section 8.
+
 c. Your Contribution submissions include complete details of any third-party
    license or other restriction (including, but not limited to, related
    patents and trademarks) of which You are personally aware and which are

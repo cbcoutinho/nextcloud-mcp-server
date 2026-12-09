@@ -160,6 +160,7 @@ Contributions are welcome!
 
 - Report bugs or request features: [GitHub Issues](https://github.com/cbcoutinho/nextcloud-mcp-server/issues)
 - Submit improvements: [Pull Requests](https://github.com/cbcoutinho/nextcloud-mcp-server/pulls)
+- How contributions work, including our AI-assisted contribution policy: [CONTRIBUTING.md](CONTRIBUTING.md)
 - Development guidelines: [CLAUDE.md](CLAUDE.md)
 
 ## Security
