@@ -5,6 +5,21 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.253.0 (2026-12-09)
+
+### Feat
+
+- **mail**: fetch a mailbox's changes before listing it
+
+### Fix
+
+- **mail**: answer from the cache when the pre-list sync fails
+- **mail**: no semicolons in the nc_mail_list_messages description
+
+### Refactor
+
+- **mail**: split the first-page sync out of nc_mail_list_messages
+
 ## v0.252.0 (2026-12-09)
 
 ### Feat
