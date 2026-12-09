@@ -48,6 +48,9 @@ class _PageEnv(_Env):
     page_tags: tuple[int, ...] = ()
     collective_tags = ({"id": 7, "name": EXCLUDED_TAG}, {"id": 8, "name": ALLOWED_TAG})
     tag_list_fails = False
+    # Members whose membership is read-only: Collectives lists the collective
+    # for them with ``canEdit`` false.
+    read_only: frozenset[str] = frozenset()
 
     def page(self) -> dict:
         return {
@@ -91,7 +94,15 @@ class _PageEnv(_Env):
         )
         return SimpleNamespace(
             collectives=SimpleNamespace(
-                get_collectives=AsyncMock(return_value=[{"id": COLLECTIVE_ID}]),
+                get_collectives=AsyncMock(
+                    return_value=[
+                        {
+                            "id": COLLECTIVE_ID,
+                            "canEdit": user_id not in self.read_only,
+                            "level": 1,
+                        }
+                    ]
+                ),
                 get_pages=get_pages,
                 get_tags=AsyncMock(
                     side_effect=RuntimeError("tags unavailable")
@@ -156,6 +167,21 @@ async def test_page_shared_by_two_members_is_embedded_once(pages: _PageEnv) -> N
     assert await pages.visible_to(ALICE)
     assert await pages.visible_to(BOB)
     assert not await pages.visible_to("carol")
+
+
+@pytest.mark.parametrize("order", [(ALICE, BOB), (BOB, ALICE)])
+async def test_read_only_member_is_recorded_as_a_reader(
+    pages: _PageEnv, order: tuple[str, str]
+) -> None:
+    """Write permission plays no part: a read-only member's scan records the
+    page for them, whether it embeds the page or claims Alice's embedding."""
+    pages.read_only = frozenset({BOB})
+
+    await pages.round(*order)
+
+    assert pages.embeddings == 1
+    assert await pages.visible_to(BOB)
+    assert await pages.visible_to(ALICE)
 
 
 async def test_edited_page_is_embedded_again(pages: _PageEnv) -> None:

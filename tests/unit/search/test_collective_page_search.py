@@ -65,6 +65,25 @@ async def test_verifier_keeps_live_pages_and_drops_missing_and_trashed():
     assert kept == {"1"}
 
 
+async def test_verifier_keeps_pages_for_a_read_only_member():
+    """The page listing is the only access signal: a member who can read the
+    collective but not edit it keeps its pages."""
+
+    async def get_pages(collective_id):
+        return [{"id": 1}]
+
+    client = _client(get_pages)
+    client.username = "bob"
+    client.collectives.get_collectives = AsyncMock(
+        return_value=[{"id": 9, "canEdit": False, "level": 1}]
+    )
+
+    kept = await _verify_collective_pages(client, [_result(1)], anyio.Semaphore(5))
+
+    assert kept == {"1"}
+    client.collectives.get_pages.assert_awaited_once_with(9)
+
+
 async def test_verifier_lists_each_collective_once():
     async def get_pages(collective_id):
         return [{"id": 1}, {"id": 2}] if collective_id == 9 else [{"id": 5}]
