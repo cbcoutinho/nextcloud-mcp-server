@@ -258,11 +258,18 @@ async def test_read_only_member_finds_the_page(nc_mcp_client, nc_client, test_us
             },
         )
 
+        # The create tool's response carries no circle id: read it from the
+        # collective listing.
+        circle_id = next(
+            c["circleId"]
+            for c in await nc_client.collectives.get_collectives()
+            if c["id"] == cid
+        )
         admin_http = nc_client._client
         member_added = await _ocs(
             admin_http,
             "POST",
-            f"/ocs/v2.php/apps/circles/circles/{collective['circleId']}/members",
+            f"/ocs/v2.php/apps/circles/circles/{circle_id}/members",
             json={"userId": uid, "type": 1},
         )
         read_only = member_added and await _ocs(
