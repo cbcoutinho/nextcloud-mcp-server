@@ -45,7 +45,7 @@ from nextcloud_mcp_server.redaction.pdf import (
     select_pages,
     stage,
 )
-from nextcloud_mcp_server.sar_plugin import redaction_available
+from nextcloud_mcp_server.redaction.settings import redaction_available
 from nextcloud_mcp_server.server.tag_exclusion import (
     file_access_policy,
     get_excluded_file_paths,

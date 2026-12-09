@@ -7,7 +7,7 @@ distribution (Deck #1386): it may import its own modules and
 
 import ast
 from importlib import import_module
-from importlib.util import resolve_name
+from importlib.util import find_spec, resolve_name
 from pathlib import Path
 
 import pytest
@@ -16,29 +16,33 @@ from nextcloud_mcp_server import plugin_api
 
 pytestmark = pytest.mark.unit
 
-PACKAGE = Path(plugin_api.__file__).parent
 
 SAR_MODULES = {
-    "nextcloud_mcp_server.api.sar",
-    "nextcloud_mcp_server.models.sar",
+    "nextcloud_mcp_sar",
+    "nextcloud_mcp_sar.api",
+    "nextcloud_mcp_sar.case",
+    "nextcloud_mcp_sar.export",
+    "nextcloud_mcp_sar.models",
+    "nextcloud_mcp_sar.tools",
+}
+# Core's redaction, which the SAR plugin shares with the document viewer. It
+# leaves core with the redaction viewer (ADR-044 §7), so it too reaches the
+# server only through plugin_api.
+REDACTION_MODULES = {
     "nextcloud_mcp_server.providers.ner",
     "nextcloud_mcp_server.redaction",
     "nextcloud_mcp_server.redaction.pdf",
-    "nextcloud_mcp_server.sar_case",
-    "nextcloud_mcp_server.sar_export",
-    "nextcloud_mcp_server.sar_plugin",
-    "nextcloud_mcp_server.server.sar",
+    "nextcloud_mcp_server.redaction.settings",
 }
 
 
 def _imports(module: str) -> set[str]:
-    path = PACKAGE.joinpath(*module.split(".")[1:])
-    if path.is_dir():  # a package: its relative imports resolve against itself
-        path, package = path / "__init__.py", module
-    else:
-        path, package = path.with_suffix(".py"), module.rpartition(".")[0]
+    spec = find_spec(module)
+    assert spec and spec.origin, module
+    # A package's relative imports resolve against itself.
+    package = module if spec.submodule_search_locations else module.rpartition(".")[0]
     found: set[str] = set()
-    for node in ast.walk(ast.parse(path.read_text())):
+    for node in ast.walk(ast.parse(Path(spec.origin).read_text())):
         if isinstance(node, ast.Import):
             found |= {alias.name for alias in node.names}
         elif isinstance(node, ast.ImportFrom):
@@ -46,9 +50,11 @@ def _imports(module: str) -> set[str]:
     return found
 
 
-@pytest.mark.parametrize("module", sorted(SAR_MODULES))
+@pytest.mark.parametrize("module", sorted(SAR_MODULES | REDACTION_MODULES))
 def test_sar_reaches_the_server_only_through_plugin_api(module):
-    allowed = SAR_MODULES | {"nextcloud_mcp_server.plugin_api"}
+    # shortcut: SAR still imports core's redaction; drop REDACTION_MODULES from
+    # allowed when redaction moves into the plugin.
+    allowed = REDACTION_MODULES | {"nextcloud_mcp_server.plugin_api"}
     internal = {
         m
         for m in _imports(module)
@@ -58,6 +64,11 @@ def test_sar_reaches_the_server_only_through_plugin_api(module):
         f"{module} imports server internals {sorted(internal)}: add what it "
         "needs to nextcloud_mcp_server.plugin_api instead"
     )
+
+
+def test_core_redaction_does_not_import_the_sar_plugin():
+    for module in REDACTION_MODULES:
+        assert not {m for m in _imports(module) if m.startswith("nextcloud_mcp_sar")}
 
 
 @pytest.mark.parametrize("name", plugin_api.__all__)

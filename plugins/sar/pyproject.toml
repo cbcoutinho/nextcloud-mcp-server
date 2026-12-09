@@ -1,0 +1,23 @@
+[project]
+name = "nextcloud-mcp-sar"
+version = "0.1.0"
+description = "Subject access requests for nextcloud-mcp-server: cases, search and redacted export (ADR-040)"
+readme = "README.md"
+license = {text = "AGPL-3.0-only"}
+requires-python = ">=3.11"
+# Never published: PyPI rejects any upload with this classifier, whatever
+# the release workflow's globs (ADR-044 §6; plugins ship in images).
+classifiers = ["Private :: Do Not Upload"]
+# In this repository the server is the workspace root, so no version pin
+# (ADR-044 §5). SAR searches the index and reads PDFs: the semantic extra.
+dependencies = ["nextcloud-mcp-server[semantic]"]
+
+[project.entry-points."nextcloud_mcp_server.plugins"]
+sar = "nextcloud_mcp_sar:plugin"
+
+[tool.uv.sources]
+nextcloud-mcp-server = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.13.3,<0.14.0"]
+build-backend = "uv_build"

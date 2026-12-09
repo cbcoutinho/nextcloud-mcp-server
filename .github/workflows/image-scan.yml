@@ -42,7 +42,7 @@ jobs:
       matrix:
         # "" is the published core image; the others add in-repo plugins
         # through the PLUGINS build argument (ADR-044 §6).
-        plugins: ["", "example"]
+        plugins: ["", "example", "sar"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -56,22 +56,24 @@ jobs:
       - name: Check installed plugins
         env:
           PLUGINS: ${{ matrix.plugins }}
+          # Run twice, as plugins read their settings once per process: with
+          # no switch set every plugin is off, and with its own switch (and
+          # settings that satisfy what it needs) each one is on.
+          CHECK: |
+            import os
+            from types import SimpleNamespace
+            from nextcloud_mcp_server.plugins import load_plugins
+            settings = SimpleNamespace(vector_sync_enabled=True, embedding_gateway_url="http://gw")
+            got = {p.name: p for p in load_plugins()}
+            want = set(os.environ["PLUGINS"].split())
+            assert set(got) == want, (sorted(got), sorted(want))
+            on = os.environ.get("EXPECT_ON") == "1"
+            assert all(got[n].available(settings) is on for n in want), on
+            print("plugins:", sorted(got), "on" if on else "off")
         run: |
-          docker run --rm -e PLUGINS="$PLUGINS" \
-            --entrypoint python nextcloud-mcp-server:scan -c '
-          import os
-          from nextcloud_mcp_server.plugins import load_plugins
-          got = {p.name: p for p in load_plugins()}
-          want = set(os.environ["PLUGINS"].split()) | {"sar"}  # sar: still core until it moves
-          assert set(got) == want, (sorted(got), sorted(want))
-          added = want - {"sar"}
-          assert not any(got[n].available(None) for n in added)
-          # shortcut: assumes the NAME_PLUGIN_ENABLED switch of the example plugin; a plugin with other settings needs its own enable step here
-          for n in added:
-              os.environ[f"{n.upper()}_PLUGIN_ENABLED"] = "true"
-          assert all(got[n].available(None) for n in added)
-          print("plugins:", sorted(got))
-          '
+          run() { docker run --rm -e PLUGINS="$PLUGINS" "$@" --entrypoint python nextcloud-mcp-server:scan -c "$CHECK"; }
+          run
+          run -e EXPECT_ON=1 -e EXAMPLE_PLUGIN_ENABLED=true -e SAR_ENABLED=true
 
       - name: Scan
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
