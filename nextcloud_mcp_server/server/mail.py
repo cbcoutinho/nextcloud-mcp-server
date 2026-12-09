@@ -4,7 +4,7 @@ import html
 import logging
 import mimetypes
 import re
-from collections.abc import Generator
+from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from typing import Annotated
 
@@ -13,7 +13,11 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult, ToolAnnotations
 from nextcloud_client import NextcloudClient
-from nextcloud_client.mail import DEFAULT_TAG_COLOR, InvalidSearchFilter
+from nextcloud_client.mail import (
+    DEFAULT_TAG_COLOR,
+    InvalidSearchFilter,
+    MailboxNotCachedError,
+)
 from pydantic import Field
 
 from nextcloud_mcp_server.auth import require_scopes
@@ -25,6 +29,7 @@ from nextcloud_mcp_server.models.mail import (
     ListAccountsResponse,
     ListMailboxesResponse,
     ListMessagesResponse,
+    ListSyncStatus,
     MailAccount,
     MailActionResponse,
     MailMailbox,
@@ -56,6 +61,13 @@ logger = logging.getLogger(__name__)
 # address, or a list encoded twice fails that validation with an error naming
 # the parameter, before any request reaches the Mail app.
 Recipients = list[MailRecipient]
+
+# How long nc_mail_list_messages waits for Mail to fetch a mailbox's changes
+# from IMAP before it answers from the cache. Long enough for an ordinary
+# mailbox, short enough that a slow IMAP server does not stall the agent.
+SYNC_TIMEOUT_SECONDS = 5.0
+# The same with force_sync=true: for the first load of a large mailbox.
+FORCE_SYNC_TIMEOUT_SECONDS = 120.0
 
 
 @contextmanager
@@ -258,11 +270,35 @@ async def nc_mail_list_messages(
     cursor: int | None = None,
     search_filter: str | None = None,
     limit: int = 20,
+    sync: bool = True,
+    force_sync: bool = False,
 ) -> ListMessagesResponse:
     """List message envelopes in a mailbox, newest first (requires mail.read scope).
 
-    Reads cached envelope metadata (fast). Does not fetch bodies. Use
-    nc_mail_get_message to fetch a full body.
+    Reads envelope metadata from Nextcloud Mail's cache. Does not fetch
+    bodies. Use nc_mail_get_message to fetch a full body.
+
+    Mail fills its cache from IMAP in the background, for INBOX and the
+    mailboxes set to sync in the background, and only every 15 minutes to
+    6 hours. So before the first page is read, this tool asks Mail to fetch
+    the mailbox's changes from IMAP, as the Mail web UI does when a mailbox
+    is opened: new messages appear, and messages of the page that were
+    deleted or changed elsewhere are updated. ``sync_status`` in the answer
+    says how that went:
+
+    * ``synced`` -- the results are current.
+    * ``initial_sync`` -- the mailbox had no cache yet and was loaded now.
+    * ``timed_out`` / ``busy`` / ``failed`` -- Mail did not finish in time,
+      another sync was running, or the sync failed. The results come from the cache and may be behind,
+      ``notice`` says what to do.
+    * ``skipped`` -- ``sync`` was false, or a later page was read (only the
+      first page syncs, so paging stays consistent).
+
+    A mailbox Mail has never cached has no results to fall back on. If its
+    first load does not finish in time, the call fails with an error saying
+    so instead of returning an empty list. Call again with
+    ``force_sync=true`` to wait longer. Mail keeps what it loaded, so a
+    retry continues where the last one stopped.
 
     Args:
         mailbox_id: Numeric mailbox id (``database_id`` from nc_mail_list_mailboxes)
@@ -289,6 +325,11 @@ async def nc_mail_list_messages(
 
             Example: ``is:unread from:alice subject:invoice``
         limit: Max messages to return (1-100, default 20)
+        sync: Fetch the mailbox's changes from IMAP before reading the first
+            page (default true, waits up to 5 seconds). False reads the cache
+            only.
+        force_sync: Wait up to 120 seconds instead, for the first load of a
+            large mailbox or after ``timed_out``. Implies ``sync``.
 
     Returns:
         ListMessagesResponse with message summaries. ``has_more`` is a
@@ -301,19 +342,45 @@ async def nc_mail_list_messages(
     # heuristic compares against the limit actually applied (a caller passing
     # limit<=0 otherwise gets a misleading count).
     effective_limit = min(max(1, limit), 100)
-    try:
-        messages_data = await client.mail.list_messages(
+    budget = FORCE_SYNC_TIMEOUT_SECONDS if force_sync else SYNC_TIMEOUT_SECONDS
+
+    async def read_page(*, sync_if_uncached: bool) -> list[dict]:
+        return await client.mail.list_messages(
             mailbox_id,
             cursor=cursor,
             search_filter=search_filter,
             limit=effective_limit,
+            sync_if_uncached=sync_if_uncached,
         )
+
+    sync_status: ListSyncStatus = "skipped"
+    notice: str | None = None
+    try:
+        if cursor is not None or not (sync or force_sync):
+            messages_data = await read_page(sync_if_uncached=True)
+            if cursor is not None and force_sync:
+                notice = (
+                    "force_sync applies to the first page only; later pages "
+                    "read the cache the first page synced."
+                )
+        else:
+            messages_data, sync_status, notice = await _read_first_page_synced(
+                client, mailbox_id, read_page, budget, force_sync
+            )
         messages = [MailMessageSummary(**m) for m in messages_data]
         return ListMessagesResponse(
             results=messages,
             total_count=len(messages),
             has_more=len(messages) == effective_limit,
+            sync_status=sync_status,
+            notice=notice,
         )
+    except MailboxNotCachedError as e:
+        # The mailbox was cached a moment ago and is gone from the cache now
+        # (reset by Mail). Rare; report it like a failed first load.
+        raise MCPError(
+            code=-1, message=_not_cached_message(mailbox_id, budget, force_sync)
+        ) from e
     except InvalidSearchFilter as e:
         raise MCPError(code=-1, message=f"Invalid search_filter: {e}") from e
     except RequestError as e:
@@ -323,6 +390,106 @@ async def nc_mail_list_messages(
             code=-1,
             message=f"Failed to list messages: {e.response.status_code}",
         )
+
+
+async def _read_first_page_synced(
+    client: NextcloudClient,
+    mailbox_id: int,
+    read_page: Callable[..., Awaitable[list[dict]]],
+    budget: float,
+    force_sync: bool,
+) -> tuple[list[dict], ListSyncStatus, str | None]:
+    """Read the first page after asking Mail to fetch the mailbox's changes.
+
+    Returns the page, its ``sync_status`` and ``notice``.
+    """
+    try:
+        messages_data = await read_page(sync_if_uncached=False)
+    except MailboxNotCachedError:
+        if not await client.mail.sync_mailbox(mailbox_id, deadline=budget):
+            raise MCPError(
+                code=-1,
+                message=_not_cached_message(mailbox_id, budget, force_sync),
+            ) from None
+        return await read_page(sync_if_uncached=False), "initial_sync", None
+
+    known_ids = [
+        m["databaseId"] for m in messages_data if isinstance(m.get("databaseId"), int)
+    ]
+    result = await _sync_changes(client, mailbox_id, known_ids, budget)
+    if result == "synced":
+        return await read_page(sync_if_uncached=False), "synced", None
+    sync_status, notice = _stale_notice(result, budget, force_sync)
+    return messages_data, sync_status, notice
+
+
+async def _sync_changes(
+    client: NextcloudClient, mailbox_id: int, known_ids: list[int], budget: float
+) -> str:
+    """``sync_mailbox_changes``, with any failure reported as ``"failed"``."""
+    try:
+        return await client.mail.sync_mailbox_changes(
+            mailbox_id, known_ids, deadline=budget
+        )
+    except (HTTPStatusError, RequestError):
+        # The cached page is still an answer: a failed sync (IMAP unreachable,
+        # Mail 5xx) must not turn it into an error.
+        logger.warning(
+            "Sync of mailbox %s failed; answering from the cache",
+            mailbox_id,
+            exc_info=True,
+        )
+        return "failed"
+
+
+def _not_cached_message(mailbox_id: int, budget: float, force_sync: bool) -> str:
+    """The error for a mailbox whose first load did not finish in time."""
+    retry = (
+        "Call again later; Mail keeps what it loaded and continues from there."
+        if force_sync
+        else "Call again with force_sync=true to wait up to "
+        f"{FORCE_SYNC_TIMEOUT_SECONDS:.0f} seconds; Mail keeps what it loaded "
+        "and continues from there."
+    )
+    return (
+        f"Mailbox {mailbox_id} has no cached messages yet, and loading it from "
+        f"IMAP did not finish within {budget:.0f} seconds, so there is nothing "
+        f"to list. This is not an empty mailbox. {retry}"
+    )
+
+
+def _stale_notice(
+    result: str, budget: float, force_sync: bool
+) -> tuple[ListSyncStatus, str]:
+    """``sync_status`` and ``notice`` for results served from a stale cache."""
+    if result == "failed":
+        return (
+            "failed",
+            "Mail could not fetch changes from IMAP, so these results come "
+            "from its cache and may miss recent changes. Call again later.",
+        )
+    if result == "busy":
+        return (
+            "busy",
+            "Another sync of this mailbox was running, so these results come "
+            "from Mail's cache and may miss the latest changes. Call again in "
+            "a moment for current results.",
+        )
+    # "timed_out", or "not_cached": listing found a cache and the sync did
+    # not, because Mail reset the mailbox in between. Either way, what was
+    # listed is all there is for now.
+    hint = (
+        "Call again later."
+        if force_sync
+        else "Call again, or with force_sync=true to wait up to "
+        f"{FORCE_SYNC_TIMEOUT_SECONDS:.0f} seconds."
+    )
+    return (
+        "timed_out",
+        f"Mail did not finish fetching changes from IMAP within {budget:.0f} "
+        "seconds, so these results come from its cache and may miss recent "
+        f"changes. Mail continues in the background. {hint}",
+    )
 
 
 @require_scopes("mail.read")

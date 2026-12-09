@@ -1,6 +1,6 @@
 """Pydantic models for Nextcloud Mail app responses."""
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -231,6 +231,12 @@ class ListMailboxesResponse(BaseResponse):
     total_count: int = Field(description="Total number of mailboxes")
 
 
+#: How fresh the results of nc_mail_list_messages are (see its docstring).
+ListSyncStatus = Literal[
+    "synced", "initial_sync", "timed_out", "busy", "failed", "skipped"
+]
+
+
 class ListMessagesResponse(BaseResponse):
     """Response model for listing message envelopes."""
 
@@ -241,6 +247,16 @@ class ListMessagesResponse(BaseResponse):
         "stop on an empty result"
     )
     has_more: bool = Field(False, description="Whether more messages may exist")
+    sync_status: ListSyncStatus | None = Field(
+        None,
+        description="How fresh the results are: synced (changes fetched from "
+        "IMAP first), initial_sync (mailbox loaded from IMAP for the first "
+        "time), timed_out, busy or failed (served from Mail's cache, which may be "
+        "behind; see notice), skipped (no sync was requested)",
+    )
+    notice: str | None = Field(
+        None, description="What to know about the freshness of these results"
+    )
 
 
 class GetMessageResponse(BaseResponse):
