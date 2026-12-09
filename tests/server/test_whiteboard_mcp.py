@@ -7,6 +7,7 @@ recognise a board by.
 import json
 import uuid
 
+import anyio
 import pytest
 from mcp import ClientSession
 from nextcloud_client import NextcloudClient
@@ -161,6 +162,10 @@ async def test_mcp_whiteboard_write_round_trip(
 
     etag = _payload(await call("nc_whiteboard_get", {"path": path}))["etag"]
     assert added["etag"] in (None, etag)
+    # Nextcloud keeps a file's etag when it is overwritten within the same
+    # second, even at a new size. Without this pause the update can keep the
+    # etag the stale delete below must be refused with.
+    await anyio.sleep(1.1)
     _payload(
         await call(
             "nc_whiteboard_update_elements",
