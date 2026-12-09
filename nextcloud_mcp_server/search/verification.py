@@ -42,22 +42,42 @@ contract.
 ``ALLOWED_TAGS`` is checked after the verifiers, and fails closed: a file
 result outside the allowlist, or every file result when the allowlist lookup
 fails, is withheld without eviction (``_allowlist_withheld_files``).
+
+Collectives pages take ``EXCLUDED_TAGS`` / ``ALLOWED_TAGS`` inside
+``_verify_collective_pages``, on the page path its listing reports and the
+page's Collectives tags: a denied page is dropped and its shared point set
+evicted for every reader, and a page is withheld without eviction when the
+policy or its collective's tag list cannot be resolved.
 """
 
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 
 import anyio
 from anyio.abc import TaskGroup
 from httpx2 import HTTPStatusError
 
 from nextcloud_mcp_server.config import Settings, get_settings
+from nextcloud_mcp_server.models.collectives import (
+    CollectiveTagNames,
+    CollectiveTagsUnavailable,
+    page_record_path,
+    page_tag_ids,
+)
 from nextcloud_mcp_server.search.algorithms import (
     NextcloudClientProtocol,
     SearchResult,
 )
 from nextcloud_mcp_server.utils.validation import is_valid_nextcloud_doc_id
-from nextcloud_mcp_server.vector.eviction import delete_document_points
+from nextcloud_mcp_server.vector.collective_content import (
+    CollectivePagePolicyUnavailable,
+    collective_page_policy,
+)
+from nextcloud_mcp_server.vector.eviction import (
+    delete_document_points,
+    evict_document_for_all_readers,
+)
 from nextcloud_mcp_server.vector.mail_content import (
     list_index_window,
     mail_index_filter,
@@ -557,10 +577,30 @@ async def _verify_news_items(
     return accessible
 
 
+@dataclass
+class PagePolicyOutcome:
+    """The Collectives pages the tag policy kept out of a verification.
+
+    Both sets are left out of the verifier's accessible set, so they are
+    dropped from the results; the caller then picks the eviction.
+
+    Attributes:
+        denied: Pages ``EXCLUDED_TAGS`` / ``ALLOWED_TAGS`` deny: their shared
+            point set is evicted for every reader.
+        withheld: Pages that could not be checked (policy unresolved, no page
+            path, listing failed): dropped without eviction.
+    """
+
+    denied: set[str] = field(default_factory=set)
+    withheld: set[str] = field(default_factory=set)
+
+
 async def _verify_collective_pages(
     client: NextcloudClientProtocol,
     results: list[SearchResult],
     semaphore: anyio.Semaphore,
+    *,
+    outcome: PagePolicyOutcome | None = None,
 ) -> set[str]:
     """Verify Collectives pages with one page listing per collective.
 
@@ -570,7 +610,35 @@ async def _verify_collective_pages(
     the user left it) drops its pages, any other error keeps them. A result
     without a usable ``collective_id`` cannot be checked and is kept, as the
     other verifiers keep a malformed id.
+
+    With ``EXCLUDED_TAGS`` or ``ALLOWED_TAGS`` set, each live page from that
+    same listing must pass the policy too, on its file path and its
+    Collectives tags (the collective's tag list fetched once); the pages kept out are
+    recorded in *outcome* (see :class:`PagePolicyOutcome`). This fails closed:
+    a page that cannot be checked (the "keep" cases above included) is
+    withheld, and if the policy cannot be resolved every page is.
     """
+    if outcome is None:
+        outcome = PagePolicyOutcome()
+    try:
+        policy = await collective_page_policy(client)
+    except CollectivePagePolicyUnavailable:
+        logger.warning(
+            "EXCLUDED_TAGS / ALLOWED_TAGS lookup failed during verification; "
+            "withholding all %d collective_page result(s) without eviction",
+            len(results),
+            exc_info=True,
+        )
+        outcome.withheld.update(r.id for r in results)
+        return set()
+
+    # One tag-list fetch per collective, for the pages that carry tags.
+    tag_names = CollectiveTagNames(client)
+
+    def keep_unchecked(doc_ids: list[str]) -> None:
+        # Kept unverified without the policy; withheld when it is set.
+        (accessible if policy is None else outcome.withheld).update(doc_ids)
+
     accessible: set[str] = set()
     by_collective: dict[int, list[str]] = {}
     for r in results:
@@ -579,11 +647,12 @@ async def _verify_collective_pages(
             str(raw)
         ):
             logger.warning(
-                "collective_page %r has no usable collective_id (%r); keeping",
+                "collective_page %r has no usable collective_id (%r); keeping "
+                "unless EXCLUDED_TAGS / ALLOWED_TAGS are set",
                 r.id,
                 raw,
             )
-            accessible.add(r.id)
+            keep_unchecked([r.id])
             continue
         by_collective.setdefault(int(str(raw)), []).append(r.id)
 
@@ -607,7 +676,7 @@ async def _verify_collective_pages(
                     collective_id,
                     e,
                 )
-                accessible.update(doc_ids)
+                keep_unchecked(doc_ids)
                 return
             except Exception as e:
                 logger.warning(
@@ -617,10 +686,34 @@ async def _verify_collective_pages(
                     e,
                     exc_info=True,
                 )
-                accessible.update(doc_ids)
+                keep_unchecked(doc_ids)
                 return
-        live = {str(p.get("id")) for p in pages if not p.get("trashTimestamp")}
-        accessible.update(d for d in doc_ids if d in live)
+        live = {
+            str(p.get("id")): p
+            for p in pages
+            if isinstance(p, dict) and not p.get("trashTimestamp")
+        }
+        for d in doc_ids:
+            if d not in live:
+                continue  # deleted or trashed: dropped and released as before
+            if policy is None:
+                accessible.add(d)
+                continue
+            path = page_record_path(live[d])
+            if path is None:
+                outcome.withheld.add(d)
+                continue
+            try:
+                names = await tag_names.names(collective_id, page_tag_ids(live[d]))
+            except CollectiveTagsUnavailable:
+                # The collective's tag list is unavailable: fail closed for
+                # its pages, without eviction.
+                outcome.withheld.add(d)
+                continue
+            if policy.permits_page(path, names):
+                accessible.add(d)
+            else:
+                outcome.denied.add(d)
 
     # Distinct keys per task, and anyio tasks only interleave at awaits, so the
     # shared set needs no lock.
@@ -949,6 +1042,8 @@ async def verify_search_results(
     # here would force serialization on a path that is intentionally
     # parallel.
     accessible_by_type: dict[str, set[str]] = {}
+    # Collectives pages the tag policy kept out (see PagePolicyOutcome).
+    page_outcome = PagePolicyOutcome()
 
     async def run_verifier(doc_type: str, unique_results: list[SearchResult]) -> None:
         verifier = _VERIFIERS.get(doc_type)
@@ -961,9 +1056,14 @@ async def verify_search_results(
             accessible_by_type[doc_type] = {r.id for r in unique_results}
             return
         try:
-            accessible_by_type[doc_type] = await verifier(
-                client, unique_results, semaphore
-            )
+            if verifier is _verify_collective_pages:
+                accessible_by_type[doc_type] = await _verify_collective_pages(
+                    client, unique_results, semaphore, outcome=page_outcome
+                )
+            else:
+                accessible_by_type[doc_type] = await verifier(
+                    client, unique_results, semaphore
+                )
         except Exception as e:
             # Verifier itself blew up (not per-id) — fail open.
             logger.error(
@@ -1001,6 +1101,13 @@ async def verify_search_results(
     # list still contains all chunks).
     kept = [r for r in results if (r.id, r.doc_type) not in inaccessible]
 
+    # Collectives pages kept out by EXCLUDED_TAGS / ALLOWED_TAGS: a denied page
+    # loses its shared point set for every reader (the policy is server-wide),
+    # a withheld one is evicted for nobody. Neither takes the per-user release.
+    policy_denied = {(d, "collective_page") for d in page_outcome.denied}
+    policy_withheld = {(d, "collective_page") for d in page_outcome.withheld}
+    released = inaccessible - policy_denied - policy_withheld
+
     # ALLOWED_TAGS: withhold file results outside the allowlist. Not added to
     # ``inaccessible``, so nothing is evicted for it: a lookup failure must not
     # wipe the index, and a file that left the allowlist is reconciled by the
@@ -1022,9 +1129,12 @@ async def verify_search_results(
     # modes without vector sync), run eviction inline in a local task group.
     # This preserves prior behaviour for tests that rely on eviction being
     # complete by the time `verify_search_results` returns.
-    if evict_on_missing and inaccessible:
+    evictions = [(d, t, False) for d, t in released] + [
+        (d, t, True) for d, t in policy_denied
+    ]
+    if evict_on_missing and evictions:
 
-        async def evict(doc_id: str, doc_type: str) -> None:
+        async def evict(doc_id: str, doc_type: str, all_readers: bool) -> None:
             # Eviction is scoped to the QUERYING user's own points
             # (user_id == the searcher). For a cross-user shared document
             # (owner_id=alice surfaced to bob via accessible_owners), bob
@@ -1035,31 +1145,34 @@ async def verify_search_results(
             # accessible owners once OCS no longer reports the share). See the
             # legacy-user_id semantics note in build_ownership_filter.
             try:
-                await delete_document_points(doc_id, doc_type, user_id)
+                if all_readers:
+                    await evict_document_for_all_readers(doc_id, doc_type)
+                else:
+                    await delete_document_points(doc_id, doc_type, user_id)
             except Exception as e:
                 logger.warning(
                     "Failed to evict %s_%s from Qdrant: %s", doc_type, doc_id, e
                 )
 
         if eviction_task_group is not None:
-            for doc_id, doc_type in inaccessible:
+            for doc_id, doc_type, all_readers in evictions:
                 # Guard against the lifespan task group having exited between
                 # the getattr() capture in server/semantic.py and this call —
                 # start_soon raises RuntimeError on a closed group, which
                 # would otherwise surface as a search error. Eviction is
                 # best-effort: the next query re-verifies and re-attempts.
                 try:
-                    eviction_task_group.start_soon(evict, doc_id, doc_type)
+                    eviction_task_group.start_soon(evict, doc_id, doc_type, all_readers)
                 except RuntimeError:
                     logger.debug("Eviction task group closed; will retry on next query")
         else:
             async with anyio.create_task_group() as tg:
-                for doc_id, doc_type in inaccessible:
-                    tg.start_soon(evict, doc_id, doc_type)
+                for doc_id, doc_type, all_readers in evictions:
+                    tg.start_soon(evict, doc_id, doc_type, all_readers)
 
     # ADR-033 Phase 2: substitute each returned file's per-user display path
     # (the owner-pinned Qdrant scalar would otherwise show the owner's path to a
     # non-owner reader). Best-effort — a store miss leaves the scalar in place.
     await _apply_user_display_paths(user_id, kept)
 
-    return kept, len(inaccessible)
+    return kept, len(inaccessible - policy_withheld)

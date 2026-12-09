@@ -28,6 +28,7 @@ combines both lists, and exclusion wins over the allowlist.
 """
 
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -316,11 +317,16 @@ class FileAccessPolicy:
         allowed: Normalised paths tagged with an allowed tag, or ``None`` when
             the allowlist is off.
         deny_all: The allowlist lookup failed: nothing is allowed.
+        excluded_names: The ``EXCLUDED_TAGS`` names, for tags that do not live
+            on a file (Collectives page tags, see :meth:`page_denial`).
+        allowed_names: The ``ALLOWED_TAGS`` names, likewise.
     """
 
     excluded: set[str] = field(default_factory=set)
     allowed: set[str] | None = None
     deny_all: bool = False
+    excluded_names: frozenset[str] = frozenset()
+    allowed_names: frozenset[str] = frozenset()
 
     @property
     def allowlist_active(self) -> bool:
@@ -387,6 +393,30 @@ class FileAccessPolicy:
             return ToolError(f"File not found: {path!r}")
         return None
 
+    def page_denial(self, path: str, tag_names: Iterable[str]) -> ToolError | None:
+        """:meth:`denial` for a Collectives page file that also carries *tag_names*.
+
+        A page's effective tags come from two sources: the system tags on its
+        file and the folders above it (the path checks), and the names of the
+        Collectives tags on the page (*tag_names*). A name from either source
+        counts the same way: an excluded one denies the page, an allowed one
+        lets it through the allowlist, and exclusion wins. Names are compared
+        exactly, as system tag names are resolved. A failed allowlist lookup
+        still denies every page.
+        """
+        names = set(tag_names)
+        if self.is_excluded(path) or names & self.excluded_names:
+            return ToolError(f"Access denied: {path!r} is tagged with an excluded tag")
+        if self._in_allowlist(path) or (
+            not self.deny_all and names & self.allowed_names
+        ):
+            return None
+        return ToolError(f"File not found: {path!r}")
+
+    def permits_page(self, path: str, tag_names: Iterable[str]) -> bool:
+        """Whether a Collectives page passes :meth:`page_denial`."""
+        return self.page_denial(path, tag_names) is None
+
     def check(self, path: str, *, navigable: bool = False) -> None:
         """Raise :meth:`denial`'s error for *path*, if any."""
         error = self.denial(path, navigable=navigable)
@@ -403,17 +433,42 @@ async def file_access_policy(
     ``get_excluded_file_paths``, so the exclusion lookup stays where it was.
     Makes no request when ``ALLOWED_TAGS`` is empty.
     """
-    if not get_allowed_tag_names():
-        return FileAccessPolicy(excluded=excluded)
+    excluded_names = frozenset(get_excluded_tag_names())
+    allowed_names = frozenset(get_allowed_tag_names())
+    if not allowed_names:
+        return FileAccessPolicy(excluded=excluded, excluded_names=excluded_names)
     allowed = await get_allowed_file_paths(webdav)
-    if allowed is None:
-        return FileAccessPolicy(excluded=excluded, deny_all=True)
-    return FileAccessPolicy(excluded=excluded, allowed=allowed)
+    return FileAccessPolicy(
+        excluded=excluded,
+        allowed=allowed,
+        deny_all=allowed is None,
+        excluded_names=excluded_names,
+        allowed_names=allowed_names,
+    )
 
 
 async def get_file_access_policy(webdav: WebDAVClient) -> FileAccessPolicy:
     """Resolve both tag lists into a :class:`FileAccessPolicy`."""
     return await file_access_policy(webdav, await get_excluded_file_paths(webdav))
+
+
+def tag_policy_configured() -> bool:
+    """Whether ``EXCLUDED_TAGS`` or ``ALLOWED_TAGS`` is set (no request made)."""
+    return bool(get_excluded_tag_names() or get_allowed_tag_names())
+
+
+async def configured_file_access_policy(
+    webdav: WebDAVClient,
+) -> FileAccessPolicy | None:
+    """The :class:`FileAccessPolicy`, or ``None`` when neither list is set.
+
+    ``None`` means no check applies, and no request was made. The callers that
+    must fail closed (Collectives pages) tell "not configured" apart from "set
+    but resolved to nothing" with it. Lookup errors propagate to the caller.
+    """
+    if not tag_policy_configured():
+        return None
+    return await get_file_access_policy(webdav)
 
 
 def _normalise_path(path: str) -> str:

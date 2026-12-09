@@ -5,6 +5,14 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.251.1 (2026-12-09)
+
+### Fix
+
+- **collectives**: Collectives tags count in EXCLUDED_TAGS / ALLOWED_TAGS
+- **collectives**: log tag-policy lookup failures with exc_info
+- **collectives**: apply EXCLUDED_TAGS / ALLOWED_TAGS to Collectives pages
+
 ## v0.251.0 (2026-12-08)
 
 ### Feat

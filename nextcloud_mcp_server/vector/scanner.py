@@ -63,8 +63,19 @@ from nextcloud_mcp_server.vector.scan_snapshot import (
 if TYPE_CHECKING:
     from nextcloud_mcp_server.search.algorithms import NextcloudClientProtocol
 
-from nextcloud_mcp_server.vector.collective_content import COLLECTIVE_ID_KEY
+from nextcloud_mcp_server.models.collectives import (
+    CollectiveTagNames,
+    CollectiveTagsUnavailable,
+    page_record_path,
+    page_tag_ids,
+)
+from nextcloud_mcp_server.vector.collective_content import (
+    COLLECTIVE_ID_KEY,
+    CollectivePagePolicyUnavailable,
+    collective_page_policy,
+)
 from nextcloud_mcp_server.vector.document_path_store import DocumentPathStore
+from nextcloud_mcp_server.vector.eviction import evict_document_for_all_readers
 from nextcloud_mcp_server.vector.sharing_state import (
     ACL_PRINCIPALS_KEY,
     VERSION_CLAIMED,
@@ -2059,11 +2070,33 @@ async def scan_collective_pages(
     The scanner has no page text without fetching the file, so a page is
     re-queued whenever its ``timestamp`` moves; there is no unchanged-text skip.
 
+    ``EXCLUDED_TAGS`` / ``ALLOWED_TAGS`` apply to each page, as
+    :func:`_filter_by_file_access` applies them to tagged files, resolved once
+    per scan: the system tags on the page's file and its folders, and its
+    Collectives tags (each collective's tag list fetched at most once). A
+    denied page is not queued and its shared points are evicted for every
+    reader, and with the policy set a page without a file path is not queued.
+    Unlike the file scan, the policy fails closed as a whole: if it, or a
+    collective's tag list, cannot be resolved, no page is queued and no
+    deletion is reconciled.
+
+    Raises:
+        AllowlistUnavailable: If the tag policy or a collective's tag list
+            could not be resolved.
+
     Returns:
         Number of pages queued for processing
     """
     settings = get_settings()
     queued = 0
+
+    try:
+        policy = await collective_page_policy(nc_client)
+    except CollectivePagePolicyUnavailable as e:
+        raise AllowlistUnavailable(
+            "EXCLUDED_TAGS / ALLOWED_TAGS lookup failed; indexing no "
+            "Collectives pages this pass"
+        ) from e
 
     indexed_page_ids: set[str] = set()
     if not initial_sync:
@@ -2078,12 +2111,14 @@ async def scan_collective_pages(
 
     collectives = await nc_client.collectives.get_collectives()
     page_count = 0
+    denied = 0
     nextcloud_page_ids: set[str] = set()
     # A collective whose pages could not be listed hides them from this scan.
     # Running deletion tracking anyway would start the grace period for every
     # one of them on a transient error, so it is skipped for the whole scan.
     listing_complete = True
 
+    listings: list[tuple[int, list[dict]]] = []
     for collective in collectives:
         collective_id = collective["id"]
         try:
@@ -2099,12 +2134,59 @@ async def scan_collective_pages(
                 exc_info=True,
             )
             continue
+        listings.append(
+            (collective_id, [p for p in pages if not p.get("trashTimestamp")])
+        )
 
+    # The Collectives tag names of every page, resolved before anything is
+    # queued: a tag list that cannot be fetched stops the scan as a whole.
+    page_tag_names: dict[str, list[str]] = {}
+    if policy is not None:
+        tag_names = CollectiveTagNames(nc_client)
+        try:
+            for collective_id, pages in listings:
+                for page in pages:
+                    page_tag_names[str(page["id"])] = await tag_names.names(
+                        collective_id, page_tag_ids(page)
+                    )
+        except CollectiveTagsUnavailable as e:
+            raise AllowlistUnavailable(
+                "Collectives tags could not be listed while EXCLUDED_TAGS / "
+                "ALLOWED_TAGS are set; indexing no Collectives pages this pass"
+            ) from e
+
+    for collective_id, pages in listings:
         for page in pages:
-            if page.get("trashTimestamp"):
-                continue
             page_count += 1
             doc_id = str(page["id"])
+            if policy is not None:
+                path = page_record_path(page)
+                if path is not None and not policy.permits_page(
+                    path, page_tag_names.get(doc_id, [])
+                ):
+                    # Left out of nextcloud_page_ids: if the eviction below
+                    # fails, the deletion reconcile is the backstop.
+                    denied += 1
+                    if initial_sync or doc_id in indexed_page_ids:
+                        try:
+                            await evict_document_for_all_readers(
+                                doc_id, "collective_page"
+                            )
+                        except Exception as e:
+                            logger.warning(
+                                "[SCAN-%s] Could not evict denied Collectives "
+                                "page %s: %s",
+                                scan_id,
+                                doc_id,
+                                e,
+                                exc_info=True,
+                            )
+                    continue
+                if path is None:
+                    # Cannot be checked: not indexed, and not evicted either.
+                    nextcloud_page_ids.add(doc_id)
+                    denied += 1
+                    continue
             nextcloud_page_ids.add(doc_id)
             modified_at = int(page.get("timestamp") or 0)
 
@@ -2142,6 +2224,13 @@ async def scan_collective_pages(
         user_id,
     )
     record_vector_sync_scan(page_count)
+    if denied:
+        logger.info(
+            "[SCAN-%s] Skipped %d Collectives page(s) denied by EXCLUDED_TAGS / "
+            "ALLOWED_TAGS (system or Collectives tags) or without a file path",
+            scan_id,
+            denied,
+        )
 
     if initial_sync or not listing_complete:
         return queued
