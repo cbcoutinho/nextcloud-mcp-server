@@ -2348,7 +2348,7 @@ wheels = [
 
 [[package]]
 name = "nextcloud-client"
-version = "0.251.0"
+version = "0.251.1"
 source = { editable = "packages/nextcloud-client" }
 dependencies = [
     { name = "anyio" },
@@ -2377,7 +2377,7 @@ requires-dist = [
 
 [[package]]
 name = "nextcloud-mcp-server"
-version = "0.251.0"
+version = "0.251.1"
 source = { editable = "." }
 dependencies = [
     { name = "aiosqlite" },
