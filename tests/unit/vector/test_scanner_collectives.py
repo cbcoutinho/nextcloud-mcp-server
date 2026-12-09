@@ -8,6 +8,7 @@ like ``deck_card``. These tests reuse the in-memory Qdrant harness from
 
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -47,6 +48,9 @@ class _PageEnv(_Env):
     page_tags: tuple[int, ...] = ()
     collective_tags = ({"id": 7, "name": EXCLUDED_TAG}, {"id": 8, "name": ALLOWED_TAG})
     tag_list_fails = False
+    # Members whose membership is read-only: Collectives lists the collective
+    # for them with ``canEdit`` false.
+    read_only: frozenset[str] = frozenset()
 
     def page(self) -> dict:
         return {
@@ -90,7 +94,15 @@ class _PageEnv(_Env):
         )
         return SimpleNamespace(
             collectives=SimpleNamespace(
-                get_collectives=AsyncMock(return_value=[{"id": COLLECTIVE_ID}]),
+                get_collectives=AsyncMock(
+                    return_value=[
+                        {
+                            "id": COLLECTIVE_ID,
+                            "canEdit": user_id not in self.read_only,
+                            "level": 1,
+                        }
+                    ]
+                ),
                 get_pages=get_pages,
                 get_tags=AsyncMock(
                     side_effect=RuntimeError("tags unavailable")
@@ -155,6 +167,21 @@ async def test_page_shared_by_two_members_is_embedded_once(pages: _PageEnv) -> N
     assert await pages.visible_to(ALICE)
     assert await pages.visible_to(BOB)
     assert not await pages.visible_to("carol")
+
+
+@pytest.mark.parametrize("order", [(ALICE, BOB), (BOB, ALICE)])
+async def test_read_only_member_is_recorded_as_a_reader(
+    pages: _PageEnv, order: tuple[str, str]
+) -> None:
+    """Write permission plays no part: a read-only member's scan records the
+    page for them, whether it embeds the page or claims Alice's embedding."""
+    pages.read_only = frozenset({BOB})
+
+    await pages.round(*order)
+
+    assert pages.embeddings == 1
+    assert await pages.visible_to(BOB)
+    assert await pages.visible_to(ALICE)
 
 
 async def test_edited_page_is_embedded_again(pages: _PageEnv) -> None:
@@ -345,3 +372,117 @@ async def test_without_tag_settings_no_tag_list_is_fetched(
     assert [t.doc_id for t in pages.queue.tasks] == [PAGE_ID]
     client.collectives.get_tags.assert_not_awaited()
     client.webdav.get_tag_by_name.assert_not_awaited()
+
+
+# --- Why a skipped Collectives scan was skipped (consent vs. app) -----------
+
+
+def _caps_client(sources: list[dict] | None) -> SimpleNamespace:
+    """A client whose capabilities carry the given Astrolabe ``sources``."""
+    semantic: dict = {"enabled_doc_types": ["note"]}
+    if sources is not None:
+        semantic["sources"] = sources
+    payload = {
+        "ocs": {"data": {"capabilities": {"astrolabe": {"semantic_search": semantic}}}}
+    }
+    return SimpleNamespace(capabilities=AsyncMock(return_value=payload))
+
+
+@pytest.fixture
+def skip_log(caplog: pytest.LogCaptureFixture):
+    from nextcloud_mcp_server.capabilities import clear_cache
+
+    clear_cache()
+    scanner_mod._consent_skip_logged.clear()
+    yield caplog
+    scanner_mod._consent_skip_logged.clear()
+    clear_cache()
+
+
+async def _skip(
+    client: SimpleNamespace,
+    caplog: pytest.LogCaptureFixture,
+    *,
+    enabled_apps: set[str] | None,
+) -> None:
+    # Set here, in the test's call phase: pytest swaps the capture handler
+    # between phases, so a level set in the fixture would not apply.
+    caplog.set_level(logging.DEBUG, logger=scanner_mod.logger.name)
+    await scanner_mod._log_scan_skip(
+        app_id="collectives",
+        doc_type="collective_page",
+        enabled_apps=enabled_apps,
+        allowed=frozenset({"note"}),
+        nc_client=client,  # type: ignore[arg-type]
+        user_id=ALICE,
+        scan_id=7,
+    )
+
+
+def _records(caplog: pytest.LogCaptureFixture) -> list[logging.LogRecord]:
+    return [r for r in caplog.records if r.name == scanner_mod.logger.name]
+
+
+async def test_missing_app_is_logged_as_app_not_enabled(skip_log) -> None:
+    client = _caps_client([])
+
+    await _skip(client, skip_log, enabled_apps={"notes"})
+
+    [record] = _records(skip_log)
+    assert record.levelno == logging.DEBUG
+    assert "app not enabled" in record.getMessage()
+    assert "consent" not in record.getMessage()
+    client.capabilities.assert_not_awaited()
+
+
+async def test_consent_skip_names_a_disabled_source_once(skip_log) -> None:
+    client = _caps_client(
+        [{"app": "collectives", "doc_types": ["collective_page"], "enabled": False}]
+    )
+
+    for _ in range(3):
+        await _skip(client, skip_log, enabled_apps={"collectives"})
+
+    [record] = _records(skip_log)
+    assert record.levelno == logging.INFO
+    message = record.getMessage()
+    assert "consent allow-set" in message
+    assert "disabled by the admin or by the user" in message
+
+
+async def test_consent_skip_names_an_astrolabe_that_predates_the_type(
+    skip_log,
+) -> None:
+    client = _caps_client([{"app": "notes", "doc_types": ["note"], "enabled": True}])
+
+    await _skip(client, skip_log, enabled_apps=None)
+
+    [record] = _records(skip_log)
+    assert record.levelno == logging.INFO
+    assert "Astrolabe predates" in record.getMessage()
+
+
+async def test_consent_skip_is_logged_again_after_the_type_was_allowed(
+    skip_log,
+) -> None:
+    client = _caps_client([])
+    await _skip(client, skip_log, enabled_apps=None)
+
+    scanner_mod._reset_consent_skip_logs(ALICE, frozenset({"collective_page"}))
+    await _skip(client, skip_log, enabled_apps=None)
+    # Another user's marker is untouched by Alice's reset.
+    scanner_mod._reset_consent_skip_logs(BOB, None)
+    await _skip(client, skip_log, enabled_apps=None)
+
+    assert len([r for r in _records(skip_log) if r.levelno == logging.INFO]) == 2
+
+
+def test_consent_skip_tracking_is_bounded(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(scanner_mod, "_consent_skip_logged", {})
+    monkeypatch.setattr(scanner_mod, "_CONSENT_SKIP_LOGGED_MAX", 4)
+
+    for n in range(10):
+        assert scanner_mod._mark_consent_skip_logged((f"user{n}", "collective_page"))
+
+    assert len(scanner_mod._consent_skip_logged) <= 4
+    assert ("user9", "collective_page") in scanner_mod._consent_skip_logged

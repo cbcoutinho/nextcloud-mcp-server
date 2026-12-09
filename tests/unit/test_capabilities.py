@@ -9,6 +9,7 @@ import pytest
 import nextcloud_mcp_server.capabilities as cap
 from nextcloud_mcp_server.capabilities import (
     _parse_enabled_doc_types,
+    _parse_source_doc_types,
     allowed_doc_types,
     clear_cache,
     is_doc_type_allowed,
@@ -160,3 +161,26 @@ async def test_clear_cache_forces_refetch():
     cap.clear_cache()
     await allowed_doc_types(client, "dave")
     assert client.capabilities.await_count == 2
+
+
+# ---------------------------------------------------------------------------
+# _parse_source_doc_types (diagnostics: which doc types Astrolabe knows about)
+# ---------------------------------------------------------------------------
+
+
+def test_parse_sources_collects_doc_types_of_disabled_entries_too():
+    payload = _payload(["note"])
+    payload["ocs"]["data"]["capabilities"]["astrolabe"]["semantic_search"][
+        "sources"
+    ] = [
+        {"app": "notes", "doc_types": ["note"], "enabled": True},
+        {"app": "collectives", "doc_types": ["collective_page"], "enabled": False},
+        {"app": "broken", "doc_types": "not-a-list"},
+        "not-a-dict",
+    ]
+    assert _parse_source_doc_types(payload) == {"note", "collective_page"}
+
+
+@pytest.mark.parametrize("payload", [None, {}, _payload(["note"])])
+def test_parse_sources_absent_or_malformed_returns_none(payload):
+    assert _parse_source_doc_types(payload) is None

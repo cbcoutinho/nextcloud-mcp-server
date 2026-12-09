@@ -397,6 +397,57 @@ kill <pid>
 
 ---
 
+## Semantic Search Issues
+
+### Issue: Collectives pages missing from semantic search
+
+**Symptom:** `nc_semantic_search(doc_types=["collective_page"])` returns no
+pages, from any collective, while `nc_get_vector_sync_status` reports `idle`
+with nothing pending. The pages open fine in Collectives.
+
+Searching `doc_types=["file"]` or `algorithm="exact"` does not help here: a
+page's `.md` file is indexed as `file` only when it carries the `vector-index`
+tag. Collectives pages are indexed as `collective_page`.
+
+**Check, in this order:**
+
+1. **Server version.** Collectives pages are indexed from server **0.248.0**
+   on. An older server never indexes them.
+2. **Astrolabe version and the Collectives source.** Indexing *and* search of
+   `collective_page` are gated by Astrolabe's consent capability
+   (`capabilities.astrolabe.semantic_search.enabled_doc_types`), resolved per
+   user. Astrolabe offers the Collectives source from **v0.57.0** on. The
+   source must be enabled by the admin (*Administration settings → Astrolabe*)
+   and not disabled by the user in their personal Astrolabe settings. A type
+   missing from that list stays excluded, whatever the reason (fail-closed).
+   The scanner logs, once per user and doc type at info level:
+   ```
+   [SCAN-1234] collective_page excluded by the Astrolabe consent allow-set for <user>; skipping collectives: ...
+   ```
+   The message ends with *the source is disabled by the admin or by the user*,
+   or with *no Astrolabe source carries this doc type* when the installed
+   Astrolabe predates it (or the Collectives app is not installed for that
+   user). When the scanner indexes pages, it logs
+   `Found N collectives pages in M collectives` on each scan.
+3. **Polling, not webhooks.** Collectives pages, including Markdown files
+   written straight into a collective's folder (for example by desktop-client
+   sync), are found by the polling scanner, not by webhooks. Expect up to one
+   scan interval (`VECTOR_SYNC_SCAN_INTERVAL`, 300 s by default) before a new
+   or edited page is searchable. Webhook configuration has no effect on it.
+4. **The status field.** `nc_get_vector_sync_status` returns
+   `consent_excluded_doc_types`: the indexed doc types the caller's consent
+   allow-set excludes. If it contains `collective_page`, go back to step 2.
+   `[]` means nothing is excluded; `null` means there is no restriction (no
+   Astrolabe capability, or the lookup failed). In the same way,
+   `nc_semantic_search` called with explicit `doc_types` returns the types
+   consent removed in `consent_excluded_doc_types`.
+
+Collectives' own full-text search (`collectives_search_pages`) is served by the
+Collectives app's index, not by this server, so its results can differ from
+semantic search for pages written as files.
+
+---
+
 ## Getting Help
 
 If you continue to experience issues:

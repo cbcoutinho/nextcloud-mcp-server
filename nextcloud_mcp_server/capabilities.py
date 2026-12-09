@@ -155,6 +155,41 @@ async def allowed_doc_types(
     return _parse_enabled_doc_types(payload)
 
 
+def _parse_source_doc_types(payload: Any) -> frozenset[str] | None:
+    """Every doc type that some entry of ``semantic_search.sources`` carries.
+
+    Astrolabe lists its installed sources as ``{app, doc_types, enabled}``
+    entries, disabled ones included. A doc type that no entry carries is one
+    this Astrolabe does not know about (it predates the type), or whose app is
+    not installed for the user. Returns ``None`` when the list is absent or
+    malformed, so callers cannot tell either way.
+    """
+    caps = _capabilities_block(payload)
+    block = caps.get("astrolabe") if caps is not None else None
+    semantic = block.get("semantic_search") if isinstance(block, dict) else None
+    sources = semantic.get("sources") if isinstance(semantic, dict) else None
+    if not isinstance(sources, list):
+        return None
+    found: set[str] = set()
+    for source in sources:
+        doc_types = source.get("doc_types") if isinstance(source, dict) else None
+        if isinstance(doc_types, list):
+            found.update(dt for dt in doc_types if isinstance(dt, str) and dt)
+    return frozenset(found)
+
+
+async def source_doc_types(
+    client: _CapabilitiesClientProtocol, user_id: str
+) -> frozenset[str] | None:
+    """Doc types Astrolabe's ``sources`` list knows about for ``user_id``.
+
+    Diagnostic only, never a gate: it tells "the admin or user disabled this
+    source" apart from "this Astrolabe predates the doc type". ``None`` when the
+    capability (or its ``sources`` list) is unavailable.
+    """
+    return _parse_source_doc_types(await _capabilities(client, user_id))
+
+
 async def mod_rewrite_working(
     client: _CapabilitiesClientProtocol, user_id: str
 ) -> bool | None:
