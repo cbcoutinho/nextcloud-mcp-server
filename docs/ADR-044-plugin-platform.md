@@ -99,7 +99,7 @@ become views of the SAR plugin (§7).
 |---|---|---|
 | `name` | — | `[a-z][a-z0-9_]*`, unique; the namespace for everything below |
 | `available(settings)` | startup, status | whether the feature is configured and usable |
-| `settings` *(new, from PR #1627)* | startup | the plugin's own settings model, read from the environment; its validation can fail startup |
+| `settings` *(new, from PR #1627)* | startup | the plugin's own settings model, read from the environment; its validation can fail startup, but only when the plugin is configured (§2, *Settings*) |
 | `scopes` | startup | OAuth scopes, added to the supported set (scope registry, PR #1627) and offered through DCR only while available |
 | `views(registry)` *(new)* | startup, **before** `build_apps` | calls `register_view` / `app_tool` for the plugin's views |
 | `register_tools(mcp)` | startup | plain MCP tools |
@@ -118,6 +118,11 @@ become views of the SAR plugin (§7).
   - Any tool, view URI or scope that collides with one already registered fails
     startup.
   - A violation fails startup and names the plugin, like the existing checks.
+- **Settings.** An installed plugin that is not configured is not an error:
+  its settings model must accept the empty environment, and `available` is then
+  false. Validation fails startup only for a plugin the operator turned on (for
+  SAR, `SAR_ENABLED=true`) with settings that don't hold together. Installing a
+  plugin therefore never breaks a deployment that doesn't use it.
 - **Routes are optional and secondary.** A plugin whose UI is views needs no
   routes for a host. `routes()` stays for integrations that are not MCP
   clients.
@@ -152,7 +157,8 @@ it.
   host's own chrome. Longer labels are rejected by `app_tool` at startup.
 - **Several `navigation` entries** (from one or several plugins) are expected.
   Hosts order them by plugin name, then label; there is no collision to
-  resolve, since tool names are unique per server.
+  resolve, since tool names are unique per server. Core publishes no `navigation` entry
+  today; if it does, its entries sort before every plugin's.
 - **Core publishes it too.** `open_document` and `open_record` carry the key,
   so Astrolabe can replace `ViewTools::LAUNCH_TOOLS` with a lookup over
   `tools/list`, keeping the map only as the fallback for servers without the
@@ -225,7 +231,8 @@ allowlist. A host may still add one later; nothing here requires it.
   `<core-version>-<plugin>-<plugin-version>`. The tag is unambiguous because
   core versions are plain `X.Y.Z` and plugin names contain no `-` (§2); a
   plugin version with a pre-release segment uses PEP 440's form without `-`
-  (`1.2.0rc1`).
+  (`1.2.0rc1`). PEP 440 local versions (`+…`) can't be used: Docker tags don't
+  allow `+`.
 - A plugin need not be published to an index; an image build can install it
   from source.
 
