@@ -5,6 +5,22 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.254.0 (2026-12-09)
+
+### Feat
+
+- **plugins**: add plugin_api, the stable import surface for plugins
+
+### Fix
+
+- **plugins**: keep plugin_api's TYPE_CHECKING imports
+- **plugins**: type plugin_api's lazy names; test authenticate
+- **plugins**: treat an empty plugin env var as unset; hoist supported_scopes()
+
+### Refactor
+
+- **plugins**: plugins own their OAuth scopes and settings
+
 ## v0.253.0 (2026-12-09)
 
 ### Feat
