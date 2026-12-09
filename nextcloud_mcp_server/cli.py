@@ -44,7 +44,7 @@ from .app import get_app
 # disabled feature costs nothing; leaving one out means its tools are
 # unreachable for any MCP client that cached an older scopes_supported (sar.*
 # on Mistral). Kept a literal so --help shows it; test_scope_vocabulary_drift
-# fails when it falls behind ALL_SUPPORTED_SCOPES.
+# fails when it falls behind supported_scopes().
 DEFAULT_OIDC_SCOPES = (
     "openid profile email"
     " notes.read notes.write calendar.read calendar.write todo.read todo.write"
