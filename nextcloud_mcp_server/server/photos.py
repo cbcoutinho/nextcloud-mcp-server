@@ -161,7 +161,7 @@ def _register_read_tools(mcp: MCPServer) -> None:
         title="List Photo Albums",
         annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
     )
-    @require_scopes("files.read")
+    @require_scopes("photos.read")
     @instrument_tool
     async def nc_photos_list_albums(ctx: Context) -> ListAlbumsResponse:
         """List Photos albums: your own and those shared with you."""
@@ -172,7 +172,7 @@ def _register_read_tools(mcp: MCPServer) -> None:
         title="List Album Files",
         annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
     )
-    @require_scopes("files.read")
+    @require_scopes("photos.read")
     @instrument_tool
     async def nc_photos_list_album_files(
         ctx: Context,
@@ -205,7 +205,7 @@ def _register_read_tools(mcp: MCPServer) -> None:
         title="Find Albums Containing File",
         annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
     )
-    @require_scopes("files.read")
+    @require_scopes("photos.read")
     @instrument_tool
     async def nc_photos_get_file_albums(
         ctx: Context, file_id: Annotated[int, Field(ge=1)]
@@ -229,7 +229,7 @@ def _register_write_tools(mcp: MCPServer) -> None:
         title="Create Photo Album",
         annotations=ToolAnnotations(idempotent_hint=False, open_world_hint=True),
     )
-    @require_scopes("files.write")
+    @require_scopes("photos.write")
     @instrument_tool
     async def nc_photos_create_album(ctx: Context, album: str) -> AlbumCreatedResponse:
         """Create an empty Photos album.
@@ -249,7 +249,7 @@ def _register_write_tools(mcp: MCPServer) -> None:
         title="Rename Photo Album",
         annotations=ToolAnnotations(idempotent_hint=False, open_world_hint=True),
     )
-    @require_scopes("files.write")
+    @require_scopes("photos.write")
     @instrument_tool
     async def nc_photos_rename_album(
         ctx: Context, album: str, new_name: str
@@ -275,7 +275,7 @@ def _register_write_tools(mcp: MCPServer) -> None:
             destructive_hint=True, idempotent_hint=True, open_world_hint=True
         ),
     )
-    @require_scopes("files.write")
+    @require_scopes("photos.write")
     @instrument_tool
     async def nc_photos_delete_album(ctx: Context, album: str) -> AlbumDeletedResponse:
         """Delete one of your own albums. The files in it are kept.
@@ -300,7 +300,7 @@ def _register_write_tools(mcp: MCPServer) -> None:
         title="Add File to Album",
         annotations=ToolAnnotations(idempotent_hint=True, open_world_hint=True),
     )
-    @require_scopes("files.write")
+    @require_scopes("photos.write")
     @instrument_tool
     async def nc_photos_add_file_to_album(
         ctx: Context, album: str, path: str
@@ -321,7 +321,7 @@ def _register_write_tools(mcp: MCPServer) -> None:
             destructive_hint=True, idempotent_hint=True, open_world_hint=True
         ),
     )
-    @require_scopes("files.write")
+    @require_scopes("photos.write")
     @instrument_tool
     async def nc_photos_remove_file_from_album(
         ctx: Context, album: str, file_id: Annotated[int, Field(ge=1)]

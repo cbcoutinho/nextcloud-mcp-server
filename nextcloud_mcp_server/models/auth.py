@@ -102,6 +102,8 @@ CORE_SCOPES: frozenset[str] = frozenset(
         "shopping_list.write",
         "whiteboard.read",
         "whiteboard.write",
+        "photos.read",
+        "photos.write",
         "lucarne.read",
         "lucarne.write",
         "activity.read",
