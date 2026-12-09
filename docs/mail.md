@@ -15,7 +15,8 @@ and managing message state (flags, tags, move, delete).
 | `nc_mail_get_message_source` | Get a message's raw RFC 2822 source (all headers) |
 | `nc_mail_get_attachment` | Download one attachment (base64; capped at 5 MB inline) |
 | `nc_mail_view_attachment` | Show an image attachment to a vision model as an image, scaled to a useful size |
-| `nc_mail_send_message` | Send a message via the account's outbox |
+| `nc_mail_send_message` | Send a message via the account's outbox, optionally with files from Nextcloud Files attached |
+| `nc_mail_send_draft` | Send a saved draft exactly as stored, with its attachments, optionally as a reply in a thread |
 | `nc_mail_save_draft` | Save a message, optionally with files from Nextcloud Files attached, to the account's Drafts mailbox **without sending it** |
 | `nc_mail_update_draft` | Revise a saved draft (subject, body, recipients, attachments) by replacing it, **without sending it** |
 | `nc_mail_set_flags` | Mark read/unread, star, mark answered or junk |
@@ -30,7 +31,7 @@ and managing message state (flags, tags, move, delete).
 |-------|--------|
 | `mail.read` | The listing, reading and attachment tools |
 | `mail.write` | Flags, tags, move, delete |
-| `mail.send` | `nc_mail_send_message` |
+| `mail.send` | `nc_mail_send_message`, `nc_mail_send_draft` |
 | `mail.draft` | `nc_mail_save_draft`, `nc_mail_update_draft` |
 
 The scopes are independent: none implies another. In particular `mail.draft`
@@ -54,6 +55,10 @@ refuses any message that is not both:
 Revising a draft therefore never needs `mail.write`, and granting `mail.draft`
 never exposes the user's own drafts to deletion. The replaced draft goes to the
 account's trash, not straight to expunge.
+
+`nc_mail_send_draft` (`mail.send`) loads the draft the same way, so it sends
+only drafts an assistant saved, and refuses anything else. It moves the draft
+it sent to trash, as Mail does after sending.
 
 ### Recipients
 
@@ -133,6 +138,30 @@ carries it. On Login Flow v2 deployments, a user whose stored app-password
 grant is an explicit list also needs `mail.draft` added via
 `nc_auth_update_scopes`. See [Scope Enforcement](login-flow-v2.md#scope-enforcement)
 for how the two layers combine.
+
+### Sending drafts
+
+`nc_mail_send_draft` sends a draft that a person has reviewed, without
+retyping it: recipients, subject, body and attachments are taken from the
+draft in the Drafts mailbox and staged in Mail's outbox, which sends them.
+The caller also passes what it is about to send (`to`, `cc`, `bcc`,
+`subject`, attachment names); these are compared with the draft and nothing
+is sent when they differ. That keeps a stale or mistyped id from sending a
+different message, and puts the essentials into the tool call itself, where
+a client's approval prompt can show them. Pair the tool with such a prompt
+(human-in-the-loop) when an agent should only send what a person approved.
+
+`in_reply_to_message_id` (the `database_id` of the message being answered)
+makes the message a reply: Mail writes `In-Reply-To` and `References` from
+that message's Message-ID.
+
+Like `nc_mail_send_message` with `attachments`, the staged message is
+checked before anything is sent: if Mail left out an attachment, the staged
+message is removed and the call fails. A send that Mail refuses is removed
+from the outbox as well, so Mail's background job does not send it later. A
+network error during the send is reported as such: whether the message went
+out is then unknown, so check the Sent mailbox before retrying. After
+sending, the draft is moved to trash.
 
 ### Revising drafts
 

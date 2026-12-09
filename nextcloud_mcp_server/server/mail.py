@@ -46,6 +46,7 @@ from nextcloud_mcp_server.models.mail import (
     MailTag,
     MailTagResponse,
     SaveDraftResponse,
+    SendDraftResponse,
     SendMessageResponse,
     UpdateDraftResponse,
     ViewMailAttachmentResponse,
@@ -729,6 +730,7 @@ async def nc_mail_send_message(
     bcc: Recipients | None = None,
     references: str | None = None,
     include_signature: bool = True,
+    attachments: FilesPaths | None = None,
 ) -> SendMessageResponse:
     """Send an email through a configured Nextcloud Mail account (requires mail.send scope).
 
@@ -754,9 +756,15 @@ async def nc_mail_send_message(
         include_signature: Append the account's signature, converted to the
             body format, as the Mail app does (default true). No-op when the
             account has none.
+        attachments: Optional Nextcloud Files paths to attach, from the Files
+            root (e.g. ``["/Documents/offer.pdf"]``), as for
+            nc_mail_save_draft. Mail silently leaves out a file it cannot
+            read, so the staged message is checked first: if any attachment
+            is missing, nothing is sent and the call fails naming it.
 
     Returns:
-        SendMessageResponse with success status and optional message
+        SendMessageResponse with success status, optional message and the
+        names of the attachments sent
     """
     to_list = _recipient_dicts(to)
     cc_list = _recipient_dicts(cc)
@@ -772,7 +780,7 @@ async def nc_mail_send_message(
         body, is_html = await _compose_body(
             client, account_id, body, is_html, include_signature
         )
-        await client.mail.send_message(
+        result = await client.mail.send_message(
             account_id=account_id,
             to=to_list,
             subject=subject,
@@ -781,8 +789,23 @@ async def nc_mail_send_message(
             cc=cc_list or None,
             bcc=bcc_list or None,
             references=references or None,
+            attachments=[cloud_attachment(path) for path in attachments or []] or None,
         )
-        return SendMessageResponse(success=True, message="Message sent successfully")
+        return SendMessageResponse(
+            success=True,
+            message="Message sent successfully",
+            attachments=list(result.get("attachments") or [])
+            if isinstance(result, dict)
+            else [],
+        )
+    except DraftAttachmentsMissing as e:
+        raise MCPError(
+            code=-1,
+            message="The Mail app could not attach "
+            + ", ".join(repr(m) for m in e.missing)
+            + ": a Files path must name an existing file you may download. "
+            "Nothing was sent.",
+        ) from e
     except RequestError as e:
         raise MCPError(code=-1, message=f"Network error sending message: {str(e)}")
     except HTTPStatusError as e:
@@ -1039,7 +1062,7 @@ def _nothing_changed(text: str) -> MCPError:
 
 
 async def _load_draft(
-    client: NextcloudClient, message_id: int
+    client: NextcloudClient, message_id: int, *, purpose: str = "only replaces drafts"
 ) -> tuple[dict[str, Any], dict[str, Any], int]:
     """Fetch a message and prove it is a draft: ``(message, account, mailbox)``.
 
@@ -1084,7 +1107,7 @@ async def _load_draft(
     if drafts_id is None or mailbox_id != drafts_id:
         raise _nothing_changed(
             f"Message {message_id} is not in the Drafts mailbox of account "
-            f"{account_id}; nc_mail_update_draft only replaces drafts."
+            f"{account_id}; this tool {purpose}."
         )
     if message.get("hasAiGeneratedHeader") is not True:
         raise _nothing_changed(
@@ -1364,6 +1387,210 @@ async def nc_mail_update_draft(
         move_result=_move_confirmation(result),
         warnings=warnings,
         message=message_text + "Nothing was sent.",
+    )
+
+
+def _addresses(entries: Any) -> list[str]:
+    """Lower-cased addresses of a message's ``to``/``cc``/``bcc`` list."""
+    return [r["email"].strip().lower() for r in _existing_recipients(entries)]
+
+
+def _confirm_mismatches(
+    message: dict[str, Any],
+    to: list[str],
+    cc: list[str],
+    bcc: list[str],
+    subject: str,
+    attachments: list[str],
+) -> list[str]:
+    """Where the draft differs from what the caller confirmed it to be."""
+    problems: list[str] = []
+    for field, confirmed in (("to", to), ("cc", cc), ("bcc", bcc)):
+        actual = sorted(_addresses(message.get(field)))
+        expected = sorted(a.strip().lower() for a in confirmed)
+        if actual != expected:
+            problems.append(
+                f"{field} is {actual or 'empty'}, not {expected or 'empty'}"
+            )
+    actual_subject = str(message.get("subject") or "")
+    if actual_subject != subject:
+        problems.append(f"subject is {actual_subject!r}, not {subject!r}")
+    actual_names = sorted(
+        str(a.get("fileName"))
+        for a in message.get("attachments") or []
+        if isinstance(a, dict)
+    )
+    if actual_names != sorted(attachments):
+        problems.append(
+            f"attachments are {actual_names or 'none'}, not {sorted(attachments) or 'none'}"
+        )
+    return problems
+
+
+@require_scopes("mail.send")
+@instrument_tool
+async def nc_mail_send_draft(
+    message_id: int,
+    to: list[str],
+    subject: str,
+    attachments: list[str],
+    ctx: Context,
+    cc: list[str] | None = None,
+    bcc: list[str] | None = None,
+    in_reply_to_message_id: int | None = None,
+) -> SendDraftResponse:
+    """Send a saved draft exactly as it is (requires mail.send scope).
+
+    Sends the draft ``message_id`` from its account's Drafts mailbox through
+    Nextcloud Mail: its recipients, subject, body and attachments, unchanged.
+    Use it after the person has reviewed the draft and asked for it to be
+    sent. To change anything first, use nc_mail_update_draft.
+
+    ``to``, ``subject`` and ``attachments`` (and ``cc``/``bcc`` when the draft
+    has any) state what you are about to send: the addresses, the exact
+    subject and the attachment file names. They are checked against the
+    draft, and nothing is sent when they differ. They make the call show
+    what goes out, for example in an approval prompt, and keep a stale
+    message id from sending something else.
+
+    ``in_reply_to_message_id`` makes the message a reply in the thread of an
+    earlier message (``database_id`` of that message): Mail sets
+    ``In-Reply-To`` and ``References`` from its Message-ID.
+
+    The draft is checked first and the message staged; if Mail cannot attach
+    every attachment, the staged message is removed and nothing is sent. If
+    sending fails, the staged message is removed as well, so it is not sent
+    later. After sending, the draft is moved to trash; if that fails, the call
+    still succeeds and ``warnings`` says so.
+
+    Args:
+        message_id: Database id of the draft (``database_id`` from
+            nc_mail_list_messages on the Drafts mailbox, or ``message_id``
+            from nc_mail_save_draft / nc_mail_update_draft)
+        to: Email addresses of the draft's To recipients
+        subject: The draft's exact subject
+        attachments: File names of the draft's attachments (``[]`` for none)
+        cc: Email addresses of the draft's Cc recipients (omit for none)
+        bcc: Email addresses of the draft's Bcc recipients (omit for none)
+        in_reply_to_message_id: Database id of the message this replies to
+
+    Returns:
+        SendDraftResponse with what was sent and whether the draft was removed.
+    """
+    client = await get_client(ctx)
+    message, account, mailbox_id = await _load_draft(
+        client, message_id, purpose="only sends drafts"
+    )
+    account_id: int = account["id"]
+
+    problems = _confirm_mismatches(
+        message, to, cc or [], bcc or [], subject, attachments
+    )
+    if problems:
+        raise _nothing_changed(
+            f"Draft {message_id} is not what was confirmed: "
+            + "; ".join(problems)
+            + ". Check the draft (nc_mail_get_message) and call again with its "
+            "actual values."
+        )
+    to_list = _existing_recipients(message.get("to"))
+    cc_list = _existing_recipients(message.get("cc"))
+    bcc_list = _existing_recipients(message.get("bcc"))
+    if not (to_list or cc_list or bcc_list):
+        raise _nothing_changed(f"Draft {message_id} has no recipients.")
+
+    try:
+        raw = await client.mail.get_message_raw(message_id)
+        body, is_html = _stored_body(raw)
+    except _BodyNotReusable as e:
+        raise _nothing_changed(
+            f"The body of draft {message_id} cannot be sent as stored: {e}. "
+            "Send it from Nextcloud Mail."
+        ) from e
+    except (RequestError, HTTPStatusError) as e:
+        raise _nothing_changed(
+            f"Failed to load the body of draft {message_id}: {e}."
+        ) from e
+
+    specs, warnings = _carried_attachments(message, mailbox_id, [], message_id)
+    if warnings:
+        # Inline images would be lost; _stored_body refuses bodies that
+        # reference them, so this is a draft with unreferenced inline parts.
+        raise _nothing_changed(
+            f"Draft {message_id} has inline images that cannot be sent this way. "
+            "Send it from Nextcloud Mail."
+        )
+
+    reply_to_id: str | None = None
+    if in_reply_to_message_id is not None:
+        try:
+            original = await client.mail.get_message(in_reply_to_message_id)
+        except (RequestError, HTTPStatusError) as e:
+            raise _nothing_changed(
+                f"Message {in_reply_to_message_id} to reply to could not be loaded: {e}."
+            ) from e
+        reply_to_id = original.get("messageId")
+        if not isinstance(reply_to_id, str) or not reply_to_id:
+            raise _nothing_changed(
+                f"Message {in_reply_to_message_id} has no Message-ID to reply to."
+            )
+
+    try:
+        result = await client.mail.send_message(
+            account_id=account_id,
+            to=to_list,
+            subject=subject,
+            body=body,
+            is_html=is_html,
+            cc=cc_list or None,
+            bcc=bcc_list or None,
+            references=reply_to_id,
+            attachments=specs or None,
+        )
+    except DraftAttachmentsMissing as e:
+        raise _nothing_changed(
+            "The Mail app could not attach "
+            + ", ".join(repr(m) for m in e.missing)
+            + f" from draft {message_id}."
+        ) from e
+    except HTTPStatusError as e:
+        raise _nothing_changed(
+            f"Sending failed: HTTP {e.response.status_code} {e.response.text[:300]}. "
+            "The draft is unchanged."
+        ) from e
+    except RequestError as e:
+        # Ambiguous: the request may have reached Mail. Do not claim either way.
+        raise MCPError(
+            code=-1,
+            message=f"Network error while sending draft {message_id}: {e}. It is "
+            "unknown whether the message was sent: check the Sent mailbox before "
+            "trying again. The draft is unchanged.",
+        ) from e
+
+    draft_deleted = True
+    try:
+        await client.mail.delete_message(message_id)
+    except (HTTPStatusError, RequestError) as e:
+        logger.warning("Could not remove sent draft %s: %s", message_id, e)
+        draft_deleted = False
+        warnings.append(
+            f"The message was sent, but the draft (message_id {message_id}) could "
+            "not be removed. Delete it in the mail client so it is not sent twice."
+        )
+
+    return SendDraftResponse(
+        account_id=account_id,
+        draft_message_id=message_id,
+        subject=subject,
+        to=[r["email"] for r in to_list],
+        cc=[r["email"] for r in cc_list],
+        bcc=[r["email"] for r in bcc_list],
+        attachments=list(result.get("attachments") or []),
+        in_reply_to=reply_to_id,
+        draft_deleted=draft_deleted,
+        warnings=warnings,
+        message=f"Draft {message_id} sent from account {account_id}"
+        + ("; the draft was moved to trash." if draft_deleted else "."),
     )
 
 
@@ -1750,6 +1977,16 @@ def configure_mail_tools(mcp: MCPServer):
             open_world_hint=True,
         ),
     )(nc_mail_send_message)
+
+    mcp.tool(
+        title="Send Mail Draft",
+        annotations=ToolAnnotations(
+            # Sends mail and removes the draft afterwards.
+            destructive_hint=True,
+            idempotent_hint=False,
+            open_world_hint=True,
+        ),
+    )(nc_mail_send_draft)
 
     mcp.tool(
         title="Save Mail Draft",

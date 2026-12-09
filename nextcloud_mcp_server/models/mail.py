@@ -272,6 +272,31 @@ class SendMessageResponse(BaseResponse):
         default=True, description="Whether the message was sent successfully"
     )
     message: str = Field(default="", description="Status or error message")
+    attachments: list[str] = Field(
+        default_factory=list, description="File names of the attachments sent"
+    )
+
+
+class SendDraftResponse(BaseResponse):
+    """Response model for sending a saved draft."""
+
+    account_id: int = Field(description="Mail account the message was sent from")
+    draft_message_id: int = Field(description="Database id of the draft that was sent")
+    subject: str = Field(description="Subject of the sent message")
+    to: list[str] = Field(description="Addresses the message was sent to (To)")
+    cc: list[str] = Field(default_factory=list, description="Cc addresses")
+    bcc: list[str] = Field(default_factory=list, description="Bcc addresses")
+    attachments: list[str] = Field(
+        default_factory=list, description="File names of the attachments sent"
+    )
+    in_reply_to: str | None = Field(
+        None, description="Message-ID the message replies to, if any"
+    )
+    draft_deleted: bool = Field(
+        description="Whether the draft was removed (moved to trash) after sending"
+    )
+    warnings: list[str] = Field(default_factory=list, description="Things to know")
+    message: str = Field(description="What happened")
 
 
 class SaveDraftResponse(BaseResponse):

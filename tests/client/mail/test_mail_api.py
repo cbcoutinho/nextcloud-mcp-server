@@ -689,6 +689,88 @@ async def test_send_message_missing_outbox_id_raises(mocker):
         await client.send_message(1, [{"email": "a@b.com", "label": "A"}], "Hi", "body")
 
 
+async def test_send_message_with_attachments_checks_before_sending(mocker):
+    """Attachments are staged with the message and checked; then it is sent."""
+    create_response = create_mock_response(
+        json_data={"data": {"id": 42, "attachments": [{"id": 1, "fileName": "a.pdf"}]}}
+    )
+    send_response = create_mock_response(status_code=202, content=b"")
+    mock_make_request = mocker.patch.object(
+        MailClient, "_make_request", side_effect=[create_response, send_response]
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    result = await client.send_message(
+        1,
+        [{"email": "a@b.com"}],
+        "Hi",
+        "body",
+        attachments=[cloud_attachment("/Docs/a.pdf")],
+    )
+
+    assert result["attachments"] == ["a.pdf"]
+    calls = mock_make_request.call_args_list
+    assert calls[0].kwargs["json"]["attachments"] == [
+        {"type": "cloud", "fileName": "/Docs/a.pdf"}
+    ]
+    assert calls[1].args == ("POST", "/apps/mail/api/outbox/42")
+
+
+async def test_send_message_missing_attachment_sends_nothing(mocker):
+    """An attachment Mail left out removes the staged message; nothing is sent."""
+    create_response = create_mock_response(
+        json_data={"data": {"id": 42, "attachments": []}}
+    )
+    delete_response = create_mock_response(status_code=200, json_data={})
+    mock_make_request = mocker.patch.object(
+        MailClient, "_make_request", side_effect=[create_response, delete_response]
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    with pytest.raises(DraftAttachmentsMissing) as exc:
+        await client.send_message(
+            1,
+            [{"email": "a@b.com"}],
+            "Hi",
+            "body",
+            attachments=[cloud_attachment("/Docs/a.pdf")],
+        )
+
+    assert exc.value.missing == ["/Docs/a.pdf"]
+    calls = mock_make_request.call_args_list
+    assert [c.args for c in calls] == [
+        ("POST", "/apps/mail/api/outbox"),
+        ("DELETE", "/apps/mail/api/outbox/42"),
+    ]
+
+
+async def test_send_message_failed_send_is_removed_from_outbox(mocker):
+    """A send Mail refuses is not left in the outbox for a later retry."""
+    create_response = create_mock_response(json_data={"data": {"id": 42}})
+    send_response = create_mock_response(status_code=500, json_data={})
+    delete_response = create_mock_response(status_code=200, json_data={})
+    mock_make_request = mocker.patch.object(
+        MailClient,
+        "_make_request",
+        side_effect=[
+            create_response,
+            httpx2.HTTPStatusError(
+                "boom", request=mocker.Mock(), response=send_response
+            ),
+            delete_response,
+        ],
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    with pytest.raises(httpx2.HTTPStatusError):
+        await client.send_message(1, [{"email": "a@b.com"}], "Hi", "body")
+
+    assert mock_make_request.call_args_list[2].args == (
+        "DELETE",
+        "/apps/mail/api/outbox/42",
+    )
+
+
 # --- Write operations -------------------------------------------------------
 
 

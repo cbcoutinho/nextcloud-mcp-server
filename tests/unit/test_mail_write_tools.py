@@ -450,6 +450,7 @@ async def test_send_message_forwards_references(mail_tools, fake_mail):
         cc=None,
         bcc=None,
         references="<abc@example.com>",
+        attachments=None,
     )
 
 
@@ -1361,3 +1362,147 @@ def test_update_draft_annotations_and_description(mail_tools):
 def test_update_draft_has_no_ai_marker_parameter(mail_tools):
     params = mail_tools["nc_mail_update_draft"].parameters["properties"]
     assert not any("ai" in name.split("_") for name in params)
+
+
+# --- nc_mail_send_draft -----------------------------------------------------
+
+
+def _confirmed(**overrides) -> dict:
+    """Arguments that match draft 77 (see ``_old_draft``)."""
+    return {
+        "message_id": 77,
+        "to": ["alice@example.com"],
+        "bcc": ["audit@example.com"],
+        "subject": "Offer",
+        "attachments": ["offer.pdf", "terms.pdf"],
+        **overrides,
+    }
+
+
+@pytest.fixture
+def sendable_draft(old_draft):
+    old_draft.send_message.return_value = {
+        "success": True,
+        "outbox_id": 5,
+        "attachments": ["offer.pdf", "terms.pdf"],
+    }
+    return old_draft
+
+
+async def test_send_draft_sends_the_draft_as_stored(mail_tools, sendable_draft):
+    result = await _call(mail_tools["nc_mail_send_draft"], **_confirmed())
+
+    kwargs = sendable_draft.send_message.await_args.kwargs
+    assert kwargs["to"] == [{"email": "alice@example.com", "label": "Alice"}]
+    assert kwargs["bcc"] == [{"email": "audit@example.com"}]
+    assert kwargs["subject"] == "Offer"
+    assert kwargs["is_html"] is False
+    assert "the offer is attached." in kwargs["body"]
+    assert [a["id"] for a in kwargs["attachments"]] == ["2", "3"]
+    assert kwargs["references"] is None
+    sendable_draft.delete_message.assert_awaited_once_with(77)
+    assert result.draft_deleted is True
+    assert result.attachments == ["offer.pdf", "terms.pdf"]
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"to": ["mallory@example.com"]},
+        {"subject": "Other"},
+        {"attachments": ["offer.pdf"]},
+        {"bcc": None},
+    ],
+)
+async def test_send_draft_refuses_when_confirmation_differs(
+    mail_tools, sendable_draft, override
+):
+    with pytest.raises(MCPError, match="not what was confirmed"):
+        await _call(mail_tools["nc_mail_send_draft"], **_confirmed(**override))
+    sendable_draft.send_message.assert_not_awaited()
+    sendable_draft.delete_message.assert_not_awaited()
+
+
+async def test_send_draft_refuses_a_message_outside_drafts(mail_tools, sendable_draft):
+    sendable_draft.get_message_body.return_value = _old_draft(mailboxId=3)
+    with pytest.raises(MCPError, match="only sends drafts"):
+        await _call(mail_tools["nc_mail_send_draft"], **_confirmed())
+    sendable_draft.send_message.assert_not_awaited()
+
+
+async def test_send_draft_threads_a_reply(mail_tools, sendable_draft):
+    sendable_draft.get_message.return_value = {"messageId": "<orig@example.com>"}
+    result = await _call(
+        mail_tools["nc_mail_send_draft"],
+        **_confirmed(in_reply_to_message_id=12),
+    )
+    sendable_draft.get_message.assert_awaited_once_with(12)
+    assert (
+        sendable_draft.send_message.await_args.kwargs["references"]
+        == "<orig@example.com>"
+    )
+    assert result.in_reply_to == "<orig@example.com>"
+
+
+async def test_send_draft_missing_attachment_keeps_the_draft(
+    mail_tools, sendable_draft
+):
+    sendable_draft.send_message.side_effect = DraftAttachmentsMissing(["terms.pdf"])
+    with pytest.raises(MCPError, match="Nothing was sent"):
+        await _call(mail_tools["nc_mail_send_draft"], **_confirmed())
+    sendable_draft.delete_message.assert_not_awaited()
+
+
+async def test_send_draft_network_error_is_reported_as_unknown(
+    mail_tools, sendable_draft
+):
+    sendable_draft.send_message.side_effect = httpx2.ReadTimeout("slow")
+    with pytest.raises(MCPError, match="unknown whether the message was sent"):
+        await _call(mail_tools["nc_mail_send_draft"], **_confirmed())
+    sendable_draft.delete_message.assert_not_awaited()
+
+
+async def test_send_draft_reports_a_draft_it_could_not_remove(
+    mail_tools, sendable_draft
+):
+    sendable_draft.delete_message.side_effect = httpx2.ConnectError("down")
+    result = await _call(mail_tools["nc_mail_send_draft"], **_confirmed())
+    assert result.draft_deleted is False
+    assert any("not be removed" in w for w in result.warnings)
+
+
+def test_send_draft_requires_the_send_scope(mail_tools):
+    assert list(mail_tools["nc_mail_send_draft"].fn._required_scopes) == ["mail.send"]
+
+
+async def test_send_message_attaches_files(mail_tools, fake_mail):
+    fake_mail.send_message.return_value = {"attachments": ["a.pdf"]}
+    result = await _call(
+        mail_tools["nc_mail_send_message"],
+        account_id=5,
+        to=[{"email": "joyce@example.com"}],
+        subject="Hi",
+        body="See attached.",
+        include_signature=False,
+        attachments=["/Docs/a.pdf"],
+    )
+    assert fake_mail.send_message.await_args.kwargs["attachments"] == [
+        {"type": "cloud", "fileName": "/Docs/a.pdf"}
+    ]
+    assert result.attachments == ["a.pdf"]
+
+
+async def test_send_message_missing_attachment_reports_nothing_sent(
+    mail_tools, fake_mail
+):
+    fake_mail.send_message.side_effect = DraftAttachmentsMissing(["a.pdf"])
+    with pytest.raises(MCPError, match="Nothing was sent"):
+        await _call(
+            mail_tools["nc_mail_send_message"],
+            account_id=5,
+            to=[{"email": "joyce@example.com"}],
+            subject="Hi",
+            body="x",
+            include_signature=False,
+            attachments=["/Docs/a.pdf"],
+        )

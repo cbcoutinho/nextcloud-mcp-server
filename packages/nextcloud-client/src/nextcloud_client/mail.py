@@ -58,7 +58,8 @@ class InvalidSearchFilter(ValueError):
 
 
 class DraftAttachmentsMissing(Exception):
-    """The Mail app staged a draft without some of the attachments asked for.
+    """The Mail app staged a draft (or an outbox message) without some of the
+    attachments asked for.
 
     ``DraftsController::create`` never reports a Files attachment it could not
     read: ``AttachmentService::handleCloudAttachment`` returns ``null`` for a
@@ -804,6 +805,7 @@ class MailClient(BaseNextcloudClient):
         cc: list[dict[str, str]] | None = None,
         bcc: list[dict[str, str]] | None = None,
         references: str | None = None,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Send an email via the Mail 5.x outbox API.
 
@@ -816,6 +818,13 @@ class MailClient(BaseNextcloudClient):
         (``OutboxController::create`` has no from/email field), so it is not
         sent here.
 
+        Mail silently leaves out an attachment it cannot read, so with
+        ``attachments`` the staged message is checked first: when one is
+        missing, the staged message is removed again and
+        :class:`DraftAttachmentsMissing` raised, and nothing is sent. A send
+        that Mail answers with an error is removed from the outbox as well, so
+        Mail's background job does not retry it later behind the caller's back.
+
         Args:
             account_id: The mail account ID to send from.
             to: List of recipients ``[{"label": "...", "email": "..."}]``.
@@ -824,12 +833,17 @@ class MailClient(BaseNextcloudClient):
             is_html: Whether ``body`` contains HTML.
             cc: Optional CC recipients (same format as ``to``).
             bcc: Optional BCC recipients (same format as ``to``).
-            references: Optional RFC 2822 ``Message-ID`` for reply threading.
+            references: Optional RFC 2822 ``Message-ID`` for reply threading.
+            attachments: Optional attachment entries, built with
+                :func:`cloud_attachment` or :func:`message_attachment`.
 
         Returns:
             The response dict from the send step.
+
+        Raises:
+            DraftAttachmentsMissing: Mail could not attach every attachment.
         """
-        create_data = self._local_message_payload(
+        staged = await self.stage_outbox_message(
             account_id,
             to,
             subject,
@@ -837,29 +851,97 @@ class MailClient(BaseNextcloudClient):
             is_html,
             cc=cc,
             bcc=bcc,
+            attachments=attachments,
             in_reply_to=references,
         )
-
-        create_result = await self._api_write("POST", "/outbox", json_data=create_data)
-        outbox_id = create_result.get("data", {}).get("id")
-        if not outbox_id:
-            # Raise (don't return an error dict) so the server tool's
-            # ``except RequestError`` surfaces it — otherwise the discarded
-            # return value would let the tool report success on a covert failure.
-            raise RequestError(
-                f"Outbox create returned no id; response: {create_result!r}"
-            )
-
-        send_result = await self._api_write(
-            "POST", f"/outbox/{outbox_id}", json_data={}
-        )
-
+        outbox_id: int = staged["id"]
+        if attachments:
+            missing = missing_attachments(attachments, staged)
+            if missing:
+                await self._discard_outbox_message(outbox_id)
+                raise DraftAttachmentsMissing(missing)
+        try:
+            await self.send_outbox_message(outbox_id)
+        except HTTPStatusError:
+            # Mail answered: the message was not sent and sits in the outbox.
+            await self._discard_outbox_message(outbox_id)
+            raise
         return {
             "success": True,
             "message": "Message sent successfully",
             "outbox_id": outbox_id,
-            "response": send_result,
+            "attachments": attachment_names(staged),
         }
+
+    async def _discard_outbox_message(self, outbox_id: int) -> None:
+        """Remove a staged outbox message, logging instead of raising."""
+        try:
+            await self.delete_outbox_message(outbox_id)
+        except (HTTPStatusError, RequestError) as e:
+            logger.warning("Could not remove outbox message %s: %s", outbox_id, e)
+
+    async def stage_outbox_message(
+        self,
+        account_id: int,
+        to: list[dict[str, str]],
+        subject: str,
+        body: str,
+        is_html: bool,
+        *,
+        cc: list[dict[str, str]] | None = None,
+        bcc: list[dict[str, str]] | None = None,
+        attachments: list[dict[str, Any]] | None = None,
+        in_reply_to: str | None = None,
+    ) -> dict[str, Any]:
+        """Stage a message in the Mail app's outbox. Does not send it yet.
+
+        Uses ``POST /index.php/apps/mail/api/outbox`` (``OutboxController::create``).
+        The message is sent by :meth:`send_outbox_message`, or removed again by
+        :meth:`delete_outbox_message`. Attachments are copied into Mail's own
+        storage here, so the returned ``LocalMessage`` lists the ones Mail could
+        read; compare it with what was asked for (:func:`missing_attachments`).
+        ``in_reply_to`` is the RFC 2822 ``Message-ID`` of the message replied
+        to; Mail writes ``In-Reply-To`` and ``References`` from it when sending.
+
+        Returns:
+            The staged ``LocalMessage`` dict (``id``, ``attachments``, ...).
+
+        Raises:
+            RequestError: If the response carries no numeric outbox id.
+        """
+        payload = self._local_message_payload(
+            account_id,
+            to,
+            subject,
+            body,
+            is_html,
+            cc=cc,
+            bcc=bcc,
+            in_reply_to=in_reply_to,
+            attachments=attachments,
+        )
+        result = await self._api_write("POST", "/outbox", json_data=payload)
+        staged = result.get("data") if isinstance(result, dict) else None
+        if not isinstance(staged, dict) or not isinstance(staged.get("id"), int):
+            raise RequestError(f"Outbox create returned no id; response: {result!r}")
+        return staged
+
+    async def send_outbox_message(self, outbox_id: int) -> None:
+        """Send a staged outbox message now.
+
+        Uses ``POST /index.php/apps/mail/api/outbox/{id}``. Mail answers 202 when
+        the message went out and 500 when sending failed; a failed message stays
+        in the outbox, where Mail's background job would retry it later, so a
+        caller that gives up should :meth:`delete_outbox_message` it.
+        """
+        await self._api_write("POST", f"/outbox/{outbox_id}", json_data={})
+
+    async def delete_outbox_message(self, outbox_id: int) -> None:
+        """Remove a staged outbox message without sending it.
+
+        Uses ``DELETE /index.php/apps/mail/api/outbox/{id}``.
+        """
+        await self._api_write("DELETE", f"/outbox/{outbox_id}")
 
     async def create_draft(
         self,
