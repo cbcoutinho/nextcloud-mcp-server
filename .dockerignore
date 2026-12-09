@@ -15,3 +15,7 @@
 !packages/nextcloud-client/pyproject.toml
 !packages/nextcloud-client/README.md
 !packages/nextcloud-client/src/**/*.py
+
+!plugins/*/pyproject.toml
+!plugins/*/README.md
+!plugins/*/src/**/*.py

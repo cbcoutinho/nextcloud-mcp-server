@@ -1,0 +1,21 @@
+[project]
+name = "nextcloud-mcp-example"
+version = "0.1.0"
+description = "Example nextcloud-mcp-server plugin: the starting point for writing one (ADR-044)"
+readme = "README.md"
+license = {text = "AGPL-3.0-only"}
+requires-python = ">=3.11"
+# A plugin imports the server only through nextcloud_mcp_server.plugin_api.
+# In this repository the server is the workspace root, so no version pin
+# (ADR-044 §5); a plugin elsewhere pins one minor version.
+dependencies = ["nextcloud-mcp-server"]
+
+[project.entry-points."nextcloud_mcp_server.plugins"]
+example = "nextcloud_mcp_example:plugin"
+
+[tool.uv.sources]
+nextcloud-mcp-server = { workspace = true }
+
+[build-system]
+requires = ["uv_build>=0.13.3,<0.14.0"]
+build-backend = "uv_build"

@@ -23,6 +23,7 @@ on:
       - 'README.md'
       - 'nextcloud_mcp_server/**'
       - 'packages/**'
+      - 'plugins/**'
       - '.trivyignore'
       - '.github/workflows/image-scan.yml'
   schedule:
@@ -34,13 +35,43 @@ permissions:
 
 jobs:
   scan:
-    name: trivy (nextcloud-mcp-server)
+    name: trivy (nextcloud-mcp-server${{ matrix.plugins && format(', PLUGINS={0}', matrix.plugins) || '' }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # "" is the published core image; the others add in-repo plugins
+        # through the PLUGINS build argument (ADR-044 §6).
+        plugins: ["", "example"]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Build
-        run: docker build -t nextcloud-mcp-server:scan .
+        env:
+          PLUGINS: ${{ matrix.plugins }}
+        run: docker build --build-arg PLUGINS="$PLUGINS" -t nextcloud-mcp-server:scan .
+
+      # The image installs exactly the plugins it was built with, and an
+      # installed plugin stays off until its own setting turns it on.
+      - name: Check installed plugins
+        env:
+          PLUGINS: ${{ matrix.plugins }}
+        run: |
+          docker run --rm -e PLUGINS="$PLUGINS" \
+            --entrypoint python nextcloud-mcp-server:scan -c '
+          import os
+          from nextcloud_mcp_server.plugins import load_plugins
+          got = {p.name: p for p in load_plugins()}
+          want = set(os.environ["PLUGINS"].split()) | {"sar"}  # sar: still core until it moves
+          assert set(got) == want, (sorted(got), sorted(want))
+          added = want - {"sar"}
+          assert not any(got[n].available(None) for n in added)
+          # shortcut: assumes the example plugin's <NAME>_PLUGIN_ENABLED switch; a plugin with other settings needs its own enable step here
+          for n in added:
+              os.environ[f"{n.upper()}_PLUGIN_ENABLED"] = "true"
+          assert all(got[n].available(None) for n in added)
+          print("plugins:", sorted(got))
+          '
 
       - name: Scan
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
