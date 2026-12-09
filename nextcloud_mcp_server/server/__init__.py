@@ -21,6 +21,7 @@ from .sharing import configure_sharing_tools
 from .shopping_list import configure_shopping_list_tools
 from .tables import configure_tables_tools
 from .talk import configure_talk_tools
+from .unified_search import configure_unified_search_tools
 from .webdav import configure_webdav_tools
 from .whiteboard import configure_whiteboard_tools
 
@@ -47,6 +48,7 @@ AVAILABLE_APPS: dict[str, Callable[[MCPServer], None]] = {
     "whiteboard": configure_whiteboard_tools,
     "lucarne": configure_lucarne_tools,
     "activity": configure_activity_tools,
+    "unified_search": configure_unified_search_tools,
 }
 
 # App name → the key it publishes on /ocs/v2.php/cloud/capabilities, for apps
@@ -124,6 +126,7 @@ __all__ = [
     "configure_shopping_list_tools",
     "configure_lucarne_tools",
     "configure_activity_tools",
+    "configure_unified_search_tools",
     "configure_tables_tools",
     "configure_talk_tools",
     "configure_webdav_tools",

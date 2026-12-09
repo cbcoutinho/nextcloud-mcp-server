@@ -387,6 +387,7 @@ Scopes are **per-app** and follow an `<app>.<read|write>` pattern. There is no `
 | `shopping_list.read` / `shopping_list.write` | Shopping List |
 | `whiteboard.read` / `whiteboard.write` | Whiteboard. Reads and changes board files without `files.read` / `files.write` |
 | `lucarne.read` / `lucarne.write` | Lucarne |
+| `unified_search.read` | Unified Search (read-only). Reaches every provider the user can search, so it can surface file names, mail subjects and events; `EXCLUDED_TAGS` applies to hits with a `path` |
 | `activity.read` | Activity stream (read-only). Reveals file paths and who changed them; `EXCLUDED_TAGS` still applies |
 | `news.read` | News (read-only) |
 | `mail.read` / `mail.write` / `mail.send` / `mail.draft` | Mail (see [mail.md](mail.md#scopes)) |

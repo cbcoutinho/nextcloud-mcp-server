@@ -32,6 +32,7 @@ from nextcloud_mcp_server.server.tag_exclusion import (
     log_allowlist_mode,
     protected_tag_names,
 )
+from nextcloud_mcp_server.server.unified_search import configure_unified_search_tools
 from nextcloud_mcp_server.server.webdav import configure_webdav_tools
 from nextcloud_mcp_server.server.webdav_download import (
     nc_files_get_file_resource,
@@ -111,6 +112,7 @@ def client(mocker):
         webdav=AsyncMock(),
         sharing=AsyncMock(),
         activity=AsyncMock(),
+        unified_search=AsyncMock(),
         username="alice",
     )
     _install_tags(fake.webdav)
@@ -120,6 +122,7 @@ def client(mocker):
         "server.webdav_image",
         "server.whiteboard",
         "server.activity",
+        "server.unified_search",
         "server.sharing",
         "apps.document_viewer.tools",
     ):
@@ -724,6 +727,23 @@ async def test_activity_naming_a_denied_file_is_dropped(settings, client):
     )
     result = await tools["nc_activity_list"](CTX)
     assert [a.activity_id for a in result.activities] == [1]
+    assert result.excluded_count == 1
+    assert DENIED not in result.model_dump_json()
+
+
+async def test_unified_search_hit_outside_the_allowlist_is_dropped(settings, client):
+    tools = _tools(configure_unified_search_tools)
+    client.unified_search.search.return_value = {
+        "name": "Files",
+        "isPaginated": False,
+        "entries": [
+            {"title": "roadmap.md", "attributes": {"path": f"/{INSIDE}"}},
+            {"title": "report", "attributes": {"path": f"/{DENIED}"}},
+        ],
+        "cursor": None,
+    }
+    result = await tools["nc_unified_search"](CTX, term="r", provider="files")
+    assert [h.title for h in result.results] == ["roadmap.md"]
     assert result.excluded_count == 1
     assert DENIED not in result.model_dump_json()
 
