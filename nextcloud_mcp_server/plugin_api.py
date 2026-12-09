@@ -23,9 +23,16 @@ from nextcloud_mcp_server.models.base import BaseResponse
 from nextcloud_mcp_server.plugins import Plugin
 
 if TYPE_CHECKING:
+    # The lazy names below, for type checkers: plugin call sites keep their
+    # signatures. Free at runtime.
     pass
 
-# name -> (module, attribute)
+_ACCESS_FILTER = "search.access_filter"
+_GATEWAY = "providers.gateway"
+
+# name -> (module, attribute). A public name may alias a private function
+# (sanitize_error_for_client, page_image_coverage) on purpose: the public name
+# is the stable one, so keep the alias when the internal is renamed.
 _LAZY: dict[str, tuple[str, str]] = {
     # MCP tools
     "get_client": ("context", "get_client"),
@@ -40,11 +47,8 @@ _LAZY: dict[str, tuple[str, str]] = {
     "resolve_background_client": ("vector.oauth_sync", "resolve_background_client"),
     "NotProvisionedError": ("vector.oauth_sync", "NotProvisionedError"),
     # Embedding gateway
-    "TokenProvider": ("providers.gateway", "TokenProvider"),
-    "build_gateway_token_provider": (
-        "providers.gateway",
-        "build_gateway_token_provider",
-    ),
+    "TokenProvider": (_GATEWAY, "TokenProvider"),
+    "build_gateway_token_provider": (_GATEWAY, "build_gateway_token_provider"),
     # PDFs: pymupdf is not thread-safe, so every caller shares the core's lock
     "pymupdf_serialized": (
         "document_processors._native_locks",
@@ -55,9 +59,9 @@ _LAZY: dict[str, tuple[str, str]] = {
     "semantic_search": ("server.semantic", "nc_semantic_search"),
     "unified_search": ("api.visualization", "unified_search"),
     "indexed_chunks": ("search.context", "indexed_chunks"),
-    "list_accessible_owners": ("search.access_filter", "list_accessible_owners"),
-    "normalize_path_prefixes": ("search.access_filter", "normalize_path_prefixes"),
-    "MAX_PATH_PREFIXES": ("search.access_filter", "MAX_PATH_PREFIXES"),
+    "list_accessible_owners": (_ACCESS_FILTER, "list_accessible_owners"),
+    "normalize_path_prefixes": (_ACCESS_FILTER, "normalize_path_prefixes"),
+    "MAX_PATH_PREFIXES": (_ACCESS_FILTER, "MAX_PATH_PREFIXES"),
 }
 
 __all__ = [

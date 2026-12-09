@@ -6,7 +6,7 @@ position markers for better visualization and understanding of search results.
 
 import logging
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
 from httpx2 import HTTPStatusError
 from nextcloud_client import NextcloudClient
@@ -41,7 +41,7 @@ async def indexed_chunks(
     doc_id: str,
     doc_type: str,
     fields: list[str],
-) -> list[dict]:
+) -> list[dict[str, Any]]:
     """Every indexed chunk of one document visible to ``user_id``, one payload
     (restricted to ``fields``) per chunk index, in no particular order.
 
@@ -60,7 +60,7 @@ async def indexed_chunks(
             get_placeholder_filter(),
         ]
     )
-    payloads: dict[int, dict] = {}
+    payloads: dict[int, dict[str, Any]] = {}
     offset = None
     while True:
         points, offset = await qdrant.scroll(
