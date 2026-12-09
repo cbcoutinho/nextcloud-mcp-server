@@ -245,6 +245,16 @@ class SemanticSearchResponse(BaseResponse):
             "verified_chunk_count is NOT a meaningful operation."
         ),
     )
+    consent_excluded_doc_types: list[str] | None = Field(
+        default=None,
+        description=(
+            "Requested doc_types that the Astrolabe consent allow-set removed "
+            "before searching (the source is disabled by the admin or the "
+            "user, or this Astrolabe predates the type). Set only when "
+            "doc_types was passed explicitly and some were removed; None "
+            "otherwise. Results are not affected by this field."
+        ),
+    )
 
 
 class VectorSyncStatusResponse(BaseResponse):
@@ -326,6 +336,16 @@ class VectorSyncStatusResponse(BaseResponse):
         description=(
             "Image files permanently skipped: over IMAGE_EMBEDDING_MAX_SOURCE_BYTES, "
             "undecodable, or rejected by the image model (ADR-042)"
+        ),
+    )
+    consent_excluded_doc_types: list[str] | None = Field(
+        default=None,
+        description=(
+            "Doc types this server indexes that the caller's Astrolabe consent "
+            "allow-set excludes, so they are neither indexed nor searched for "
+            "this user (sorted). [] when the allow-set excludes none; None when "
+            "there is no restriction (no Astrolabe capability, or the lookup "
+            "failed)."
         ),
     )
     estimated_vector_bytes: int = Field(

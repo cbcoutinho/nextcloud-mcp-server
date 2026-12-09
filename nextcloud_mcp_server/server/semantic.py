@@ -93,6 +93,30 @@ def _consent_narrowed_doc_types(
     return [dt for dt in doc_types if dt in allowed]
 
 
+async def _consent_excluded_indexed_types(ctx: Context) -> list[str] | None:
+    """Indexed doc types the caller's consent allow-set excludes, sorted.
+
+    ``None`` when there is no restriction: no Astrolabe capability, or the
+    lookup failed (the same fail-open meaning ``allowed_doc_types`` has).
+    """
+    # Lazy: the scanner pulls in the whole ingest stack.
+    from nextcloud_mcp_server.vector.scanner import (  # noqa: PLC0415
+        INDEXED_DOC_TYPES,
+    )
+
+    try:
+        client = await get_client(ctx)
+        allowed = await allowed_doc_types(client, client.username)
+    except Exception:  # noqa: BLE001 — a status read must not fail on this
+        logger.warning(
+            "Consent allow-set unavailable for the sync status", exc_info=True
+        )
+        return None
+    if allowed is None:
+        return None
+    return sorted(INDEXED_DOC_TYPES - allowed)
+
+
 def _parse_modified_bounds(
     modified_after: str | int | None, modified_before: str | int | None
 ) -> tuple[int | None, int | None]:
@@ -917,7 +941,12 @@ async def nc_semantic_search(  # NOSONAR(S107)
     # (typically 1-4), so the overhead is small; left as-is rather than
     # adding a "search all approved in one query" fast path.
     allowed = await allowed_doc_types(client, username)
+    # Explicitly requested types the allow-set removes, reported back so a
+    # caller can tell "consent dropped it" from "nothing matched".
+    consent_excluded: list[str] | None = None
     if allowed is not None:
+        if doc_types is not None:
+            consent_excluded = [dt for dt in doc_types if dt not in allowed] or None
         doc_types = _consent_narrowed_doc_types(doc_types, allowed)
         if not doc_types:
             logger.info(
@@ -944,6 +973,7 @@ async def nc_semantic_search(  # NOSONAR(S107)
                 granularity=granularity,
                 verified_chunk_count=0,
                 dropped_document_count=0,
+                consent_excluded_doc_types=consent_excluded,
             )
 
     # Search-metric state, recorded in the ``finally`` below so every exit —
@@ -1127,6 +1157,7 @@ async def nc_semantic_search(  # NOSONAR(S107)
             ),
             verified_chunk_count=verified_chunk_count,
             dropped_document_count=dropped_count,
+            consent_excluded_doc_types=consent_excluded,
         )
 
     except ValueError as e:
@@ -1267,6 +1298,7 @@ async def nc_get_vector_sync_status(ctx: Context) -> VectorSyncStatusResponse:
             image_pending=images.pending,
             image_embedded=images.embedded,
             image_skipped=images.skipped,
+            consent_excluded_doc_types=await _consent_excluded_indexed_types(ctx),
         )
 
     except Exception as e:
