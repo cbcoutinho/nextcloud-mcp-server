@@ -139,7 +139,7 @@ extend-select = ["I", "PLC0415", "G004", "TID251"]
 [tool.deptry]
 ignore = ["DEP002", "DEP004"]
 # Workspace members declare their own dependencies; CI runs deptry on each.
-extend_exclude = ["packages"]
+extend_exclude = ["packages", "plugins"]
 
 [tool.deptry.per_rule_ignores]
 # Optional local-OCR extra, imported inside a try/except ImportError.
@@ -154,12 +154,19 @@ module-name = "nextcloud_mcp_server"
 module-root = ""
 
 [tool.uv.workspace]
-members = ["packages/nextcloud-client"]
+# plugins/<name>: in-repo plugins (ADR-044 §6), each its own distribution.
+members = ["packages/nextcloud-client", "plugins/*"]
 
 [tool.uv.sources]
 nextcloud-client = { workspace = true }
+nextcloud-mcp-example = { workspace = true }
 
 [dependency-groups]
+# One group per in-repo plugin, ``plugin-<name>``: the Dockerfile's PLUGINS
+# build argument installs these (``PLUGINS="example"`` → ``--group
+# plugin-example``). Groups stay out of the published metadata, so
+# ``pip install nextcloud-mcp-server`` installs core only.
+plugin-example = ["nextcloud-mcp-example"]
 dev = [
     # The test suite covers the semantic stack, an optional extra of the
     # published package; the dev group (synced by default) pulls it in so a

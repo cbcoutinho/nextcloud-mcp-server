@@ -67,6 +67,13 @@ jobs:
           HYPOTHESIS_EXPERIMENTAL_OBSERVABILITY: "1"
           PYTHONPATH: packages/nextcloud-client/src
         run: uv run --no-build --no-sync pytest -q -m unit -n auto -o "addopts=-p no:asyncio"
+      # In-repo plugins (plugins/<name>, ADR-044 §6) are separate
+      # distributions, installed only with their `plugin-<name>` group, so
+      # their tests run after the core suite, with the plugins added.
+      - name: Run in-repo plugin tests
+        run: |
+          uv sync --frozen --no-build --no-editable --group plugin-example
+          uv run --no-build --no-sync pytest -q -m unit plugins/ -o "addopts=-p no:asyncio"
       # Upload on red runs too (that is when the data matters most), but not on
       # cancellation. include-hidden-files: upload-artifact skips dot-dirs such
       # as .hypothesis/ by default, which would upload nothing.

@@ -27,6 +27,7 @@ resolution-markers = [
 [manifest]
 members = [
     "nextcloud-client",
+    "nextcloud-mcp-example",
     "nextcloud-mcp-server",
 ]
 
@@ -2376,6 +2377,17 @@ requires-dist = [
 ]
 
 [[package]]
+name = "nextcloud-mcp-example"
+version = "0.1.0"
+source = { editable = "plugins/example" }
+dependencies = [
+    { name = "nextcloud-mcp-server" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "nextcloud-mcp-server", editable = "." }]
+
+[[package]]
 name = "nextcloud-mcp-server"
 version = "0.255.0"
 source = { editable = "." }
@@ -2475,6 +2487,9 @@ dev = [
 lint = [
     { name = "actionlint-py" },
 ]
+plugin-example = [
+    { name = "nextcloud-mcp-example" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -2554,6 +2569,7 @@ dev = [
     { name = "ty", specifier = ">=1.2.0,<1.2.1" },
 ]
 lint = [{ name = "actionlint-py", specifier = ">=1.7.12.25" }]
+plugin-example = [{ name = "nextcloud-mcp-example", editable = "plugins/example" }]
 
 [[package]]
 name = "niquests"

@@ -33,9 +33,18 @@ ENV UV_PROJECT_ENVIRONMENT=/opt/venv
 WORKDIR /src
 
 COPY pyproject.toml uv.lock README.md .
-# uv resolves the workspace from every member's pyproject.toml, so the
-# nextcloud-client member's metadata is needed before the dependency layer.
+# uv resolves the workspace from every member's pyproject.toml, so each
+# member's metadata is needed before the dependency layer.
 COPY packages/nextcloud-client/pyproject.toml packages/nextcloud-client/
+# One line per plugins/<name>: a member missing here fails `uv sync --locked`.
+COPY plugins/example/pyproject.toml plugins/example/
+
+# In-repo plugins to install (ADR-044 §6), space-separated names of
+# plugins/<name>, each its `plugin-<name>` dependency group: e.g.
+# --build-arg PLUGINS="example". Empty, the default, is core only. An unknown
+# name fails the build (uv: group not found). Plugins from other repositories
+# build FROM this image instead (docs/installation.md).
+ARG PLUGINS=""
 
 # --no-build: every third-party dependency must arrive as a wheel, so no
 # dependency's setup.py executes at image-build time (docker:S8541). The
@@ -43,15 +52,18 @@ COPY packages/nextcloud-client/pyproject.toml packages/nextcloud-client/
 # is uv_build, which runs inside uv, and --no-build only forbids *editable*
 # installs of them, so --no-editable keeps both syncs under the flag.
 RUN uv sync --locked --no-dev --no-install-workspace --no-build --no-cache \
-    --extra semantic --extra postgres --extra observability
+    --extra semantic --extra postgres --extra observability \
+    $(for p in $PLUGINS; do printf -- '--group plugin-%s ' "$p"; done)
 
 # Explicit sources rather than `COPY . .` (docker:S6470); .dockerignore is an
 # allowlist of the same paths.
 COPY nextcloud_mcp_server/ nextcloud_mcp_server/
 COPY packages/ packages/
+COPY plugins/ plugins/
 
 RUN uv sync --locked --no-dev --no-editable --no-build --no-cache \
-    --extra semantic --extra postgres --extra observability
+    --extra semantic --extra postgres --extra observability \
+    $(for p in $PLUGINS; do printf -- '--group plugin-%s ' "$p"; done)
 
 ENV PYTHONUNBUFFERED=1
 # Dump a Python + C-level traceback to stderr on a fatal native fault

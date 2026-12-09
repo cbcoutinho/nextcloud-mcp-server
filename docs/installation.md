@@ -156,6 +156,38 @@ docker-compose up -d
 
 ---
 
+### Images with plugins
+
+A plugin is an optional feature packaged separately from the server (ADR-044).
+The published image installs the server only. There are two ways to get an
+image that includes a plugin.
+
+**Plugins in this repository** (`plugins/<name>/`) are added with the `PLUGINS`
+build argument, a space-separated list of names:
+
+```bash
+docker build --build-arg PLUGINS="example" -t nextcloud-mcp-server:example .
+```
+
+An unknown name fails the build. An installed plugin stays off until its own
+setting turns it on (for the example plugin, `EXAMPLE_PLUGIN_ENABLED=true`);
+`/api/v1/status` reports `<name>_available` for each installed plugin.
+
+**Plugins from other repositories** build `FROM` the server image of the
+version they support, and install the plugin into its environment:
+
+```dockerfile
+FROM ghcr.io/cbcoutinho/nextcloud-mcp-server:0.255.0
+USER root
+COPY --from=ghcr.io/astral-sh/uv:0.13.13 /uv /bin/
+RUN uv pip install --python /opt/venv/bin/python --no-cache "my-plugin==1.2.0"
+USER appuser
+```
+
+Tag such an image with both versions, `<server-version>-<plugin>-<plugin-version>`
+(for example `0.255.0-myplugin-1.2.0`), so a deployment can tell which server
+and which plugin it runs.
+
 ## Next Steps
 
 After installation:
