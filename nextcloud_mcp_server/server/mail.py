@@ -288,8 +288,8 @@ async def nc_mail_list_messages(
 
     * ``synced`` -- the results are current.
     * ``initial_sync`` -- the mailbox had no cache yet and was loaded now.
-    * ``timed_out`` / ``busy`` -- Mail did not finish in time, or another
-      sync was running. The results come from the cache and may be behind,
+    * ``timed_out`` / ``busy`` / ``failed`` -- Mail did not finish in time,
+      another sync was running, or the sync failed. The results come from the cache and may be behind,
       ``notice`` says what to do.
     * ``skipped`` -- ``sync`` was false, or a later page was read (only the
       first page syncs, so paging stays consistent).
@@ -358,6 +358,11 @@ async def nc_mail_list_messages(
     try:
         if cursor is not None or not (sync or force_sync):
             messages_data = await read_page(sync_if_uncached=True)
+            if cursor is not None and force_sync:
+                notice = (
+                    "force_sync applies to the first page only; later pages "
+                    "read the cache the first page synced."
+                )
         else:
             try:
                 messages_data = await read_page(sync_if_uncached=False)
@@ -375,9 +380,19 @@ async def nc_mail_list_messages(
                     for m in messages_data
                     if isinstance(m.get("databaseId"), int)
                 ]
-                result = await client.mail.sync_mailbox_changes(
-                    mailbox_id, known_ids, timeout=budget
-                )
+                try:
+                    result = await client.mail.sync_mailbox_changes(
+                        mailbox_id, known_ids, timeout=budget
+                    )
+                except (HTTPStatusError, RequestError):
+                    # The cached page is still an answer: a failed sync (IMAP
+                    # unreachable, Mail 5xx) must not turn it into an error.
+                    logger.warning(
+                        "Sync of mailbox %s failed; answering from the cache",
+                        mailbox_id,
+                        exc_info=True,
+                    )
+                    result = "failed"
                 if result == "synced":
                     messages_data = await read_page(sync_if_uncached=False)
                     sync_status = "synced"
@@ -428,6 +443,12 @@ def _stale_notice(
     result: str, budget: float, force_sync: bool
 ) -> tuple[ListSyncStatus, str]:
     """``sync_status`` and ``notice`` for results served from a stale cache."""
+    if result == "failed":
+        return (
+            "failed",
+            "Mail could not fetch changes from IMAP, so these results come "
+            "from its cache and may miss recent changes. Call again later.",
+        )
     if result == "busy":
         return (
             "busy",

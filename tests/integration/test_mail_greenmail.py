@@ -507,6 +507,54 @@ async def test_save_draft_lands_in_drafts_and_delivers_nothing(
         imap.logout()
 
 
+async def test_list_messages_fetches_a_new_draft_before_listing(
+    nc_mcp_client, nc_client, provisioned_mail_account
+):
+    """A draft saved after Drafts was cached shows up in the next listing.
+
+    Mail's background job does not sync Drafts, so without the incremental
+    sync nc_mail_list_messages runs before reading, the second listing would
+    answer from the cache the first one left and miss the new draft.
+    """
+    account_id = await _first_account_id(nc_mcp_client)
+
+    async def save_draft(subject: str) -> None:
+        await nc_mcp_client.call_tool(
+            "nc_mail_save_draft",
+            {
+                "account_id": account_id,
+                "to": [{"email": "list-sync-probe@example.org"}],
+                "subject": subject,
+                "body": "listing freshness probe",
+            },
+        )
+
+    async def list_drafts(drafts_id: int) -> dict:
+        return _tool_payload(
+            await nc_mcp_client.call_tool(
+                "nc_mail_list_messages",
+                # force_sync: a generous budget, so a slow CI runner cannot
+                # turn this into a timed_out answer from the cache.
+                {"mailbox_id": drafts_id, "limit": 50, "force_sync": True},
+            )
+        )
+
+    # The first save creates Drafts on a fresh GreenMail; listing caches it.
+    await save_draft(f"List sync warm-up {uuid.uuid4().hex[:8]}")
+    accounts = await nc_client.mail.list_accounts()
+    drafts_id = next(a for a in accounts if a["id"] == account_id)["draftsMailboxId"]
+    assert drafts_id is not None
+    await list_drafts(drafts_id)
+
+    subject = f"List sync probe {uuid.uuid4().hex[:8]}"
+    await save_draft(subject)
+    data = await list_drafts(drafts_id)
+
+    assert data["sync_status"] == "synced", data.get("notice")
+    subjects = [m["subject"] for m in data["results"]]
+    assert subject in subjects, f"new draft missing from {subjects}"
+
+
 async def test_save_draft_follows_editor_mode_and_appends_signature(
     nc_mcp_client, nc_client, provisioned_mail_account
 ):

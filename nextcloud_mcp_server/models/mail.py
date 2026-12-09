@@ -232,7 +232,9 @@ class ListMailboxesResponse(BaseResponse):
 
 
 #: How fresh the results of nc_mail_list_messages are (see its docstring).
-ListSyncStatus = Literal["synced", "initial_sync", "timed_out", "busy", "skipped"]
+ListSyncStatus = Literal[
+    "synced", "initial_sync", "timed_out", "busy", "failed", "skipped"
+]
 
 
 class ListMessagesResponse(BaseResponse):
@@ -249,7 +251,7 @@ class ListMessagesResponse(BaseResponse):
         None,
         description="How fresh the results are: synced (changes fetched from "
         "IMAP first), initial_sync (mailbox loaded from IMAP for the first "
-        "time), timed_out or busy (served from Mail's cache, which may be "
+        "time), timed_out, busy or failed (served from Mail's cache, which may be "
         "behind; see notice), skipped (no sync was requested)",
     )
     notice: str | None = Field(

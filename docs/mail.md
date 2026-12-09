@@ -192,6 +192,7 @@ the cached page). It waits up to 5 seconds; `force_sync=true` waits up to 120.
 | `initial_sync` | The mailbox had no cache yet and was loaded now |
 | `timed_out` | Mail did not finish in time; results come from the cache (`notice` says what to do) |
 | `busy` | Another sync of the mailbox was running; results come from the cache |
+| `failed` | Mail could not fetch the changes (IMAP unreachable, server error); results come from the cache |
 | `skipped` | `sync=false`, or a later page (only the first page syncs, so paging stays consistent) |
 
 A mailbox Mail has never cached has nothing to fall back on: if its first load

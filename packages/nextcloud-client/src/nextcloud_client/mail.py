@@ -403,8 +403,10 @@ class MailClient(BaseNextcloudClient):
             mailbox_id: The mailbox database ID.
             max_rounds: Upper bound on 202 retries.
             deadline: Optional time budget in seconds for all rounds together.
-                Each request waits at most for what is left of it; no new
-                round starts once it is spent.
+                Each request is sent with what is left of it as its timeout,
+                and no new round starts once it is spent. A request re-sent
+                after a connect failure reuses that timeout, so the budget can
+                be overrun by a slow connect.
 
         Returns:
             True once Mail reports the initial sync complete, False when the

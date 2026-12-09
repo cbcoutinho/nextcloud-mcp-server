@@ -10,6 +10,7 @@ UI does when a mailbox is opened, within a time budget, and says in
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import httpx2
 import pytest
 from mcp.server.mcpserver import MCPServer
 from mcp.shared.exceptions import MCPError
@@ -179,3 +180,39 @@ async def test_force_sync_gives_the_first_load_more_time(list_messages, mail):
 
     mail.sync_mailbox.assert_awaited_once_with(16, deadline=FORCE_SYNC_TIMEOUT_SECONDS)
     assert "force_sync=true" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        httpx2.HTTPStatusError(
+            "boom",
+            request=httpx2.Request("POST", "http://nc/sync"),
+            response=httpx2.Response(500),
+        ),
+        httpx2.RemoteProtocolError("connection dropped"),
+    ],
+    ids=["http-500", "transport"],
+)
+async def test_a_failed_sync_answers_from_the_cache(list_messages, mail, error):
+    """IMAP unreachable or Mail failing: the cached page is still an answer,
+    as it was before the tool synced at all."""
+    mail.list_messages.return_value = _page(2, 1)
+    mail.sync_mailbox_changes.side_effect = error
+
+    response = await list_messages(16, _ctx())
+
+    assert _ids(response) == [2, 1]
+    assert response.sync_status == "failed"
+    assert "cache" in response.notice
+    assert mail.list_messages.await_count == 1
+
+
+async def test_force_sync_on_a_later_page_says_it_was_not_applied(list_messages, mail):
+    mail.list_messages.return_value = _page(1)
+
+    response = await list_messages(16, _ctx(), cursor=5, force_sync=True)
+
+    assert response.sync_status == "skipped"
+    assert "first page only" in response.notice
+    mail.sync_mailbox_changes.assert_not_awaited()
