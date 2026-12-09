@@ -24,8 +24,52 @@ from nextcloud_mcp_server.plugins import Plugin
 
 if TYPE_CHECKING:
     # The lazy names below, for type checkers: plugin call sites keep their
-    # signatures. Free at runtime.
-    pass
+    # signatures. Free at runtime. ``import x as x`` marks each as a re-export,
+    # so ruff keeps it; test_plugin_api checks this block matches ``_LAZY``.
+    # Renaming aliases are not re-exports to ruff, hence the noqa.
+    from nextcloud_mcp_server.api.management import (
+        _sanitize_error_for_client as sanitize_error_for_client,  # noqa: F401
+    )
+    from nextcloud_mcp_server.api.management import authenticate as authenticate
+    from nextcloud_mcp_server.api.visualization import unified_search as unified_search
+    from nextcloud_mcp_server.app import background_task_group as background_task_group
+    from nextcloud_mcp_server.auth import require_scopes as require_scopes
+    from nextcloud_mcp_server.context import get_client as get_client
+    from nextcloud_mcp_server.document_processors._native_locks import (
+        pymupdf_serialized as pymupdf_serialized,
+    )
+    from nextcloud_mcp_server.document_processors.classifier import (
+        _page_image_coverage as page_image_coverage,  # noqa: F401
+    )
+    from nextcloud_mcp_server.models.semantic import (
+        SemanticSearchResponse as SemanticSearchResponse,
+    )
+    from nextcloud_mcp_server.observability.metrics import (
+        instrument_tool as instrument_tool,
+    )
+    from nextcloud_mcp_server.providers.gateway import TokenProvider as TokenProvider
+    from nextcloud_mcp_server.providers.gateway import (
+        build_gateway_token_provider as build_gateway_token_provider,
+    )
+    from nextcloud_mcp_server.search.access_filter import (
+        MAX_PATH_PREFIXES as MAX_PATH_PREFIXES,
+    )
+    from nextcloud_mcp_server.search.access_filter import (
+        list_accessible_owners as list_accessible_owners,
+    )
+    from nextcloud_mcp_server.search.access_filter import (
+        normalize_path_prefixes as normalize_path_prefixes,
+    )
+    from nextcloud_mcp_server.search.context import indexed_chunks as indexed_chunks
+    from nextcloud_mcp_server.server.semantic import (
+        nc_semantic_search as semantic_search,  # noqa: F401
+    )
+    from nextcloud_mcp_server.vector.oauth_sync import (
+        NotProvisionedError as NotProvisionedError,
+    )
+    from nextcloud_mcp_server.vector.oauth_sync import (
+        resolve_background_client as resolve_background_client,
+    )
 
 _ACCESS_FILTER = "search.access_filter"
 _GATEWAY = "providers.gateway"

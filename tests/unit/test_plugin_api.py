@@ -6,6 +6,7 @@ distribution (Deck #1386): it may import its own modules and
 """
 
 import ast
+from importlib import import_module
 from importlib.util import resolve_name
 from pathlib import Path
 
@@ -62,6 +63,34 @@ def test_sar_reaches_the_server_only_through_plugin_api(module):
 @pytest.mark.parametrize("name", plugin_api.__all__)
 def test_every_plugin_api_name_resolves(name):
     assert getattr(plugin_api, name) is not None
+
+
+@pytest.mark.parametrize("name", sorted(plugin_api._LAZY))
+def test_a_lazy_name_is_the_object_it_aliases(name):
+    module, attr = plugin_api._LAZY[name]
+    target = import_module(f"nextcloud_mcp_server.{module}")
+    assert getattr(plugin_api, name) is getattr(target, attr)
+
+
+def test_type_checking_imports_match_the_lazy_names():
+    """Every lazy name is typed for plugin authors: the ``TYPE_CHECKING``
+    block imports each one, as the same module attribute ``_LAZY`` maps it to."""
+    tree = ast.parse(Path(plugin_api.__file__).read_text())
+    block = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.If) and ast.unparse(node.test) == "TYPE_CHECKING"
+    )
+    typed = {
+        alias.asname or alias.name: (
+            node.module.removeprefix("nextcloud_mcp_server."),
+            alias.name,
+        )
+        for node in block.body
+        if isinstance(node, ast.ImportFrom) and node.module
+        for alias in node.names
+    }
+    assert typed == plugin_api._LAZY
 
 
 def test_unknown_names_raise_attribute_error():
