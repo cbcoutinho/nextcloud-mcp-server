@@ -66,7 +66,7 @@ jobs:
           assert set(got) == want, (sorted(got), sorted(want))
           added = want - {"sar"}
           assert not any(got[n].available(None) for n in added)
-          # shortcut: assumes the example plugin's <NAME>_PLUGIN_ENABLED switch; a plugin with other settings needs its own enable step here
+          # shortcut: assumes the NAME_PLUGIN_ENABLED switch of the example plugin; a plugin with other settings needs its own enable step here
           for n in added:
               os.environ[f"{n.upper()}_PLUGIN_ENABLED"] = "true"
           assert all(got[n].available(None) for n in added)
