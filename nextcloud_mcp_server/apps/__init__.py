@@ -8,8 +8,10 @@ order.
 """
 
 import hashlib
+import importlib
 import inspect
 import logging
+import pkgutil
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -22,6 +24,7 @@ from mcp.server.elicitation import AcceptedElicitation
 from mcp.server.mcpserver.resolve import find_resolved_parameters
 from mcp.server.mcpserver.utilities.context_injection import find_context_parameter
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from nextcloud_mcp_server.auth import require_scopes
 from nextcloud_mcp_server.auth.scope_authorization import (
@@ -36,6 +39,7 @@ logger = logging.getLogger(__name__)
 SCOPES_META_KEY = "nextcloud-mcp/scopes"
 VERSION_META_KEY = "nextcloud-mcp/version"
 EFFECT_META_KEY = "nextcloud-mcp/effect"
+LAUNCH_META_KEY = "nextcloud-mcp/launch"
 
 # read: changes nothing. copy: creates new data and never modifies or deletes
 # existing data (the author's promise; pin both collision paths in tests).
@@ -45,12 +49,76 @@ Effect = Literal["read", "copy", "in_place"]
 _F = TypeVar("_F", bound=Callable[..., Any])
 
 
+class AppliesTo(BaseModel):
+    """Narrows an action placement: ``mime_types`` for ``file_action``,
+    ``doc_types`` for ``record_action``. Absent means every item."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    mime_types: list[str] | None = None
+    doc_types: list[str] | None = None
+
+
+class Launch(BaseModel):
+    """Where a host may offer a view's launch tool (ADR-044 §3).
+
+    ``label`` is plain text, ``icon`` a Material Design Icons name, never a URL:
+    a host renders both as data, so a plugin can't inject into its chrome.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    placement: Literal["navigation", "file_action", "record_action"]
+    label: str = Field(min_length=1, max_length=40, pattern=r"^[^\x00-\x1f<>]+$")
+    icon: str = Field(pattern=r"^[a-z0-9]+(-[a-z0-9]+)*$", max_length=64)
+    applies_to: AppliesTo | None = None
+
+    @model_validator(mode="after")
+    def _filter_fits_placement(self) -> "Launch":
+        allowed = {"file_action": "mime_types", "record_action": "doc_types"}
+        given = self.applies_to.model_fields_set if self.applies_to else set()
+        if wrong := given - {allowed.get(self.placement)}:
+            raise ValueError(
+                f"applies_to.{sorted(wrong)} does not fit {self.placement}"
+            )
+        return self
+
+
+# The id arguments an action launch tool may require; a host passes only these.
+_LAUNCH_ARGS: dict[str, tuple[frozenset[str], ...]] = {
+    "navigation": (frozenset(),),
+    "file_action": (frozenset({"file_id"}),),
+    "record_action": (frozenset({"doc_type", "doc_id"}),),
+}
+
+
+def _check_launch_args(fn: Callable[..., Any], launch: Launch) -> None:
+    """A launch tool requires at most what a host passes for its placement."""
+    skip = {find_context_parameter(fn), *find_resolved_parameters(fn)}
+    required = {
+        name
+        for name, p in inspect.signature(fn).parameters.items()
+        if p.default is inspect.Parameter.empty and name not in skip
+    }
+    if not any(required <= ok for ok in _LAUNCH_ARGS[launch.placement]):
+        raise ValueError(
+            f"launch tool {getattr(fn, '__name__', fn)!r} requires {sorted(required)}; "
+            f"a {launch.placement} tool may require only "
+            f"{sorted(_LAUNCH_ARGS[launch.placement][0])}"
+        )
+
+
 @dataclass
 class _Tool:
     fn: Callable[..., Any]
     scopes: list[str]
     effect: Effect
     kwargs: dict[str, Any]
+    launch: Launch | None = None
+
+    @property
+    def name(self) -> str:
+        return self.kwargs.get("name") or getattr(self.fn, "__name__", "")
 
 
 @dataclass
@@ -87,6 +155,7 @@ def app_tool(
     *scopes: str,
     effect: Effect,
     any_scope: bool = False,
+    launch: Launch | dict[str, Any] | None = None,
     **tool_kwargs: Any,
 ) -> Callable[[_F], _F]:
     """Bind a tool to ``view``, enforcing and publishing ``scopes`` and ``effect``.
@@ -101,6 +170,10 @@ def app_tool(
     for ``"in_place"``, ``destructive_hint`` (ADR-017), so the hints hosts use to
     classify writes can't drift from the declaration. An explicit hint that
     contradicts ``effect`` raises.
+
+    ``launch`` marks the view's launch tool and where a host may offer it,
+    published as ``nextcloud-mcp/launch`` (ADR-044 §3). It is validated here,
+    at import, including that the tool requires no argument a host can't pass.
     """
     if view not in _VIEWS:
         raise ValueError(f"register_view({view!r}) before binding tools to it")
@@ -121,8 +194,11 @@ def app_tool(
         if given is not None and given != value:
             raise ValueError(f"{hint}={given} contradicts effect={effect!r}")
     tool_kwargs["annotations"] = annotations.model_copy(update=derived)
+    launch = Launch.model_validate(launch) if isinstance(launch, dict) else launch
 
     def decorator(fn: _F) -> _F:
+        if launch is not None:
+            _check_launch_args(fn, launch)
         # Scopes outermost: a caller without them gets the scope error, not the
         # elicitation refusal.
         inner = _require_elicitation(fn) if effect == "in_place" else fn
@@ -131,7 +207,9 @@ def app_tool(
             if any_scope
             else require_scopes(*scopes)(inner)
         )
-        _VIEWS[view].tools.append(_Tool(gated, list(scopes), effect, tool_kwargs))
+        _VIEWS[view].tools.append(
+            _Tool(gated, list(scopes), effect, tool_kwargs, launch)
+        )
         return gated
 
     return decorator
@@ -241,6 +319,28 @@ def view_version(html: str) -> str:
     return hashlib.sha256(html.encode("utf-8")).hexdigest()[:16]
 
 
+def register_core_views() -> None:
+    """Import every view package under ``apps/`` (``<view>/tools.py``), which
+    registers its view and tools. Idempotent: an import runs once.
+
+    The views need the semantic extra installed (the document viewer: pymupdf
+    and the NER gateway client; the record viewer: the chunk-context fetchers),
+    but not vector sync enabled: without the index they render without passages.
+    """
+    for info in pkgutil.iter_modules(__path__):
+        if not info.ispkg or info.name.startswith("_"):
+            continue
+        try:
+            importlib.import_module(f"{__name__}.{info.name}.tools")
+        except ModuleNotFoundError as e:
+            name = e.name or ""
+            if name == "nextcloud_mcp_server" or name.startswith(
+                "nextcloud_mcp_server."
+            ):
+                raise  # our own module missing: a bug, not a missing extra
+            logger.info("%s not offered: %s is not installed", info.name, e.name)
+
+
 def build_apps(settings: Settings) -> Apps:
     """Assemble the extension from every registered view this deployment enables.
 
@@ -256,15 +356,14 @@ def build_apps(settings: Settings) -> Apps:
         html = view.html()
         version = view_version(html)
         for t in view.tools:
-            apps.tool(
-                resource_uri=view.uri,
-                meta={
-                    SCOPES_META_KEY: t.scopes,
-                    EFFECT_META_KEY: t.effect,
-                    VERSION_META_KEY: version,
-                },
-                **t.kwargs,
-            )(t.fn)
+            meta: dict[str, Any] = {
+                SCOPES_META_KEY: t.scopes,
+                EFFECT_META_KEY: t.effect,
+                VERSION_META_KEY: version,
+            }
+            if t.launch is not None:
+                meta[LAUNCH_META_KEY] = t.launch.model_dump(exclude_none=True)
+            apps.tool(resource_uri=view.uri, meta=meta, **t.kwargs)(t.fn)
         ui = (
             {"csp": view.csp.model_dump(by_alias=True, exclude_none=True)}
             if view.csp

@@ -33,6 +33,13 @@ if TYPE_CHECKING:
     from nextcloud_mcp_server.api.management import authenticate as authenticate
     from nextcloud_mcp_server.api.visualization import unified_search as unified_search
     from nextcloud_mcp_server.app import background_task_group as background_task_group
+    from nextcloud_mcp_server.apps import Launch as Launch
+    from nextcloud_mcp_server.apps import app_tool as app_tool
+    from nextcloud_mcp_server.apps import inline_shared as inline_shared
+    from nextcloud_mcp_server.apps import register_view as register_view
+    from nextcloud_mcp_server.apps.document_viewer.tools import (
+        inline_pdfjs as inline_pdfjs,
+    )
     from nextcloud_mcp_server.auth import require_scopes as require_scopes
     from nextcloud_mcp_server.context import get_client as get_client
     from nextcloud_mcp_server.document_processors._native_locks import (
@@ -83,6 +90,14 @@ _LAZY: dict[str, tuple[str, str]] = {
     "require_scopes": ("auth", "require_scopes"),
     "instrument_tool": ("observability.metrics", "instrument_tool"),
     "SemanticSearchResponse": ("models.semantic", "SemanticSearchResponse"),
+    # MCP App views (ADR-043, ADR-044 §1): a plugin's UI. inline_shared inlines
+    # core's _shared/ scripts (bridge.js, markdown.js); inline_pdfjs the vendored
+    # pdf.js (needs the semantic extra, like the document viewer).
+    "register_view": ("apps", "register_view"),
+    "app_tool": ("apps", "app_tool"),
+    "Launch": ("apps", "Launch"),
+    "inline_shared": ("apps", "inline_shared"),
+    "inline_pdfjs": ("apps.document_viewer.tools", "inline_pdfjs"),
     # HTTP routes
     "authenticate": ("api.management", "authenticate"),
     "sanitize_error_for_client": ("api.management", "_sanitize_error_for_client"),

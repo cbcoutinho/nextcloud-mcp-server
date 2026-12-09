@@ -125,6 +125,7 @@ from nextcloud_mcp_server.plugins import (
     load_plugins,
     plugin_routes,
     register_plugin_tools,
+    register_plugin_views,
 )
 from nextcloud_mcp_server.retry import retry_on_transient
 from nextcloud_mcp_server.server import (
@@ -1686,24 +1687,16 @@ def _lazy_endpoint(module: str, name: str) -> Callable[[Request], Awaitable[Resp
 
 
 def _app_extensions(settings: Settings) -> list[Apps]:
-    """MCP App views (ADR-043); each view decides whether this deployment gets it."""
-    from nextcloud_mcp_server.apps import build_apps  # noqa: PLC0415
+    """MCP App views (ADR-043): core's, then each available plugin's (ADR-044
+    §2), all registered before the extension is built. Each view decides
+    whether this deployment gets it."""
+    from nextcloud_mcp_server.apps import (  # noqa: PLC0415
+        build_apps,
+        register_core_views,
+    )
 
-    # Importing a view module registers its view and tools. Both views need the
-    # semantic extra installed (the document viewer: pymupdf and the NER gateway
-    # client; the record viewer: the chunk-context fetchers), but not vector
-    # sync enabled: without the index they render without passages.
-    for view in ("document_viewer", "record_viewer"):
-        try:
-            importlib.import_module(f"nextcloud_mcp_server.apps.{view}.tools")
-        except ModuleNotFoundError as e:
-            name = e.name or ""
-            if name == "nextcloud_mcp_server" or name.startswith(
-                "nextcloud_mcp_server."
-            ):
-                raise  # our own module missing: a bug, not a missing extra
-            logger.info("%s not offered: %s is not installed", view, e.name)
-
+    register_core_views()
+    register_plugin_views(settings)
     apps = build_apps(settings)
     return [apps] if apps.resources() else []
 
@@ -2017,8 +2010,6 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
     else:
         logger.info("Skipping semantic search tools (VECTOR_SYNC_ENABLED not set)")
 
-    register_plugin_tools(mcp, settings)
-
     # Register OAuth provisioning tools (only when offline access is enabled)
     enable_offline_access_for_tools = settings.enable_offline_access
     if oauth_enabled and enable_offline_access_for_tools:
@@ -2033,6 +2024,9 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
     if settings.enable_login_flow:
         logger.info("Registering Login Flow v2 auth tools")
         register_auth_tools(mcp)
+
+    # Plugins last, so their names are checked against every core tool.
+    register_plugin_tools(mcp, settings)
 
     # Operator-disabled tools go after the last registration (MCP App tools
     # arrived with the constructor's extensions) and before the scope filter

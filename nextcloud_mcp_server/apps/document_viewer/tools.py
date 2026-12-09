@@ -185,6 +185,8 @@ def _result(text: str, structured: dict[str, Any]) -> CallToolResult:
     "files.read",
     title="Open Document",
     effect="read",
+    # Any indexed file: a PDF renders as itself, anything else as its text.
+    launch={"placement": "file_action", "label": "Open", "icon": "file-eye"},
 )
 async def open_document(
     ctx: Context,
@@ -1073,10 +1075,16 @@ def _embed_vendored_wasm(html: str) -> str:
     return _WASM_TAG.sub(embed, html)
 
 
+def inline_pdfjs(html: str) -> str:
+    """Inline the vendored pdf.js scripts and embed its wasm decoders, for each
+    pinned tag in ``html`` (as the document viewer's ``view.html`` writes them).
+    A tag whose file is missing or off its pin is left as it is."""
+    return _embed_vendored_wasm(_inline_vendored_scripts(html))
+
+
 def _viewer_html() -> str:
     try:
-        html = inline_shared(_VIEWER_FILE.read_text())
-        return _embed_vendored_wasm(_inline_vendored_scripts(html))
+        return inline_pdfjs(inline_shared(_VIEWER_FILE.read_text()))
     except FileNotFoundError:
         logger.warning("%s missing; serving a placeholder viewer", _VIEWER_FILE)
         return "<!doctype html><p>Document viewer not installed.</p>"
