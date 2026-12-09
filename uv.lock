@@ -28,6 +28,7 @@ resolution-markers = [
 members = [
     "nextcloud-client",
     "nextcloud-mcp-example",
+    "nextcloud-mcp-sar",
     "nextcloud-mcp-server",
 ]
 
@@ -2388,6 +2389,17 @@ dependencies = [
 requires-dist = [{ name = "nextcloud-mcp-server", editable = "." }]
 
 [[package]]
+name = "nextcloud-mcp-sar"
+version = "0.1.0"
+source = { editable = "plugins/sar" }
+dependencies = [
+    { name = "nextcloud-mcp-server", extra = ["semantic"] },
+]
+
+[package.metadata]
+requires-dist = [{ name = "nextcloud-mcp-server", extras = ["semantic"], editable = "." }]
+
+[[package]]
 name = "nextcloud-mcp-server"
 version = "0.257.0"
 source = { editable = "." }
@@ -2467,6 +2479,7 @@ dev = [
     { name = "deptry" },
     { name = "hypothesis" },
     { name = "ipython" },
+    { name = "nextcloud-mcp-sar" },
     { name = "nextcloud-mcp-server", extra = ["semantic"] },
     { name = "pact-python" },
     { name = "playwright" },
@@ -2489,6 +2502,9 @@ lint = [
 ]
 plugin-example = [
     { name = "nextcloud-mcp-example" },
+]
+plugin-sar = [
+    { name = "nextcloud-mcp-sar" },
 ]
 
 [package.metadata]
@@ -2551,6 +2567,7 @@ dev = [
     { name = "deptry", specifier = ">=0.20.0" },
     { name = "hypothesis", specifier = ">=6.170.15,<6.171" },
     { name = "ipython", specifier = ">=9.2.0" },
+    { name = "nextcloud-mcp-sar", editable = "plugins/sar" },
     { name = "nextcloud-mcp-server", extras = ["semantic"] },
     { name = "pact-python", specifier = ">=3.4.0" },
     { name = "playwright", specifier = ">=1.49.1" },
@@ -2570,6 +2587,7 @@ dev = [
 ]
 lint = [{ name = "actionlint-py", specifier = ">=1.7.12.25" }]
 plugin-example = [{ name = "nextcloud-mcp-example", editable = "plugins/example" }]
+plugin-sar = [{ name = "nextcloud-mcp-sar", editable = "plugins/sar" }]
 
 [[package]]
 name = "niquests"

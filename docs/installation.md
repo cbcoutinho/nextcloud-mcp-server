@@ -159,8 +159,8 @@ docker-compose up -d
 ### Images with plugins
 
 A plugin is an optional feature packaged separately from the server (ADR-044).
-The published image installs the server only. There are two ways to get an
-image that includes a plugin.
+The published image includes only the SAR plugin (below). There are two ways
+to build an image that includes other plugins.
 
 **Plugins in this repository** (`plugins/<name>/`) are added with the `PLUGINS`
 build argument, a space-separated list of names:
@@ -168,6 +168,12 @@ build argument, a space-separated list of names:
 ```bash
 docker build --build-arg PLUGINS="example" -t nextcloud-mcp-server:example .
 ```
+
+**Subject access requests (SAR)** are such a plugin, `plugins/sar`. The
+published image is built with `PLUGINS="sar"`, so it includes SAR (off until
+`SAR_ENABLED=true`). An image you build yourself includes it only if you pass
+`PLUGINS="sar"`. In-repo plugins are not published to PyPI, so a `pip`
+install has no SAR.
 
 An unknown name fails the build. An installed plugin stays off until its own
 setting turns it on (for the example plugin, `EXAMPLE_PLUGIN_ENABLED=true`);

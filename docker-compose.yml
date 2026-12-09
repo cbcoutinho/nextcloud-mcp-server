@@ -485,7 +485,11 @@ services:
   # Login Flow v2 mode (ADR-022)
   # Test with: docker compose --profile login-flow up --build -d
   mcp-login-flow:
-    build: .
+    # The SAR tests run against this service, so it installs the SAR plugin.
+    build:
+      context: .
+      args:
+        PLUGINS: sar
     restart: always
     # --oauth enables the OAuth/OIDC identity layer that Login Flow v2 builds on
     # (user identity via OAuth session, Nextcloud access via app passwords)

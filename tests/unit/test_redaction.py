@@ -2,18 +2,20 @@
 
 from types import SimpleNamespace
 
+import nextcloud_mcp_sar as sar_plugin
 import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
+from nextcloud_mcp_sar import SarSettings, sar_available
 
-from nextcloud_mcp_server import sar_plugin
 from nextcloud_mcp_server.redaction import (
     _NOT_NAMES,
     Redactor,
     counts,
     detect_entities,
 )
-from nextcloud_mcp_server.sar_plugin import SarSettings, ner_endpoint, sar_available
+from nextcloud_mcp_server.redaction import settings as ner_config
+from nextcloud_mcp_server.redaction.settings import NerSettings, ner_endpoint
 
 pytestmark = pytest.mark.unit
 
@@ -211,31 +213,34 @@ def test_sar_enabled_without_what_it_needs_fails(monkeypatch, vector_sync, gatew
         sar_available(settings)
 
 
-def test_sar_settings_read_env_and_validate(monkeypatch):
+def test_settings_read_env_and_validate(monkeypatch):
     sar_plugin.sar_settings.cache_clear()
+    ner_config.ner_settings.cache_clear()
     monkeypatch.setenv("SAR_ENABLED", "true")
     monkeypatch.setenv("NER_BATCH_SIZE", "32")
     try:
-        ner = sar_plugin.sar_settings()
-        assert ner.sar_enabled is True
+        assert sar_plugin.sar_settings().sar_enabled is True
+        ner = ner_config.ner_settings()
         assert ner.ner_batch_size == 32
         assert ner.ner_threshold == pytest.approx(0.5)
     finally:
         sar_plugin.sar_settings.cache_clear()
+        ner_config.ner_settings.cache_clear()
 
 
 def test_empty_env_vars_count_as_unset(monkeypatch):
     """A bare ``SAR_ENABLED=`` / ``NER_THRESHOLD=`` from a compose passthrough
     falls back to the default instead of failing validation."""
     sar_plugin.sar_settings.cache_clear()
+    ner_config.ner_settings.cache_clear()
     monkeypatch.setenv("SAR_ENABLED", "")
     monkeypatch.setenv("NER_THRESHOLD", "")
     try:
-        ner = sar_plugin.sar_settings()
-        assert ner.sar_enabled is False
-        assert ner.ner_threshold == pytest.approx(0.5)
+        assert sar_plugin.sar_settings().sar_enabled is False
+        assert ner_config.ner_settings().ner_threshold == pytest.approx(0.5)
     finally:
         sar_plugin.sar_settings.cache_clear()
+        ner_config.ner_settings.cache_clear()
 
 
 def test_sar_is_off_by_default(monkeypatch):
@@ -412,7 +417,7 @@ def test_a_street_without_the_subjects_house_number_is_redacted():
 )
 def test_settings_validate_ner(field):
     with pytest.raises(ValueError, match=field):
-        SarSettings.model_validate({field: 0})
+        NerSettings.model_validate({field: 0})
 
 
 async def test_get_ner_client_targets_gateway_and_is_cached(monkeypatch):
@@ -421,8 +426,8 @@ async def test_get_ner_client_targets_gateway_and_is_cached(monkeypatch):
     redaction._reset_ner_state()
     monkeypatch.setattr(
         redaction,
-        "sar_settings",
-        lambda: SarSettings(
+        "ner_settings",
+        lambda: NerSettings(
             ner_model="local/m",
             ner_timeout_seconds=5,
             ner_threshold=0.3,

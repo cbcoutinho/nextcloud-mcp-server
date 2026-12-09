@@ -5,6 +5,9 @@ description = "Example nextcloud-mcp-server plugin: the starting point for writi
 readme = "README.md"
 license = {text = "AGPL-3.0-only"}
 requires-python = ">=3.11"
+# Never published: PyPI rejects any upload with this classifier, whatever
+# the release workflow's globs (ADR-044 §6; plugins ship in images).
+classifiers = ["Private :: Do Not Upload"]
 # A plugin imports the server only through nextcloud_mcp_server.plugin_api.
 # In this repository the server is the workspace root, so no version pin
 # (ADR-044 §5); a plugin elsewhere pins one minor version.

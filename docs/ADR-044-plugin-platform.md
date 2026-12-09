@@ -224,7 +224,8 @@ allowlist. A host may still add one later; nothing here requires it.
 - **Plugins elsewhere** follow the same layout in their own repository and
   depend on `nextcloud-mcp-server` from PyPI, pinned to one minor version
   (§5).
-- **Images.** The published image installs core only. A build argument,
+- **Images.** The published image installs core, plus SAR until it moves to
+  its own repository (§7). A build argument,
   `PLUGINS`, names the in-repo plugins to add (for example `PLUGINS="sar"`). A
   plugin from another repository is installed by an image built `FROM` the core
   image of the version it pins. Tags of such images carry both versions:
@@ -238,10 +239,14 @@ allowlist. A host may still add one later; nothing here requires it.
 
 ### 7. SAR and redaction leave core
 
-- **When the plugin API lands, core drops SAR and redaction.** That
-  `BREAKING CHANGE:` commit lands only together with `plugins/sar/` and the
-  `PLUGINS` build argument (#2264), so every published release has SAR either in
-  core or as an installable plugin. The core
+- **Core drops SAR, then redaction, each with a `BREAKING CHANGE:` footer.**
+  Each removal lands only together with what replaces it, so every published
+  release has SAR and redaction either in core or in the plugin. First, SAR
+  moves to `plugins/sar/`, and the published image is built with
+  `PLUGINS="sar"` (#2264), so it keeps SAR until the plugin moves to its own
+  repository; from then on SAR ships only in a separately built image. Core keeps redaction for now, because the
+  document viewer uses it. Second, redaction moves into the plugin with SAR's
+  redaction viewer (#2261). Then the core
   document viewer becomes a read-only viewer: `open_document`,
   `read_document_chunks`, `read_document_bytes` and `read_document_text` stay.
   `detect_personal_data`, `preview_changes`, the save-a-redacted-copy flow, the

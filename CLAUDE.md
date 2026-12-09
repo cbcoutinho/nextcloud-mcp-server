@@ -19,7 +19,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - **Type all function signatures** - Parameters and return types
 - **Type checker**: `ty` is configured for static type checking
   ```bash
-  uv run ty check -- nextcloud_mcp_server packages/nextcloud-client/src
+  uv run ty check -- nextcloud_mcp_server packages/nextcloud-client/src plugins/example/src plugins/sar/src
   ```
 
 ### Code Quality
@@ -37,7 +37,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   ```bash
   uv run ruff check
   uv run ruff format
-  uv run ty check -- nextcloud_mcp_server packages/nextcloud-client/src
+  uv run ty check -- nextcloud_mcp_server packages/nextcloud-client/src plugins/example/src plugins/sar/src
   uv run pytest -m unit -q <tests related to the diff>  # skip if none — never unscoped; GitHub CI runs the full suite
   ```
 - **Ruff configuration** in pyproject.toml (extends select: ["I"] for import sorting)

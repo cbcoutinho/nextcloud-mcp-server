@@ -38,6 +38,7 @@ COPY pyproject.toml uv.lock README.md .
 COPY packages/nextcloud-client/pyproject.toml packages/nextcloud-client/
 # One line per plugins/<name>: a member missing here fails `uv sync --locked`.
 COPY plugins/example/pyproject.toml plugins/example/
+COPY plugins/sar/pyproject.toml plugins/sar/
 
 # In-repo plugins to install (ADR-044 §6), space-separated names of
 # plugins/<name>, each its `plugin-<name>` dependency group: e.g.

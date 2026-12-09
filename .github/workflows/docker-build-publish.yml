@@ -91,6 +91,9 @@ jobs:
           # the bump commit -- so every image shipped the right code carrying the
           # previous release's version string.
           context: .
+          # The published image keeps SAR (plugins/sar) until the plugin is
+          # extracted to its own repository and image (ADR-044 §7).
+          build-args: PLUGINS=sar
           platforms: ${{ matrix.platform }}
           labels: ${{ steps.meta.outputs.labels }}
           outputs: type=image,name=${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=${{ github.event_name != 'pull_request' }}

@@ -13,9 +13,9 @@ import anyio
 import httpx2
 import pymupdf
 import pytest
-
-from nextcloud_mcp_server import sar_case, sar_export
-from nextcloud_mcp_server.models.sar import (
+from nextcloud_mcp_sar import case as sar_case
+from nextcloud_mcp_sar import export as sar_export
+from nextcloud_mcp_sar.models import (
     SarCaseItem,
     SarCaseItemsChange,
     SarCaseUpdate,
@@ -23,6 +23,7 @@ from nextcloud_mcp_server.models.sar import (
     SarQueryIn,
     SarSearchFilters,
 )
+
 from nextcloud_mcp_server.providers.ner import NerError
 
 pytestmark = pytest.mark.unit
@@ -248,7 +249,7 @@ async def test_create_cleanup_failure_does_not_mask_the_write_error(
 ):
     """The delete is best effort: its failure is logged, and the write's
     error is what the caller sees."""
-    caplog.set_level(logging.WARNING, logger="nextcloud_mcp_server.sar_case")
+    caplog.set_level(logging.WARNING, logger="nextcloud_mcp_sar.case")
 
     async def forbidden(*args, **kwargs):
         raise _http_error(403)

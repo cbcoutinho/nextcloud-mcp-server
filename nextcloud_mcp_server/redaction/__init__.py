@@ -57,7 +57,7 @@ from nextcloud_mcp_server.providers.ner import (
     NerClient,
     windows,
 )
-from nextcloud_mcp_server.sar_plugin import ner_endpoint, sar_settings
+from nextcloud_mcp_server.redaction.settings import ner_endpoint, ner_settings
 
 PERSON = "PERSON"
 ADDRESS = "ADDRESS"
@@ -195,8 +195,8 @@ def _reset_ner_state() -> None:
 
 
 async def get_ner_client(settings: Any) -> NerClient:
-    """The shared NER client. Call only when SAR is available
-    (:func:`~nextcloud_mcp_server.sar_plugin.sar_available`)."""
+    """The shared NER client. Call only when redaction is available
+    (:func:`~nextcloud_mcp_server.redaction.settings.redaction_available`)."""
     global _client, _client_lock
     url = ner_endpoint(settings)
     if url is None:
@@ -207,7 +207,7 @@ async def get_ner_client(settings: Any) -> NerClient:
         _client_lock = anyio.Lock()
     async with _client_lock:
         if _client is None:
-            ner = sar_settings()
+            ner = ner_settings()
             _client = NerClient(
                 url=url,
                 model=ner.ner_model,
