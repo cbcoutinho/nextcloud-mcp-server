@@ -8,7 +8,8 @@ Tracked on Deck board 149, *Plugin Platform & Add-ons*, card #2258. Reference
 key, as in ADR-043: `#N` is a Deck card (never a GitHub issue), `PR #N` is a
 GitHub pull request in this repo.
 
-**Companion:** Astrolabe `adr/0002-…` (to be written, card #2258) owns the
+**Companion:** Astrolabe ADR-0002, *Astrolabe hosts plugin views and drops its
+native SAR UI* (`adr/0002-astrolabe-as-plugin-host.md`, cbcoutinho/astrolabe#733), owns the
 decisions only Astrolabe can make: which placements it renders and where, its
 full-page view mode, and how its native SAR UI is retired. This follows the
 split between ADR-043 and Astrolabe ADR-0001: this ADR owns the server side and
@@ -108,9 +109,15 @@ become views of the SAR plugin (§7).
   `_app_extensions()` builds the extension. Core's own views register through
   the same path, and the hard-coded view list in `_app_extensions` goes.
 - **Namespacing, enforced by `load_plugins`.** A plugin's view URIs must start
-  with `ui://<name>/`, and its tool names (plain and app tools) with
-  `<name>_`. Core keeps `ui://nextcloud-mcp/` and its unprefixed tool names.
-  A violation fails startup and names the plugin, like the existing checks.
+  with `ui://<name>/`, its tool names (plain and app tools) with `<name>_`,
+  and its scopes with `<name>.` (as `sar.read` and `sar.write` already do).
+  Core keeps `ui://nextcloud-mcp/`, its tool names and its scopes.
+  - A plugin name is also rejected when `<name>_` is the prefix of any tool core
+    registers (`nc`, `deck`, `talk`, `collectives`, …), computed from core's own
+    tool list at startup rather than a hand-kept list.
+  - Any tool, view URI or scope that collides with one already registered fails
+    startup.
+  - A violation fails startup and names the plugin, like the existing checks.
 - **Routes are optional and secondary.** A plugin whose UI is views needs no
   routes for a host. `routes()` stays for integrations that are not MCP
   clients.
@@ -138,9 +145,14 @@ it.
   calls it with none). An action launch tool requires at most the item's id
   arguments (`file_id`, or `doc_type` + `doc_id`). A host doesn't offer a launch
   tool that breaks this.
-- **`label`** is plain text, and **`icon`** is a name from a small, documented
-  set (no URLs, no markup), so a plugin cannot inject content into the host's
-  own chrome.
+- **`label`** is plain text of at most 40 characters, which hosts render as
+  text and never interpret as markup. **`icon`** is a Material Design Icons
+  name (the set Nextcloud uses), never a URL; a host that doesn't know a name
+  shows a generic icon. A plugin can therefore not inject content into the
+  host's own chrome. Longer labels are rejected by `app_tool` at startup.
+- **Several `navigation` entries** (from one or several plugins) are expected.
+  Hosts order them by plugin name, then label; there is no collision to
+  resolve, since tool names are unique per server.
 - **Core publishes it too.** `open_document` and `open_record` carry the key,
   so Astrolabe can replace `ViewTools::LAUNCH_TOOLS` with a lookup over
   `tools/list`, keeping the map only as the fallback for servers without the
@@ -162,8 +174,14 @@ and Astrolabe already apply to core views:
 - write classification by `effect`, with in-place writes failing closed
   without elicitation (ADR-043 §4).
 
-The operator chooses the plugins by choosing what to install, so hosts keep no
-per-plugin allowlist. A host may still add one later; nothing here requires it.
+**The trust boundary is the install, not the sandbox.** A plugin runs in the
+server process with the server's privileges, so installing one means trusting
+its code, exactly like installing any Python dependency. The sandbox only
+contains what a view does in the browser. A plugin's `scopes` are offered
+through DCR and so widen what clients may ask a user to consent to; the `<name>.`
+prefix (§2) keeps them recognisable on the consent screen. The operator
+chooses the plugins by choosing what to install, so hosts keep no per-plugin
+allowlist. A host may still add one later; nothing here requires it.
 
 ### 5. `plugin_api` is the only import surface, and it is versioned with core
 
@@ -179,9 +197,14 @@ per-plugin allowlist. A host may still add one later; nothing here requires it.
 - **Stability policy.** `plugin_api` follows core's version. Removing or
   changing anything it exports is a `BREAKING CHANGE:` and lands in
   `CHANGELOG.md` like any other. A unit test snapshots the exported names, so
-  an accidental removal fails CI. Plugins pin core to one minor version
+  an accidental removal fails CI.
+- **Pins.** Plugins in `plugins/` need no pin: they are tested against the core
+  they ship with. Plugins elsewhere pin core to one minor version
   (`>=0.N,<0.N+1`) and Renovate proposes each bump. While core is 0.x, that pin
   is the compatibility check; there is no separate runtime handshake.
+  - *Cost:* core releases a minor version every few days, so an out-of-repo
+    plugin merges a Renovate bump about as often. Most are a green CI run;
+    only a bump whose CHANGELOG lists a `plugin_api` break needs work.
 
 ### 6. Where plugins live, and how they are installed
 
@@ -199,13 +222,19 @@ per-plugin allowlist. A host may still add one later; nothing here requires it.
   `PLUGINS`, names the in-repo plugins to add (for example `PLUGINS="sar"`). A
   plugin from another repository is installed by an image built `FROM` the core
   image of the version it pins. Tags of such images carry both versions:
-  `<core-version>-<plugin>-<plugin-version>`.
+  `<core-version>-<plugin>-<plugin-version>`. The tag is unambiguous because
+  core versions are plain `X.Y.Z` and plugin names contain no `-` (§2); a
+  plugin version with a pre-release segment uses PEP 440's form without `-`
+  (`1.2.0rc1`).
 - A plugin need not be published to an index; an image build can install it
   from source.
 
 ### 7. SAR and redaction leave core
 
-- **When the plugin API lands, core drops SAR and redaction.** The core
+- **When the plugin API lands, core drops SAR and redaction.** That
+  `BREAKING CHANGE:` commit lands only together with `plugins/sar/` and the
+  `PLUGINS` build argument (#2264), so no published release has SAR neither in
+  core nor a way to install it. The core
   document viewer becomes a read-only viewer: `open_document`,
   `read_document_chunks`, `read_document_bytes` and `read_document_text` stay.
   `detect_personal_data`, `preview_changes`, the save-a-redacted-copy flow, the
@@ -213,7 +242,9 @@ per-plugin allowlist. A host may still add one later; nothing here requires it.
   controls in `view.html` leave core, together with `redaction/`,
   `providers/ner.py`, the SAR modules and their settings and scopes. The commit
   that removes them carries a `BREAKING CHANGE:` footer listing the tools,
-  settings and scopes.
+  settings and scopes. The SAR tools keep their names: all are already
+  `sar_`-prefixed (`sar_case_create`, `sar_case_get`, …), so moving them
+  renames nothing.
 - **They move to `plugins/sar/` in this repository** at the same time, so
   deployments that use SAR keep it by installing the plugin (`PLUGINS="sar"`).
   Later, the plugin moves to a separate repository; nothing in core changes
@@ -224,13 +255,15 @@ per-plugin allowlist. A host may still add one later; nothing here requires it.
   is the redaction viewer, built on core's vendored pdf.js and bridge (card
   #2261). The case workspace opens documents in it.
 - **SAR's REST API is retired** once Astrolabe no longer calls it: deprecated
-  with a log line for one release, then removed (card #2263, Astrolabe
+  with a log line for one release, then removed. Both releases are named by
+  version in the PR and the CHANGELOG, never by ordering (card #2263, Astrolabe
   ADR-0002 §5). With it go the SAR provider states in core's Pact verification.
 - **Order of the move** (each step a card on board 149): the scope registry,
-  `plugin_api` and `plugins/sar/` (#1386); plugin views and `launch` (#2259);
-  the redaction move (#2261) and the SAR views (#2262); generic launch entries
-  in Astrolabe (#2260, after board 12 #1778); retiring Astrolabe's native SAR UI
-  (#2263); the `PLUGINS` build argument (#2264); the move to a separate
+  `plugin_api`, `plugins/sar/` and the `PLUGINS` build argument (#1386 with
+  #2264, landing together as above); plugin views and `launch` (#2259); the
+  redaction move (#2261) and the SAR views (#2262); generic launch entries in
+  Astrolabe (#2260, after board 12 #1778); retiring Astrolabe's native SAR UI
+  (#2263); the move to a separate
   repository (#2265); deployments that use SAR install the plugin (#2266). The
   steps gate on versions and on what the server lists, never on merge order.
 
@@ -284,13 +317,11 @@ Per `docs/testing.md`, each check in the cheapest tier that catches it:
 
 ## Open questions
 
-1. **Icons.** Which named icon set the `launch` key may use, so every host can
-   map it (Material Design Icons, as Nextcloud uses, is the default candidate).
-2. **Full-page views in other hosts.** `navigation` is natural in Astrolabe; in
+1. **Full-page views in other hosts.** `navigation` is natural in Astrolabe; in
    chat hosts the launch tool simply opens the view inline. Confirm that the
    SAR case views work in an inline frame of chat-host size.
-3. **Which in-repo plugins the published image includes.** This ADR says none.
+2. **Which in-repo plugins the published image includes.** This ADR says none.
    Revisit if a contributed plugin becomes broadly useful, or promote it to
    core instead.
-4. **Plugin settings in the Astrolabe admin page.** Out of scope here. Plugins
+3. **Plugin settings in the Astrolabe admin page.** Out of scope here. Plugins
    are configured by environment variables, like core.
