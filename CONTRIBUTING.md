@@ -6,6 +6,12 @@ documentation, fixes and new features.
 
 ## How contributions work
 
+> **Security vulnerabilities are the exception.** Don't open a public issue
+> or pull request for them, including a fix. Report them privately as
+> described in [SECURITY.md](./SECURITY.md), through
+> [GitHub private vulnerability reporting](https://github.com/cbcoutinho/nextcloud-mcp-server/security/advisories/new)
+> or by email. The fix is then developed in the private advisory.
+
 1. **Start with an issue for anything non-trivial.** A typo or an obvious
    one-line fix can go straight to a pull request. For a bug fix, a new tool
    or a behaviour change, open or find an issue first so we can agree on the
