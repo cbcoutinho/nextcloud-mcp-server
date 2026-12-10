@@ -1430,6 +1430,27 @@ async def test_send_draft_refuses_a_message_outside_drafts(mail_tools, sendable_
     sendable_draft.send_message.assert_not_awaited()
 
 
+@pytest.mark.parametrize(
+    "marker",
+    [
+        pytest.param({"hasAiGeneratedHeader": False}, id="user-written"),
+        pytest.param({"hasAiGeneratedHeader": None}, id="mail-before-5.12"),
+    ],
+)
+async def test_send_draft_refuses_a_draft_not_marked_ai_generated(
+    mail_tools, sendable_draft, marker
+):
+    """Like nc_mail_update_draft, sending covers only drafts an assistant saved."""
+    sendable_draft.get_message_body.return_value = _old_draft(**marker)
+    with pytest.raises(MCPError) as exc_info:
+        await _call(mail_tools["nc_mail_send_draft"], **_confirmed())
+    message = str(exc_info.value)
+    assert "not marked as AI-generated" in message
+    assert "only sends drafts an assistant saved" in message
+    sendable_draft.send_message.assert_not_awaited()
+    sendable_draft.delete_message.assert_not_awaited()
+
+
 async def test_send_draft_threads_a_reply(mail_tools, sendable_draft):
     sendable_draft.get_message.return_value = {"messageId": "<orig@example.com>"}
     result = await _call(

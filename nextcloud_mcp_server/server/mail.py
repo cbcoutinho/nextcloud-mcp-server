@@ -1113,7 +1113,7 @@ async def _load_draft(
         raise _nothing_changed(
             f"Draft {message_id} is not marked as AI-generated (or Nextcloud "
             "Mail is older than 5.12), so it is the user's own; "
-            "nc_mail_update_draft only replaces drafts an assistant saved. "
+            f"this tool {purpose} an assistant saved. "
             "Save a new draft with nc_mail_save_draft instead."
         )
     return message, account, mailbox_id
