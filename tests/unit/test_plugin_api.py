@@ -23,6 +23,7 @@ SAR_MODULES = {
     "nextcloud_mcp_sar.case",
     "nextcloud_mcp_sar.export",
     "nextcloud_mcp_sar.models",
+    "nextcloud_mcp_sar.redaction_view",
     "nextcloud_mcp_sar.tools",
 }
 # Core's redaction, which the SAR plugin shares with the document viewer. It
@@ -55,6 +56,12 @@ def test_sar_reaches_the_server_only_through_plugin_api(module):
     # shortcut: SAR still imports core's redaction; drop REDACTION_MODULES from
     # allowed when redaction moves into the plugin.
     allowed = REDACTION_MODULES | {"nextcloud_mcp_server.plugin_api"}
+    if module == "nextcloud_mcp_sar.redaction_view":
+        # shortcut: re-registers core's viewer until redaction moves here.
+        allowed |= {
+            "nextcloud_mcp_server.apps",
+            "nextcloud_mcp_server.apps.document_viewer",
+        }
     internal = {
         m
         for m in _imports(module)

@@ -62,6 +62,12 @@ def _register_tools(mcp: MCPServer) -> None:
     configure_sar_tools(mcp)
 
 
+def _views() -> None:
+    from nextcloud_mcp_sar.redaction_view import register  # noqa: PLC0415
+
+    register()
+
+
 def _routes() -> list[BaseRoute]:
     from nextcloud_mcp_sar.api import (  # noqa: PLC0415
         change_sar_case_items,
@@ -90,6 +96,7 @@ plugin = Plugin(
     name="sar",
     available=sar_available,
     register_tools=_register_tools,
+    views=_views,
     routes=_routes,
     # Reading cases, and changing them, searching for them and exporting
     # redacted archives. Their own scopes because exporting personal data about
