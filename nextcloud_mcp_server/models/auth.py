@@ -105,6 +105,7 @@ CORE_SCOPES: frozenset[str] = frozenset(
         "lucarne.read",
         "lucarne.write",
         "activity.read",
+        "unified_search.read",
         # MCP-server-level rather than a Nextcloud app, but it gates tools the
         # same way, so it lives in the same vocabulary. Advertised in DCR only
         # when vector sync is enabled — see app.py.

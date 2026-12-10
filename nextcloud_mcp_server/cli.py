@@ -54,6 +54,7 @@ DEFAULT_OIDC_SCOPES = (
     " talk.read talk.write collectives.read collectives.write"
     " shopping_list.read shopping_list.write whiteboard.read whiteboard.write"
     " lucarne.read lucarne.write activity.read"
+    " unified_search.read"
     " semantic.read sar.read sar.write"
 )
 

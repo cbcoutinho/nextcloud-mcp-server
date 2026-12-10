@@ -1987,6 +1987,7 @@ tag names to file paths and applies the following:
 | Comment, version and tag tools | Raise `ToolError` (access denied) | "File not found" |
 | `nc_webdav_list_trash`, `nc_webdav_restore_from_trash` | Filtered / refused by original location | Filtered; restore answers like an unknown id |
 | `nc_share_*` | Not covered | Create and public link refused; list filtered; get, update and delete answer like an unknown share |
+| `nc_unified_search` | Hits whose `path` attribute (the files provider sets one) is excluded are left out; `excluded_count` says how many. Hits without a `path` are not checked | Same, for any path outside the allowlist |
 | `nc_activity_list` | An activity naming any excluded file (in `objects`, `object_name` or its rich subject) is left out whole; `excluded_count` says how many | Same, for any file outside the allowlist |
 | `open_document`, `read_document_chunks`, `read_document_bytes`, `read_document_text` (document viewer), and `sar_open_redaction`, `sar_read_document_*`, `sar_preview_changes` (redaction viewer) | Raise an access-denied error naming only the file id; no content, indexed passages or path are returned | Raise "not found or not accessible" |
 | `sar_detect_personal_data`, `sar_apply_changes` (redaction viewer) | Return an access-denied error result; `sar_apply_changes` shows no save prompt and writes nothing | Same, as "not found or not accessible" |
@@ -2074,8 +2075,8 @@ Caching may be added in a future release.
 ### Scope
 
 `EXCLUDED_TAGS` covers the WebDAV file tools, download and the
-`nc://Files` resource, image and whiteboard tools, activity, the document
-viewer, Collectives pages (see *Collectives pages* above) and semantic search.
+`nc://Files` resource, image and whiteboard tools, activity, Unified Search hits that carry a
+`path`, the document viewer, Collectives pages (see *Collectives pages* above) and semantic search.
 `ALLOWED_TAGS` covers the same surface plus the sharing tools. Neither covers Notes (including a shared note read
 through WebDAV), Deck, Mail or Collectives attachments, Talk, Calendar,
 Contacts or other ID-based app tools: they do not go through file paths.

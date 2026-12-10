@@ -100,6 +100,7 @@ For Kubernetes, see [cbcoutinho/helm-charts](https://github.com/cbcoutinho/helm-
 | **Whiteboard** | 6 | Read a board as shapes, texts, arrows, tables and comments. Create boards and add, change or delete elements |
 | **Lucarne** | 14 | Catalogues, channel subscriptions filed into catalogues, playlists with videos (requires the Lucarne AppAPI app, 1.3.0 or later) |
 | **Activity** | 2 | Read the activity stream from a saved cursor to find what changed since the last session (incremental change discovery) |
+| **Unified Search** | 2 | Search through any Unified Search provider the instance has (files, calendar, mail, Talk, full-text/OCR search apps), no extra infrastructure |
 | **Semantic Search** | 2+ | Vector search for Notes, Files, News items, Deck cards, and Mail messages (experimental, opt-in, requires infrastructure) |
 
 Want to see another Nextcloud app supported? [Open an issue](https://github.com/cbcoutinho/nextcloud-mcp-server/issues) or contribute a pull request!
