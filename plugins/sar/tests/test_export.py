@@ -16,8 +16,8 @@ from nextcloud_mcp_sar.models import (
     SarExportStatus,
     SarItem,
 )
+from nextcloud_mcp_sar.ner import NerError
 
-from nextcloud_mcp_server.providers.ner import NerError
 from nextcloud_mcp_server.vector.oauth_sync import NotProvisionedError
 
 pytestmark = pytest.mark.unit
@@ -662,7 +662,7 @@ async def test_scans_non_pdfs_and_oversized_files_are_text_renders(
 
 
 async def test_a_residual_hit_falls_back_to_text(originals, monkeypatch):
-    from nextcloud_mcp_server.redaction import pdf as redaction_pdf
+    from nextcloud_mcp_sar.redaction import pdf as redaction_pdf
 
     originals.originals["1"] = (_text_pdf([LETTER_LINES]), "application/pdf")
     # The redacted copy still reads "Karen Smith", as if every box missed.
@@ -677,7 +677,7 @@ async def test_a_residual_hit_falls_back_to_text(originals, monkeypatch):
 
 
 async def test_an_unlocatable_hit_falls_back_to_text(originals, monkeypatch):
-    from nextcloud_mcp_server.redaction import pdf as redaction_pdf
+    from nextcloud_mcp_sar.redaction import pdf as redaction_pdf
 
     originals.originals["1"] = (_text_pdf([LETTER_LINES]), "application/pdf")
     monkeypatch.setattr(redaction_pdf, "find_text", lambda pdf, needles: [])
@@ -691,7 +691,7 @@ async def test_an_unlocatable_hit_falls_back_to_text(originals, monkeypatch):
 async def test_a_pymupdf_error_falls_back_for_that_document_only(
     originals, monkeypatch
 ):
-    from nextcloud_mcp_server.redaction import pdf as redaction_pdf
+    from nextcloud_mcp_sar.redaction import pdf as redaction_pdf
 
     def broken(pdf, regions, **kw):
         raise RuntimeError("mupdf")
@@ -862,7 +862,7 @@ async def test_a_name_in_actual_text_does_not_survive(originals):
 
 
 async def test_hidden_content_left_after_redaction_falls_back(originals, monkeypatch):
-    from nextcloud_mcp_server.redaction import pdf as redaction_pdf
+    from nextcloud_mcp_sar.redaction import pdf as redaction_pdf
 
     originals.originals["1"] = (_text_pdf([LETTER_LINES]), "application/pdf")
     monkeypatch.setattr(redaction_pdf, "hidden_content", lambda pdf: ["annotations"])
@@ -952,7 +952,7 @@ async def test_every_kind_of_image_placement_is_blanked(originals):
 
 
 async def test_an_image_that_cannot_be_blanked_falls_back(originals, monkeypatch):
-    from nextcloud_mcp_server.redaction import pdf as redaction_pdf
+    from nextcloud_mcp_sar.redaction import pdf as redaction_pdf
 
     originals.originals["1"] = (_text_pdf([LETTER_LINES]), "application/pdf")
     monkeypatch.setattr(redaction_pdf, "has_images", lambda pdf: True)

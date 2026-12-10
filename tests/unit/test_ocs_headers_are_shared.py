@@ -48,7 +48,6 @@ NON_NEXTCLOUD_CLIENTS = {
     "nextcloud_mcp_server/document_processors/unstructured.py",
     "nextcloud_mcp_server/providers/gateway.py",
     "nextcloud_mcp_server/providers/gateway_batch.py",
-    "nextcloud_mcp_server/providers/ner.py",
     "nextcloud_mcp_server/providers/ollama.py",
     "nextcloud_mcp_server/providers/rerank.py",
     "nextcloud_mcp_server/vector/collection_metadata.py",  # Qdrant

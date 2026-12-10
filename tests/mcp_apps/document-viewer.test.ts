@@ -80,7 +80,7 @@ test('an unindexed PDF renders pages without passages', async ({ mcp, inspector 
 });
 
 // ADR-043 §5: text files get a text mode, read in pages by read_document_text.
-test('a text file renders as text, with no redact controls', async ({ mcp, inspector }) => {
+test('a text file renders as text', async ({ mcp, inspector }) => {
   const id = await fileId(mcp, TEXT);
   const open = await mcp.callTool('open_document', { file_id: id });
   const sc = open.structuredContent as { mode: string; etag: string };
@@ -97,7 +97,6 @@ test('a text file renders as text, with no redact controls', async ({ mcp, inspe
 
   const app = (await inspector.renderTool('open_document', { file_id: id })).app();
   await expect(app.locator('pre.text')).toHaveText(first.text + rest.text, { timeout: 30_000 });
-  await expect(app.locator('#tools [data-tool="redact"]')).toBeHidden();
 });
 
 // A file with no page preview (.docx here, .msg in the field) shows its indexed text in
@@ -119,7 +118,6 @@ test('a file without a page preview shows its indexed passages', async ({ mcp, i
     await expect(app.locator('.passages section').first()).toBeVisible({ timeout: 30_000 });
     await expect(app.locator('.passages')).toContainText('The quarterly harvest report lists apples and pears.');
     await expect(app.locator('.passages')).toContainText('Showing the indexed text.');
-    await expect(app.locator('#tools [data-tool="redact"]')).toBeHidden();
     // A click selects the passage, as in the drawer's list.
     await app.locator('.passages section').first().click();
     await expect(app.locator('.passages section.sel')).toHaveCount(1);
@@ -128,14 +126,14 @@ test('a file without a page preview shows its indexed passages', async ({ mcp, i
   }
 });
 
-// ADR-043 §3, §6: the launch result says what the user may do and links to the
-// original; a host advertising openLinks gets the link button.
-test('the launch result carries can.save and a deep link the view offers', async ({ mcp, inspector }) => {
+// ADR-043 §6: the launch result links to the original; a host advertising
+// openLinks gets the link button. Redaction (and can.save) is the SAR plugin's
+// view, covered by tests/server/login_flow/test_redaction_viewer.py.
+test('the launch result carries a deep link the view offers', async ({ mcp, inspector }) => {
   const id = await fileId(mcp, TEXT);
   const r = await mcp.callTool('open_document', { file_id: id });
   expect(r.isError).toBeFalsy();
-  const sc = r.structuredContent as { can?: unknown; deep_link?: string } | undefined;
-  expect(sc?.can).toEqual({ save: true }); // single-user: Nextcloud enforces ACLs
+  const sc = r.structuredContent as { deep_link?: string } | undefined;
   expect(sc?.deep_link).toMatch(new RegExp(`/index\\.php/f/${id}$`));
   const app = (await inspector.renderTool('open_document', { file_id: id })).app();
   await expect(app.locator('#openLink')).toBeVisible({ timeout: 30_000 });
@@ -165,18 +163,6 @@ test('an image renders from the paged byte reads', async ({ mcp, inspector }) =>
   expect(await img.evaluate((el) => (el as HTMLImageElement).naturalWidth)).toBeGreaterThan(0);
 });
 
-test('apply_changes refuses a stale etag', async ({ mcp }) => {
-  const id = await fileId(mcp, PDF);
-  const r = await mcp.callTool('apply_changes', {
-    file_id: id,
-    etag: '"stale-etag"',
-    changes: [{ kind: 'redact', page: 1, bbox: [0, 0, 10, 10] }],
-  });
-  expect(r.isError).toBe(true);
-  expect(r.content?.[0]?.text ?? '').toMatch(/conflict: file changed/i);
-  expect(r.structuredContent).toMatchObject({ conflict: true });
-});
-
 // ADR-043 §5: paged reads are etag-guarded, and a conflict is told apart by
 // structuredContent.conflict so the view can reload instead of failing.
 test('read_document_bytes pages the file and refuses a stale etag', async ({ mcp }) => {
@@ -192,36 +178,6 @@ test('read_document_bytes pages the file and refuses a stale etag', async ({ mcp
   const stale = await mcp.callTool('read_document_bytes', { file_id: id, offset: 0, etag: '"stale-etag"' });
   expect(stale.isError).toBe(true);
   expect(stale.structuredContent).toEqual({ conflict: true, etag: p.etag });
-});
-
-// ADR-043 §5: a preview returns only the pages a change touched, and is
-// etag-guarded like the paged reads.
-const TERM = 'Nextcloud';
-type Staged = { etag: string; staged_regions: { page: number; bbox: number[] }[] };
-test('preview_changes returns only the changed pages and refuses a stale etag', async ({ mcp }) => {
-  const id = await fileId(mcp, PDF);
-  const open = await mcp.callTool('open_document', { file_id: id, redact_text: [TERM] });
-  expect(open.isError).toBeFalsy();
-  const sc = open.structuredContent as Staged;
-  const last = sc.staged_regions.at(-1);
-  expect(last, `"${TERM}" is staged somewhere in the PDF`).toBeDefined();
-  const changes = [{ kind: 'redact', page: last!.page, bbox: last!.bbox }];
-  const r = await mcp.callTool('preview_changes', { file_id: id, changes, etag: sc.etag });
-  expect(r.isError).toBeFalsy();
-  expect((r.structuredContent as { pages: number[] }).pages).toEqual([last!.page]);
-  const stale = await mcp.callTool('preview_changes', { file_id: id, changes, etag: '"stale-etag"' });
-  expect(stale.isError).toBe(true);
-  expect(stale.structuredContent).toEqual({ conflict: true, etag: sc.etag });
-});
-
-test('the view previews staged redactions over the original pages', async ({ mcp, inspector }) => {
-  const id = await fileId(mcp, PDF);
-  const app = (await inspector.renderTool('open_document', { file_id: id, redact_text: [TERM] })).app();
-  await expect(app.locator('canvas').first()).toBeVisible({ timeout: 30_000 });
-  const pages = await app.locator('.page').count();
-  await app.locator('#tray').getByRole('button', { name: 'Preview' }).click();
-  await expect(app.locator('#status')).toHaveText('Preview', { timeout: 30_000 });
-  await expect(app.locator('.page')).toHaveCount(pages); // every page is still shown
 });
 
 // ADR-043 §5: the view reads the file in pages, so viewing has no whole-file cap.

@@ -54,8 +54,8 @@ from nextcloud_mcp_sar.models import (
     SarQueryIn,
     SarQueryLog,
 )
+from nextcloud_mcp_sar.ner import NerClient
 from nextcloud_mcp_server.plugin_api import NextcloudClient, like_predicate
-from nextcloud_mcp_server.providers.ner import NerClient
 
 logger = logging.getLogger(__name__)
 

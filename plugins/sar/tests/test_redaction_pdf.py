@@ -10,8 +10,7 @@ import sys
 
 import pymupdf
 import pytest
-
-from nextcloud_mcp_server.redaction.pdf import (
+from nextcloud_mcp_sar.redaction.pdf import (
     REDACT_IMAGE_PIXELS,
     REDACT_IMAGE_REMOVE,
     REDACT_LINE_ART_IF_TOUCHED,
@@ -255,8 +254,8 @@ def test_stage_without_a_limit_keeps_every_hit_with_its_group():
 def test_the_redaction_package_does_not_load_its_pdf_submodule():
     """Only redaction.pdf needs pymupdf; importing the package must not load it."""
     code = (
-        "import sys, nextcloud_mcp_server.redaction; "
-        "assert 'nextcloud_mcp_server.redaction.pdf' not in sys.modules; "
+        "import sys, nextcloud_mcp_sar.redaction; "
+        "assert 'nextcloud_mcp_sar.redaction.pdf' not in sys.modules; "
         "assert 'pymupdf' not in sys.modules"
     )
     proc = subprocess.run(

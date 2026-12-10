@@ -6,6 +6,7 @@ distribution (Deck #1386): it may import its own modules and
 """
 
 import ast
+import re
 from importlib import import_module
 from importlib.util import find_spec, resolve_name
 from pathlib import Path
@@ -23,16 +24,12 @@ SAR_MODULES = {
     "nextcloud_mcp_sar.case",
     "nextcloud_mcp_sar.export",
     "nextcloud_mcp_sar.models",
+    "nextcloud_mcp_sar.ner",
+    "nextcloud_mcp_sar.redaction",
+    "nextcloud_mcp_sar.redaction.pdf",
+    "nextcloud_mcp_sar.redaction.settings",
+    "nextcloud_mcp_sar.redaction_view",
     "nextcloud_mcp_sar.tools",
-}
-# Core's redaction, which the SAR plugin shares with the document viewer. It
-# leaves core with the redaction viewer (ADR-044 §7), so it too reaches the
-# server only through plugin_api.
-REDACTION_MODULES = {
-    "nextcloud_mcp_server.providers.ner",
-    "nextcloud_mcp_server.redaction",
-    "nextcloud_mcp_server.redaction.pdf",
-    "nextcloud_mcp_server.redaction.settings",
 }
 
 
@@ -50,15 +47,13 @@ def _imports(module: str) -> set[str]:
     return found
 
 
-@pytest.mark.parametrize("module", sorted(SAR_MODULES | REDACTION_MODULES))
+@pytest.mark.parametrize("module", sorted(SAR_MODULES))
 def test_sar_reaches_the_server_only_through_plugin_api(module):
-    # shortcut: SAR still imports core's redaction; drop REDACTION_MODULES from
-    # allowed when redaction moves into the plugin.
-    allowed = REDACTION_MODULES | {"nextcloud_mcp_server.plugin_api"}
     internal = {
         m
         for m in _imports(module)
-        if m.split(".")[0] == "nextcloud_mcp_server" and m not in allowed
+        if m.split(".")[0] == "nextcloud_mcp_server"
+        and m != "nextcloud_mcp_server.plugin_api"
     }
     assert not internal, (
         f"{module} imports server internals {sorted(internal)}: add what it "
@@ -66,9 +61,23 @@ def test_sar_reaches_the_server_only_through_plugin_api(module):
     )
 
 
-def test_core_redaction_does_not_import_the_sar_plugin():
-    for module in REDACTION_MODULES:
-        assert not {m for m in _imports(module) if m.startswith("nextcloud_mcp_sar")}
+def test_core_never_imports_the_sar_plugin():
+    """Core runs without SAR installed: no server module names it."""
+    core = Path(plugin_api.__file__).parent
+    imports = re.compile(r"^\s*(?:from|import)\s+nextcloud_mcp_sar\b", re.M)
+    for path in core.rglob("*.py"):
+        assert not imports.search(path.read_text()), path
+
+
+def test_plugin_tests_never_import_core_tests():
+    """CI runs ``pytest plugins/`` where core's ``tests`` package is not
+    importable; a local editable install hides that, so check the source."""
+    plugins = Path(__file__).parents[2] / "plugins"
+    imports = re.compile(r"^\s*(?:from|import)\s+tests\b", re.M)
+    found = sorted(plugins.glob("*/tests/**/*.py"))
+    assert found, "no plugin tests found: the path is wrong"
+    for path in found:
+        assert not imports.search(path.read_text()), path
 
 
 @pytest.mark.parametrize("name", plugin_api.__all__)

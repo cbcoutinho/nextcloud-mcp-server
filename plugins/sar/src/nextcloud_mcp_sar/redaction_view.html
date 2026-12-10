@@ -1,0 +1,1249 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Redaction viewer</title>
+<!--
+  MCP App view (io.modelcontextprotocol/ui, apps spec 2026-01-26) for the SAR plugin's
+  sar_open_redaction tool. Self-contained: the postMessage dialect is apps/_shared/bridge.js (inlined), and
+  pdf.js is the only external script, pinned with SRI hashes. The server serves it INLINE: it
+  swaps each cdnjs tag below for the matching file in vendor/pdfjs/ after checking the hash,
+  because hosts don't reliably honour csp.resourceDomains (claude.ai blocks cdnjs). The tags
+  stay here as the version/hash pin (Renovate's html manager bumps them; the pdfjs-repin
+  workflow then runs scripts/sync_pdfjs.py --repin) and so the file still works opened on its
+  own. Both are ES modules that also set globals (pdfjsLib, pdfjsWorker); module scripts run
+  deferred, so code here awaits `pdfjsReady` before touching pdfjsLib. The worker runs on the
+  main thread on purpose: pdf.js picks up globalThis.pdfjsWorker as an in-thread "fake worker",
+  which avoids starting a Worker from a sandboxed, opaque-origin iframe.
+
+  Layout: document first. One toolbar row (title, tools, zoom, fullscreen, drawer toggle), the
+  pages at full width, a selection bar that floats next to what the user selected, a drawer
+  (Changes / Passages / Info) that overlays the page when narrow and docks beside it when wide,
+  and a tray that appears only while changes are staged.
+
+  Changes: anything that alters the document is a staged change {kind, page, bbox, ...}. Only
+  kind "redact" exists today; a new kind is a TOOLS entry plus a server-side union member.
+  Sources: the model's proposals (sar_open_redaction(redact_text=…) → staged_regions), the server's
+  detector ("Find personal data" → sar_detect_personal_data, offered when sar_open_redaction says
+  detect_available), a box drawn
+  with a tool, or a selection staged from the selection bar. Staged → Preview → Save copy | Back.
+
+  Tools it calls (via the host's tools/call proxy):
+    sar_read_document_bytes(file_id, offset, etag)           app-only, a page of PDF or image bytes
+    sar_read_document_text(file_id, offset, etag)            app-only, a page of a text file
+    sar_read_document_chunks(file_id, cursor)                app-only, the passage pages sar_open_redaction left out
+    sar_detect_personal_data(file_id)                        app-only, NER + pattern proposals, writes nothing
+    sar_preview_changes(file_id, changes[], etag)            app-only, only the changed pages, writes nothing
+    sar_apply_changes(file_id, changes[], etag, name?)       app-only, writes a NEW copy
+  The original is never changed: copies are for sharing externally (like SAR exports). Without
+  `name` the server saves "<stem>-redacted.pdf" beside the original, numbering (-v2, -v3, …) if
+  taken; a name the user typed is never overwritten.
+  Host requests it uses: ui/message (Summarize / Ask), ui/update-model-context (selection and
+  staged changes), ui/request-display-mode (fullscreen), ui/notifications/size-changed.
+-->
+<script type="module" src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/6.5.438/pdf.min.mjs" integrity="sha384-6MTG6VynDVMfHzijur0VKc9BdrA6HaXHZd+pK6iGWh2acDj3CibR0CRwHizMoy1N" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+<script type="module" src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/6.5.438/pdf.worker.min.mjs" integrity="sha384-/+r9qqXFj/8aZJ0d2yiuf6sqAR9T1UyN6NdZoI8cMvzccicdUNx62wDS8JsPedce" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+<!--
+  pdf.js 4+ decodes JPEG 2000 and JBIG2/CCITT images (what scanners write) with wasm it asks the
+  embedder for; without it a scanned page renders blank. These data blocks are the pin (not
+  fetched as written); the server embeds each vendored file in its tag as base64, after checking
+  the hash. scripts/sync_pdfjs.py --repin keeps their pdfjs-dist version equal to the tags above.
+-->
+<script type="application/wasm" data-src="https://cdn.jsdelivr.net/npm/pdfjs-dist@6.5.438/wasm/openjpeg.wasm" integrity="sha384-zUaz4HmvfKEHP9lus9TOMat1FFL0UcpbPw5V11mhoW2ma/L1IDw03o1QQqv7AkF2"></script>
+<script type="application/wasm" data-src="https://cdn.jsdelivr.net/npm/pdfjs-dist@6.5.438/wasm/jbig2.wasm" integrity="sha384-iaCfit7ahDwR6i0sUBtQtjqoUs/cixFPu1hRkl4j14vBZ9WWoGkJhy0wQ9N9P5ED"></script>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: var(--color-background-primary, #ffffff);
+    --panel: var(--color-background-secondary, #f6f7f9);
+    --border: var(--color-border-primary, #dfe3e8);
+    --fg: var(--color-text-primary, #1d2329);
+    --muted: var(--color-text-secondary, #67707b);
+    --accent: #0082c9;      /* Nextcloud blue */
+    --sel: #a679c9;
+    --danger: #d64545;
+    --radius: var(--border-radius-md, 6px);
+    --font: var(--font-sans, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif);
+    --shadow: 0 4px 18px rgba(0,0,0,.18);
+    --h: 720px;
+    --drawer-w: 340px;
+  }
+  :root[data-theme="dark"] {
+    --bg: var(--color-background-primary, #171a1f);
+    --panel: var(--color-background-secondary, #1f242b);
+    --border: var(--color-border-primary, #343b45);
+    --fg: var(--color-text-primary, #e6e9ef);
+    --muted: var(--color-text-secondary, #9aa3b2);
+    --shadow: 0 4px 18px rgba(0,0,0,.5);
+  }
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }   /* beats inline display:contents */
+  html, body { margin: 0; }
+  body {
+    height: var(--h); display: flex; flex-direction: column; overflow: hidden;
+    background: var(--bg); color: var(--fg); font: 13.5px/1.45 var(--font);
+  }
+  button {
+    font: inherit; border-radius: var(--radius); border: 1px solid var(--border);
+    background: var(--bg); color: var(--fg); padding: 4px 10px; cursor: pointer; white-space: nowrap;
+  }
+  button:hover:not(:disabled) { border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: not-allowed; }
+  button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.danger { background: var(--danger); border-color: var(--danger); color: #fff; }
+  button.ghost { border-color: transparent; background: transparent; }
+  button.ghost:hover:not(:disabled) { border-color: var(--border); }
+  input[type=text] { font: inherit; padding: 4px 8px; border-radius: var(--radius); border: 1px solid var(--border); background: var(--bg); color: var(--fg); min-width: 0; }
+
+  /* ---- toolbar: one row, never wraps; the title gives way first ---- */
+  #bar { display: flex; align-items: center; gap: 6px; padding: 6px 8px; border-bottom: 1px solid var(--border); background: var(--panel); min-height: 42px; }
+  #bar .t { min-width: 0; flex: 1; display: flex; align-items: baseline; gap: 8px; }
+  #title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #status { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #status.err { color: var(--danger); }
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; flex: none; }
+  .seg button { border: 0; border-radius: 0; padding: 4px 9px; background: var(--bg); }
+  .seg button + button { border-left: 1px solid var(--border); }
+  .seg button[aria-pressed="true"] { background: var(--accent); color: #fff; }
+  .seg button.redact[aria-pressed="true"] { background: var(--danger); }
+  .zoom { display: inline-flex; align-items: center; gap: 2px; flex: none; }
+  .zoom span { min-width: 3.2em; text-align: center; font-size: 12px; color: var(--muted); }
+  .zoom button { padding: 4px 8px; }
+  #drawerBtn { position: relative; flex: none; }
+  /* can.save false (ADR-043 §3): no control that ends in a save.
+     !important: these controls get an inline display from script. */
+  body.readonly #tools [data-tool="redact"], body.readonly #stageSel, body.readonly #detectRow { display: none !important; }
+  #drawerBtn .badge { position: absolute; top: -6px; right: -6px; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--danger); color: #fff; font-size: 11px; line-height: 18px; text-align: center; }
+  @media (max-width: 520px) { #status, .zoom span { display: none; } }
+
+  /* ---- stage: pages, with the drawer docked beside them when wide ---- */
+  main { flex: 1; display: flex; min-height: 0; position: relative; }
+  #pages { flex: 1; overflow: auto; padding: 14px; min-width: 0; background: var(--panel); }
+  .page { margin: 0 auto 16px; width: calc(100% * var(--zoom, 1)); max-width: calc(900px * var(--zoom, 1)); }
+  .page .ph { color: var(--muted); font-size: 11.5px; margin-bottom: 4px; user-select: none; }
+  .wrap { position: relative; background: #fff; box-shadow: 0 1px 8px rgba(0,0,0,.25); line-height: 0; --scale-round-x: 1px; --scale-round-y: 1px; }
+  .wrap canvas { width: 100%; height: auto; display: block; }
+  .wrap svg { position: absolute; inset: 0; width: 100%; height: 100%; }
+  body.drawing .wrap { cursor: crosshair; }
+  /* Passage outlines stay out of the way: shown on hover, when selected, or for the focus chunk. */
+  rect.chunk { fill: transparent; stroke: transparent; stroke-width: 1; vector-effect: non-scaling-stroke; cursor: pointer; }
+  .wrap:hover rect.chunk { stroke: rgba(0,130,201,.35); }
+  rect.chunk:hover { fill: rgba(0,130,201,.12); stroke: var(--accent); }
+  rect.chunk.sel { fill: rgba(166,121,201,.28); stroke: var(--sel); stroke-width: 2; }
+  rect.chunk.focus { stroke: var(--accent); stroke-width: 2.5; }
+  rect.change { stroke-dasharray: 4 3; stroke-width: 1.5; vector-effect: non-scaling-stroke; cursor: pointer; }
+  rect.change.redact { fill: rgba(214,69,69,.25); stroke: var(--danger); }
+  rect.change.hl { stroke-width: 3; }
+  body.drawing rect.chunk { pointer-events: none; }
+  rect.tsel { fill: rgba(240,180,0,.30); stroke: #d49a00; stroke-width: 1; vector-effect: non-scaling-stroke; }
+  body.previewing .wrap svg, body.previewing .textLayer { display: none; }
+  body.previewing .wrap { outline: 3px solid var(--danger); }
+  /* pdf.js 6 text layer (from pdf_viewer.css): invisible text over the canvas, so text can be drag-selected.
+     The sizer keeps --total-scale-factor (CSS px per PDF unit) current on .wrap. */
+  .textLayer { position: absolute; inset: 0; overflow: clip; opacity: .25; line-height: 1; letter-spacing: normal; word-spacing: normal; text-align: initial; transform-origin: 0 0; text-size-adjust: none; forced-color-adjust: none; z-index: 0;
+    --min-font-size: 1; --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size)); --min-font-size-inv: calc(1 / var(--min-font-size)); }
+  .textLayer span, .textLayer br { color: transparent; position: absolute; white-space: pre; cursor: text; transform-origin: 0% 0%; user-select: text; }
+  .textLayer > :not(.markedContent), .textLayer .markedContent span:not(.markedContent) {
+    z-index: 1; --font-height: 0; font-size: calc(var(--text-scale-factor) * var(--font-height));
+    --scale-x: 1; --rotate: 0deg; transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv)); }
+  .textLayer .markedContent { display: contents; }
+  .textLayer span[role="img"] { user-select: none; cursor: default; }
+  .textLayer ::selection { background: #0050ff; }
+  .textLayer .endOfContent { display: block; position: absolute; inset: 100% 0 0; z-index: -1; cursor: default; user-select: none; }
+  .textLayer .endOfContent.active { top: 0; }
+  body.drawing .textLayer { pointer-events: none; }
+  .empty { color: var(--muted); text-align: center; margin-top: 15%; padding: 0 16px; }
+  /* text and image modes (ADR-043 §5) */
+  pre.text { margin: 0 auto; max-width: calc(900px * var(--zoom, 1)); padding: 16px; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: var(--radius);
+    white-space: pre-wrap; overflow-wrap: anywhere; font: calc(13px * var(--zoom, 1)) / 1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  pre.text mark { background: rgba(0,130,201,.18); color: inherit; outline: 2px solid var(--accent); border-radius: 2px; }
+  .passages { margin: 0 auto; max-width: calc(900px * var(--zoom, 1)); padding: 4px 20px; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: var(--radius); overflow-wrap: anywhere; }
+  .passages > p.note { color: var(--muted); font-size: 12px; margin: 8px 0; }
+  .passages section { cursor: pointer; border-radius: 2px; margin: 0 -8px; padding: 0 8px; }
+  .passages section:hover { background: rgba(0,130,201,.06); }
+  .passages section.sel { background: rgba(0,130,201,.12); outline: 2px solid var(--accent); }
+  .passages h1, .passages h2, .passages h3, .passages h4, .passages h5, .passages h6 { margin: 16px 0 8px; line-height: 1.25; }
+  .passages h1 { font-size: 1.5em; } .passages h2 { font-size: 1.3em; } .passages h3 { font-size: 1.15em; } .passages h4, .passages h5, .passages h6 { font-size: 1em; }
+  .passages p, .passages ul, .passages ol, .passages blockquote, .passages pre, .passages div.table { margin: 8px 0; }
+  .passages ul, .passages ol { padding-left: 24px; }
+  .passages blockquote { padding: 0 12px; border-left: 3px solid var(--border); color: var(--muted); }
+  .passages code { font: 12.5px/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; background: var(--panel); border-radius: 3px; padding: 0 3px; }
+  .passages pre { background: var(--panel); padding: 10px; border-radius: var(--radius); overflow: auto; white-space: pre-wrap; }
+  .passages pre code { padding: 0; background: none; }
+  .passages hr { border: 0; border-top: 1px solid var(--border); margin: 16px 0; }
+  .passages div.table { overflow-x: auto; }
+  .passages table { border-collapse: collapse; }
+  .passages th, .passages td { border: 1px solid var(--border); padding: 4px 8px; text-align: left; vertical-align: top; }
+  .passages em.img { color: var(--muted); }
+  img.image { display: block; margin: 0 auto; max-width: calc(100% * var(--zoom, 1)); height: auto; background: #fff; box-shadow: 0 1px 8px rgba(0,0,0,.25); }
+
+  /* ---- floating selection bar ---- */
+  #selbar { position: fixed; z-index: 30; display: flex; gap: 4px; align-items: center; padding: 4px; background: var(--bg); border: 1px solid var(--border); border-radius: calc(var(--radius) + 2px); box-shadow: var(--shadow); max-width: calc(100vw - 16px); }
+  #selbar[hidden] { display: none; }
+  #selbar .what { font-size: 12px; color: var(--muted); padding: 0 4px; white-space: nowrap; }
+  #selbar input { width: 220px; flex: 1; }
+
+  /* ---- drawer: overlay when narrow, docked when wide ---- */
+  #drawer { width: var(--drawer-w); max-width: 92%; display: flex; flex-direction: column; min-height: 0; background: var(--bg); border-left: 1px solid var(--border); }
+  #drawer[hidden] { display: none; }
+  body:not(.wide) #drawer { position: absolute; top: 0; right: 0; bottom: 0; z-index: 20; box-shadow: var(--shadow); }
+  #scrim { position: absolute; inset: 0; z-index: 19; background: rgba(0,0,0,.18); }
+  #scrim[hidden], body.wide #scrim { display: none; }
+  .tabs { display: flex; align-items: center; gap: 2px; padding: 6px 6px 0; border-bottom: 1px solid var(--border); }
+  .tabs button { border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: transparent; padding: 6px 10px; color: var(--muted); }
+  .tabs button[aria-selected="true"] { color: var(--fg); border-bottom-color: var(--accent); font-weight: 600; }
+  .tabs .x { margin-left: auto; }
+  .pane { flex: 1; overflow: auto; padding: 10px 12px; min-height: 0; }
+  .pane[hidden] { display: none; }
+  .pane h4 { margin: 4px 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  .hint { color: var(--muted); font-size: 12px; }
+  #groups { font-size: 12px; display: grid; gap: 4px; min-width: 0; margin-bottom: 10px; }
+  #groups details { border: 1px solid var(--border); border-radius: var(--radius); padding: 4px 8px; }
+  #groups summary { cursor: pointer; list-style: none; }
+  #groups label, #groups summary > span { display: flex; gap: 6px; align-items: baseline; cursor: pointer; }
+  #groups .term { margin: 3px 0 0 18px; color: var(--muted); }
+  #groups details, #groups label span { min-width: 0; }
+  #groups input { flex: none; margin: 0; }
+  #groups .rh { font-weight: 600; color: var(--fg); }
+  #groups .rb { display: flex; flex-wrap: wrap; gap: 4px; }
+  #groups .rb button { font-size: 12px; padding: 3px 8px; }
+  #groups .term span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .detect { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; margin-bottom: 10px; }
+  ul.items { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
+  ul.items li { display: flex; gap: 6px; align-items: center; padding: 5px 8px; border: 1px solid var(--border); border-radius: var(--radius); cursor: pointer; font-size: 12px; min-width: 0; }
+  ul.items li:hover { border-color: var(--accent); }
+  ul.items li .k { flex: none; width: 8px; height: 8px; border-radius: 2px; background: var(--danger); }
+  ul.items li .l { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  ul.items li button { padding: 0 6px; line-height: 1.4; }
+  #list { list-style: none; margin: 0; padding: 0; }
+  #list li { padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius); margin-bottom: 6px; cursor: pointer; }
+  #list li:hover { border-color: var(--accent); }
+  #list li.sel { border-color: var(--sel); box-shadow: 0 0 0 1px var(--sel); }
+  #list .m { font-size: 11px; color: var(--muted); }
+  #list .s { font-size: 12px; max-height: 3.9em; overflow: hidden; }
+  dl.info { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; margin: 0 0 10px; font-size: 12px; }
+  dl.info dt { color: var(--muted); }
+  dl.info dd { margin: 0; overflow-wrap: anywhere; }
+
+  /* ---- tray: only while something is staged or previewed ---- */
+  #tray { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; padding: 7px 10px; border-top: 1px solid var(--border); background: var(--panel); }
+  #tray[hidden] { display: none; }
+  #tray .msg { flex: 1; min-width: 160px; font-size: 12.5px; }
+  #tray.previewing { border-top: 2px solid var(--danger); }
+  #tray label { display: flex; gap: 6px; align-items: center; flex: 1 1 220px; min-width: 0; font-size: 12px; }
+  #tray label input { flex: 1; }
+  #toast { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); z-index: 25; max-width: min(560px, calc(100% - 24px)); display: flex; gap: 8px; align-items: center; padding: 7px 10px; font-size: 12.5px; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); }
+  #toast[hidden] { display: none; }
+  #toast.err { border-color: var(--danger); color: var(--danger); }
+  #toast button { padding: 2px 8px; }
+</style>
+</head>
+<body>
+<header id="bar">
+  <div class="t"><span id="title" title="">Waiting for document…</span><span id="status"></span></div>
+  <div class="seg" id="tools" role="group" aria-label="Tool"></div>
+  <div class="zoom">
+    <button class="ghost" id="zoomOut" title="Zoom out" aria-label="Zoom out">−</button>
+    <span id="zoomLevel">100%</span>
+    <button class="ghost" id="zoomIn" title="Zoom in" aria-label="Zoom in">+</button>
+  </div>
+  <button class="ghost" id="openLink" hidden title="Open in Nextcloud" aria-label="Open in Nextcloud">↗</button>
+  <button class="ghost" id="fullscreen" hidden title="Toggle fullscreen" aria-label="Toggle fullscreen">⤢</button>
+  <button id="drawerBtn" title="Changes, passages and file info" aria-label="Open the side drawer" aria-expanded="false">☰<span class="badge" id="badge" hidden></span></button>
+</header>
+<main>
+  <div id="pages"><div class="empty">The document will appear here.</div></div>
+  <div id="scrim" hidden></div>
+  <aside id="drawer" hidden>
+    <div class="tabs" role="tablist">
+      <button role="tab" data-tab="changes" aria-selected="true">Changes</button>
+      <button role="tab" data-tab="passages" aria-selected="false">Passages</button>
+      <button role="tab" data-tab="info" aria-selected="false">Info</button>
+      <button class="ghost x" id="drawerClose" title="Close" aria-label="Close the drawer">✕</button>
+    </div>
+    <section class="pane" data-pane="changes">
+      <div class="detect" id="detectRow" hidden>
+        <button id="detect" title="Find names, addresses, emails, phone and NI numbers in this file and propose them for redaction">Find personal data</button>
+        <span class="hint" id="detectNote"></span>
+      </div>
+      <div id="groups" hidden></div>
+      <div id="mine"></div>
+      <p class="hint" id="changesEmpty">Nothing staged yet. Pick <b>Redact</b> in the toolbar and drag a box, or select text and choose <b>Redact</b>.</p>
+    </section>
+    <section class="pane" data-pane="passages" hidden>
+      <p class="hint">The indexed passages of this file. Click one to select it on the page.</p>
+      <ul id="list"></ul>
+    </section>
+    <section class="pane" data-pane="info" hidden>
+      <dl class="info" id="info"></dl>
+      <p class="hint">Saving writes a <b>new copy</b> beside the original; the original file is never changed. Redacted text is removed from the copy, not just covered.</p>
+    </section>
+  </aside>
+  <div id="toast" role="status" hidden><span id="toastText"></span><button id="toastAction" hidden></button><button class="ghost" id="toastClose" aria-label="Dismiss">✕</button></div>
+</main>
+<div id="selbar" hidden role="toolbar" aria-label="Selection actions">
+  <span class="what" id="selWhat"></span>
+  <span id="selActions" style="display:contents">
+    <button class="primary" id="summarize">Summarize</button>
+    <button id="askOpen">Ask…</button>
+    <button id="stageSel" class="redact" title="Stage the selection for redaction">Redact</button>
+  </span>
+  <span id="askRow" hidden style="display:contents">
+    <input type="text" id="question" aria-label="Question about the selection" placeholder="Ask about the selection…">
+    <button class="primary" id="ask">Ask</button>
+  </span>
+  <button class="ghost" id="selClear" title="Clear the selection" aria-label="Clear the selection">✕</button>
+</div>
+<footer id="tray" hidden></footer>
+<script src="../_shared/bridge.js"></script>
+<script src="../_shared/markdown.js"></script>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+// pdf.js arrives as module scripts, which run after this classic one but before DOMContentLoaded.
+const pdfjsReady = document.readyState === "loading"
+  ? new Promise((resolve) => document.addEventListener("DOMContentLoaded", resolve, { once: true }))
+  : Promise.resolve();
+
+const b64ToBytes = (b64) => {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+};
+// Hands pdf.js its wasm decoders (see the application/wasm blocks in <head>) from the page
+// itself: a sandboxed view can't count on fetching them. A block the server didn't fill (the
+// file opened on its own) falls back to its data-src. Anything else (CMaps, standard fonts)
+// is refused, as the default factory would without URLs; pdf.js then degrades.
+const wasmBlocks = [...document.querySelectorAll('script[type="application/wasm"][data-src]')];
+class EmbeddedBinaryDataFactory {
+  async fetch({ kind, filename }) {
+    const el = kind === "wasmUrl" && wasmBlocks.find((s) => s.dataset.src.endsWith("/" + filename));
+    if (!el) throw new Error("no embedded " + kind + " for " + filename);
+    const b64 = el.textContent.trim();
+    if (b64) return b64ToBytes(b64);
+    // Not embedded by the server: on a sandboxed host this fetch usually fails, and scanned
+    // pages render blank. The pin holds here too: fetch rejects bytes that miss `integrity`.
+    console.warn("document viewer: " + filename + " is not embedded; fetching " + el.dataset.src);
+    const res = await fetch(el.dataset.src, { integrity: el.integrity });
+    if (!res.ok) throw new Error(filename + ": HTTP " + res.status);
+    return new Uint8Array(await res.arrayBuffer());
+  }
+}
+
+// ---- host bridge (apps/_shared/bridge.js, ADR-043 §8) ----------------------
+const { request, notify, callTool } = mcpBridge;
+const hostHandlers = {
+  "ui/notifications/tool-input": (p) => setStatus("Opening file " + (p.arguments?.file_id ?? "") + "…"),
+  "ui/notifications/tool-result": (p) => onToolResult(p).catch((err) => setStatus(err.message, true)),
+  "ui/notifications/tool-cancelled": (p) => setStatus("Cancelled: " + (p.reason || ""), true),
+  "ui/notifications/host-context-changed": (p) => applyContext(Object.assign(ctx, p)),
+};
+
+// ---- host context: theme, sizing, display mode ----------------------------
+let ctx = {};
+let hostCaps = {};  // hostCapabilities from ui/initialize (ADR-043 §3)
+const WIDE = 900;   // px of view width at which the drawer docks beside the page
+function applyContext(c) {
+  const root = document.documentElement;
+  if (c.theme) root.dataset.theme = c.theme;
+  for (const [k, v] of Object.entries(c.styles?.variables || {})) if (v) root.style.setProperty(k, v);
+  const dims = c.containerDimensions || {};
+  const h = c.displayMode === "fullscreen" ? window.innerHeight : (dims.height || Math.min(dims.maxHeight || 720, 720));
+  root.style.setProperty("--h", h + "px");
+  $("fullscreen").hidden = !(c.availableDisplayModes || []).includes("fullscreen");
+  layout();
+}
+function layout() {
+  const wide = window.innerWidth >= WIDE;
+  const was = document.body.classList.contains("wide");
+  document.body.classList.toggle("wide", wide);
+  if (wide !== was) syncDrawer();
+  placeSelbar();
+}
+window.addEventListener("resize", () => { if (ctx.displayMode === "fullscreen") applyContext(ctx); else layout(); });
+new ResizeObserver(() => {
+  notify("ui/notifications/size-changed", { width: document.body.offsetWidth, height: document.body.offsetHeight });
+}).observe(document.body);
+
+// ---- state ----------------------------------------------------------------
+// A tool either selects (passages, text) or draws a change of its `kind`. Adding an annotation
+// tool means: an entry here, a KINDS entry, and the matching server-side change kind.
+const TOOLS = [
+  { id: "select", label: "Select", title: "Select passages or text to ask about or stage" },
+  { id: "redact", label: "Redact", title: "Drag a box over anything to redact it", kind: "redact" },
+];
+const KINDS = { redact: { one: "redaction", many: "redactions", verb: "Redact" } };
+let doc = null;              // structuredContent from open_document
+let selected = new Set();    // chunk indexes (a selection, not a change)
+let textSel = null;          // {text, regions: [{page, bbox}]} dragged across the text layer
+let staged = [];             // changes: {kind, page, bbox, on, source: model|box|text|passage, term?, group?, label?}
+let tool = "select";
+let zoom = 1;
+let previewing = null;       // the changes shown in the current preview, or null
+let previewPdf = null;       // pdf.js document of the preview's changed pages
+let drawerOpen = false, drawerTab = "changes";
+
+// Proposals are reviewed by group with toggles; the user's own changes are listed one by one.
+const isProposal = (c) => c.source === "model" || c.source === "detect";
+const kindName = (k, n) => (KINDS[k] || { one: k, many: k + "s" })[n === 1 ? "one" : "many"];
+const activeChanges = () => staged.filter((c) => c.on !== false);
+function setStatus(text, err = false) { const s = $("status"); s.textContent = text; s.title = text; s.className = err ? "err" : ""; }
+let toastTimer = null;
+function toast(text, { err = false, action = null } = {}) {
+  clearTimeout(toastTimer);
+  $("toast").hidden = !text;
+  $("toast").className = err ? "err" : "";
+  $("toastText").textContent = text || "";
+  const a = $("toastAction");
+  a.hidden = !action;
+  if (action) { a.textContent = action.label; a.onclick = () => { action.run(); toast(""); }; }
+  if (text && !err) toastTimer = setTimeout(() => toast(""), action ? 12000 : 6000);
+}
+$("toastClose").onclick = () => toast("");
+const chunkById = (i) => doc.chunks.find((c) => c.index === i);
+function pageLabel(c) {
+  if (c.page == null) {
+    return "";
+  }
+  return c.page_end && c.page_end !== c.page ? "p" + c.page + "–" + c.page_end : "p" + c.page;
+}
+
+// ---- toolbar ------------------------------------------------------------------
+for (const t of TOOLS) {
+  const b = document.createElement("button");
+  b.textContent = t.label; b.title = t.title; b.dataset.tool = t.id;
+  if (t.kind) b.classList.add(t.kind);
+  b.onclick = () => setTool(t.id);
+  $("tools").append(b);
+}
+function setTool(id) {
+  tool = id;
+  for (const b of $("tools").children) b.setAttribute("aria-pressed", String(b.dataset.tool === id));
+  document.body.classList.toggle("drawing", !!currentTool().kind);
+}
+const currentTool = () => TOOLS.find((t) => t.id === tool) || TOOLS[0];
+setTool("select");
+
+// ---- drawer -------------------------------------------------------------------
+function openDrawer(tab) { if (tab) drawerTab = tab; drawerOpen = true; syncDrawer(); }
+function closeDrawer() { drawerOpen = false; syncDrawer(); }
+function syncDrawer() {
+  $("drawer").hidden = !drawerOpen;
+  $("scrim").hidden = !drawerOpen;
+  $("drawerBtn").setAttribute("aria-expanded", String(drawerOpen));
+  for (const b of document.querySelectorAll(".tabs [data-tab]")) b.setAttribute("aria-selected", String(b.dataset.tab === drawerTab));
+  for (const p of document.querySelectorAll(".pane")) p.hidden = p.dataset.pane !== drawerTab;
+}
+for (const b of document.querySelectorAll(".tabs [data-tab]")) b.onclick = () => openDrawer(b.dataset.tab);
+$("drawerBtn").onclick = () => (drawerOpen ? closeDrawer() : openDrawer());
+$("drawerClose").onclick = closeDrawer;
+$("openLink").onclick = () => request("ui/open-link", { url: $("openLink").dataset.url }).catch((err) => setStatus(err.message, true));
+$("scrim").onclick = closeDrawer;
+
+function showLaunchText(result, sc) {
+  $("pages").innerHTML = "";
+  const pre = document.createElement("pre");
+  pre.textContent = (result.content || []).map((c) => c.text || "").join("\n");
+  if (sc && !hostCaps.serverTools) setStatus("This host can't run the viewer; showing a summary.");
+  $("pages").append(pre);
+}
+// A pre-0.235 result (a replay, a test double) has no mode; it could only be a PDF or nothing.
+function withMode(sc) {
+  if (!("mode" in sc)) sc.mode = sc.mime_type === "application/pdf" ? "pdf" : null;
+  return sc;
+}
+async function onToolResult(result, reopening = false) {
+  if (result.isError) throw new Error((result.content || []).map((c) => c.text || "").join(" ") || "Tool failed");
+  const sc = result.structuredContent;
+  // openLinks is independent of serverTools, so the link works in the fallback too.
+  const link = hostCaps.openLinks && sc?.deep_link;
+  $("openLink").hidden = !link;
+  if (link) $("openLink").dataset.url = link;
+  // A host replaying a non-viewer result, or one that can't proxy tools/call
+  // (no hostCapabilities.serverTools): show the launch text, deep link included.
+  if (!sc || !Array.isArray(sc.chunks) || !hostCaps.serverTools) return showLaunchText(result, sc);
+  doc?.pdf?.loadingTask.destroy();   // pdf.js 6 destroys a document through its loading task
+  doc = withMode(sc); doc.reopened = reopening;
+  selected = new Set(); textSel = null; toast(""); endPreview(); setTool("select");
+  // Only PDFs can be redacted, so every other mode (text, image, or null: no preview)
+  // gets the same no-save controls as can.save false.
+  document.body.classList.toggle("readonly", doc.can?.save === false || doc.mode !== "pdf");
+  document.querySelector('[data-tab="passages"]').hidden = !doc.chunks.length;
+  if (!doc.chunks.length && drawerTab === "passages") drawerTab = "changes";
+  // Regions the model proposed (open_document redact_text=…): staged for review, never saved by the model.
+  staged = (sc.staged_regions || []).map((r) => ({ kind: "redact", page: r.page, bbox: r.bbox, term: r.term, group: r.group, on: true, source: "model" }));
+  $("title").textContent = doc.title || doc.path || "Document " + doc.file_id;
+  $("title").title = doc.path || "";
+  renderList(); renderInfo();
+  $("detectRow").hidden = !doc.detect_available || !/pdf/i.test((doc.mime_type || "") + (doc.path || ""));
+  $("detectNote").textContent = "";
+  if (staged.length) {
+    toast("The assistant proposed " + staged.length + " " + kindName("redact", staged.length) + " (red boxes).",
+      { action: { label: "Review", run: () => openDrawer("changes") } });
+    if (document.body.classList.contains("wide")) openDrawer("changes");
+  } else if (doc.focus_chunk != null && chunkById(doc.focus_chunk)) selected.add(doc.focus_chunk);
+  $("pages").scrollTop = 0;   // a new document starts at the top
+  await renderPages();
+  refresh();
+  if (staged.length) { const r = document.querySelector("rect.change"); if (r) scrollPagesTo(r); }
+  else if (doc.focus_chunk != null) scrollToChunk(doc.focus_chunk);
+  await loadOtherChunkPages();
+}
+
+// open_document sends the page of passages holding the focus (ADR-043 §5).
+// Fetch the rest from cursor 0, skipping that page, and redraw once at the end.
+async function loadOtherChunkPages() {
+  const opened = doc, page = doc.chunk_page;
+  if (!page || (page.start === 0 && page.next == null)) return;
+  const byIndex = new Map(doc.chunks.map((c) => [c.index, c]));
+  let cursor = 0;
+  try {
+    while (cursor != null) {
+      if (cursor === page.start) { cursor = page.next; continue; }
+      const r = (await callTool("sar_read_document_chunks", { file_id: doc.file_id, cursor })).structuredContent;
+      if (doc !== opened) return;   // another document was opened meanwhile
+      for (const c of r.chunks) if (!byIndex.has(c.index)) byIndex.set(c.index, c);
+      // A server that stops advancing would loop forever; stop on it instead.
+      cursor = r.next_cursor != null && r.next_cursor > cursor ? r.next_cursor : null;
+    }
+  } catch (e) {
+    if (doc === opened) toast("Only some passages loaded: " + e.message);
+  }
+  if (doc !== opened) return;
+  doc.chunks = [...byIndex.values()].sort((a, b) => a.index - b.index);
+  document.querySelectorAll(".page").forEach((card) => buildOverlay(card, +card.dataset.page));
+  if (document.querySelector(".passages")) { const top = $("pages").scrollTop; $("pages").replaceChildren(); renderPassages($("pages")); $("pages").scrollTop = top; }
+  renderList(); renderInfo(); refresh();
+}
+
+// ---- pages ------------------------------------------------------------------
+// Paged, etag-guarded read of the PDF or image (ADR-043 §5). A stale etag throws with
+// e.result.structuredContent.conflict set.
+async function readFileBytes() {
+  const parts = [];
+  let offset = 0, size = 1;
+  while (offset < size) {
+    const sc = (await callTool("sar_read_document_bytes", { file_id: doc.file_id, offset, etag: doc.etag })).structuredContent;
+    size = sc.size;
+    if (!sc.length) break;   // never loop on an empty page (an empty file is size 0)
+    parts.push(b64ToBytes(sc.data_b64));
+    offset += sc.length;
+    setStatus("Loading… " + Math.round((100 * offset) / size) + "%");
+  }
+  if (offset < size) throw new Error("Short read: got " + offset + " of " + size + " bytes. Reopen the file.");
+  const out = new Uint8Array(offset);
+  let at = 0;
+  for (const part of parts) { out.set(part, at); at += part.length; }
+  return out;
+}
+
+// The same for a text file, in characters; a stale etag throws the same way.
+async function readFileText() {
+  const parts = [];
+  let offset = 0, size = 1;
+  while (offset < size) {
+    const sc = (await callTool("sar_read_document_text", { file_id: doc.file_id, offset, etag: doc.etag })).structuredContent;
+    size = sc.size;
+    if (!sc.length) break;   // never loop on an empty page (an empty file is size 0)
+    parts.push(sc.text);
+    offset += sc.length;
+    setStatus("Loading… " + Math.round((100 * offset) / size) + "%");
+  }
+  if (offset < size) throw new Error("Short read: got " + offset + " of " + size + " characters. Reopen the file.");
+  doc.textSize = size;   // in code points, like the server; String.length counts UTF-16 units
+  return parts.join("");
+}
+
+// Text and image modes: one block, no pages. Text marks one passage at a time by its
+// offsets, which count code points like the server's (hence Array.from, not UTF-16 indexes).
+async function renderOther(host) {
+  const opened = doc;
+  setStatus("Loading…");
+  let content;
+  try {
+    content = doc.mode === "text" ? await readFileText() : await readFileBytes();
+  } catch (e) {
+    if (e.result?.structuredContent?.conflict) return reopenChanged();
+    throw e;
+  }
+  if (doc !== opened) return;   // another file was opened meanwhile
+  if (doc.mode === "text") {
+    doc.text = content;
+    const pre = document.createElement("pre");
+    pre.className = "text"; pre.textContent = content;
+    host.append(pre);
+    setStatus(doc.textSize + " characters");
+    return;
+  }
+  const img = document.createElement("img");
+  img.className = "image"; img.alt = doc.title || doc.path || "";
+  const url = URL.createObjectURL(new Blob([content], { type: doc.mime_type || "" }));
+  img.onload = () => URL.revokeObjectURL(url);
+  img.onerror = () => {
+    URL.revokeObjectURL(url);
+    host.innerHTML = '<div class="empty"></div>';
+    host.firstChild.textContent = "This image could not be shown (" + (doc.mime_type || "unknown type") + ").";
+  };
+  img.src = url;
+  host.append(img);
+  setStatus("");
+}
+function markText(i) {
+  const pre = document.querySelector("pre.text"), c = chunkById(i);
+  if (!pre || !c || c.start == null || c.end == null) return null;
+  doc.textPoints ??= Array.from(doc.text);
+  const pts = doc.textPoints, m = document.createElement("mark");
+  m.dataset.chunk = i; m.textContent = pts.slice(c.start, c.end).join("");
+  pre.replaceChildren(pts.slice(0, c.start).join(""), m, pts.slice(c.end).join(""));
+  return m;
+}
+
+// The file changed since it was opened. Reopen it once, clearing staged changes
+// (their geometry belongs to the old version); a second change in a row stops.
+// The flag lives on doc, so a fresh open from the host starts over.
+async function reopenChanged() {
+  if (doc.reopened) {
+    setStatus("This file keeps changing. Reopen it to see the latest version.", true);
+    return;
+  }
+  const n = activeChanges().length;
+  const args = { file_id: doc.file_id };
+  if (doc.focus_chunk != null) args.chunk_index = doc.focus_chunk;
+  await onToolResult(await callTool("sar_open_redaction", args), true);
+  if (n) toast("The file changed; " + n + " staged " + kindName("redact", n) + " cleared.");
+}
+
+// No page preview (e.g. .msg, .docx): show the indexed text, as the retired chunk viewer
+// did. Chunks overlap; each shows only what the previous one did not, by their code-point
+// offsets. Click a passage to select it, as in the passage list.
+function renderPassages(host) {
+  const box = document.createElement("div");
+  box.className = "passages";
+  const note = document.createElement("p");
+  note.className = "note";
+  note.textContent = "No page preview for " + (doc.mime_type || "this file type") + ". Showing the indexed text.";
+  box.append(note);
+  let prevEnd = null;
+  for (const c of doc.chunks) {
+    let text = c.text || "";
+    if (c.start != null && prevEnd != null && c.start < prevEnd) text = Array.from(text).slice(prevEnd - c.start).join("");
+    if (c.end != null) prevEnd = Math.max(prevEnd ?? 0, c.end);
+    if (!text.trim()) continue;
+    const sec = document.createElement("section");
+    sec.dataset.chunk = c.index;
+    mdRender.render(sec, text);
+    sec.onclick = () => toggle(c.index);
+    box.append(sec);
+  }
+  host.append(box);
+  setStatus(doc.chunks.length + (doc.chunks.length === 1 ? " passage" : " passages"));
+}
+
+const SVG = "http://www.w3.org/2000/svg";
+// preview: {pdf, pages}. Page i of preview.pdf replaces the original's page preview.pages[i-1].
+async function renderPages(preview) {
+  const host = $("pages");
+  const keep = [host.scrollLeft, host.scrollTop];   // preview/back/save re-render: stay on the same spot
+  host.innerHTML = ""; sizer.disconnect();
+  if (doc.mode === "text" || doc.mode === "image") return renderOther(host);
+  const isPdf = doc.mode === "pdf";
+  if (isPdf) await pdfjsReady;
+  if (!isPdf && doc.chunks.length) return renderPassages(host);
+  if (!isPdf || !window.pdfjsLib) {
+    host.innerHTML = '<div class="empty"></div>';
+    const where = doc.chunks.length ? " — the passages are in the drawer." : ".";
+    host.firstChild.textContent = (!isPdf ? "No page preview for " + (doc.mime_type || "this file type")
+                                          : "pdf.js could not be loaded (check the resource CSP)") + where;
+    setStatus("");
+    if (doc.chunks.length) openDrawer("passages");
+    return;
+  }
+  // The original is read once per opened version; preview, back and save reuse it.
+  const opened = doc;
+  let pdf = opened.pdf;
+  if (!pdf) {
+    setStatus("Loading…");
+    let bytes;
+    try {
+      bytes = await readFileBytes();
+    } catch (e) {
+      if (e.result?.structuredContent?.conflict) return reopenChanged();
+      throw e;
+    }
+    pdf = await loadPdf(bytes);
+    if (doc !== opened) { pdf.loadingTask.destroy(); return; }   // another file was opened meanwhile
+    opened.pdf = pdf;
+  }
+  const swap = new Map((preview?.pages || []).map((n, i) => [n, i + 1]));
+
+  // Lazy: lay out every page at its real aspect ratio, render a canvas only when it scrolls near.
+  const io = new IntersectionObserver((entries) => {
+    for (const e of entries) {
+      if (!e.isIntersecting) continue;
+      io.unobserve(e.target);
+      const n = +e.target.dataset.page;
+      const drawn = swap.has(n) ? drawPage(preview.pdf, e.target, swap.get(n)) : drawPage(pdf, e.target, n);
+      // A draw still running when its document is destroyed (Back, or another file) fails harmlessly.
+      drawn.catch((err) => console.debug("page " + n + " not drawn:", err));
+    }
+  }, { root: host, rootMargin: "600px" });
+  doc.page_count ??= pdf.numPages;  // unindexed files carry no count; the Info tab reads it
+  for (let n = 1; n <= pdf.numPages; n++) {
+    const page = await pdf.getPage(n);
+    const vp = page.getViewport({ scale: 1 });
+    const card = document.createElement("div");
+    card.className = "page"; card.dataset.page = n;
+    card.innerHTML = '<div class="ph">Page ' + n + '</div><div class="wrap"><canvas></canvas><svg viewBox="0 0 1 1" preserveAspectRatio="none"></svg><div class="textLayer"></div></div>';
+    const wrap = card.querySelector(".wrap");
+    wrap.style.aspectRatio = vp.width + " / " + vp.height;
+    wrap.dataset.pw = vp.width; sizer.observe(wrap);
+    host.append(card);
+    buildOverlay(card, n);
+    io.observe(card);
+  }
+  [host.scrollLeft, host.scrollTop] = keep;
+  setStatus(pdf.numPages + (pdf.numPages === 1 ? " page" : " pages"));
+}
+
+const loadPdf = (bytes) => pdfjsLib.getDocument({ data: bytes, BinaryDataFactory: EmbeddedBinaryDataFactory }).promise;
+
+async function drawPage(pdf, card, n) {
+  const page = await pdf.getPage(n);
+  const canvas = card.querySelector("canvas");
+  const scale = Math.min(2.5, (1100 * (window.devicePixelRatio || 1)) / page.getViewport({ scale: 1 }).width);
+  const vp = page.getViewport({ scale });
+  canvas.width = vp.width; canvas.height = vp.height;
+  await page.render({ canvasContext: canvas.getContext("2d"), viewport: vp }).promise;
+  const tl = card.querySelector(".textLayer");
+  // Spans are placed in % and sized from --total-scale-factor, which the sizer keeps current on zoom/resize.
+  const wrap = card.querySelector(".wrap");
+  wrap.style.setProperty("--total-scale-factor", wrap.clientWidth / +wrap.dataset.pw);
+  await new pdfjsLib.TextLayer({ textContentSource: page.streamTextContent(), container: tl, viewport: page.getViewport({ scale: 1 }) }).render();
+  const end = document.createElement("div"); end.className = "endOfContent"; tl.append(end);
+  // pdf.js's trick so a drag that leaves the text doesn't select the whole page
+  tl.addEventListener("mousedown", () => end.classList.add("active"));
+  document.addEventListener("mouseup", () => end.classList.remove("active"));
+}
+const sizer = new ResizeObserver((es) => { for (const e of es) e.target.style.setProperty("--total-scale-factor", e.contentRect.width / +e.target.dataset.pw); });
+
+function rectEl(cls, [x0, y0, x1, y1]) {
+  const r = document.createElementNS(SVG, "rect");
+  r.setAttribute("class", cls);
+  r.setAttribute("x", x0); r.setAttribute("y", y0);
+  r.setAttribute("width", Math.max(0, x1 - x0)); r.setAttribute("height", Math.max(0, y1 - y0));
+  return r;
+}
+function titled(el, text) { const t = document.createElementNS(SVG, "title"); t.textContent = text; el.append(t); return el; }
+
+function buildOverlay(card, n) {
+  const svg = card.querySelector("svg");
+  svg.replaceChildren();
+  for (const c of doc.chunks) {
+    if (c.page !== n) continue;
+    for (const b of c.bboxes || []) {
+      const r = titled(rectEl("chunk", b), "c" + c.index + ": " + (c.text || "").slice(0, 160));
+      r.dataset.chunk = c.index;
+      r.addEventListener("click", (e) => { e.stopPropagation(); toggle(c.index); });
+      svg.append(r);
+    }
+  }
+  staged.forEach((ch, i) => {
+    if (ch.page !== n || ch.on === false) return;
+    const r = titled(rectEl("change " + ch.kind, ch.bbox), changeLabel(ch) + " — click to remove");
+    r.dataset.change = i;
+    r.addEventListener("click", (e) => {
+      if (drawing) {
+        return;
+      }
+      e.stopPropagation();
+      removeChange(i);
+    });
+    svg.append(r);
+  });
+  for (const t of textSel?.regions || []) {
+    if (t.page !== n) continue;
+    const r = rectEl("tsel", t.bbox);
+    r.addEventListener("click", (e) => { e.stopPropagation(); clearSelection(); });
+    svg.append(r);
+  }
+}
+const redrawOverlays = () => document.querySelectorAll(".page").forEach((c) => buildOverlay(c, +c.dataset.page));
+
+// ---- changes ------------------------------------------------------------------
+function changeLabel(ch) {
+  const what = isProposal(ch) ? "“" + (ch.term || ch.group || "proposal") + "”"
+    : ch.source === "box" ? "Box"
+    : "“" + (ch.label || "selection") + "”";
+  return (KINDS[ch.kind]?.verb || ch.kind) + " " + what + " · p" + ch.page;
+}
+// Model proposals are switched off (they stay listed under their group); the user's own go.
+function removeChange(i) {
+  const ch = staged[i];
+  if (!ch) return;
+  if (isProposal(ch)) ch.on = false; else staged.splice(i, 1);
+  redrawOverlays(); refresh();
+}
+function stage(kind, regions, source, label) {
+  for (const { page, bbox } of regions) staged.push({ kind, page, bbox, on: true, source, label });
+  redrawOverlays(); refresh();
+}
+
+// ---- detected personal data (detect_personal_data) -------------------------------
+$("detect").onclick = async () => {
+  const b = $("detect");
+  b.disabled = true; b.textContent = "Finding…"; $("detectNote").textContent = "";
+  try {
+    const r = await callTool("sar_detect_personal_data", { file_id: doc.file_id });
+    const sc = r.structuredContent || {};
+    // A re-run replaces the last detection; the model's proposals and the user's own stay.
+    staged = staged.filter((c) => c.source !== "detect").concat((sc.staged_regions || []).map((x) =>
+      ({ kind: "redact", page: x.page, bbox: x.bbox, term: x.term, group: x.group, on: true, source: "detect" })));
+    const n = Object.keys(sc.groups || {}).length;
+    // Detection is best-effort (no scanned pages, dates of birth or IDs): say so, so an
+    // empty or short list is not read as "this document holds nothing else".
+    const more = sc.dropped_groups ? ` ${sc.dropped_groups} more did not fit and were left out.` : "";
+    $("detectNote").textContent = (n ? n + (n === 1 ? " group" : " groups") + " found — review below." : "Nothing found.")
+      + more + " Detection can miss things (scans, dates of birth, IDs): check the pages too.";
+    redrawOverlays(); refresh();
+  } catch (err) {
+    $("detectNote").textContent = err.message;
+  } finally { b.disabled = false; b.textContent = "Find personal data"; }
+};
+
+// ---- free-drawn changes (any tool with a kind) ----------------------------------
+let drawing = false;
+$("pages").addEventListener("pointerdown", (e) => {
+  const kind = currentTool().kind;
+  if (!kind || previewing) return;
+  const wrap = e.target.closest(".wrap");
+  if (!wrap) return;
+  e.preventDefault();
+  drawing = true;
+  const box = wrap.getBoundingClientRect();
+  const pt = (ev) => [Math.min(1, Math.max(0, (ev.clientX - box.left) / box.width)), Math.min(1, Math.max(0, (ev.clientY - box.top) / box.height))];
+  const start = pt(e);
+  const svg = wrap.querySelector("svg");
+  const ghost = rectEl("change " + kind, [...start, ...start]);
+  svg.append(ghost);
+  const norm = (a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])];
+  const move = (ev) => { const [x0, y0, x1, y1] = norm(start, pt(ev)); ghost.setAttribute("x", x0); ghost.setAttribute("y", y0); ghost.setAttribute("width", x1 - x0); ghost.setAttribute("height", y1 - y0); };
+  const up = (ev) => {
+    window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up);
+    drawing = false;
+    const bbox = norm(start, pt(ev));
+    ghost.remove();
+    if (bbox[2] - bbox[0] > 0.005 && bbox[3] - bbox[1] > 0.005) stage(kind, [{ page: +wrap.closest(".page").dataset.page, bbox }], "box");
+  };
+  window.addEventListener("pointermove", move); window.addEventListener("pointerup", up);
+});
+
+// ---- text selection (drag across the text layer) ---------------------------
+let selTimer = null;
+function selectionRegions(s) {
+  const text = s.toString().trim();
+  if (!text) return null;
+  const wraps = [...document.querySelectorAll(".wrap")].map((w) => [w, w.getBoundingClientRect()]);
+  const regions = [];
+  for (const r of s.getRangeAt(0).getClientRects()) {
+    if (r.width < 1 || r.height < 1) continue;
+    const cx = (r.left + r.right) / 2, cy = (r.top + r.bottom) / 2;
+    const hit = wraps.find(([, b]) => cx >= b.left && cx <= b.right && cy >= b.top && cy <= b.bottom);
+    if (!hit) continue;
+    const [w, b] = hit, page = +w.closest(".page").dataset.page;
+    const bbox = [(r.left - b.left) / b.width, (r.top - b.top) / b.height, (r.right - b.left) / b.width, (r.bottom - b.top) / b.height].map((v) => Math.min(1, Math.max(0, v)));
+    const last = regions[regions.length - 1];
+    // fragments of one line (and duplicate span boxes) merge into one box
+    if (last && last.page === page && Math.abs(last.bbox[1] - bbox[1]) < (bbox[3] - bbox[1]) / 2 && bbox[0] - last.bbox[2] < 0.02)
+      last.bbox = [Math.min(last.bbox[0], bbox[0]), Math.min(last.bbox[1], bbox[1]), Math.max(last.bbox[2], bbox[2]), Math.max(last.bbox[3], bbox[3])];
+    else regions.push({ page, bbox });
+  }
+  return regions.length ? { text, regions } : null;
+}
+document.addEventListener("selectionchange", () => {
+  const s = getSelection();
+  // only selections in the pages count; typing in the drawer or the bar keeps the last one
+  if (!s.rangeCount || s.isCollapsed || !$("pages").contains(s.anchorNode)) return;
+  clearTimeout(selTimer);
+  selTimer = setTimeout(() => { const t = selectionRegions(s); if (t) { textSel = t; redrawOverlays(); refresh(); } }, 250);
+});
+$("pages").addEventListener("click", (e) => {
+  if (drawing || !e.target.closest(".textLayer") || !getSelection().isCollapsed) return;
+  const r = document.elementsFromPoint(e.clientX, e.clientY).find((el) => el.matches("rect.tsel, rect.change, rect.chunk"));
+  if (r) r.dispatchEvent(new MouseEvent("click", { bubbles: true }));
+});
+$("pages").addEventListener("scroll", () => placeSelbar(), { passive: true });
+const pagesOf = (t) => [...new Set(t.regions.map((r) => r.page))].join(", ");
+
+// ---- selection bar --------------------------------------------------------------
+function clearSelection() {
+  selected.clear(); textSel = null; getSelection().removeAllRanges();
+  redrawOverlays(); refresh();
+}
+function selectionAnchor() {
+  if (textSel) {
+    const last = textSel.regions[textSel.regions.length - 1];
+    const wrap = document.querySelector('.page[data-page="' + last.page + '"] .wrap');
+    if (wrap) { const b = wrap.getBoundingClientRect(); return { left: b.left + last.bbox[0] * b.width, top: b.top + last.bbox[1] * b.height, bottom: b.top + last.bbox[3] * b.height }; }
+  }
+  const rects = [...document.querySelectorAll("rect.chunk.sel")];
+  if (rects.length) { const b = rects[rects.length - 1].getBoundingClientRect(); return { left: b.left, top: b.top, bottom: b.bottom }; }
+  return null;
+}
+function placeSelbar() {
+  const bar = $("selbar");
+  const has = !!doc && !previewing && (selected.size > 0 || !!textSel);
+  bar.hidden = !has;
+  if (!has) { $("askRow").hidden = true; $("selActions").hidden = false; return; }
+  const a = selectionAnchor(), pages = $("pages").getBoundingClientRect();
+  const w = bar.offsetWidth, h = bar.offsetHeight;
+  let top = a ? a.bottom + 6 : pages.top + 8;
+  if (a && top + h > pages.bottom - 4) top = a.top - h - 6;            // no room below: go above
+  top = Math.min(Math.max(top, pages.top + 4), pages.bottom - h - 4);   // keep it over the pages
+  const left = Math.min(Math.max((a ? a.left : pages.left + 8), 8), window.innerWidth - w - 8);
+  bar.style.top = top + "px"; bar.style.left = left + "px";
+}
+function selectionSummary() {
+  const parts = [selected.size && selected.size + (selected.size === 1 ? " passage" : " passages"), textSel && textSel.text.length + " chars"].filter(Boolean);
+  return parts.join(" + ");
+}
+function selectionRegionsForStaging() {
+  const out = [];
+  for (const i of selected) { const c = chunkById(i); for (const b of c.bboxes || []) out.push({ page: c.page, bbox: b }); }
+  return out.concat(textSel?.regions || []);
+}
+$("selClear").onclick = clearSelection;
+$("stageSel").onclick = () => {
+  const regions = selectionRegionsForStaging();
+  if (!regions.length) { toast("This passage has no page geometry to redact.", { err: true }); return; }
+  const label = (textSel?.text || [...selected].map((i) => chunkById(i).text || "").join(" ")).replace(/\s+/g, " ").slice(0, 60);
+  stage("redact", regions, textSel ? "text" : "passage", label);
+  clearSelection();
+  toast(regions.length + " " + kindName("redact", regions.length) + " staged.", { action: { label: "Review", run: () => openDrawer("changes") } });
+};
+$("askOpen").onclick = () => { $("selActions").hidden = true; $("askRow").hidden = false; placeSelbar(); $("question").focus(); };
+
+// ---- passage list ---------------------------------------------------------------
+function renderList() {
+  const ul = $("list");
+  ul.replaceChildren();
+  for (const c of doc.chunks) {
+    const li = document.createElement("li");
+    li.dataset.chunk = c.index;
+    const m = document.createElement("div"); m.className = "m";
+    m.textContent = ["c" + c.index, pageLabel(c), (c.bboxes || []).length ? "" : "no geometry"].filter(Boolean).join(" · ");
+    const s = document.createElement("div"); s.className = "s"; s.textContent = c.text || "";
+    li.append(m, s);
+    li.onclick = () => { toggle(c.index); scrollToChunk(c.index); if (!document.body.classList.contains("wide")) closeDrawer(); };
+    ul.append(li);
+  }
+}
+function renderInfo() {
+  const dl = $("info");
+  dl.replaceChildren();
+  const rows = [["File", doc.title || ""], ["Path", doc.path || ""], ["Pages", doc.page_count ?? "unknown"],
+    ["Passages", doc.chunks.length + (doc.chunks.length ? "" : " (not indexed yet)")], ["File id", doc.file_id]];
+  for (const [k, v] of rows) { const dt = document.createElement("dt"); dt.textContent = k; const dd = document.createElement("dd"); dd.textContent = String(v); dl.append(dt, dd); }
+}
+function toggle(i) { selected.has(i) ? selected.delete(i) : selected.add(i); refresh(); }
+// Centre `el` in the page pane only. (scrollIntoView would also scroll the host page around the iframe.)
+function scrollPagesTo(el, center = true) {
+  const host = $("pages"), r = el.getBoundingClientRect(), h = host.getBoundingClientRect();
+  host.scrollTo({
+    top: host.scrollTop + r.top - h.top - (center ? (h.height - r.height) / 2 : 0),
+    left: host.scrollLeft + r.left - h.left - (center ? (h.width - r.width) / 2 : 0),
+    behavior: "smooth",
+  });
+}
+function scrollToChunk(i) {
+  if (doc.mode === "text") { const m = markText(i); if (m) scrollPagesTo(m); return; }
+  const sec = document.querySelector('.passages section[data-chunk="' + i + '"]');
+  if (sec) { scrollPagesTo(sec, false); return; }
+  const r = document.querySelector('rect.chunk[data-chunk="' + i + '"]');
+  if (r) scrollPagesTo(r);
+  else { const c = chunkById(i); const card = c && document.querySelector('.page[data-page="' + c.page + '"]'); if (card) scrollPagesTo(card, false); }
+}
+function scrollToChange(ch) {
+  const i = staged.indexOf(ch);
+  const r = document.querySelector('rect.change[data-change="' + i + '"]');
+  if (r) { scrollPagesTo(r); r.classList.add("hl"); setTimeout(() => r.classList.remove("hl"), 1200); }
+  else { const card = document.querySelector('.page[data-page="' + ch.page + '"]'); if (card) scrollPagesTo(card, false); }
+}
+
+// ---- one refresh for everything that reflects state ---------------------------------
+let ctxTimer = null;
+function refresh() {
+  if (!doc) return;
+  document.querySelectorAll("[data-chunk]").forEach((el) => el.classList.toggle("sel", selected.has(+el.dataset.chunk)));
+  document.querySelectorAll("rect.chunk").forEach((el) => el.classList.toggle("focus", +el.dataset.chunk === doc.focus_chunk));
+  const n = activeChanges().length;
+  $("badge").hidden = n === 0; $("badge").textContent = String(n);
+  $("selWhat").textContent = selectionSummary();
+  placeSelbar();
+  renderChanges();
+  renderTray();
+  // Keep the model aware of what the user is pointing at; each call overwrites the last.
+  clearTimeout(ctxTimer);
+  ctxTimer = setTimeout(() => request("ui/update-model-context", {
+    content: [{ type: "text", text: (selected.size || textSel
+      ? "In the document viewer the user has selected this from \"" + (doc.title || doc.path) + "\" (file id " + doc.file_id + "):\n" + selectionText()
+      : "The user is viewing \"" + (doc.title || doc.path) + "\" (file id " + doc.file_id + ") with nothing selected.") + stagedSummary() }],
+    structuredContent: { file_id: doc.file_id, selected_chunks: [...selected], selected_text: textSel?.text ?? null,
+      staged_changes: activeChanges().map(({ kind, page, bbox, source }) => ({ kind, page, bbox, source })),
+      proposals: stagedTerms().map(([group, terms]) => ({ group, terms: terms.map(([term, ds]) => ({ term, regions: ds.length, on: ds.every((d) => d.on !== false) })) })) },
+  }).catch(() => {}), 400);
+}
+function selectionText() {
+  return [textSel && "[selected text, p. " + pagesOf(textSel) + "] " + textSel.text, selected.size && passagesText()].filter(Boolean).join("\n\n");
+}
+function stagedTerms() {
+  const groups = new Map();
+  for (const d of staged) {
+    if (!isProposal(d)) continue;
+    const g = d.group || d.term, terms = groups.get(g) || groups.set(g, new Map()).get(g);
+    (terms.get(d.term || g) || terms.set(d.term || g, []).get(d.term || g)).push(d);
+  }
+  return [...groups].map(([g, terms]) => [g, [...terms]]);
+}
+function stagedSummary() {
+  const on = [], off = [];
+  for (const [g, terms] of stagedTerms()) for (const [t, ds] of terms) (ds.every((d) => d.on !== false) ? on : off).push((g === t ? "" : g + ": ") + "\"" + t + "\"");
+  const mine = staged.filter((c) => !isProposal(c));
+  if (!on.length && !off.length && !mine.length) {
+    return "";
+  }
+  const offPart = off.length ? ". Turned off by the reviewer (do not redact): " + off.join("; ") : "";
+  const minePart = mine.length ? ". The reviewer also staged " + mine.length + " change(s) of their own" : "";
+  return "\n\nProposed redactions the reviewer has enabled: " + (on.join("; ") || "none") + offPart + minePart + ".";
+}
+function reviewButton({ label, set, groups: names }) {
+  const want = new Set((names || []).map((n) => String(n).toLowerCase()));
+  const b = document.createElement("button");
+  b.textContent = String(label || "").slice(0, 40);
+  b.onclick = () => {
+    for (const d of staged) {
+      if (!isProposal(d)) continue;
+      const hit = want.has(String(d.group || d.term).toLowerCase());
+      if (set === "only") d.on = hit;
+      else if (hit) d.on = set === "on";
+    }
+    redrawOverlays(); refresh();
+  };
+  return b;
+}
+function renderChanges() {
+  const box = $("groups"), groups = stagedTerms();
+  box.hidden = !groups.length;
+  const open = new Set([...box.querySelectorAll("details[open]")].map((e) => e.dataset.g));
+  box.replaceChildren();
+  if (groups.length) {
+    const review = doc.review || {};
+    const h = document.createElement("h4"); h.textContent = String(review.heading || (staged.some((d) => d.source === "model") ? "Proposed by the assistant" : "Detected personal data")).slice(0, 60); box.append(h);
+    const buttons = (Array.isArray(review.buttons) ? review.buttons : []).filter((b) => ["on", "off", "only"].includes(b?.set) && b.label).slice(0, 6);
+    if (buttons.length) { const row = document.createElement("div"); row.className = "rb"; row.append(...buttons.map(reviewButton)); box.append(row); }
+  }
+  const toggleAll = (ds) => (e) => {
+    for (const d of ds) {
+      d.on = e.target.checked;
+    }
+    redrawOverlays();
+    refresh();
+  };
+  const check = (ds, label, cls) => {
+    const l = document.createElement(cls ? "label" : "span"); if (cls) l.className = cls;   // group rows: name click expands, only the box toggles
+    const c = document.createElement("input"); c.type = "checkbox";
+    const n = ds.filter((d) => d.on !== false).length;
+    c.checked = n === ds.length; c.indeterminate = n > 0 && n < ds.length;
+    c.onchange = toggleAll(ds); c.onclick = (e) => e.stopPropagation();
+    const t = document.createElement("span"); t.textContent = label + " (" + ds.length + ")"; t.title = label;
+    l.append(c, t);
+    return l;
+  };
+  for (const [g, terms] of groups) {
+    const det = document.createElement("details"); det.dataset.g = g; det.open = open.has(g);
+    const sum = document.createElement("summary");
+    sum.append(check(terms.flatMap(([, ds]) => ds), g));
+    det.append(sum);
+    if (!(terms.length === 1 && terms[0][0] === g)) for (const [t, ds] of terms) det.append(check(ds, t, "term"));
+    box.append(det);
+  }
+  const mine = staged.filter((c) => !isProposal(c));
+  const wrap = $("mine");
+  wrap.replaceChildren();
+  if (mine.length) {
+    const h = document.createElement("h4"); h.textContent = "Added by you"; wrap.append(h);
+    const ul = document.createElement("ul"); ul.className = "items";
+    for (const ch of mine) {
+      const li = document.createElement("li");
+      const k = document.createElement("span"); k.className = "k";
+      const l = document.createElement("span"); l.className = "l"; l.textContent = changeLabel(ch); l.title = l.textContent;
+      const x = document.createElement("button"); x.className = "ghost"; x.textContent = "✕"; x.title = "Remove"; x.setAttribute("aria-label", "Remove");
+      x.onclick = (e) => { e.stopPropagation(); removeChange(staged.indexOf(ch)); };
+      li.onclick = () => { scrollToChange(ch); if (!document.body.classList.contains("wide")) closeDrawer(); };
+      li.append(k, l, x); ul.append(li);
+    }
+    wrap.append(ul);
+  }
+  $("changesEmpty").hidden = groups.length > 0 || mine.length > 0;
+}
+function passagesText() {
+  return [...selected].sort((a, b) => a - b).map((i) => { const c = chunkById(i); return "[c" + i + " " + pageLabel(c) + "] " + (c.text || ""); }).join("\n\n");
+}
+
+// ---- Summarize / Ask → ui/message (the host's model answers) -----------------
+async function sendMessage(text) {
+  try {
+    await request("ui/message", { role: "user", content: [{ type: "text", text }] });
+    toast("Sent to the assistant.");
+  } catch (err) { toast("Could not send: " + err.message, { err: true }); }
+}
+const docRef = () => "\"" + (doc.title || doc.path) + "\" (" + doc.path + ", file id " + doc.file_id + ")";
+$("summarize").onclick = () => {
+  if (!doc) return;
+  sendMessage(selected.size || textSel
+    ? "Summarize this selection from " + docRef() + ":\n\n" + selectionText()
+    : "Summarize the document " + docRef() + ".");
+};
+$("ask").onclick = () => {
+  const q = $("question").value.trim();
+  if (!doc || !q) return;
+  sendMessage(q + (selected.size || textSel ? "\n\nAbout this selection from " + docRef() + ":\n\n" + selectionText() : "\n\n(About the document " + docRef() + ".)"));
+  $("question").value = "";
+  $("askRow").hidden = true; $("selActions").hidden = false; placeSelbar();
+};
+$("question").addEventListener("keydown", (e) => { if (e.key === "Enter") $("ask").click(); });
+
+// ---- tray: staged → Preview (nothing written) → Save copy | Back ----------------------
+function countsText(changes) {
+  const counts = {};
+  for (const c of changes) counts[c.kind] = (counts[c.kind] || 0) + 1;
+  return Object.entries(counts).map(([k, n]) => n + " " + kindName(k, n)).join(", ");
+}
+function renderTray() {
+  const tray = $("tray"), n = activeChanges().length;
+  tray.classList.toggle("previewing", !!previewing);
+  tray.hidden = !previewing && n === 0;
+  if (tray.hidden) { tray.dataset.mode = ""; return; }
+  if (previewing && tray.dataset.mode === "preview") return;   // keep the name being typed
+  tray.replaceChildren();
+  tray.dataset.mode = previewing ? "preview" : "staged";
+  const msg = document.createElement("span"); msg.className = "msg"; msg.id = "trayMsg";
+  if (!previewing) {
+    msg.textContent = countsText(activeChanges()) + " staged";
+    const review = button("Review", () => openDrawer("changes"));
+    const discard = button("Discard", discardAll);
+    const preview = button("Preview", startPreview, "danger");
+    tray.append(msg, review, discard, preview);
+    return;
+  }
+  const b = document.createElement("b"); b.textContent = "Preview — not saved. ";
+  msg.append(b, countsText(previewing) + ". The original is not changed.");
+  if (doc?.can?.save === false) {
+    const note = document.createElement("span"); note.className = "msg"; note.textContent = "Saving a copy needs write access.";
+    tray.append(msg, note, button("Back", backFromPreview));
+    return;
+  }
+  const label = document.createElement("label"); label.textContent = "Save as ";
+  const name = document.createElement("input"); name.type = "text"; name.id = "saveName"; name.spellcheck = false;
+  name.value = defaultCopyName(); name.addEventListener("input", () => { nameEdited = true; });
+  label.append(name);
+  tray.append(msg, label, button("Back", backFromPreview), button("Save copy", save, "danger"));
+}
+function button(text, onclick, cls) { const b = document.createElement("button"); b.textContent = text; b.onclick = onclick; if (cls) b.className = cls; return b; }
+function discardAll() {
+  const n = activeChanges().length;
+  staged = [];
+  redrawOverlays(); refresh();
+  toast("Discarded " + n + " staged change(s).");
+}
+function endPreview() {
+  previewing = null; previewPdf?.loadingTask.destroy(); previewPdf = null;
+  document.body.classList.remove("previewing"); renderTray();
+}
+
+const wireChanges = (list) => list.map(({ kind, page, bbox }) => ({ kind, page, bbox }));
+async function startPreview() {
+  const changes = wireChanges(activeChanges());
+  if (!changes.length) return;
+  clearSelection(); setStatus("Preparing preview…"); toast("");
+  try {
+    const opened = doc;
+    const sc = (await callTool("sar_preview_changes", { file_id: doc.file_id, changes, etag: doc.etag })).structuredContent;
+    const pdf = await loadPdf(b64ToBytes(sc.data_b64));
+    if (doc !== opened) { pdf.loadingTask.destroy(); return; }   // another file was opened meanwhile
+    previewing = changes; previewPdf = pdf; nameEdited = false;
+    document.body.classList.add("previewing");
+    renderTray();
+    await renderPages({ pdf, pages: sc.pages });
+    setStatus("Preview");
+  } catch (err) {
+    endPreview(); setStatus("");
+    if (err.result?.structuredContent?.conflict) return reopenChanged();
+    toast("Preview failed: " + err.message, { err: true }); refresh();
+  }
+}
+async function backFromPreview() { endPreview(); await renderPages(); refresh(); toast("Preview closed; nothing was saved."); }
+// "<stem>-redacted.pdf"; the server numbers it (-v2, …) if taken, unless the user typed a name.
+let nameEdited = false;
+const defaultCopyName = () => (doc.path || doc.title || "document.pdf").split("/").pop().replace(/(\.pdf)?$/i, "-redacted.pdf");
+async function save() {
+  const changes = previewing, name = ($("saveName")?.value || "").trim();
+  if (nameEdited && !name) { toast("Enter a name for the copy.", { err: true }); return; }
+  for (const b of $("tray").querySelectorAll("button")) b.disabled = true;
+  setStatus("Saving…");
+  try {
+    const args = { file_id: doc.file_id, changes, etag: doc.etag };
+    if (nameEdited) args.name = name;
+    const r = await callTool("sar_apply_changes", args);
+    const out = r.structuredContent || {};
+    selected.clear(); staged = []; textSel = null;
+    endPreview(); await renderPages(); refresh();
+    toast("Saved a copy as " + (out.path || name) + " (" + countsText(changes) + "). The original " + (doc.path || "document") + " is unchanged.");
+    request("ui/update-model-context", { content: [{ type: "text", text: "The user saved a copy of " + docRef() + " as "
+      + (out.path || name) + " (file id " + out.file_id + ", " + countsText(changes) + ") for external sharing. The original is unchanged." }] }).catch(() => {});
+  } catch (err) {
+    setStatus(""); toast("Save failed: " + err.message, { err: true });
+    for (const b of $("tray").querySelectorAll("button")) b.disabled = false;
+  }
+}
+
+// ---- zoom / fullscreen / keys ---------------------------------------------------------
+function setZoom(z) {
+  zoom = Math.min(3, Math.max(0.5, z));
+  document.documentElement.style.setProperty("--zoom", zoom);
+  $("zoomLevel").textContent = Math.round(zoom * 100) + "%";
+  requestAnimationFrame(placeSelbar);
+}
+$("zoomIn").onclick = () => setZoom(zoom + 0.25);
+$("zoomOut").onclick = () => setZoom(zoom - 0.25);
+$("fullscreen").onclick = async () => {
+  try {
+    const r = await request("ui/request-display-mode", { mode: ctx.displayMode === "fullscreen" ? "inline" : "fullscreen" });
+    applyContext(Object.assign(ctx, { displayMode: r.mode }));
+  } catch (err) { setStatus(err.message, true); }
+};
+document.addEventListener("keydown", (e) => {
+  if (e.key !== "Escape") return;
+  if (!$("askRow").hidden) { $("askRow").hidden = true; $("selActions").hidden = false; placeSelbar(); }
+  else if (selected.size || textSel) clearSelection();
+  else if (drawerOpen && !document.body.classList.contains("wide")) closeDrawer();
+  else if (tool !== "select") setTool("select");
+});
+
+// ---- handshake -------------------------------------------------------------
+layout();
+mcpBridge.connect(
+  { name: "sar-redaction-viewer", version: "0.1.0" },
+  { availableDisplayModes: ["inline", "fullscreen"] },
+  hostHandlers,
+  (init) => {
+    ctx = init.hostContext || {};
+    hostCaps = init.hostCapabilities || {};
+    applyContext(ctx);
+  },
+).catch((err) => setStatus("Host handshake failed: " + err.message, true));
+</script>
+</body>
+</html>

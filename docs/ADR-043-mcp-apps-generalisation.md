@@ -25,8 +25,8 @@ extension (apps spec 2026-01-26) via the python-sdk's `mcp.server.apps.Apps`:
 | Piece | Where | Role |
 |---|---|---|
 | View | `ui://nextcloud-mcp/document-viewer.html` (`apps/document_viewer/view.html`) | ~1,000 lines of HTML/JS, pdf.js and its wasm inlined at serve time (~2 MB) |
-| Launch tool | `open_document` (model-visible) | Returns the page of chunk geometry holding the focus (by `chunk_index` or offsets), staged changes, etag |
-| App tools | `read_document_bytes`, `read_document_text`, `read_document_chunks`, `detect_personal_data`, `preview_changes`, `apply_changes` (`visibility=["app"]`) | Called only by the view, through the host |
+| Launch tool | `open_document` (model-visible) | Returns the page of chunk geometry holding the focus (by `chunk_index` or offsets), and the etag |
+| App tools | `read_document_bytes`, `read_document_text`, `read_document_chunks` (`visibility=["app"]`) | Called only by the view, through the host. Detection, preview and saving a redacted copy moved to the SAR plugin's redaction viewer (ADR-044 §7); the sections below that discuss them now apply to its `sar_` tools |
 | Scopes metadata | `_meta["nextcloud-mcp/scopes"]` on each tool and the view | Lets a host proxy mint a per-call token |
 | Registration | `_app_extensions()` in `app.py` | When the semantic extra is installed; without vector sync it renders without passages |
 

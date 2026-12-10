@@ -41,6 +41,7 @@ from nextcloud_mcp_sar.models import (
     SarQueryIn,
     SarSearchFilters,
 )
+from nextcloud_mcp_sar.redaction import get_ner_client
 from nextcloud_mcp_server.plugin_api import (
     NextcloudClient,
     authenticate,
@@ -50,7 +51,6 @@ from nextcloud_mcp_server.plugin_api import (
     sanitize_error_for_client,
     unified_search,
 )
-from nextcloud_mcp_server.redaction import get_ner_client
 
 logger = logging.getLogger(__name__)
 

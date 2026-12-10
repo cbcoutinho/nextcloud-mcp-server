@@ -50,14 +50,14 @@ from typing import Any
 
 import anyio
 
-from nextcloud_mcp_server.plugin_api import build_gateway_token_provider
-from nextcloud_mcp_server.providers.ner import (
+from nextcloud_mcp_sar.ner import (
     ADDRESS_LABEL,
     PERSON_LABEL,
     NerClient,
     windows,
 )
-from nextcloud_mcp_server.redaction.settings import ner_endpoint, ner_settings
+from nextcloud_mcp_sar.redaction.settings import ner_endpoint, ner_settings
+from nextcloud_mcp_server.plugin_api import build_gateway_token_provider
 
 PERSON = "PERSON"
 ADDRESS = "ADDRESS"
@@ -196,7 +196,7 @@ def _reset_ner_state() -> None:
 
 async def get_ner_client(settings: Any) -> NerClient:
     """The shared NER client. Call only when redaction is available
-    (:func:`~nextcloud_mcp_server.redaction.settings.redaction_available`)."""
+    (:func:`~nextcloud_mcp_sar.redaction.settings.redaction_available`)."""
     global _client, _client_lock
     url = ner_endpoint(settings)
     if url is None:
