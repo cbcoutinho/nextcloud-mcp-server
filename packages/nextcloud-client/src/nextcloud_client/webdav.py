@@ -2338,6 +2338,52 @@ class WebDAVClient(BaseNextcloudClient):
                     return text
         return None
 
+    async def get_quota(self, path: str = "") -> dict[str, int | None]:
+        """Return the raw quota properties of ``path`` (the files root when empty).
+
+        A Depth-0 ``PROPFIND`` for ``d:quota-used-bytes`` and
+        ``d:quota-available-bytes`` on the principal-scoped path. Returns
+        ``{"used_bytes": ..., "available_bytes": ...}`` with the integers as
+        Nextcloud sent them, so the negative sentinels in
+        ``quota-available-bytes`` (-1 not computed, -2 unknown, -3 unlimited)
+        are passed through untouched. A key is None when the property is
+        absent, sits in a non-200 ``propstat``, or is not an integer.
+
+        Raises:
+            HTTPStatusError: On a non-2xx response (401, 404, ...).
+        """
+        await self._ensure_principal_id()
+        webdav_path = self._webdav_path(path)
+        propfind_body = (
+            '<?xml version="1.0"?>'
+            '<d:propfind xmlns:d="DAV:">'
+            "<d:prop><d:quota-used-bytes/><d:quota-available-bytes/></d:prop>"
+            "</d:propfind>"
+        )
+        headers = {"Depth": "0", "Content-Type": _XML_CONTENT_TYPE}
+        response = await self._make_request(
+            "PROPFIND", webdav_path, content=propfind_body, headers=headers
+        )
+        response.raise_for_status()
+        root = ET.fromstring(response.content)
+        response_elem = root.find("{DAV:}response")
+        props = _dav_props_ok(response_elem) if response_elem is not None else {}
+
+        def _as_int(name: str) -> int | None:
+            raw = props.get(name)
+            if not raw:
+                return None
+            try:
+                return int(raw)
+            except ValueError:
+                logger.debug("Non-integer %s %r for %r", name, raw, path)
+                return None
+
+        return {
+            "used_bytes": _as_int("quota-used-bytes"),
+            "available_bytes": _as_int("quota-available-bytes"),
+        }
+
     async def list_comments(
         self, file_id: int, *, limit: int = 20, offset: int = 0
     ) -> list[dict[str, Any]]:

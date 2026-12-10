@@ -447,6 +447,35 @@ class ListTrashResponse(BaseResponse):
     total_count: int = Field(description="Number of trashed items")
 
 
+QuotaState = Literal["limited", "unlimited", "unknown"]
+
+
+class GetQuotaResponse(BaseResponse):
+    """Storage used and left for the user (or the storage holding ``path``)."""
+
+    path: str = Field(description="Path the quota was read for ('' for the root)")
+    used_bytes: int = Field(description="Bytes used on this storage")
+    available_bytes: int | None = Field(
+        None,
+        description=(
+            "Bytes still free under the quota. None when the quota is "
+            "unlimited or Nextcloud could not compute it (see quota_state)"
+        ),
+    )
+    quota_state: QuotaState = Field(
+        description=(
+            "'limited' when a quota applies and available_bytes is known, "
+            "'unlimited' when no quota is set, 'unknown' when Nextcloud "
+            "reported the free space as not computed or unknown"
+        )
+    )
+    used_human: str = Field(description="used_bytes in binary units, e.g. '1.5 GiB'")
+    available_human: str | None = Field(
+        None,
+        description="available_bytes in binary units; None when it is None",
+    )
+
+
 class RestoreFromTrashResponse(BaseResponse):
     """Outcome of restoring a trashed entry."""
 

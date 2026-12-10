@@ -335,6 +335,19 @@ async def test_listing_a_denied_folder_reads_as_not_found(
     client.webdav.list_directory.assert_not_called()
 
 
+async def test_get_quota_uses_the_navigable_check(settings, client, webdav_tools):
+    """A denied folder reads as missing; ancestors and the root are allowed."""
+    client.webdav.get_quota.return_value = {"used_bytes": 10, "available_bytes": -3}
+    with pytest.raises(ToolError, match=r"^File not found: 'Archive'$"):
+        await webdav_tools["nc_webdav_get_quota"](ctx=CTX, path="Archive")
+    client.webdav.get_quota.assert_not_called()
+
+    for path in ("", "Projects", ALLOWED_DIR):
+        result = await webdav_tools["nc_webdav_get_quota"](ctx=CTX, path=path)
+        assert result.path == path
+    assert client.webdav.get_quota.await_count == 3
+
+
 async def test_read_untagged_file_matches_missing_file_error(
     settings, client, webdav_tools
 ):

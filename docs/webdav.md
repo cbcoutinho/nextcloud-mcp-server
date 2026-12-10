@@ -22,6 +22,7 @@
 | `nc_webdav_diff_versions` | Show what changed between two versions of a text file (read-only) |
 | `nc_webdav_restore_version` | Roll a file back to an earlier version |
 | `nc_webdav_set_version_label` | Name, rename or un-name a file version |
+| `nc_webdav_get_quota` | Show how much storage is used and how much is left (`quota_state` is `limited`, `unlimited` or `unknown`); a folder on a share or external mount reports that storage's quota |
 
 ### Comparing File Versions
 

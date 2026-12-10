@@ -1978,6 +1978,7 @@ tag names to file paths and applies the following:
 | `nc_webdav_list_favorites` | Excluded files are filtered from results | Same |
 | `nc_webdav_find_by_tag_name` | Excluded files are filtered from results | Filtered |
 | Comment, version and tag tools | Raise `ToolError` (access denied) | "File not found" |
+| `nc_webdav_get_quota` | A non-empty `path` inside an excluded folder raises `ToolError` (access denied); the root is always answered | "File not found" unless allowed or a navigation ancestor; the root is always answered |
 | `nc_webdav_list_trash`, `nc_webdav_restore_from_trash` | Filtered / refused by original location | Filtered; restore answers like an unknown id |
 | `nc_share_*` | Not covered | Create and public link refused; list filtered; get, update and delete answer like an unknown share |
 | `nc_activity_list` | An activity naming any excluded file (in `objects`, `object_name` or its rich subject) is left out whole; `excluded_count` says how many | Same, for any file outside the allowlist |

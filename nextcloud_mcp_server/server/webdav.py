@@ -50,6 +50,7 @@ from nextcloud_mcp_server.models.webdav import (
     FilesByTagResponse,
     FileTagsResponse,
     FileVersion,
+    GetQuotaResponse,
     GrepContextLine,
     GrepFileMatch,
     GrepFileResponse,
@@ -57,6 +58,7 @@ from nextcloud_mcp_server.models.webdav import (
     ListTrashResponse,
     ListVersionsResponse,
     ParseStatus,
+    QuotaState,
     ReadVersionResponse,
     RestoreFromTrashResponse,
     RestoreVersionResponse,
@@ -78,6 +80,7 @@ from nextcloud_mcp_server.server.webdav_download import (
     configure_webdav_download_tools,
 )
 from nextcloud_mcp_server.server.webdav_image import configure_webdav_image_tools
+from nextcloud_mcp_server.utils.sizes import format_bytes
 from nextcloud_mcp_server.utils.text_edit import (
     EditError,
     GrepQueryError,
@@ -452,6 +455,23 @@ async def _access_policy(client: "NextcloudClient") -> FileAccessPolicy:
     """
     excluded = await get_excluded_file_paths(client.webdav)
     return await file_access_policy(client.webdav, excluded)
+
+
+#: Nextcloud's ``quota-available-bytes`` sentinel for "no quota set". The
+#: other negative values (-1 not computed, -2 unknown) mean "unknown".
+_QUOTA_UNLIMITED = -3
+
+
+def _quota_state(available: int) -> tuple[QuotaState, int | None]:
+    """Map a raw ``quota-available-bytes`` to ``(quota_state, available_bytes)``.
+
+    A negative value is a sentinel, never a byte count, so it maps to None.
+    """
+    if available >= 0:
+        return "limited", available
+    if available == _QUOTA_UNLIMITED:
+        return "unlimited", None
+    return "unknown", None
 
 
 def _refuse_protected_tag(tag: str) -> None:
@@ -2170,6 +2190,53 @@ def configure_webdav_tools(mcp: MCPServer):
             for item in items
         ]
         return ListTrashResponse(items=entries, total_count=len(entries))
+
+    @mcp.tool(
+        title="Get Storage Quota",
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
+    )
+    @require_scopes("files.read")
+    @instrument_tool
+    async def nc_webdav_get_quota(ctx: Context, path: str = "") -> GetQuotaResponse:
+        """Tell how much storage space is used and how much is left.
+
+        With no path, answers for the user's own files. For a subfolder that
+        lives on another storage (a share or an external mount), Nextcloud
+        reports that storage's quota instead of the user's.
+
+        ``quota_state`` is "limited" when a quota applies (``available_bytes``
+        is then the free space), "unlimited" when none is set, and "unknown"
+        when Nextcloud could not compute the free space. ``available_bytes``
+        is null in the last two cases.
+
+        Args:
+            path: Folder to read the quota of (empty string for the root)
+        """
+        client = await get_client(ctx)
+        if path:
+            policy = await _access_policy(client)
+            policy.check(path, navigable=True)
+
+        quota = await client.webdav.get_quota(path)
+        used = quota.get("used_bytes")
+        available = quota.get("available_bytes")
+        # A 2xx answer without the property is not an HTTP error, so
+        # friendly_tool_error would not cover it.
+        if used is None:
+            raise ToolError(f"Nextcloud returned no quota-used-bytes for {path!r}")
+        if available is None:
+            raise ToolError(f"Nextcloud returned no quota-available-bytes for {path!r}")
+        state, free = _quota_state(available)
+        return GetQuotaResponse(
+            path=path,
+            used_bytes=used,
+            available_bytes=free,
+            quota_state=state,
+            # Usage is never negative in practice; the clamp keeps the
+            # helper from raising if a server ever sent one.
+            used_human=format_bytes(max(used, 0)),
+            available_human=format_bytes(free) if free is not None else None,
+        )
 
     @mcp.tool(
         title="Restore From Trash",
