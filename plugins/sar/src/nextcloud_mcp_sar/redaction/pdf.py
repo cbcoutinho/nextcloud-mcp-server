@@ -7,7 +7,7 @@ page space, the way a viewer draws the page. Every PyMuPDF call runs under
 functions to a worker thread.
 
 pymupdf is imported here at module level, so this submodule stays off the core
-import path: ``nextcloud_mcp_server.redaction`` never imports it eagerly.
+import path: ``nextcloud_mcp_sar.redaction`` never imports it eagerly.
 """
 
 from collections import Counter
@@ -18,8 +18,7 @@ from typing import Annotated, Any
 import pymupdf
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from nextcloud_mcp_server.plugin_api import pymupdf_serialized
-from nextcloud_mcp_server.redaction import (
+from nextcloud_mcp_sar.redaction import (
     ADDRESS,
     EMAIL,
     NI,
@@ -27,6 +26,7 @@ from nextcloud_mcp_server.redaction import (
     PHONE,
     Redactor,
 )
+from nextcloud_mcp_server.plugin_api import pymupdf_serialized
 
 MAX_TERM_CHARS = 200
 # pymupdf's PDF_REDACT_* values (set at runtime, so invisible to type checkers).

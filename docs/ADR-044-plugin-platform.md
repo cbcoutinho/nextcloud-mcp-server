@@ -256,7 +256,10 @@ allowlist. A host may still add one later; nothing here requires it.
   that removes them carries a `BREAKING CHANGE:` footer listing the tools,
   settings and scopes. The SAR tools keep their names: all are already
   `sar_`-prefixed (`sar_case_create`, `sar_case_get`, …), so moving them
-  renames nothing.
+  renames nothing. (Done in #2128: the redaction viewer is
+  `ui://sar/redaction-viewer.html`, launched by `sar_open_redaction`, with
+  `sar_detect_personal_data`, `sar_preview_changes` and `sar_apply_changes`.
+  It is served only with `SAR_ENABLED`.)
 - **They move to `plugins/sar/` in this repository** at the same time, so
   deployments that use SAR keep it by installing the plugin (`PLUGINS="sar"`).
   Later, the plugin moves to a separate repository; nothing in core changes

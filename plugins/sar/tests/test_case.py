@@ -23,8 +23,7 @@ from nextcloud_mcp_sar.models import (
     SarQueryIn,
     SarSearchFilters,
 )
-
-from nextcloud_mcp_server.providers.ner import NerError
+from nextcloud_mcp_sar.ner import NerError
 
 pytestmark = pytest.mark.unit
 

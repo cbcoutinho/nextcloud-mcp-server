@@ -323,9 +323,8 @@ def register_core_views() -> None:
     """Import every view package under ``apps/`` (``<view>/tools.py``), which
     registers its view and tools. Idempotent: an import runs once.
 
-    The views need the semantic extra installed (the document viewer: pymupdf
-    and the NER gateway client; the record viewer: the chunk-context fetchers),
-    but not vector sync enabled: without the index they render without passages.
+    The views need the semantic extra installed (the document viewer: pymupdf;
+    the record viewer: the chunk-context fetchers), but not vector sync enabled: without the index they render without passages.
     """
     for info in pkgutil.iter_modules(__path__):
         if not info.ispkg or info.name.startswith("_"):

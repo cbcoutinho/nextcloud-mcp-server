@@ -42,18 +42,18 @@ from nextcloud_mcp_sar.models import (
     SarFailedItem,
     SarItem,
 )
+from nextcloud_mcp_sar.ner import NerClient
+from nextcloud_mcp_sar.redaction import (
+    Redactor,
+    counts,
+    detect_entities,
+)
 from nextcloud_mcp_server.plugin_api import (
     NextcloudClient,
     NotProvisionedError,
     indexed_chunks,
     list_accessible_owners,
     resolve_background_client,
-)
-from nextcloud_mcp_server.providers.ner import NerClient
-from nextcloud_mcp_server.redaction import (
-    Redactor,
-    counts,
-    detect_entities,
 )
 
 logger = logging.getLogger(__name__)
@@ -308,11 +308,11 @@ def _select_text_pages(
     Unicode and be mostly free of images, since a name in a scan or in
     unmapped glyphs has no text to find and would survive.
     """
+    from nextcloud_mcp_sar.redaction.pdf import open_pdf  # noqa: PLC0415
     from nextcloud_mcp_server.plugin_api import (  # noqa: PLC0415
         page_image_coverage,
         pymupdf_serialized,
     )
-    from nextcloud_mcp_server.redaction.pdf import open_pdf  # noqa: PLC0415
 
     data = path.read_bytes()
     if not data.startswith(b"%PDF"):
@@ -355,7 +355,7 @@ def redact_original(
     success are the entities added to ``seen``. Pages are redacted one by
     one, as a hit across a page break cannot be located.
     """
-    from nextcloud_mcp_server.redaction.pdf import (  # noqa: PLC0415
+    from nextcloud_mcp_sar.redaction.pdf import (  # noqa: PLC0415
         MAX_TERM_CHARS,
         RedactTerm,
         Region,

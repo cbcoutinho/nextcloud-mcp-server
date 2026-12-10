@@ -31,6 +31,7 @@ from nextcloud_mcp_sar.models import (
     SarSearchFilters,
     SubjectList,
 )
+from nextcloud_mcp_sar.redaction import get_ner_client
 from nextcloud_mcp_server.plugin_api import (
     MAX_PATH_PREFIXES,
     SemanticSearchResponse,
@@ -40,7 +41,6 @@ from nextcloud_mcp_server.plugin_api import (
     require_scopes,
     semantic_search,
 )
-from nextcloud_mcp_server.redaction import get_ner_client
 
 _WRITE = ToolAnnotations(idempotent_hint=False, open_world_hint=True)
 _READ = ToolAnnotations(read_only_hint=True, open_world_hint=True)

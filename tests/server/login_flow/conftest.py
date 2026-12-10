@@ -405,6 +405,10 @@ async def nc_mcp_login_flow_client(
         """
         message = params.message
         logger.info("Elicitation received: %s...", message[:100])
+        schema = getattr(params, "requested_schema", None) or {}
+        if "confirm" in schema.get("properties", {}):
+            # A save prompt (sar_apply_changes): confirm, keeping the suggested name.
+            return ElicitResult(action="accept", content={"confirm": True})
 
         # Extract login URL from elicitation message
         for line in message.split("\n"):

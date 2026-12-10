@@ -38,8 +38,24 @@ if TYPE_CHECKING:
     from nextcloud_mcp_server.apps import inline_shared as inline_shared
     from nextcloud_mcp_server.apps import register_view as register_view
     from nextcloud_mcp_server.apps.document_viewer.tools import (
+        _resolve as resolve_file,  # noqa: F401
+    )
+    from nextcloud_mcp_server.apps.document_viewer.tools import (
         inline_pdfjs as inline_pdfjs,
     )
+    from nextcloud_mcp_server.apps.document_viewer.tools import (
+        open_document as open_document,
+    )
+    from nextcloud_mcp_server.apps.document_viewer.tools import (
+        read_document_bytes as read_document_bytes,
+    )
+    from nextcloud_mcp_server.apps.document_viewer.tools import (
+        read_document_chunks as read_document_chunks,
+    )
+    from nextcloud_mcp_server.apps.document_viewer.tools import (
+        read_document_text as read_document_text,
+    )
+    from nextcloud_mcp_server.auth import check_scopes as check_scopes
     from nextcloud_mcp_server.auth import require_scopes as require_scopes
     from nextcloud_mcp_server.context import get_client as get_client
     from nextcloud_mcp_server.document_processors._native_locks import (
@@ -80,6 +96,7 @@ if TYPE_CHECKING:
 
 _ACCESS_FILTER = "search.access_filter"
 _GATEWAY = "providers.gateway"
+_VIEWER = "apps.document_viewer.tools"
 
 # name -> (module, attribute). A public name may alias a private function
 # (sanitize_error_for_client, page_image_coverage) on purpose: the public name
@@ -97,7 +114,15 @@ _LAZY: dict[str, tuple[str, str]] = {
     "app_tool": ("apps", "app_tool"),
     "Launch": ("apps", "Launch"),
     "inline_shared": ("apps", "inline_shared"),
-    "inline_pdfjs": ("apps.document_viewer.tools", "inline_pdfjs"),
+    "inline_pdfjs": (_VIEWER, "inline_pdfjs"),
+    # The document viewer's reading tools, for a plugin view that reads documents
+    # (bind them to the view with app_tool), and its access-checked file lookup.
+    "open_document": (_VIEWER, "open_document"),
+    "read_document_chunks": (_VIEWER, "read_document_chunks"),
+    "read_document_bytes": (_VIEWER, "read_document_bytes"),
+    "read_document_text": (_VIEWER, "read_document_text"),
+    "resolve_file": (_VIEWER, "_resolve"),
+    "check_scopes": ("auth", "check_scopes"),
     # HTTP routes
     "authenticate": ("api.management", "authenticate"),
     "sanitize_error_for_client": ("api.management", "_sanitize_error_for_client"),

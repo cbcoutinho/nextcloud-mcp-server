@@ -11,13 +11,13 @@ import httpx2
 import pytest
 from hypothesis import event, example, given
 from hypothesis import strategies as st
-
-from nextcloud_mcp_server.providers.ner import (
+from nextcloud_mcp_sar.ner import (
     MAX_TEXT_CHARS,
     NerClient,
     NerError,
     windows,
 )
+
 from tests.strategies import fixed_draw_lists, fixed_draw_one_of, json_values
 
 pytestmark = pytest.mark.unit

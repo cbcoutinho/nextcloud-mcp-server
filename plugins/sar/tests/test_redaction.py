@@ -7,15 +7,14 @@ import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
 from nextcloud_mcp_sar import SarSettings, sar_available
-
-from nextcloud_mcp_server.redaction import (
+from nextcloud_mcp_sar.redaction import (
     _NOT_NAMES,
     Redactor,
     counts,
     detect_entities,
 )
-from nextcloud_mcp_server.redaction import settings as ner_config
-from nextcloud_mcp_server.redaction.settings import NerSettings, ner_endpoint
+from nextcloud_mcp_sar.redaction import settings as ner_config
+from nextcloud_mcp_sar.redaction.settings import NerSettings, ner_endpoint
 
 pytestmark = pytest.mark.unit
 
@@ -421,7 +420,7 @@ def test_settings_validate_ner(field):
 
 
 async def test_get_ner_client_targets_gateway_and_is_cached(monkeypatch):
-    from nextcloud_mcp_server import redaction
+    from nextcloud_mcp_sar import redaction
 
     redaction._reset_ner_state()
     monkeypatch.setattr(

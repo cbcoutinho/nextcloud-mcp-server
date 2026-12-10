@@ -19,3 +19,4 @@
 !plugins/*/pyproject.toml
 !plugins/*/README.md
 !plugins/*/src/**/*.py
+!plugins/*/src/**/*.html

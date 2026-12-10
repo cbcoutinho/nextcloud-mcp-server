@@ -17,30 +17,16 @@
   main thread on purpose: pdf.js picks up globalThis.pdfjsWorker as an in-thread "fake worker",
   which avoids starting a Worker from a sandboxed, opaque-origin iframe.
 
-  Layout: document first. One toolbar row (title, tools, zoom, fullscreen, drawer toggle), the
-  pages at full width, a selection bar that floats next to what the user selected, a drawer
-  (Changes / Passages / Info) that overlays the page when narrow and docks beside it when wide,
-  and a tray that appears only while changes are staged.
-
-  Changes: anything that alters the document is a staged change {kind, page, bbox, ...}. Only
-  kind "redact" exists today; a new kind is a TOOLS entry plus a server-side union member.
-  Sources: the model's proposals (open_document(redact_text=…) → staged_regions), the server's
-  detector ("Find personal data" → detect_personal_data, offered when open_document says
-  detect_available), a box drawn
-  with a tool, or a selection staged from the selection bar. Staged → Preview → Save copy | Back.
+  Layout: document first. One toolbar row (title, zoom, fullscreen, drawer toggle), the pages at
+  full width, a selection bar that floats next to what the user selected, and a drawer
+  (Passages / Info) that overlays the page when narrow and docks beside it when wide. It only
+  reads: redaction is the SAR plugin's view (ui://sar/redaction-viewer.html).
 
   Tools it calls (via the host's tools/call proxy):
     read_document_bytes(file_id, offset, etag)           app-only, a page of PDF or image bytes
     read_document_text(file_id, offset, etag)            app-only, a page of a text file
     read_document_chunks(file_id, cursor)                app-only, the passage pages open_document left out
-    detect_personal_data(file_id)                        app-only, NER + pattern proposals, writes nothing
-    preview_changes(file_id, changes[], etag)            app-only, only the changed pages, writes nothing
-    apply_changes(file_id, changes[], etag, name?)       app-only, writes a NEW copy
-  The original is never changed: copies are for sharing externally (like SAR exports). Without
-  `name` the server saves "<stem>-redacted.pdf" beside the original, numbering (-v2, -v3, …) if
-  taken; a name the user typed is never overwritten.
-  Host requests it uses: ui/message (Summarize / Ask), ui/update-model-context (selection and
-  staged changes), ui/request-display-mode (fullscreen), ui/notifications/size-changed.
+  Host requests it uses: ui/message (Summarize / Ask), ui/update-model-context (the selection), ui/request-display-mode (fullscreen), ui/notifications/size-changed.
 -->
 <script type="module" src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/6.5.438/pdf.min.mjs" integrity="sha384-6MTG6VynDVMfHzijur0VKc9BdrA6HaXHZd+pK6iGWh2acDj3CibR0CRwHizMoy1N" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 <script type="module" src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/6.5.438/pdf.worker.min.mjs" integrity="sha384-/+r9qqXFj/8aZJ0d2yiuf6sqAR9T1UyN6NdZoI8cMvzccicdUNx62wDS8JsPedce" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
@@ -103,19 +89,10 @@
   #title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #status { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #status.err { color: var(--danger); }
-  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: var(--radius); overflow: hidden; flex: none; }
-  .seg button { border: 0; border-radius: 0; padding: 4px 9px; background: var(--bg); }
-  .seg button + button { border-left: 1px solid var(--border); }
-  .seg button[aria-pressed="true"] { background: var(--accent); color: #fff; }
-  .seg button.redact[aria-pressed="true"] { background: var(--danger); }
   .zoom { display: inline-flex; align-items: center; gap: 2px; flex: none; }
   .zoom span { min-width: 3.2em; text-align: center; font-size: 12px; color: var(--muted); }
   .zoom button { padding: 4px 8px; }
   #drawerBtn { position: relative; flex: none; }
-  /* can.save false (ADR-043 §3): no control that ends in a save.
-     !important: these controls get an inline display from script. */
-  body.readonly #tools [data-tool="redact"], body.readonly #stageSel, body.readonly #detectRow { display: none !important; }
-  #drawerBtn .badge { position: absolute; top: -6px; right: -6px; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--danger); color: #fff; font-size: 11px; line-height: 18px; text-align: center; }
   @media (max-width: 520px) { #status, .zoom span { display: none; } }
 
   /* ---- stage: pages, with the drawer docked beside them when wide ---- */
@@ -126,20 +103,13 @@
   .wrap { position: relative; background: #fff; box-shadow: 0 1px 8px rgba(0,0,0,.25); line-height: 0; --scale-round-x: 1px; --scale-round-y: 1px; }
   .wrap canvas { width: 100%; height: auto; display: block; }
   .wrap svg { position: absolute; inset: 0; width: 100%; height: 100%; }
-  body.drawing .wrap { cursor: crosshair; }
   /* Passage outlines stay out of the way: shown on hover, when selected, or for the focus chunk. */
   rect.chunk { fill: transparent; stroke: transparent; stroke-width: 1; vector-effect: non-scaling-stroke; cursor: pointer; }
   .wrap:hover rect.chunk { stroke: rgba(0,130,201,.35); }
   rect.chunk:hover { fill: rgba(0,130,201,.12); stroke: var(--accent); }
   rect.chunk.sel { fill: rgba(166,121,201,.28); stroke: var(--sel); stroke-width: 2; }
   rect.chunk.focus { stroke: var(--accent); stroke-width: 2.5; }
-  rect.change { stroke-dasharray: 4 3; stroke-width: 1.5; vector-effect: non-scaling-stroke; cursor: pointer; }
-  rect.change.redact { fill: rgba(214,69,69,.25); stroke: var(--danger); }
-  rect.change.hl { stroke-width: 3; }
-  body.drawing rect.chunk { pointer-events: none; }
   rect.tsel { fill: rgba(240,180,0,.30); stroke: #d49a00; stroke-width: 1; vector-effect: non-scaling-stroke; }
-  body.previewing .wrap svg, body.previewing .textLayer { display: none; }
-  body.previewing .wrap { outline: 3px solid var(--danger); }
   /* pdf.js 6 text layer (from pdf_viewer.css): invisible text over the canvas, so text can be drag-selected.
      The sizer keeps --total-scale-factor (CSS px per PDF unit) current on .wrap. */
   .textLayer { position: absolute; inset: 0; overflow: clip; opacity: .25; line-height: 1; letter-spacing: normal; word-spacing: normal; text-align: initial; transform-origin: 0 0; text-size-adjust: none; forced-color-adjust: none; z-index: 0;
@@ -153,7 +123,6 @@
   .textLayer ::selection { background: #0050ff; }
   .textLayer .endOfContent { display: block; position: absolute; inset: 100% 0 0; z-index: -1; cursor: default; user-select: none; }
   .textLayer .endOfContent.active { top: 0; }
-  body.drawing .textLayer { pointer-events: none; }
   .empty { color: var(--muted); text-align: center; margin-top: 15%; padding: 0 16px; }
   /* text and image modes (ADR-043 §5) */
   pre.text { margin: 0 auto; max-width: calc(900px * var(--zoom, 1)); padding: 16px; background: var(--bg); color: var(--fg); border: 1px solid var(--border); border-radius: var(--radius);
@@ -199,24 +168,6 @@
   .pane[hidden] { display: none; }
   .pane h4 { margin: 4px 0 6px; font-size: 12px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
   .hint { color: var(--muted); font-size: 12px; }
-  #groups { font-size: 12px; display: grid; gap: 4px; min-width: 0; margin-bottom: 10px; }
-  #groups details { border: 1px solid var(--border); border-radius: var(--radius); padding: 4px 8px; }
-  #groups summary { cursor: pointer; list-style: none; }
-  #groups label, #groups summary > span { display: flex; gap: 6px; align-items: baseline; cursor: pointer; }
-  #groups .term { margin: 3px 0 0 18px; color: var(--muted); }
-  #groups details, #groups label span { min-width: 0; }
-  #groups input { flex: none; margin: 0; }
-  #groups .rh { font-weight: 600; color: var(--fg); }
-  #groups .rb { display: flex; flex-wrap: wrap; gap: 4px; }
-  #groups .rb button { font-size: 12px; padding: 3px 8px; }
-  #groups .term span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .detect { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; margin-bottom: 10px; }
-  ul.items { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; }
-  ul.items li { display: flex; gap: 6px; align-items: center; padding: 5px 8px; border: 1px solid var(--border); border-radius: var(--radius); cursor: pointer; font-size: 12px; min-width: 0; }
-  ul.items li:hover { border-color: var(--accent); }
-  ul.items li .k { flex: none; width: 8px; height: 8px; border-radius: 2px; background: var(--danger); }
-  ul.items li .l { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  ul.items li button { padding: 0 6px; line-height: 1.4; }
   #list { list-style: none; margin: 0; padding: 0; }
   #list li { padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius); margin-bottom: 6px; cursor: pointer; }
   #list li:hover { border-color: var(--accent); }
@@ -227,13 +178,6 @@
   dl.info dt { color: var(--muted); }
   dl.info dd { margin: 0; overflow-wrap: anywhere; }
 
-  /* ---- tray: only while something is staged or previewed ---- */
-  #tray { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; padding: 7px 10px; border-top: 1px solid var(--border); background: var(--panel); }
-  #tray[hidden] { display: none; }
-  #tray .msg { flex: 1; min-width: 160px; font-size: 12.5px; }
-  #tray.previewing { border-top: 2px solid var(--danger); }
-  #tray label { display: flex; gap: 6px; align-items: center; flex: 1 1 220px; min-width: 0; font-size: 12px; }
-  #tray label input { flex: 1; }
   #toast { position: absolute; left: 50%; bottom: 12px; transform: translateX(-50%); z-index: 25; max-width: min(560px, calc(100% - 24px)); display: flex; gap: 8px; align-items: center; padding: 7px 10px; font-size: 12.5px; background: var(--bg); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow); }
   #toast[hidden] { display: none; }
   #toast.err { border-color: var(--danger); color: var(--danger); }
@@ -243,7 +187,6 @@
 <body>
 <header id="bar">
   <div class="t"><span id="title" title="">Waiting for document…</span><span id="status"></span></div>
-  <div class="seg" id="tools" role="group" aria-label="Tool"></div>
   <div class="zoom">
     <button class="ghost" id="zoomOut" title="Zoom out" aria-label="Zoom out">−</button>
     <span id="zoomLevel">100%</span>
@@ -251,34 +194,23 @@
   </div>
   <button class="ghost" id="openLink" hidden title="Open in Nextcloud" aria-label="Open in Nextcloud">↗</button>
   <button class="ghost" id="fullscreen" hidden title="Toggle fullscreen" aria-label="Toggle fullscreen">⤢</button>
-  <button id="drawerBtn" title="Changes, passages and file info" aria-label="Open the side drawer" aria-expanded="false">☰<span class="badge" id="badge" hidden></span></button>
+  <button id="drawerBtn" title="Passages and file info" aria-label="Open the side drawer" aria-expanded="false">☰</button>
 </header>
 <main>
   <div id="pages"><div class="empty">The document will appear here.</div></div>
   <div id="scrim" hidden></div>
   <aside id="drawer" hidden>
     <div class="tabs" role="tablist">
-      <button role="tab" data-tab="changes" aria-selected="true">Changes</button>
-      <button role="tab" data-tab="passages" aria-selected="false">Passages</button>
+      <button role="tab" data-tab="passages" aria-selected="true">Passages</button>
       <button role="tab" data-tab="info" aria-selected="false">Info</button>
       <button class="ghost x" id="drawerClose" title="Close" aria-label="Close the drawer">✕</button>
     </div>
-    <section class="pane" data-pane="changes">
-      <div class="detect" id="detectRow" hidden>
-        <button id="detect" title="Find names, addresses, emails, phone and NI numbers in this file and propose them for redaction">Find personal data</button>
-        <span class="hint" id="detectNote"></span>
-      </div>
-      <div id="groups" hidden></div>
-      <div id="mine"></div>
-      <p class="hint" id="changesEmpty">Nothing staged yet. Pick <b>Redact</b> in the toolbar and drag a box, or select text and choose <b>Redact</b>.</p>
-    </section>
-    <section class="pane" data-pane="passages" hidden>
+    <section class="pane" data-pane="passages">
       <p class="hint">The indexed passages of this file. Click one to select it on the page.</p>
       <ul id="list"></ul>
     </section>
     <section class="pane" data-pane="info" hidden>
       <dl class="info" id="info"></dl>
-      <p class="hint">Saving writes a <b>new copy</b> beside the original; the original file is never changed. Redacted text is removed from the copy, not just covered.</p>
     </section>
   </aside>
   <div id="toast" role="status" hidden><span id="toastText"></span><button id="toastAction" hidden></button><button class="ghost" id="toastClose" aria-label="Dismiss">✕</button></div>
@@ -288,7 +220,6 @@
   <span id="selActions" style="display:contents">
     <button class="primary" id="summarize">Summarize</button>
     <button id="askOpen">Ask…</button>
-    <button id="stageSel" class="redact" title="Stage the selection for redaction">Redact</button>
   </span>
   <span id="askRow" hidden style="display:contents">
     <input type="text" id="question" aria-label="Question about the selection" placeholder="Ask about the selection…">
@@ -296,7 +227,6 @@
   </span>
   <button class="ghost" id="selClear" title="Clear the selection" aria-label="Clear the selection">✕</button>
 </div>
-<footer id="tray" hidden></footer>
 <script src="../_shared/bridge.js"></script>
 <script src="../_shared/markdown.js"></script>
 <script>
@@ -369,27 +299,12 @@ new ResizeObserver(() => {
 }).observe(document.body);
 
 // ---- state ----------------------------------------------------------------
-// A tool either selects (passages, text) or draws a change of its `kind`. Adding an annotation
-// tool means: an entry here, a KINDS entry, and the matching server-side change kind.
-const TOOLS = [
-  { id: "select", label: "Select", title: "Select passages or text to ask about or stage" },
-  { id: "redact", label: "Redact", title: "Drag a box over anything to redact it", kind: "redact" },
-];
-const KINDS = { redact: { one: "redaction", many: "redactions", verb: "Redact" } };
 let doc = null;              // structuredContent from open_document
 let selected = new Set();    // chunk indexes (a selection, not a change)
 let textSel = null;          // {text, regions: [{page, bbox}]} dragged across the text layer
-let staged = [];             // changes: {kind, page, bbox, on, source: model|box|text|passage, term?, group?, label?}
-let tool = "select";
 let zoom = 1;
-let previewing = null;       // the changes shown in the current preview, or null
-let previewPdf = null;       // pdf.js document of the preview's changed pages
-let drawerOpen = false, drawerTab = "changes";
+let drawerOpen = false, drawerTab = "passages";
 
-// Proposals are reviewed by group with toggles; the user's own changes are listed one by one.
-const isProposal = (c) => c.source === "model" || c.source === "detect";
-const kindName = (k, n) => (KINDS[k] || { one: k, many: k + "s" })[n === 1 ? "one" : "many"];
-const activeChanges = () => staged.filter((c) => c.on !== false);
 function setStatus(text, err = false) { const s = $("status"); s.textContent = text; s.title = text; s.className = err ? "err" : ""; }
 let toastTimer = null;
 function toast(text, { err = false, action = null } = {}) {
@@ -410,22 +325,6 @@ function pageLabel(c) {
   }
   return c.page_end && c.page_end !== c.page ? "p" + c.page + "–" + c.page_end : "p" + c.page;
 }
-
-// ---- toolbar ------------------------------------------------------------------
-for (const t of TOOLS) {
-  const b = document.createElement("button");
-  b.textContent = t.label; b.title = t.title; b.dataset.tool = t.id;
-  if (t.kind) b.classList.add(t.kind);
-  b.onclick = () => setTool(t.id);
-  $("tools").append(b);
-}
-function setTool(id) {
-  tool = id;
-  for (const b of $("tools").children) b.setAttribute("aria-pressed", String(b.dataset.tool === id));
-  document.body.classList.toggle("drawing", !!currentTool().kind);
-}
-const currentTool = () => TOOLS.find((t) => t.id === tool) || TOOLS[0];
-setTool("select");
 
 // ---- drawer -------------------------------------------------------------------
 function openDrawer(tab) { if (tab) drawerTab = tab; drawerOpen = true; syncDrawer(); }
@@ -467,29 +366,17 @@ async function onToolResult(result, reopening = false) {
   if (!sc || !Array.isArray(sc.chunks) || !hostCaps.serverTools) return showLaunchText(result, sc);
   doc?.pdf?.loadingTask.destroy();   // pdf.js 6 destroys a document through its loading task
   doc = withMode(sc); doc.reopened = reopening;
-  selected = new Set(); textSel = null; toast(""); endPreview(); setTool("select");
-  // Only PDFs can be redacted, so every other mode (text, image, or null: no preview)
-  // gets the same no-save controls as can.save false.
-  document.body.classList.toggle("readonly", doc.can?.save === false || doc.mode !== "pdf");
+  selected = new Set(); textSel = null; toast("");
   document.querySelector('[data-tab="passages"]').hidden = !doc.chunks.length;
-  if (!doc.chunks.length && drawerTab === "passages") drawerTab = "changes";
-  // Regions the model proposed (open_document redact_text=…): staged for review, never saved by the model.
-  staged = (sc.staged_regions || []).map((r) => ({ kind: "redact", page: r.page, bbox: r.bbox, term: r.term, group: r.group, on: true, source: "model" }));
+  if (!doc.chunks.length && drawerTab === "passages") drawerTab = "info";
   $("title").textContent = doc.title || doc.path || "Document " + doc.file_id;
   $("title").title = doc.path || "";
   renderList(); renderInfo();
-  $("detectRow").hidden = !doc.detect_available || !/pdf/i.test((doc.mime_type || "") + (doc.path || ""));
-  $("detectNote").textContent = "";
-  if (staged.length) {
-    toast("The assistant proposed " + staged.length + " " + kindName("redact", staged.length) + " (red boxes).",
-      { action: { label: "Review", run: () => openDrawer("changes") } });
-    if (document.body.classList.contains("wide")) openDrawer("changes");
-  } else if (doc.focus_chunk != null && chunkById(doc.focus_chunk)) selected.add(doc.focus_chunk);
+  if (doc.focus_chunk != null && chunkById(doc.focus_chunk)) selected.add(doc.focus_chunk);
   $("pages").scrollTop = 0;   // a new document starts at the top
   await renderPages();
   refresh();
-  if (staged.length) { const r = document.querySelector("rect.change"); if (r) scrollPagesTo(r); }
-  else if (doc.focus_chunk != null) scrollToChunk(doc.focus_chunk);
+  if (doc.focus_chunk != null) scrollToChunk(doc.focus_chunk);
   await loadOtherChunkPages();
 }
 
@@ -601,19 +488,16 @@ function markText(i) {
   return m;
 }
 
-// The file changed since it was opened. Reopen it once, clearing staged changes
-// (their geometry belongs to the old version); a second change in a row stops.
+// The file changed since it was opened. Reopen it once; a second change in a row stops.
 // The flag lives on doc, so a fresh open from the host starts over.
 async function reopenChanged() {
   if (doc.reopened) {
     setStatus("This file keeps changing. Reopen it to see the latest version.", true);
     return;
   }
-  const n = activeChanges().length;
   const args = { file_id: doc.file_id };
   if (doc.focus_chunk != null) args.chunk_index = doc.focus_chunk;
   await onToolResult(await callTool("open_document", args), true);
-  if (n) toast("The file changed; " + n + " staged " + kindName("redact", n) + " cleared.");
 }
 
 // No page preview (e.g. .msg, .docx): show the indexed text, as the retired chunk viewer
@@ -643,10 +527,8 @@ function renderPassages(host) {
 }
 
 const SVG = "http://www.w3.org/2000/svg";
-// preview: {pdf, pages}. Page i of preview.pdf replaces the original's page preview.pages[i-1].
-async function renderPages(preview) {
+async function renderPages() {
   const host = $("pages");
-  const keep = [host.scrollLeft, host.scrollTop];   // preview/back/save re-render: stay on the same spot
   host.innerHTML = ""; sizer.disconnect();
   if (doc.mode === "text" || doc.mode === "image") return renderOther(host);
   const isPdf = doc.mode === "pdf";
@@ -661,7 +543,6 @@ async function renderPages(preview) {
     if (doc.chunks.length) openDrawer("passages");
     return;
   }
-  // The original is read once per opened version; preview, back and save reuse it.
   const opened = doc;
   let pdf = opened.pdf;
   if (!pdf) {
@@ -677,17 +558,14 @@ async function renderPages(preview) {
     if (doc !== opened) { pdf.loadingTask.destroy(); return; }   // another file was opened meanwhile
     opened.pdf = pdf;
   }
-  const swap = new Map((preview?.pages || []).map((n, i) => [n, i + 1]));
-
   // Lazy: lay out every page at its real aspect ratio, render a canvas only when it scrolls near.
   const io = new IntersectionObserver((entries) => {
     for (const e of entries) {
       if (!e.isIntersecting) continue;
       io.unobserve(e.target);
       const n = +e.target.dataset.page;
-      const drawn = swap.has(n) ? drawPage(preview.pdf, e.target, swap.get(n)) : drawPage(pdf, e.target, n);
-      // A draw still running when its document is destroyed (Back, or another file) fails harmlessly.
-      drawn.catch((err) => console.debug("page " + n + " not drawn:", err));
+      // A draw still running when its document is destroyed (another file) fails harmlessly.
+      drawPage(pdf, e.target, n).catch((err) => console.debug("page " + n + " not drawn:", err));
     }
   }, { root: host, rootMargin: "600px" });
   doc.page_count ??= pdf.numPages;  // unindexed files carry no count; the Info tab reads it
@@ -704,7 +582,6 @@ async function renderPages(preview) {
     buildOverlay(card, n);
     io.observe(card);
   }
-  [host.scrollLeft, host.scrollTop] = keep;
   setStatus(pdf.numPages + (pdf.numPages === 1 ? " page" : " pages"));
 }
 
@@ -750,19 +627,6 @@ function buildOverlay(card, n) {
       svg.append(r);
     }
   }
-  staged.forEach((ch, i) => {
-    if (ch.page !== n || ch.on === false) return;
-    const r = titled(rectEl("change " + ch.kind, ch.bbox), changeLabel(ch) + " — click to remove");
-    r.dataset.change = i;
-    r.addEventListener("click", (e) => {
-      if (drawing) {
-        return;
-      }
-      e.stopPropagation();
-      removeChange(i);
-    });
-    svg.append(r);
-  });
   for (const t of textSel?.regions || []) {
     if (t.page !== n) continue;
     const r = rectEl("tsel", t.bbox);
@@ -771,74 +635,6 @@ function buildOverlay(card, n) {
   }
 }
 const redrawOverlays = () => document.querySelectorAll(".page").forEach((c) => buildOverlay(c, +c.dataset.page));
-
-// ---- changes ------------------------------------------------------------------
-function changeLabel(ch) {
-  const what = isProposal(ch) ? "“" + (ch.term || ch.group || "proposal") + "”"
-    : ch.source === "box" ? "Box"
-    : "“" + (ch.label || "selection") + "”";
-  return (KINDS[ch.kind]?.verb || ch.kind) + " " + what + " · p" + ch.page;
-}
-// Model proposals are switched off (they stay listed under their group); the user's own go.
-function removeChange(i) {
-  const ch = staged[i];
-  if (!ch) return;
-  if (isProposal(ch)) ch.on = false; else staged.splice(i, 1);
-  redrawOverlays(); refresh();
-}
-function stage(kind, regions, source, label) {
-  for (const { page, bbox } of regions) staged.push({ kind, page, bbox, on: true, source, label });
-  redrawOverlays(); refresh();
-}
-
-// ---- detected personal data (detect_personal_data) -------------------------------
-$("detect").onclick = async () => {
-  const b = $("detect");
-  b.disabled = true; b.textContent = "Finding…"; $("detectNote").textContent = "";
-  try {
-    const r = await callTool("detect_personal_data", { file_id: doc.file_id });
-    const sc = r.structuredContent || {};
-    // A re-run replaces the last detection; the model's proposals and the user's own stay.
-    staged = staged.filter((c) => c.source !== "detect").concat((sc.staged_regions || []).map((x) =>
-      ({ kind: "redact", page: x.page, bbox: x.bbox, term: x.term, group: x.group, on: true, source: "detect" })));
-    const n = Object.keys(sc.groups || {}).length;
-    // Detection is best-effort (no scanned pages, dates of birth or IDs): say so, so an
-    // empty or short list is not read as "this document holds nothing else".
-    const more = sc.dropped_groups ? ` ${sc.dropped_groups} more did not fit and were left out.` : "";
-    $("detectNote").textContent = (n ? n + (n === 1 ? " group" : " groups") + " found — review below." : "Nothing found.")
-      + more + " Detection can miss things (scans, dates of birth, IDs): check the pages too.";
-    redrawOverlays(); refresh();
-  } catch (err) {
-    $("detectNote").textContent = err.message;
-  } finally { b.disabled = false; b.textContent = "Find personal data"; }
-};
-
-// ---- free-drawn changes (any tool with a kind) ----------------------------------
-let drawing = false;
-$("pages").addEventListener("pointerdown", (e) => {
-  const kind = currentTool().kind;
-  if (!kind || previewing) return;
-  const wrap = e.target.closest(".wrap");
-  if (!wrap) return;
-  e.preventDefault();
-  drawing = true;
-  const box = wrap.getBoundingClientRect();
-  const pt = (ev) => [Math.min(1, Math.max(0, (ev.clientX - box.left) / box.width)), Math.min(1, Math.max(0, (ev.clientY - box.top) / box.height))];
-  const start = pt(e);
-  const svg = wrap.querySelector("svg");
-  const ghost = rectEl("change " + kind, [...start, ...start]);
-  svg.append(ghost);
-  const norm = (a, b) => [Math.min(a[0], b[0]), Math.min(a[1], b[1]), Math.max(a[0], b[0]), Math.max(a[1], b[1])];
-  const move = (ev) => { const [x0, y0, x1, y1] = norm(start, pt(ev)); ghost.setAttribute("x", x0); ghost.setAttribute("y", y0); ghost.setAttribute("width", x1 - x0); ghost.setAttribute("height", y1 - y0); };
-  const up = (ev) => {
-    window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up);
-    drawing = false;
-    const bbox = norm(start, pt(ev));
-    ghost.remove();
-    if (bbox[2] - bbox[0] > 0.005 && bbox[3] - bbox[1] > 0.005) stage(kind, [{ page: +wrap.closest(".page").dataset.page, bbox }], "box");
-  };
-  window.addEventListener("pointermove", move); window.addEventListener("pointerup", up);
-});
 
 // ---- text selection (drag across the text layer) ---------------------------
 let selTimer = null;
@@ -870,8 +666,8 @@ document.addEventListener("selectionchange", () => {
   selTimer = setTimeout(() => { const t = selectionRegions(s); if (t) { textSel = t; redrawOverlays(); refresh(); } }, 250);
 });
 $("pages").addEventListener("click", (e) => {
-  if (drawing || !e.target.closest(".textLayer") || !getSelection().isCollapsed) return;
-  const r = document.elementsFromPoint(e.clientX, e.clientY).find((el) => el.matches("rect.tsel, rect.change, rect.chunk"));
+  if (!e.target.closest(".textLayer") || !getSelection().isCollapsed) return;
+  const r = document.elementsFromPoint(e.clientX, e.clientY).find((el) => el.matches("rect.tsel, rect.chunk"));
   if (r) r.dispatchEvent(new MouseEvent("click", { bubbles: true }));
 });
 $("pages").addEventListener("scroll", () => placeSelbar(), { passive: true });
@@ -894,7 +690,7 @@ function selectionAnchor() {
 }
 function placeSelbar() {
   const bar = $("selbar");
-  const has = !!doc && !previewing && (selected.size > 0 || !!textSel);
+  const has = !!doc && (selected.size > 0 || !!textSel);
   bar.hidden = !has;
   if (!has) { $("askRow").hidden = true; $("selActions").hidden = false; return; }
   const a = selectionAnchor(), pages = $("pages").getBoundingClientRect();
@@ -909,20 +705,7 @@ function selectionSummary() {
   const parts = [selected.size && selected.size + (selected.size === 1 ? " passage" : " passages"), textSel && textSel.text.length + " chars"].filter(Boolean);
   return parts.join(" + ");
 }
-function selectionRegionsForStaging() {
-  const out = [];
-  for (const i of selected) { const c = chunkById(i); for (const b of c.bboxes || []) out.push({ page: c.page, bbox: b }); }
-  return out.concat(textSel?.regions || []);
-}
 $("selClear").onclick = clearSelection;
-$("stageSel").onclick = () => {
-  const regions = selectionRegionsForStaging();
-  if (!regions.length) { toast("This passage has no page geometry to redact.", { err: true }); return; }
-  const label = (textSel?.text || [...selected].map((i) => chunkById(i).text || "").join(" ")).replace(/\s+/g, " ").slice(0, 60);
-  stage("redact", regions, textSel ? "text" : "passage", label);
-  clearSelection();
-  toast(regions.length + " " + kindName("redact", regions.length) + " staged.", { action: { label: "Review", run: () => openDrawer("changes") } });
-};
 $("askOpen").onclick = () => { $("selActions").hidden = true; $("askRow").hidden = false; placeSelbar(); $("question").focus(); };
 
 // ---- passage list ---------------------------------------------------------------
@@ -965,128 +748,25 @@ function scrollToChunk(i) {
   if (r) scrollPagesTo(r);
   else { const c = chunkById(i); const card = c && document.querySelector('.page[data-page="' + c.page + '"]'); if (card) scrollPagesTo(card, false); }
 }
-function scrollToChange(ch) {
-  const i = staged.indexOf(ch);
-  const r = document.querySelector('rect.change[data-change="' + i + '"]');
-  if (r) { scrollPagesTo(r); r.classList.add("hl"); setTimeout(() => r.classList.remove("hl"), 1200); }
-  else { const card = document.querySelector('.page[data-page="' + ch.page + '"]'); if (card) scrollPagesTo(card, false); }
-}
-
 // ---- one refresh for everything that reflects state ---------------------------------
 let ctxTimer = null;
 function refresh() {
   if (!doc) return;
   document.querySelectorAll("[data-chunk]").forEach((el) => el.classList.toggle("sel", selected.has(+el.dataset.chunk)));
   document.querySelectorAll("rect.chunk").forEach((el) => el.classList.toggle("focus", +el.dataset.chunk === doc.focus_chunk));
-  const n = activeChanges().length;
-  $("badge").hidden = n === 0; $("badge").textContent = String(n);
   $("selWhat").textContent = selectionSummary();
   placeSelbar();
-  renderChanges();
-  renderTray();
   // Keep the model aware of what the user is pointing at; each call overwrites the last.
   clearTimeout(ctxTimer);
   ctxTimer = setTimeout(() => request("ui/update-model-context", {
     content: [{ type: "text", text: (selected.size || textSel
       ? "In the document viewer the user has selected this from \"" + (doc.title || doc.path) + "\" (file id " + doc.file_id + "):\n" + selectionText()
-      : "The user is viewing \"" + (doc.title || doc.path) + "\" (file id " + doc.file_id + ") with nothing selected.") + stagedSummary() }],
-    structuredContent: { file_id: doc.file_id, selected_chunks: [...selected], selected_text: textSel?.text ?? null,
-      staged_changes: activeChanges().map(({ kind, page, bbox, source }) => ({ kind, page, bbox, source })),
-      proposals: stagedTerms().map(([group, terms]) => ({ group, terms: terms.map(([term, ds]) => ({ term, regions: ds.length, on: ds.every((d) => d.on !== false) })) })) },
+      : "The user is viewing \"" + (doc.title || doc.path) + "\" (file id " + doc.file_id + ") with nothing selected.") }],
+    structuredContent: { file_id: doc.file_id, selected_chunks: [...selected], selected_text: textSel?.text ?? null },
   }).catch(() => {}), 400);
 }
 function selectionText() {
   return [textSel && "[selected text, p. " + pagesOf(textSel) + "] " + textSel.text, selected.size && passagesText()].filter(Boolean).join("\n\n");
-}
-function stagedTerms() {
-  const groups = new Map();
-  for (const d of staged) {
-    if (!isProposal(d)) continue;
-    const g = d.group || d.term, terms = groups.get(g) || groups.set(g, new Map()).get(g);
-    (terms.get(d.term || g) || terms.set(d.term || g, []).get(d.term || g)).push(d);
-  }
-  return [...groups].map(([g, terms]) => [g, [...terms]]);
-}
-function stagedSummary() {
-  const on = [], off = [];
-  for (const [g, terms] of stagedTerms()) for (const [t, ds] of terms) (ds.every((d) => d.on !== false) ? on : off).push((g === t ? "" : g + ": ") + "\"" + t + "\"");
-  const mine = staged.filter((c) => !isProposal(c));
-  if (!on.length && !off.length && !mine.length) {
-    return "";
-  }
-  const offPart = off.length ? ". Turned off by the reviewer (do not redact): " + off.join("; ") : "";
-  const minePart = mine.length ? ". The reviewer also staged " + mine.length + " change(s) of their own" : "";
-  return "\n\nProposed redactions the reviewer has enabled: " + (on.join("; ") || "none") + offPart + minePart + ".";
-}
-function reviewButton({ label, set, groups: names }) {
-  const want = new Set((names || []).map((n) => String(n).toLowerCase()));
-  const b = document.createElement("button");
-  b.textContent = String(label || "").slice(0, 40);
-  b.onclick = () => {
-    for (const d of staged) {
-      if (!isProposal(d)) continue;
-      const hit = want.has(String(d.group || d.term).toLowerCase());
-      if (set === "only") d.on = hit;
-      else if (hit) d.on = set === "on";
-    }
-    redrawOverlays(); refresh();
-  };
-  return b;
-}
-function renderChanges() {
-  const box = $("groups"), groups = stagedTerms();
-  box.hidden = !groups.length;
-  const open = new Set([...box.querySelectorAll("details[open]")].map((e) => e.dataset.g));
-  box.replaceChildren();
-  if (groups.length) {
-    const review = doc.review || {};
-    const h = document.createElement("h4"); h.textContent = String(review.heading || (staged.some((d) => d.source === "model") ? "Proposed by the assistant" : "Detected personal data")).slice(0, 60); box.append(h);
-    const buttons = (Array.isArray(review.buttons) ? review.buttons : []).filter((b) => ["on", "off", "only"].includes(b?.set) && b.label).slice(0, 6);
-    if (buttons.length) { const row = document.createElement("div"); row.className = "rb"; row.append(...buttons.map(reviewButton)); box.append(row); }
-  }
-  const toggleAll = (ds) => (e) => {
-    for (const d of ds) {
-      d.on = e.target.checked;
-    }
-    redrawOverlays();
-    refresh();
-  };
-  const check = (ds, label, cls) => {
-    const l = document.createElement(cls ? "label" : "span"); if (cls) l.className = cls;   // group rows: name click expands, only the box toggles
-    const c = document.createElement("input"); c.type = "checkbox";
-    const n = ds.filter((d) => d.on !== false).length;
-    c.checked = n === ds.length; c.indeterminate = n > 0 && n < ds.length;
-    c.onchange = toggleAll(ds); c.onclick = (e) => e.stopPropagation();
-    const t = document.createElement("span"); t.textContent = label + " (" + ds.length + ")"; t.title = label;
-    l.append(c, t);
-    return l;
-  };
-  for (const [g, terms] of groups) {
-    const det = document.createElement("details"); det.dataset.g = g; det.open = open.has(g);
-    const sum = document.createElement("summary");
-    sum.append(check(terms.flatMap(([, ds]) => ds), g));
-    det.append(sum);
-    if (!(terms.length === 1 && terms[0][0] === g)) for (const [t, ds] of terms) det.append(check(ds, t, "term"));
-    box.append(det);
-  }
-  const mine = staged.filter((c) => !isProposal(c));
-  const wrap = $("mine");
-  wrap.replaceChildren();
-  if (mine.length) {
-    const h = document.createElement("h4"); h.textContent = "Added by you"; wrap.append(h);
-    const ul = document.createElement("ul"); ul.className = "items";
-    for (const ch of mine) {
-      const li = document.createElement("li");
-      const k = document.createElement("span"); k.className = "k";
-      const l = document.createElement("span"); l.className = "l"; l.textContent = changeLabel(ch); l.title = l.textContent;
-      const x = document.createElement("button"); x.className = "ghost"; x.textContent = "✕"; x.title = "Remove"; x.setAttribute("aria-label", "Remove");
-      x.onclick = (e) => { e.stopPropagation(); removeChange(staged.indexOf(ch)); };
-      li.onclick = () => { scrollToChange(ch); if (!document.body.classList.contains("wide")) closeDrawer(); };
-      li.append(k, l, x); ul.append(li);
-    }
-    wrap.append(ul);
-  }
-  $("changesEmpty").hidden = groups.length > 0 || mine.length > 0;
 }
 function passagesText() {
   return [...selected].sort((a, b) => a - b).map((i) => { const c = chunkById(i); return "[c" + i + " " + pageLabel(c) + "] " + (c.text || ""); }).join("\n\n");
@@ -1115,100 +795,6 @@ $("ask").onclick = () => {
 };
 $("question").addEventListener("keydown", (e) => { if (e.key === "Enter") $("ask").click(); });
 
-// ---- tray: staged → Preview (nothing written) → Save copy | Back ----------------------
-function countsText(changes) {
-  const counts = {};
-  for (const c of changes) counts[c.kind] = (counts[c.kind] || 0) + 1;
-  return Object.entries(counts).map(([k, n]) => n + " " + kindName(k, n)).join(", ");
-}
-function renderTray() {
-  const tray = $("tray"), n = activeChanges().length;
-  tray.classList.toggle("previewing", !!previewing);
-  tray.hidden = !previewing && n === 0;
-  if (tray.hidden) { tray.dataset.mode = ""; return; }
-  if (previewing && tray.dataset.mode === "preview") return;   // keep the name being typed
-  tray.replaceChildren();
-  tray.dataset.mode = previewing ? "preview" : "staged";
-  const msg = document.createElement("span"); msg.className = "msg"; msg.id = "trayMsg";
-  if (!previewing) {
-    msg.textContent = countsText(activeChanges()) + " staged";
-    const review = button("Review", () => openDrawer("changes"));
-    const discard = button("Discard", discardAll);
-    const preview = button("Preview", startPreview, "danger");
-    tray.append(msg, review, discard, preview);
-    return;
-  }
-  const b = document.createElement("b"); b.textContent = "Preview — not saved. ";
-  msg.append(b, countsText(previewing) + ". The original is not changed.");
-  if (doc?.can?.save === false) {
-    const note = document.createElement("span"); note.className = "msg"; note.textContent = "Saving a copy needs write access.";
-    tray.append(msg, note, button("Back", backFromPreview));
-    return;
-  }
-  const label = document.createElement("label"); label.textContent = "Save as ";
-  const name = document.createElement("input"); name.type = "text"; name.id = "saveName"; name.spellcheck = false;
-  name.value = defaultCopyName(); name.addEventListener("input", () => { nameEdited = true; });
-  label.append(name);
-  tray.append(msg, label, button("Back", backFromPreview), button("Save copy", save, "danger"));
-}
-function button(text, onclick, cls) { const b = document.createElement("button"); b.textContent = text; b.onclick = onclick; if (cls) b.className = cls; return b; }
-function discardAll() {
-  const n = activeChanges().length;
-  staged = [];
-  redrawOverlays(); refresh();
-  toast("Discarded " + n + " staged change(s).");
-}
-function endPreview() {
-  previewing = null; previewPdf?.loadingTask.destroy(); previewPdf = null;
-  document.body.classList.remove("previewing"); renderTray();
-}
-
-const wireChanges = (list) => list.map(({ kind, page, bbox }) => ({ kind, page, bbox }));
-async function startPreview() {
-  const changes = wireChanges(activeChanges());
-  if (!changes.length) return;
-  clearSelection(); setStatus("Preparing preview…"); toast("");
-  try {
-    const opened = doc;
-    const sc = (await callTool("preview_changes", { file_id: doc.file_id, changes, etag: doc.etag })).structuredContent;
-    const pdf = await loadPdf(b64ToBytes(sc.data_b64));
-    if (doc !== opened) { pdf.loadingTask.destroy(); return; }   // another file was opened meanwhile
-    previewing = changes; previewPdf = pdf; nameEdited = false;
-    document.body.classList.add("previewing");
-    renderTray();
-    await renderPages({ pdf, pages: sc.pages });
-    setStatus("Preview");
-  } catch (err) {
-    endPreview(); setStatus("");
-    if (err.result?.structuredContent?.conflict) return reopenChanged();
-    toast("Preview failed: " + err.message, { err: true }); refresh();
-  }
-}
-async function backFromPreview() { endPreview(); await renderPages(); refresh(); toast("Preview closed; nothing was saved."); }
-// "<stem>-redacted.pdf"; the server numbers it (-v2, …) if taken, unless the user typed a name.
-let nameEdited = false;
-const defaultCopyName = () => (doc.path || doc.title || "document.pdf").split("/").pop().replace(/(\.pdf)?$/i, "-redacted.pdf");
-async function save() {
-  const changes = previewing, name = ($("saveName")?.value || "").trim();
-  if (nameEdited && !name) { toast("Enter a name for the copy.", { err: true }); return; }
-  for (const b of $("tray").querySelectorAll("button")) b.disabled = true;
-  setStatus("Saving…");
-  try {
-    const args = { file_id: doc.file_id, changes, etag: doc.etag };
-    if (nameEdited) args.name = name;
-    const r = await callTool("apply_changes", args);
-    const out = r.structuredContent || {};
-    selected.clear(); staged = []; textSel = null;
-    endPreview(); await renderPages(); refresh();
-    toast("Saved a copy as " + (out.path || name) + " (" + countsText(changes) + "). The original " + (doc.path || "document") + " is unchanged.");
-    request("ui/update-model-context", { content: [{ type: "text", text: "The user saved a copy of " + docRef() + " as "
-      + (out.path || name) + " (file id " + out.file_id + ", " + countsText(changes) + ") for external sharing. The original is unchanged." }] }).catch(() => {});
-  } catch (err) {
-    setStatus(""); toast("Save failed: " + err.message, { err: true });
-    for (const b of $("tray").querySelectorAll("button")) b.disabled = false;
-  }
-}
-
 // ---- zoom / fullscreen / keys ---------------------------------------------------------
 function setZoom(z) {
   zoom = Math.min(3, Math.max(0.5, z));
@@ -1229,7 +815,6 @@ document.addEventListener("keydown", (e) => {
   if (!$("askRow").hidden) { $("askRow").hidden = true; $("selActions").hidden = false; placeSelbar(); }
   else if (selected.size || textSel) clearSelection();
   else if (drawerOpen && !document.body.classList.contains("wide")) closeDrawer();
-  else if (tool !== "select") setTool("select");
 });
 
 // ---- handshake -------------------------------------------------------------
