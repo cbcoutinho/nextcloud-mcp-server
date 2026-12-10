@@ -24,6 +24,7 @@ from mcp.server.elicitation import AcceptedElicitation, DeclinedElicitation
 from mcp.server.mcpserver import MCPServer
 from nextcloud_mcp_sar import redaction_view as rv
 from pydantic import ValidationError
+from sar_support import FakeQdrant
 
 from nextcloud_mcp_server import apps as apps_registry
 from nextcloud_mcp_server.apps import (
@@ -33,7 +34,6 @@ from nextcloud_mcp_server.apps import (
     build_apps,
 )
 from nextcloud_mcp_server.apps.document_viewer import tools as dv
-from tests.support.fake_qdrant import FakeQdrant
 
 pytestmark = pytest.mark.unit
 

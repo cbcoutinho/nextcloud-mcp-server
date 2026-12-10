@@ -69,6 +69,17 @@ def test_core_never_imports_the_sar_plugin():
         assert not imports.search(path.read_text()), path
 
 
+def test_plugin_tests_never_import_core_tests():
+    """CI runs ``pytest plugins/`` where core's ``tests`` package is not
+    importable; a local editable install hides that, so check the source."""
+    plugins = Path(__file__).parents[2] / "plugins"
+    imports = re.compile(r"^\s*(?:from|import)\s+tests\b", re.M)
+    found = sorted(plugins.glob("*/tests/**/*.py"))
+    assert found, "no plugin tests found: the path is wrong"
+    for path in found:
+        assert not imports.search(path.read_text()), path
+
+
 @pytest.mark.parametrize("name", plugin_api.__all__)
 def test_every_plugin_api_name_resolves(name):
     assert getattr(plugin_api, name) is not None

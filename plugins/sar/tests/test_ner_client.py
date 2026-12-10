@@ -17,8 +17,7 @@ from nextcloud_mcp_sar.ner import (
     NerError,
     windows,
 )
-
-from tests.strategies import fixed_draw_lists, fixed_draw_one_of, json_values
+from sar_support import fixed_draw_lists, fixed_draw_one_of, json_values
 
 pytestmark = pytest.mark.unit
 
