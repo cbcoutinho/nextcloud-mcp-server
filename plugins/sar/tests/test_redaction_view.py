@@ -107,7 +107,11 @@ def test_the_page_reaches_the_docker_image():
         for line in (root / ".dockerignore").read_text().splitlines()
         if line.startswith("!")
     ]
-    page = rv._VIEW_FILE.resolve().relative_to(root).as_posix()
+    # The source tree's copy: CI installs the plugin non-editable, so
+    # _VIEW_FILE may resolve into site-packages.
+    source = root / "plugins/sar/src/nextcloud_mcp_sar" / rv._VIEW_FILE.name
+    assert source.is_file(), source
+    page = source.relative_to(root).as_posix()
     # shortcut: fnmatch approximates Docker's pattern matching; fine for these globs.
     assert any(fnmatch(page, k) for k in keep), page
 
