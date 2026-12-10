@@ -102,14 +102,15 @@ migration adding the tables.
 
 ```
 baskets          id, owner_uid, name, workflow, workflow_version, state,
-                 data (JSON), output_folder, created_*, updated_*, row_version
+                 data (JSON), output_folder, archived_at,
+                 created_*, updated_*, row_version
 basket_members   basket_id, principal_type (user|group), principal_id, role (viewer|editor)
 basket_items     basket_id, doc_type, doc_id, title, path, added_by, added_at   PK (basket_id, doc_type, doc_id)
 basket_queries   basket_id, n, text, filters (JSON), hits, by, at
 basket_events    basket_id, at, by, transition, from_state, to_state
 basket_runs      basket_id, n, transition, processor, from_state, state,
                  options (JSON), started_by, started_at, heartbeat_at,
-                 finished_at, summary (JSON), message
+                 cancel_requested_at, finished_at, summary (JSON), message
 basket_outcomes  basket_id, run_n, doc_type, doc_id, outcome, detail
 ```
 
@@ -166,6 +167,12 @@ A file store got sharing for free from folder shares. Here it is explicit:
   background client, as SAR export does today). An item that user cannot read
   is reported `failed: no access`, never silently dropped. So sharing a
   basket never lets a member reach documents through another person's access.
+- **Members open items in the document viewer** (`open_document`), with their
+  own access: a member who cannot read a document sees its title and an error,
+  not its content. Per-item run outcomes are visible to every member.
+- **Interactive redaction stays in the document viewer** for now. A basket's
+  batch redaction and the viewer's per-document redaction remain separate
+  tools. Combining them into one review UX is later work.
 - **Titles and paths are visible to every member.** Adding a document to a
   shared basket shares its title and path with the members, exactly as adding
   it to a shared case folder did. The view says so when a basket has members.
@@ -185,6 +192,8 @@ core view `ui://nextcloud-mcp/baskets.html`, whose launch tool publishes
 | `basket_add_from_search` | record | Add every hit of a search, server-side (§5) |
 | `basket_add_folder` | record | Add the files under a folder, server-side (§5) |
 | `basket_members` | record | Owner only: add/remove members |
+| `basket_cancel` | record | Editors: ask the running processor to stop (§4a) |
+| `basket_archive` | record | Owner: archive or unarchive a basket in a final state (§4a) |
 | `basket_search` | read | Search, one row per document, marking hits already in the basket |
 | `basket_transition` | copy, or in_place when the processor is destructive | Take a transition. One with a processor runs in the background |
 
@@ -201,6 +210,22 @@ core view `ui://nextcloud-mcp/baskets.html`, whose launch tool publishes
   and MCP clients use the tools. A route can be added later if a non-MCP
   client needs one.
 
+### 4a. Cancelling runs, archiving baskets
+
+- **Cancel is cooperative.** `basket_cancel` sets `cancel_requested_at`, and the
+  processor checks it between items (`report.cancelled()`). The run ends as
+  `cancelled`, the basket returns to the state it came from, and the items not
+  reached get no outcome. A cancelled SAR export writes no archive and marks
+  its status file `cancelled`, so a partial archive is never mistaken for a
+  disclosure. A processor that ignores the flag is stopped by the stale-run
+  rule, as if it had crashed.
+- **Archiving hides a finished basket.** It is allowed only in a final state.
+  `basket_home` leaves archived baskets out unless asked
+  (`include_archived=true`), and the view has a filter for them. Archived
+  baskets are read-only. Unarchiving restores them unchanged. Archiving
+  touches no Nextcloud files and deletes nothing. Retention (deleting old
+  baskets) is a separate decision.
+
 ### 5. Bulk add, for cases with thousands of documents
 
 The view must never be the pipe that thousands of item ids go through.
@@ -216,6 +241,22 @@ The view must never be the pipe that thousands of item ids go through.
 - **Limits:** `BASKET_MAX_ITEMS` defaults to 10,000 (ADR-041 had 2,000; the
   file store was the reason). Both bulk tools report how many they added,
   skipped as duplicates, and left out at the cap.
+
+### 5a. Large runs (follow-up, not in this ADR's first cut)
+
+A processor runs its items one at a time. On the dev stack, a SAR export of
+2,000 items whose files did not exist took ~11 minutes (~0.34 s per item, all
+spent failing to fetch and rewriting the status file). Real documents add
+fetching, text extraction, NER and rendering on top. Large exports will need:
+
+- bounded parallelism inside the processor (an `anyio` task group with a
+  semaphore, sized against Nextcloud and NER capacity);
+- status and outcome writes batched (every N items or seconds), not per item;
+- for the largest cases, fanning items out to the existing worker queue
+  (procrastinate on Postgres) so several replicas share one run.
+
+Tracked as its own card. The run engine's contract above (heartbeat, cancel
+between items, one outcome per item) is what those changes must keep.
 
 ### 6. What a host must provide (Astrolabe)
 
@@ -268,7 +309,7 @@ They are Astrolabe's to fix (its ADR-0002), and they apply to every view:
 - Baskets require a persistent database, and Postgres when replicated. That
   is a new requirement for single-user deployments that want baskets.
 - Sharing is now the server's to implement and test (§3), including group
-  membership caching and the run-as-starter rule.
+  membership caching (five minutes) and the run-as-starter rule.
 - `effect="record"` extends ADR-043's effect vocabulary. Hosts that don't know
   it treat it as a write and confirm, which is safe.
 
@@ -288,11 +329,16 @@ They are Astrolabe's to fix (its ADR-0002), and they apply to every view:
   verification gains states for the basket tools Astrolabe's pact uses. The
   Astrolabe navigation e2e is tracked on board 11, card #2281.
 
+## Resolved questions
+
+1. **Can viewers see per-item outcomes?** Yes, and they can open each item in
+   the document viewer, with their own access (§3).
+2. **Group-membership cache:** five minutes (§3).
+3. **Cancel:** yes, cooperative, plus archiving finished baskets (§4a).
+
 ## Open questions
 
-1. Should viewers see run outcomes per item, or only counts? Outcomes name
-   documents a viewer may not otherwise know about.
-2. Is five minutes the right group-membership cache, given that removal from
-   a group is the usual way access to a case is revoked?
-3. Do runs need a user-facing cancel? ADR-041 deferred it, and a 10,000-item
-   SAR export makes it more pressing.
+1. How the basket's batch redaction and the document viewer's interactive
+   redaction become one review UX (§3).
+2. When the parallel-run work (§5a) is needed, and whether it stays inside one
+   process or goes to the worker queue.
