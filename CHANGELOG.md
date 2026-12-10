@@ -5,6 +5,21 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.258.0 (2026-12-10)
+
+### BREAKING CHANGE
+
+- the nextcloud-mcp-server package on PyPI no longer
+contains SAR: with a pip install, the sar_case_* tools, /api/v1/sar/*
+routes and sar.read/sar.write scopes are gone, SAR_ENABLED does nothing
+and /api/v1/status reports no sar_available. The published Docker image
+still includes SAR. An image built from this Dockerfile includes it only
+with --build-arg PLUGINS="sar".
+
+### Feat
+
+- **sar**: move SAR to the in-repo plugin plugins/sar
+
 ## v0.257.0 (2026-12-09)
 
 ### Feat
