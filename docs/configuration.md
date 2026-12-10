@@ -1976,6 +1976,7 @@ tag names to file paths and applies the following:
 | `nc_webdav_find_by_name` | Excluded files are filtered from results | Same |
 | `nc_webdav_find_by_type` | Excluded files are filtered from results | Same |
 | `nc_webdav_list_favorites` | Excluded files are filtered from results | Same |
+| `nc_webdav_get_quota` | Raises `ToolError` for an excluded `path`; the root is always allowed | "File not found" unless `path` is allowed or a navigation ancestor; the root is always allowed |
 | `nc_webdav_find_by_tag_name` | Excluded files are filtered from results | Filtered |
 | Comment, version and tag tools | Raise `ToolError` (access denied) | "File not found" |
 | `nc_webdav_list_trash`, `nc_webdav_restore_from_trash` | Filtered / refused by original location | Filtered; restore answers like an unknown id |

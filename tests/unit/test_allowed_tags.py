@@ -479,6 +479,7 @@ async def test_find_by_tag_name_filters(settings, client, webdav_tools):
             "remove_tag_from_file",
         ),
         ("nc_webdav_view_image", {"path": "Holiday photo.jpg"}, "get_preview"),
+        ("nc_webdav_get_quota", {"path": "Archive"}, "get_quota"),
     ],
 )
 async def test_tools_refuse_paths_outside_allowlist(

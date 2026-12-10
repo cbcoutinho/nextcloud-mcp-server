@@ -742,3 +742,24 @@ class DownloadFileResponse(BaseResponse):
             "browser-reachable Nextcloud base URL configured."
         ),
     )
+
+
+class GetQuotaResponse(BaseResponse):
+    """Storage used and left for a path (the user's files root by default)."""
+
+    path: str = Field(description="Path the quota was read for ('' = files root)")
+    used_bytes: int = Field(description="Bytes used")
+    available_bytes: Optional[int] = Field(
+        None,
+        description="Bytes left; null when the quota is unlimited or unknown",
+    )
+    quota_state: Literal["limited", "unlimited", "unknown"] = Field(
+        description=(
+            "'limited' when available_bytes is a real number, 'unlimited' when "
+            "no quota is set, 'unknown' when Nextcloud could not compute it"
+        )
+    )
+    used_human: str = Field(description="used_bytes in binary units, e.g. '1.5 GiB'")
+    available_human: Optional[str] = Field(
+        None, description="available_bytes in binary units; null when it is null"
+    )

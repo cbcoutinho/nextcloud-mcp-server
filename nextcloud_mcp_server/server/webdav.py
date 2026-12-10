@@ -50,6 +50,7 @@ from nextcloud_mcp_server.models.webdav import (
     FilesByTagResponse,
     FileTagsResponse,
     FileVersion,
+    GetQuotaResponse,
     GrepContextLine,
     GrepFileMatch,
     GrepFileResponse,
@@ -78,6 +79,7 @@ from nextcloud_mcp_server.server.webdav_download import (
     configure_webdav_download_tools,
 )
 from nextcloud_mcp_server.server.webdav_image import configure_webdav_image_tools
+from nextcloud_mcp_server.utils.sizes import format_bytes
 from nextcloud_mcp_server.utils.text_edit import (
     EditError,
     GrepQueryError,
@@ -2126,6 +2128,65 @@ def configure_webdav_tools(mcp: MCPServer):
             file_id=file_id,
             comment_id=comment_id,
             message=message,
+        )
+
+    @mcp.tool(
+        title="Get Storage Quota",
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
+    )
+    @require_scopes("files.read")
+    @instrument_tool
+    async def nc_webdav_get_quota(ctx: Context, path: str = "") -> GetQuotaResponse:
+        """Report how much storage space is used and how much is left.
+
+        With no ``path`` this is the user's own quota (their files root).
+        For a subfolder that lives on another storage, such as a folder
+        shared with the user or an external mount, Nextcloud reports that
+        storage's quota instead.
+
+        ``quota_state`` is ``limited`` when ``available_bytes`` is a real
+        number of bytes, ``unlimited`` when no quota is set, and ``unknown``
+        when Nextcloud has not computed it. In the last two cases
+        ``available_bytes`` is null.
+
+        Args:
+            path: Folder to read the quota for (empty string for the root)
+        """
+        client = await get_client(ctx)
+        if path:
+            policy = await _access_policy(client)
+            policy.check(path, navigable=True)
+
+        quota = await client.webdav.get_quota(path)
+        used = quota.get("used_bytes")
+        available = quota.get("available_bytes")
+        if used is None:
+            raise ToolError(
+                f"Nextcloud did not report quota-used-bytes for {path or '/'!r}"
+            )
+        if available is None:
+            raise ToolError(
+                f"Nextcloud did not report quota-available-bytes for {path or '/'!r}"
+            )
+
+        quota_state: Literal["limited", "unlimited", "unknown"]
+        if available >= 0:
+            quota_state = "limited"
+        elif available == -3:
+            quota_state = "unlimited"
+        else:
+            quota_state = "unknown"
+        available_bytes = available if available >= 0 else None
+
+        return GetQuotaResponse(
+            path=path,
+            used_bytes=used,
+            available_bytes=available_bytes,
+            quota_state=quota_state,
+            used_human=format_bytes(max(used, 0)),
+            available_human=(
+                format_bytes(available_bytes) if available_bytes is not None else None
+            ),
         )
 
     @mcp.tool(

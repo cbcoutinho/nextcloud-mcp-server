@@ -15,6 +15,7 @@
 | `nc_webdav_delete_resource` | Delete files or directories |
 | `nc_webdav_move_resource` | Move or rename files and directories |
 | `nc_webdav_copy_resource` | Copy files and directories |
+| `nc_webdav_get_quota` | Report storage used and left (the user's quota; a subfolder on a share or external mount reports that storage's quota) |
 | `nc_webdav_list_comments` | Read the comments on a file |
 | `nc_webdav_create_comment` | Comment on a file, mentioning people to notify them |
 | `nc_webdav_list_versions` | List a file's versions, newest first, with the current revision flagged |

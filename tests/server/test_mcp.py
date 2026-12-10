@@ -48,6 +48,7 @@ async def test_mcp_connectivity(nc_mcp_client: ClientSession):
         "nc_webdav_find_by_name",
         "nc_webdav_find_by_type",
         "nc_webdav_list_favorites",
+        "nc_webdav_get_quota",
         "nc_calendar_list_calendars",
         "nc_calendar_create_event",
         "nc_calendar_list_events",
