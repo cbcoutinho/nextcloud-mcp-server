@@ -5,6 +5,29 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.259.0 (2026-12-10)
+
+### BREAKING CHANGE
+
+- the document viewer tools detect_personal_data,
+preview_changes and apply_changes are removed, and open_document no longer
+takes redact_text or review, nor returns staged_regions, review,
+detect_available or can. Use the SAR plugin's sar_open_redaction,
+sar_detect_personal_data, sar_preview_changes and sar_apply_changes, served
+only when the plugin is available (SAR_ENABLED=true, with semantic search
+and EMBEDDING_GATEWAY_URL). The modules nextcloud_mcp_server.redaction and
+nextcloud_mcp_server.providers.ner are now nextcloud_mcp_sar.redaction and
+nextcloud_mcp_sar.ner.
+
+### Feat
+
+- **sar**: redaction leaves core for the SAR plugin's own viewer
+- **sar**: redaction viewer at ui://sar/redaction-viewer.html
+
+### Fix
+
+- **viewer**: destroy pdf.js documents through their loading task
+
 ## v0.258.0 (2026-12-10)
 
 ### BREAKING CHANGE
