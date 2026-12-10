@@ -60,6 +60,9 @@ def _register_tools(mcp: MCPServer) -> None:
     from nextcloud_mcp_sar.tools import configure_sar_tools  # noqa: PLC0415
 
     configure_sar_tools(mcp)
+    from nextcloud_mcp_sar.workflow import register  # noqa: PLC0415
+
+    register()  # the sar basket workflow (POC)
 
 
 def _views() -> None:

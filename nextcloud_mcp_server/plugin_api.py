@@ -57,6 +57,19 @@ if TYPE_CHECKING:
     )
     from nextcloud_mcp_server.auth import check_scopes as check_scopes
     from nextcloud_mcp_server.auth import require_scopes as require_scopes
+    from nextcloud_mcp_server.baskets.models import Basket as Basket
+    from nextcloud_mcp_server.baskets.workflow import DataField as DataField
+    from nextcloud_mcp_server.baskets.workflow import Processor as Processor
+    from nextcloud_mcp_server.baskets.workflow import RunReport as RunReport
+    from nextcloud_mcp_server.baskets.workflow import State as State
+    from nextcloud_mcp_server.baskets.workflow import Transition as Transition
+    from nextcloud_mcp_server.baskets.workflow import Workflow as Workflow
+    from nextcloud_mcp_server.baskets.workflow import (
+        register_processor as register_processor,
+    )
+    from nextcloud_mcp_server.baskets.workflow import (
+        register_workflow as register_workflow,
+    )
     from nextcloud_mcp_server.context import get_client as get_client
     from nextcloud_mcp_server.document_processors._native_locks import (
         pymupdf_serialized as pymupdf_serialized,
@@ -123,6 +136,16 @@ _LAZY: dict[str, tuple[str, str]] = {
     "read_document_text": (_VIEWER, "read_document_text"),
     "resolve_file": (_VIEWER, "_resolve"),
     "check_scopes": ("auth", "check_scopes"),
+    # Basket workflows (POC): a plugin adds its own workflow and processors
+    "DataField": ("baskets.workflow", "DataField"),
+    "Processor": ("baskets.workflow", "Processor"),
+    "RunReport": ("baskets.workflow", "RunReport"),
+    "State": ("baskets.workflow", "State"),
+    "Transition": ("baskets.workflow", "Transition"),
+    "Workflow": ("baskets.workflow", "Workflow"),
+    "register_processor": ("baskets.workflow", "register_processor"),
+    "register_workflow": ("baskets.workflow", "register_workflow"),
+    "Basket": ("baskets.models", "Basket"),
     # HTTP routes
     "authenticate": ("api.management", "authenticate"),
     "sanitize_error_for_client": ("api.management", "_sanitize_error_for_client"),

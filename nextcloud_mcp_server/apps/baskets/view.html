@@ -1,0 +1,345 @@
+<!doctype html>
+<!-- Baskets (POC): collect documents and move a basket through its workflow.
+     Opened from a host's navigation by basket_home; every action is one of
+     this view's tools, so a model can do the same through MCP. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Baskets</title>
+<style>
+  :root { --fg: #222; --muted: #6b6b6b; --bg: #fff; --line: #e3e3e3; --soft: #f5f6f8; --accent: #0082c9; --ok: #2d7b43; --bad: #c62828; --warn: #a15c00; }
+  :root.dark { --fg: #eee; --muted: #a0a0a0; --bg: #171717; --line: #333; --soft: #222; --accent: #3fa9f5; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 14px/1.45 system-ui, sans-serif; color: var(--fg); background: var(--bg); }
+  .app { display: grid; grid-template-columns: 280px 1fr; min-height: 100vh; }
+  aside { border-inline-end: 1px solid var(--line); padding: 16px; background: var(--soft); }
+  main { padding: 20px 28px; min-width: 0; }
+  h1 { font-size: 20px; margin: 0 0 4px; } h2 { font-size: 15px; margin: 24px 0 8px; } h3 { font-size: 13px; margin: 0 0 8px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+  button { font: inherit; padding: 6px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); cursor: pointer; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button:disabled { opacity: .5; cursor: default; }
+  input, select, textarea { font: inherit; width: 100%; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--fg); }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 8px 0 2px; }
+  .muted { color: var(--muted); } .small { font-size: 12px; }
+  .list { list-style: none; padding: 0; margin: 0 0 16px; }
+  .list li { padding: 8px 10px; border-radius: 6px; cursor: pointer; }
+  .list li:hover { background: var(--line); } .list li.active { background: var(--accent); color: #fff; } .list li.active .muted { color: #e6f3fb; }
+  .badge { display: inline-block; padding: 1px 8px; border-radius: 10px; font-size: 12px; background: var(--line); }
+  .flow { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 12px 0; }
+  .flow .st { padding: 4px 10px; border: 1px solid var(--line); border-radius: 14px; font-size: 12px; }
+  .flow .st.current { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+  .flow .st.final { border-style: dashed; } .flow .st.done { color: var(--muted); text-decoration: line-through; }
+  .flow .arrow { color: var(--muted); }
+  .card { border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; margin: 8px 0; }
+  .actions { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-end; }
+  .action { display: flex; flex-direction: column; gap: 4px; max-width: 320px; align-items: flex-start; }
+  table { width: 100%; border-collapse: collapse; } td, th { text-align: start; padding: 6px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: 12px; color: var(--muted); font-weight: 600; }
+  .row { display: flex; gap: 8px; } .row > * { flex: 1; } .row > button { flex: 0 0 auto; }
+  .ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); }
+  #status { position: fixed; bottom: 12px; inset-inline-end: 16px; max-width: 420px; padding: 8px 12px; border-radius: 6px; background: var(--fg); color: var(--bg); display: none; }
+  #status.show { display: block; } #status.error { background: var(--bad); color: #fff; }
+  .spinner { display: inline-block; width: 12px; height: 12px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin 1s linear infinite; vertical-align: -2px; }
+  @keyframes spin { to { transform: rotate(360deg); } }
+</style>
+</head>
+<body>
+<div class="app">
+  <aside>
+    <h3>Baskets</h3>
+    <ul class="list" id="baskets"><li class="muted">Loading…</li></ul>
+    <h3>New basket</h3>
+    <label for="new-name">Name</label>
+    <input id="new-name" maxlength="100" placeholder="e.g. SAR 2026-014">
+    <label for="new-workflow">Workflow</label>
+    <select id="new-workflow"></select>
+    <p class="small muted" id="new-desc"></p>
+    <div id="new-fields"></div>
+    <p><button class="primary" id="create">Create</button></p>
+  </aside>
+  <main id="main"><p class="muted">Pick a basket, or create one.</p></main>
+</div>
+<div id="status" role="status"></div>
+<script src="../_shared/bridge.js"></script>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+let workflows = [];
+let current = null;          // the open basket's BasketResponse
+let poll = null;
+const selected = new Set();  // search hits ticked to add ("doc_type:doc_id")
+const removing = new Set();  // items ticked to remove
+let lastQuery = "";
+let lastHits = [];
+
+// h("p", { class: "x", onclick }, "text", child…): text is always text, never HTML.
+function h(tag, attrs = {}, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (v == null || v === false) continue;
+    if (k.startsWith("on")) el.addEventListener(k.slice(2), v);
+    else if (k === "class") el.className = v;
+    else el.setAttribute(k, v === true ? "" : v);
+  }
+  for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid);
+  return el;
+}
+
+let statusTimer = null;
+function say(text, error = false) {
+  const s = $("status");
+  s.textContent = text;
+  s.className = "show" + (error ? " error" : "");
+  clearTimeout(statusTimer);
+  statusTimer = setTimeout(() => { s.className = ""; }, error ? 8000 : 3000);
+}
+
+// Astrolabe's relay round-trips arguments through PHP arrays, which turns an
+// empty object into [], so an empty object argument is left out instead.
+const compact = (args) => Object.fromEntries(Object.entries(args).filter(([, v]) =>
+  !(v && typeof v === "object" && !Array.isArray(v) && !Object.keys(v).length)));
+
+async function call(name, args) {
+  args = compact(args);
+  try {
+    return (await mcpBridge.callTool(name, args)).structuredContent;
+  } catch (e) {
+    say(e.message, true);
+    throw e;
+  }
+}
+
+const key = (doc_type, doc_id) => doc_type + ":" + doc_id;
+const fmt = (iso) => iso ? new Date(iso).toLocaleString() : "";
+
+// Inputs for a workflow's fields or a processor's options; read back with readFields.
+function fieldInputs(fields, prefix, values = {}) {
+  return fields.map((f) => {
+    const id = prefix + f.name;
+    const value = values[f.name];
+    const input = f.kind === "list"
+      ? h("textarea", { id, rows: 3, placeholder: "One per line" })
+      : h("input", { id });
+    input.value = Array.isArray(value) ? value.join("\n") : (value ?? "");
+    return h("div", {}, h("label", { for: id }, f.label + (f.required ? " *" : "")), input,
+      f.help ? h("div", { class: "small muted" }, f.help) : null);
+  });
+}
+function readFields(fields, prefix) {
+  return Object.fromEntries(fields.map((f) => [f.name, $(prefix + f.name)?.value ?? ""]));
+}
+
+// --- Sidebar -----------------------------------------------------------------
+
+function renderHome(home) {
+  workflows = home.workflows || [];
+  const list = $("baskets");
+  list.replaceChildren(...(home.baskets.length ? home.baskets.map((b) =>
+    h("li", { class: current?.basket_id === b.basket_id ? "active" : "", onclick: () => openBasket(b.basket_id) },
+      h("div", {}, b.name),
+      h("div", { class: "small muted" }, `${title(b.workflow)} · ${b.state_label} · ${b.items} item${b.items === 1 ? "" : "s"}`)))
+    : [h("li", { class: "muted" }, "No baskets yet.")]));
+  const sel = $("new-workflow");
+  if (!sel.options.length) {
+    sel.replaceChildren(...workflows.map((w) => h("option", { value: w.id }, w.title)));
+    sel.addEventListener("change", renderNewFields);
+    renderNewFields();
+  }
+}
+const title = (id) => workflows.find((w) => w.id === id)?.title || id;
+
+function renderNewFields() {
+  const w = workflows.find((x) => x.id === $("new-workflow").value);
+  $("new-desc").textContent = w?.description || "";
+  $("new-fields").replaceChildren(...fieldInputs(w?.fields || [], "new-"));
+}
+
+async function refreshHome() {
+  renderHome(await call("basket_home", {}));
+}
+
+$("create").addEventListener("click", async () => {
+  const w = workflows.find((x) => x.id === $("new-workflow").value);
+  const name = $("new-name").value.trim();
+  if (!name) return say("Give the basket a name", true);
+  const r = await call("basket_create", { name, workflow: w.id, data: readFields(w.fields, "new-") });
+  $("new-name").value = "";
+  renderNewFields();
+  show(r);
+  say("Created " + r.basket.name);
+  refreshHome();
+});
+
+// --- One basket --------------------------------------------------------------
+
+async function openBasket(id) {
+  selected.clear(); removing.clear(); lastHits = []; lastQuery = "";
+  show(await call("basket_get", { basket_id: id }));
+  refreshHome();
+}
+
+function stateOf(r, id) { return r.workflow.states.find((s) => s.id === id) || { id, label: id }; }
+function running(r) { return r.basket.runs.some((x) => x.state === "running"); }
+
+function show(r) {
+  current = r;
+  clearTimeout(poll);
+  if (running(r)) {
+    poll = setTimeout(async () => {
+      const next = await call("basket_get", { basket_id: r.basket_id });
+      show(next);
+      if (!running(next)) { say("Run finished: " + stateOf(next, next.basket.state).label); refreshHome(); }
+    }, 3000);
+  }
+  const b = r.basket;
+  const state = stateOf(r, b.state);
+  const visited = new Set(b.history.map((e) => e.from_state));
+  $("main").replaceChildren(...[
+    h("h1", {}, b.name),
+    h("div", { class: "muted" }, `${r.workflow.title} · created by ${b.created_by} ${fmt(b.created_at)}`),
+    // The workflow as a strip of its states; the current one highlighted.
+    h("div", { class: "flow", "aria-label": "Workflow" }, r.workflow.states.flatMap((s, i) => [
+      i ? h("span", { class: "arrow" }, "→") : null,
+      h("span", { class: ["st", s.id === b.state && "current", s.final && "final", visited.has(s.id) && s.id !== b.state && "done"].filter(Boolean).join(" "), title: s.final ? "final" : "" },
+        s.id === b.state && running(r) ? h("span", { class: "spinner" }) : null, " ", s.label),
+    ])),
+    renderData(r, state),
+    renderActions(r, state),
+    state.editable ? renderSearch() : null,
+    renderItems(r, state),
+    renderRuns(r),
+    renderHistory(r),
+  ].filter(Boolean));
+}
+
+function renderData(r, state) {
+  const fields = r.workflow.fields;
+  if (!fields.length) return null;
+  if (!state.editable) {
+    return h("div", { class: "card" }, fields.map((f) => h("div", {}, h("strong", {}, f.label + ": "),
+      [].concat(r.basket.data[f.name] || []).join(", ") || "—")));
+  }
+  return h("div", { class: "card" }, fieldInputs(fields, "data-", r.basket.data),
+    h("p", {}, h("button", { onclick: async () => {
+      show(await call("basket_items", { basket_id: r.basket_id, data: readFields(fields, "data-") }));
+      say("Saved");
+    } }, "Save")));
+}
+
+function renderActions(r, state) {
+  if (running(r)) return h("p", {}, h("span", { class: "spinner" }), ` ${state.label}… this page updates when the run ends.`);
+  if (!r.transitions.length) return h("p", { class: "muted" }, "This basket is " + state.label.toLowerCase() + ". Nothing more can happen to it.");
+  return h("div", {}, h("h2", {}, "Next steps"), h("div", { class: "actions" }, r.transitions.map((t) => {
+    const prefix = `opt-${t.id}-`;
+    return h("div", { class: "action" },
+      fieldInputs(t.options, prefix),
+      h("button", { class: t.processor ? "primary" : "", onclick: async () => {
+        const options = readFields(t.options, prefix);
+        const next = await call("basket_transition", { basket_id: r.basket_id, transition: t.id, options });
+        show(next);
+        say(`${t.label}: now ${stateOf(next, next.basket.state).label}`);
+        refreshHome();
+      } }, t.label),
+      h("div", { class: "small muted" }, [`→ ${stateOf(r, t.target).label}`, t.confirm ? ". " + t.confirm : ""].join("")));
+  })));
+}
+
+function renderSearch() {
+  const box = h("input", { id: "q", placeholder: "Search your indexed files, notes, mail…", value: lastQuery });
+  const go = async () => {
+    lastQuery = box.value.trim();
+    if (!lastQuery) return;
+    const res = await call("basket_search", { query: lastQuery, limit: 20 });
+    lastHits = res.results || [];
+    selected.clear();
+    show(current);
+  };
+  box.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+  const inBasket = new Set(current.basket.items.map((i) => key(i.doc_type, i.doc_id)));
+  const addSelected = async () => {
+    const add = lastHits.filter((x) => selected.has(key(x.doc_type, x.id)))
+      .map((x) => ({ doc_type: x.doc_type, doc_id: String(x.id), title: x.title || "", path: x.metadata?.path || "" }));
+    const r = await call("basket_items", { basket_id: current.basket_id, add, query: lastQuery });
+    selected.clear();
+    show(r);
+    say(`Added ${add.length}`);
+    refreshHome();
+  };
+  addSelectedHandler = addSelected;
+  addBtn.disabled = !selected.size;
+  addBtn.textContent = `Add ${selected.size} selected`;
+  return h("div", {}, h("h2", {}, "Find documents"),
+    h("div", { class: "row" }, box, h("button", { onclick: go }, "Search")),
+    lastHits.length ? h("div", {},
+      h("table", {}, h("tr", {}, h("th", {}, ""), h("th", {}, "Document"), h("th", {}, "Type"), h("th", {}, "Score")),
+        lastHits.map((x) => {
+          const k = key(x.doc_type, x.id);
+          const have = inBasket.has(k);
+          const box = h("input", { type: "checkbox", disabled: have, checked: have || selected.has(k), "aria-label": "Select " + (x.title || k) });
+          box.addEventListener("change", () => { box.checked ? selected.add(k) : selected.delete(k); addBtn.disabled = !selected.size; addBtn.textContent = `Add ${selected.size} selected`; });
+          return h("tr", {}, h("td", {}, box), h("td", {}, x.title || k, h("div", { class: "small muted" }, x.metadata?.path || "")),
+            h("td", {}, x.doc_type), h("td", {}, have ? h("span", { class: "small muted" }, "in basket") : (x.score ?? 0).toFixed(2)));
+        })),
+      h("p", {}, addBtn)) : null);
+}
+const addBtn = h("button", { class: "primary", disabled: true }, "Add 0 selected");
+addBtn.addEventListener("click", () => addSelectedHandler());
+let addSelectedHandler = () => {};
+
+function renderItems(r, state) {
+  const items = r.basket.items;
+  const removeBtn = h("button", { disabled: true, onclick: async () => {
+    const remove = items.filter((i) => removing.has(key(i.doc_type, i.doc_id))).map((i) => ({ doc_type: i.doc_type, doc_id: i.doc_id }));
+    removing.clear();
+    show(await call("basket_items", { basket_id: r.basket_id, remove }));
+    refreshHome();
+  } }, "Remove selected");
+  return h("div", {}, h("h2", {}, `Items (${items.length})`),
+    items.length ? h("table", {}, h("tr", {}, state.editable ? h("th", {}, "") : null, h("th", {}, "Document"), h("th", {}, "Type"), h("th", {}, "Added")),
+      items.map((i) => {
+        const k = key(i.doc_type, i.doc_id);
+        const box = state.editable ? h("input", { type: "checkbox", "aria-label": "Remove " + (i.title || k) }) : null;
+        box?.addEventListener("change", () => { box.checked ? removing.add(k) : removing.delete(k); removeBtn.disabled = !removing.size; });
+        return h("tr", {}, box ? h("td", {}, box) : null, h("td", {}, i.title || k, h("div", { class: "small muted" }, i.path)),
+          h("td", {}, i.doc_type), h("td", { class: "small muted" }, `${i.added_by} ${fmt(i.added_at)}`));
+      })) : h("p", { class: "muted" }, state.editable ? "Search above and add what belongs in this basket." : "No items."),
+    state.editable && items.length ? h("p", {}, removeBtn) : null,
+    r.basket.queries.length ? h("p", { class: "small muted" }, "Searches logged: " + r.basket.queries.map((q) => `“${q}”`).join(", ")) : null);
+}
+
+function renderRuns(r) {
+  const runs = [...r.basket.runs].reverse();
+  if (!runs.length) return null;
+  return h("div", {}, h("h2", {}, "Runs"), runs.map((x) => {
+    const c = { ok: 0, failed: 0, skipped: 0 };
+    x.outcomes.forEach((o) => { c[o.outcome] = (c[o.outcome] || 0) + 1; });
+    const cls = x.state === "done" ? "ok" : x.state === "failed" ? "bad" : "warn";
+    return h("div", { class: "card" },
+      h("div", {}, h("strong", {}, `#${x.n} ${x.processor}`), " ", h("span", { class: cls }, x.state), h("span", { class: "small muted" }, ` · ${x.started_by} ${fmt(x.started_at)}`)),
+      x.message ? h("div", { class: "bad small" }, x.message) : null,
+      x.outcomes.length ? h("div", { class: "small" }, `${c.ok} ok · ${c.failed} failed · ${c.skipped} skipped`) : null,
+      Object.keys(x.summary).length ? h("div", { class: "small muted" }, Object.entries(x.summary).map(([k, v]) => `${k}: ${v}`).join(" · ")) : null);
+  }));
+}
+
+function renderHistory(r) {
+  const events = [...r.basket.history].reverse();
+  if (!events.length) return null;
+  return h("div", {}, h("h2", {}, "History"), h("table", {}, events.map((e) =>
+    h("tr", {}, h("td", { class: "small muted" }, fmt(e.at)), h("td", {}, e.by),
+      h("td", {}, `${stateOf(r, e.from_state).label} → ${stateOf(r, e.to_state).label}`), h("td", { class: "small muted" }, e.transition)))));
+}
+
+mcpBridge.connect(
+  { name: "nextcloud-baskets", version: "0.1.0" },
+  { availableDisplayModes: ["inline", "fullscreen"] },
+  {
+    "ui/notifications/tool-result": (p) => { if (p.structuredContent?.baskets) renderHome(p.structuredContent); },
+    "ui/notifications/host-context-changed": (p) => applyTheme(p),
+  },
+  (init) => applyTheme(init.hostContext || {}),
+);
+function applyTheme(ctx) { if (ctx.theme) document.documentElement.classList.toggle("dark", ctx.theme === "dark"); }
+</script>
+</body>
+</html>
