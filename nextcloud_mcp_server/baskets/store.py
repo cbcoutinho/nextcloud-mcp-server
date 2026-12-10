@@ -52,6 +52,12 @@ _WRITE_ATTEMPTS = 5
 # shortcut: per-process lock per basket, as the SAR case store has; a database
 # row if many replicas ever edit one basket at once.
 _locks: dict[int, anyio.Lock] = {}
+# (user, basket id) -> path: skips a WebDAV SEARCH per call. Per user, since a
+# shared basket sits at a different path for each. A stale entry 404s and is
+# resolved again.
+# shortcut: unbounded per process; an LRU if a process serves many users.
+_paths: dict[tuple[str, int], str] = {}
+PAGE = 100
 
 
 def _now() -> str:
@@ -102,6 +108,22 @@ async def _load(nc: NextcloudClient, path: str) -> tuple[Basket, str | None]:
     return Basket.model_validate_json(content), etag
 
 
+async def _open(nc: NextcloudClient, basket_id: int) -> tuple[str, Basket, str | None]:
+    """The basket's path, content and ETag, through the path cache."""
+    key = (nc.username, basket_id)
+    path = _paths.get(key)
+    if path is not None:
+        try:
+            return (path, *await _load(nc, path))
+        except HTTPStatusError as e:
+            if e.response.status_code != 404:
+                raise
+            _paths.pop(key, None)
+    path = await _resolve(nc, basket_id)
+    _paths[key] = path
+    return (path, *await _load(nc, path))
+
+
 async def _mutate(
     nc: NextcloudClient, basket_id: int, change: Callable[[Basket], None]
 ) -> tuple[str, Basket]:
@@ -109,8 +131,7 @@ async def _mutate(
     conflict. ``change`` raises WorkflowError to refuse."""
     async with _locks.setdefault(basket_id, anyio.Lock()):
         for _ in range(_WRITE_ATTEMPTS):
-            path = await _resolve(nc, basket_id)
-            basket, etag = await _load(nc, path)
+            path, basket, etag = await _open(nc, basket_id)
             change(basket)
             basket.updated_at = _now()
             result = await nc.webdav.write_file(
@@ -125,12 +146,18 @@ async def _mutate(
     raise WorkflowError("the basket is being changed by someone else; try again")
 
 
-def response(basket_id: int, path: str, basket: Basket) -> BasketResponse:
+def response(
+    basket_id: int, path: str, basket: Basket, offset: int = 0, limit: int = PAGE
+) -> BasketResponse:
     w = get_workflow(basket.workflow)
     return BasketResponse(
         basket_id=basket_id,
         path=path,
-        basket=basket,
+        basket=basket.model_copy(
+            update={"items": basket.items[offset : offset + limit]}
+        ),
+        items_total=len(basket.items),
+        items_offset=offset,
         workflow=workflow_info(w),
         transitions=[
             TransitionInfo(
@@ -209,10 +236,11 @@ async def list_baskets(nc: NextcloudClient) -> BasketListResponse:
     )
 
 
-async def get_basket(nc: NextcloudClient, basket_id: int) -> BasketResponse:
-    path = await _resolve(nc, basket_id)
-    basket, _ = await _load(nc, path)
-    return response(basket_id, path, basket)
+async def get_basket(
+    nc: NextcloudClient, basket_id: int, offset: int = 0, limit: int = PAGE
+) -> BasketResponse:
+    path, basket, _ = await _open(nc, basket_id)
+    return response(basket_id, path, basket, offset, limit)
 
 
 def _require_editable(basket: Basket) -> None:
@@ -330,8 +358,7 @@ async def _run(nc: NextcloudClient, basket_id: int, n: int) -> None:
     summary: dict[str, Any] = {}
     error = ""
     try:
-        path = await _resolve(nc, basket_id)
-        basket, _ = await _load(nc, path)
+        _, basket, _ = await _open(nc, basket_id)
         run = basket.runs[n - 1]
         summary = await PROCESSORS[run.processor].run(nc, basket, run.options, report)
     except Exception as e:

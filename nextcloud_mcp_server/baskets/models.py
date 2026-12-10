@@ -98,7 +98,9 @@ class BasketListResponse(BaseResponse):
 class BasketResponse(BaseResponse):
     basket_id: int
     path: str
-    basket: Basket
+    basket: Basket = Field(description="The basket, with one page of its items")
+    items_total: int
+    items_offset: int = 0
     workflow: WorkflowInfo
     transitions: list[TransitionInfo] = Field(
         description="What can happen next, from the basket's current state"

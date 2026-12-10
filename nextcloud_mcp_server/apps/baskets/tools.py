@@ -74,9 +74,15 @@ async def basket_home(ctx: Context) -> BasketListResponse:
 
 @app_tool(BASKETS_URI, "files.read", effect="read", title="Get Basket")
 @_refusals
-async def basket_get(ctx: Context, basket_id: int) -> BasketResponse:
-    """A basket: its items, state, runs, and the transitions possible now."""
-    return await store.get_basket(await get_client(ctx), basket_id)
+async def basket_get(
+    ctx: Context,
+    basket_id: int,
+    offset: Annotated[int, Field(ge=0)] = 0,
+    limit: Annotated[int, Field(ge=1, le=500)] = 100,
+) -> BasketResponse:
+    """A basket: one page of its items (``items_total`` counts them all), its
+    state, runs, and the transitions possible now."""
+    return await store.get_basket(await get_client(ctx), basket_id, offset, limit)
 
 
 @app_tool(

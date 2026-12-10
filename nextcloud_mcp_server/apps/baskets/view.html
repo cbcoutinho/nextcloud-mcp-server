@@ -65,6 +65,7 @@
 "use strict";
 const $ = (id) => document.getElementById(id);
 let workflows = [];
+let home = { baskets: [], workflows: [] };  // the sidebar's list, patched locally
 let current = null;          // the open basket's BasketResponse
 let poll = null;
 const selected = new Set();  // search hits ticked to add ("doc_type:doc_id")
@@ -131,7 +132,8 @@ function readFields(fields, prefix) {
 
 // --- Sidebar -----------------------------------------------------------------
 
-function renderHome(home) {
+function renderHome(data) {
+  home = data;
   workflows = home.workflows || [];
   const list = $("baskets");
   list.replaceChildren(...(home.baskets.length ? home.baskets.map((b) =>
@@ -167,7 +169,6 @@ $("create").addEventListener("click", async () => {
   renderNewFields();
   show(r);
   say("Created " + r.basket.name);
-  refreshHome();
 });
 
 // --- One basket --------------------------------------------------------------
@@ -175,7 +176,20 @@ $("create").addEventListener("click", async () => {
 async function openBasket(id) {
   selected.clear(); removing.clear(); lastHits = []; lastQuery = "";
   show(await call("basket_get", { basket_id: id }));
-  refreshHome();
+}
+
+// Keep the sidebar in step with a basket response, without listing again.
+function patchHome(r) {
+  const s = { basket_id: r.basket_id, name: r.basket.name, workflow: r.basket.workflow, state: r.basket.state,
+    state_label: stateOf(r, r.basket.state).label, items: r.items_total, updated_at: r.basket.updated_at };
+  const rest = home.baskets.filter((b) => b.basket_id !== r.basket_id);
+  renderHome({ ...home, baskets: [s, ...rest].sort((a, b) => (b.updated_at > a.updated_at ? 1 : -1)) });
+}
+
+async function showMore() {
+  const next = await call("basket_get", { basket_id: current.basket_id, offset: current.basket.items.length });
+  current.basket.items.push(...next.basket.items);
+  show(current);
 }
 
 function stateOf(r, id) { return r.workflow.states.find((s) => s.id === id) || { id, label: id }; }
@@ -183,12 +197,13 @@ function running(r) { return r.basket.runs.some((x) => x.state === "running"); }
 
 function show(r) {
   current = r;
+  patchHome(r);
   clearTimeout(poll);
   if (running(r)) {
     poll = setTimeout(async () => {
       const next = await call("basket_get", { basket_id: r.basket_id });
       show(next);
-      if (!running(next)) { say("Run finished: " + stateOf(next, next.basket.state).label); refreshHome(); }
+      if (!running(next)) { say("Run finished: " + stateOf(next, next.basket.state).label); }
     }, 3000);
   }
   const b = r.basket;
@@ -238,7 +253,6 @@ function renderActions(r, state) {
         const next = await call("basket_transition", { basket_id: r.basket_id, transition: t.id, options });
         show(next);
         say(`${t.label}: now ${stateOf(next, next.basket.state).label}`);
-        refreshHome();
       } }, t.label),
       h("div", { class: "small muted" }, [`→ ${stateOf(r, t.target).label}`, t.confirm ? ". " + t.confirm : ""].join("")));
   })));
@@ -263,7 +277,6 @@ function renderSearch() {
     selected.clear();
     show(r);
     say(`Added ${add.length}`);
-    refreshHome();
   };
   addSelectedHandler = addSelected;
   addBtn.disabled = !selected.size;
@@ -292,9 +305,9 @@ function renderItems(r, state) {
     const remove = items.filter((i) => removing.has(key(i.doc_type, i.doc_id))).map((i) => ({ doc_type: i.doc_type, doc_id: i.doc_id }));
     removing.clear();
     show(await call("basket_items", { basket_id: r.basket_id, remove }));
-    refreshHome();
   } }, "Remove selected");
-  return h("div", {}, h("h2", {}, `Items (${items.length})`),
+  const more = r.items_total - items.length;
+  return h("div", {}, h("h2", {}, `Items (${r.items_total})`),
     items.length ? h("table", {}, h("tr", {}, state.editable ? h("th", {}, "") : null, h("th", {}, "Document"), h("th", {}, "Type"), h("th", {}, "Added")),
       items.map((i) => {
         const k = key(i.doc_type, i.doc_id);
@@ -303,6 +316,7 @@ function renderItems(r, state) {
         return h("tr", {}, box ? h("td", {}, box) : null, h("td", {}, i.title || k, h("div", { class: "small muted" }, i.path)),
           h("td", {}, i.doc_type), h("td", { class: "small muted" }, `${i.added_by} ${fmt(i.added_at)}`));
       })) : h("p", { class: "muted" }, state.editable ? "Search above and add what belongs in this basket." : "No items."),
+    more > 0 ? h("p", {}, h("button", { onclick: showMore }, `Show ${Math.min(more, 100)} more (${more} not shown)`)) : null,
     state.editable && items.length ? h("p", {}, removeBtn) : null,
     r.basket.queries.length ? h("p", { class: "small muted" }, "Searches logged: " + r.basket.queries.map((q) => `“${q}”`).join(", ")) : null);
 }
