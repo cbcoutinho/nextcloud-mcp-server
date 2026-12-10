@@ -465,7 +465,7 @@ async function onToolResult(result, reopening = false) {
   // A host replaying a non-viewer result, or one that can't proxy tools/call
   // (no hostCapabilities.serverTools): show the launch text, deep link included.
   if (!sc || !Array.isArray(sc.chunks) || !hostCaps.serverTools) return showLaunchText(result, sc);
-  doc?.pdf?.destroy();   // free the previous version's pdf.js document
+  doc?.pdf?.loadingTask.destroy();   // pdf.js 6 destroys a document through its loading task
   doc = withMode(sc); doc.reopened = reopening;
   selected = new Set(); textSel = null; toast(""); endPreview(); setTool("select");
   // Only PDFs can be redacted, so every other mode (text, image, or null: no preview)
@@ -674,7 +674,7 @@ async function renderPages(preview) {
       throw e;
     }
     pdf = await loadPdf(bytes);
-    if (doc !== opened) { pdf.destroy(); return; }   // another file was opened meanwhile
+    if (doc !== opened) { pdf.loadingTask.destroy(); return; }   // another file was opened meanwhile
     opened.pdf = pdf;
   }
   const swap = new Map((preview?.pages || []).map((n, i) => [n, i + 1]));
@@ -1159,7 +1159,7 @@ function discardAll() {
   toast("Discarded " + n + " staged change(s).");
 }
 function endPreview() {
-  previewing = null; previewPdf?.destroy(); previewPdf = null;
+  previewing = null; previewPdf?.loadingTask.destroy(); previewPdf = null;
   document.body.classList.remove("previewing"); renderTray();
 }
 
@@ -1172,7 +1172,7 @@ async function startPreview() {
     const opened = doc;
     const sc = (await callTool("preview_changes", { file_id: doc.file_id, changes, etag: doc.etag })).structuredContent;
     const pdf = await loadPdf(b64ToBytes(sc.data_b64));
-    if (doc !== opened) { pdf.destroy(); return; }   // another file was opened meanwhile
+    if (doc !== opened) { pdf.loadingTask.destroy(); return; }   // another file was opened meanwhile
     previewing = changes; previewPdf = pdf; nameEdited = false;
     document.body.classList.add("previewing");
     renderTray();

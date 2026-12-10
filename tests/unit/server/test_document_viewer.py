@@ -1388,3 +1388,13 @@ async def test_no_tag_lookup_happens_without_excluded_tags(stub, mocker):
     assert res.structured_content["path"] == "/Docs/report.pdf"
     stub.webdav.get_tag_by_name.assert_not_awaited()
     stub.webdav.get_files_by_tag.assert_not_awaited()
+
+
+@pytest.mark.unit
+def test_the_view_destroys_pdfjs_documents_through_their_loading_task():
+    """pdf.js 6 has no PDFDocumentProxy.destroy(): calling it threw after a
+    copy was saved ("previewPdf?.destroy is not a function")."""
+    html = dv._VIEWER_FILE.read_text()
+    calls = re.findall(r"([\w?.]+)\.destroy\(\)", html)
+    assert calls, "the view no longer frees pdf.js documents"
+    assert all(c.endswith("loadingTask") for c in calls), calls
