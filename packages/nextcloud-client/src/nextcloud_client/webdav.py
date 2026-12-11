@@ -1560,6 +1560,9 @@ class WebDAVClient(BaseNextcloudClient):
         Returns:
             List of file/directory dictionaries with requested properties
         """
+        # The scope goes into a <d:href>, not through _webdav_path, so it needs
+        # the same '..' guard here (GHSA-hm6h-w267-3m7j).
+        _reject_path_traversal(scope)
         await self._ensure_principal_id()
         # Default properties if not specified
         if properties is None:
