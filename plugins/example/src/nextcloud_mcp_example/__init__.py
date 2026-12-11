@@ -1,4 +1,5 @@
-"""An example plugin: one opt-in tool behind its own scope (ADR-044).
+"""An example plugin: one opt-in tool and one navigation view, behind its own
+scope (ADR-044).
 
 Everything it adds is named after the plugin (tool ``example_…``, scope
 ``example.…``), and it imports the server only through ``plugin_api``.
@@ -44,9 +45,18 @@ def register_tools(mcp: MCPServer) -> None:
         return PingResponse(reply="pong")
 
 
+def _views() -> None:
+    # Imported here: registering is an explicit step, so register_plugin_views
+    # sees the view arrive during this call and gates it on ``available``.
+    from nextcloud_mcp_example.view import register  # noqa: PLC0415
+
+    register()
+
+
 plugin = Plugin(
     name="example",
     available=available,
     register_tools=register_tools,
+    views=_views,
     scopes=frozenset({"example.read"}),
 )
