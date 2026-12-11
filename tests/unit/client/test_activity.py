@@ -1,7 +1,9 @@
 """Unit tests for ActivityClient: the cursor state it reads off each response.
 
-The header semantics are those of the activity app bundled with Nextcloud 33-35
+The header semantics are those of the activity app bundled with Nextcloud 33 to 35.0.3
 (``Data::setOffsetFromSince``), which also hold for its 9.x development line.
+From 35.0.4 the server never sends First-Known with a cursor, so no reset is
+reported; the parsing below is unchanged.
 """
 
 import string
@@ -69,7 +71,7 @@ async def test_last_page_has_no_link():
 
 
 async def test_unknown_cursor_is_reported_as_reset():
-    """NC33-35 answer 200 from the start of the stream, with First-Known."""
+    """NC33 to 35.0.3 answer 200 from the start of the stream, with First-Known."""
     page, _ = await _call(
         _ocs([{"activity_id": 1}], headers={"X-Activity-First-Known": "1"}), since=999
     )

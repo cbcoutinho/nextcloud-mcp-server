@@ -1,8 +1,8 @@
 """End-to-end coverage of the Activity tools against a real stack (NC33+).
 
 Exercises the incremental-discovery flow of GH #1932: bootstrap a cursor, make a
-change, find it reading oldest-first from the cursor, then confirm the server's
-answer to an unknown cursor is reported as a reset.
+change, find it reading oldest-first from the cursor, then confirm how the
+server's answer to an unknown cursor is reported.
 """
 
 import json
@@ -68,10 +68,23 @@ async def test_mcp_activity_incremental_discovery(
     assert again["next_since"] >= since
 
 
-async def test_mcp_activity_unknown_cursor_is_a_reset(nc_mcp_client: ClientSession):
-    """NC33-35 restart at the first activity with a 200 for a cursor they don't know."""
+async def test_mcp_activity_unknown_cursor(
+    nc_mcp_client: ClientSession, nc_client: NextcloudClient
+):
+    """Before NC 35.0.4 an unknown cursor restarts the stream (a reset).
+
+    From 35.0.4 the bundled activity app treats ``since`` as a plain id bound
+    (nextcloud/activity ca4ab55d), so a cursor past the newest id is an empty
+    page and nothing restarts.
+    """
+    version = (await nc_client.capabilities())["ocs"]["data"]["version"]
     page = await _list(nc_mcp_client, sort="asc", since=2_000_000_000, limit=1)
-    assert page["cursor_reset"] is True
+    if (version["major"], version["minor"], version["micro"]) >= (35, 0, 4):
+        assert page["cursor_reset"] is False
+        assert page["activities"] == []
+        assert page["has_more"] is False
+    else:
+        assert page["cursor_reset"] is True
 
 
 async def test_mcp_activity_for_one_file(
