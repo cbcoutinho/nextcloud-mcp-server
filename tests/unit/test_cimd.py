@@ -11,6 +11,7 @@ import httpx2
 import pytest
 from hypothesis import event, example, given
 from hypothesis import strategies as st
+from starlette.datastructures import QueryParams
 
 import nextcloud_mcp_server.auth.client_registry as registry_mod
 import nextcloud_mcp_server.auth.oauth_routes as oauth_routes
@@ -340,14 +341,16 @@ async def test_slow_fetch_is_bounded_by_one_overall_deadline(monkeypatch):
 
 def _authorize_request(client_id: str, redirect_uri: str) -> MagicMock:
     request = MagicMock()
-    request.query_params = {
-        "response_type": "code",
-        "client_id": client_id,
-        "redirect_uri": redirect_uri,
-        "state": "client-state",
-        "code_challenge": "challenge",
-        "code_challenge_method": "S256",
-    }
+    request.query_params = QueryParams(
+        {
+            "response_type": "code",
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "state": "client-state",
+            "code_challenge": "challenge",
+            "code_challenge_method": "S256",
+        }
+    )
     request.app.state.oauth_context = {
         "config": {
             "discovery_url": "https://idp.example.com/.well-known/openid-configuration",
