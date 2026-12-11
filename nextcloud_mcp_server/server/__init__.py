@@ -17,6 +17,7 @@ from .lucarne import configure_lucarne_tools
 from .mail import configure_mail_tools
 from .news import configure_news_tools
 from .notes import configure_notes_tools
+from .pantry import configure_pantry_tools
 from .photos import configure_photos_tools
 from .sharing import configure_sharing_tools
 from .shopping_list import configure_shopping_list_tools
@@ -45,6 +46,7 @@ AVAILABLE_APPS: dict[str, Callable[[MCPServer], None]] = {
     "mail": configure_mail_tools,
     "talk": configure_talk_tools,
     "shopping_list": configure_shopping_list_tools,
+    "pantry": configure_pantry_tools,
     "whiteboard": configure_whiteboard_tools,
     "lucarne": configure_lucarne_tools,
     "activity": configure_activity_tools,
@@ -57,6 +59,8 @@ AVAILABLE_APPS: dict[str, Callable[[MCPServer], None]] = {
 # absence of a key is what closes the gate and most apps publish nothing:
 #
 #   notes / tables / deck / cookbook → own key, carries `version`
+#   pantry                           → own key; `version` is an object, so
+#                                      tools gate on `features`, not versions
 #   activity                         → own key (`apiv2` features), no version
 #   talk                             → `spreed`; the whole block is omitted for
 #                                      a user Talk is disabled for, which is
@@ -78,6 +82,7 @@ APP_CAPABILITY_KEY: dict[str, str] = {
     "cookbook": "cookbook",
     "talk": "spreed",
     "activity": "activity",
+    "pantry": "pantry",
 }
 
 
@@ -123,6 +128,7 @@ __all__ = [
     "configure_mail_tools",
     "configure_news_tools",
     "configure_notes_tools",
+    "configure_pantry_tools",
     "configure_photos_tools",
     "configure_sharing_tools",
     "configure_shopping_list_tools",

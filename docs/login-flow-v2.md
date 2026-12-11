@@ -385,6 +385,7 @@ Scopes are **per-app** and follow an `<app>.<read|write>` pattern. There is no `
 | `todo.read` / `todo.write` | Tasks (VTODO outside Calendar) |
 | `collectives.read` / `collectives.write` | Collectives |
 | `shopping_list.read` / `shopping_list.write` | Shopping List |
+| `pantry.read` / `pantry.write` | Pantry |
 | `whiteboard.read` / `whiteboard.write` | Whiteboard. Reads and changes board files without `files.read` / `files.write` |
 | `photos.read` / `photos.write` | Photos albums (see [photos.md](photos.md)). Reveals file paths without `files.read`; tag lists still apply |
 | `lucarne.read` / `lucarne.write` | Lucarne |
