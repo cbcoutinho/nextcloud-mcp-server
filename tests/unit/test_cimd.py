@@ -466,13 +466,19 @@ def _metadata_request(discovery_url: str | None) -> MagicMock:
 
 
 @pytest.mark.parametrize(
-    ("idp_registration", "static_clients", "advertised"),
-    [(None, "", False), ("https://idp/reg", "", True), (None, "claude-code", True)],
+    ("idp_registration", "static_clients", "enable_dcr", "advertised"),
+    [
+        (None, "", "true", False),
+        ("https://idp/reg", "", "true", True),
+        # The IdP offering DCR does not open enrollment the operator left off.
+        ("https://idp/reg", "", "false", False),
+        (None, "claude-code", "false", True),
+    ],
 )
 async def test_metadata_advertises_registration_only_when_it_can_work(
-    _config, idp_registration, static_clients, advertised
+    _config, idp_registration, static_clients, enable_dcr, advertised
 ):
-    _config(ALLOWED_MCP_CLIENTS=static_clients)
+    _config(ALLOWED_MCP_CLIENTS=static_clients, ENABLE_DCR=enable_dcr)
     discovery = {"registration_endpoint": idp_registration}
     with patch(
         "nextcloud_mcp_server.auth.oauth_routes.get_oidc_discovery",
@@ -490,7 +496,7 @@ async def test_metadata_advertises_registration_only_when_it_can_work(
 
 async def test_metadata_fails_open_when_discovery_is_unavailable(_config):
     """A discovery outage must not strip DCR from a deployment that has it."""
-    _config(ALLOWED_MCP_CLIENTS="")
+    _config(ALLOWED_MCP_CLIENTS="", ENABLE_DCR="true")
     with patch(
         "nextcloud_mcp_server.auth.oauth_routes.get_oidc_discovery",
         new=AsyncMock(side_effect=httpx2.ConnectError("idp unreachable")),

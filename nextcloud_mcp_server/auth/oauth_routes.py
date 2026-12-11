@@ -1869,6 +1869,19 @@ async def oauth_register_proxy(request: Request) -> JSONResponse:
             status_code=201,
         )
 
+    # Enrolling a new client is ENABLE_DCR's to allow, whatever the IdP offers.
+    if not get_client_registry().allow_dynamic_registration:
+        logger.warning("DCR proxy: refused, ENABLE_DCR is off")
+        return JSONResponse(
+            {
+                "error": "registration_not_supported",
+                "error_description": "Dynamic client registration is disabled on "
+                "this server. Configure the client statically using "
+                "ALLOWED_MCP_CLIENTS.",
+            },
+            status_code=400,
+        )
+
     # Discover registration endpoint from OIDC discovery
     discovery_url = oauth_config.get("discovery_url")
     registration_endpoint = None
@@ -1957,8 +1970,11 @@ async def _registration_supported(request: Request) -> bool:
     the safer side: suppressing the endpoint would break the clients the
     static entry was configured for.
     """
-    if any(client.is_static for client in get_client_registry().list_clients()):
+    registry = get_client_registry()
+    if any(client.is_static for client in registry.list_clients()):
         return True
+    if not registry.allow_dynamic_registration:
+        return False
     oauth_ctx = getattr(request.app.state, "oauth_context", None)
     discovery_url = oauth_ctx["config"].get("discovery_url") if oauth_ctx else None
     if not discovery_url:
