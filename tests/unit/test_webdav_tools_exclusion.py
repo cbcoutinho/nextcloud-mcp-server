@@ -1564,6 +1564,17 @@ async def test_page_range_without_documents_extra_says_what_to_install(
             "copy_resource",
             {"source_path": "Work/", "destination_path": "Work-backup"},
         ),
+        # Overwriting the destination would delete what is inside it.
+        (
+            "nc_webdav_move_resource",
+            "move_resource",
+            {"source_path": "Empty", "destination_path": "Work", "overwrite": True},
+        ),
+        (
+            "nc_webdav_copy_resource",
+            "copy_resource",
+            {"source_path": "Empty", "destination_path": "Work", "overwrite": True},
+        ),
         # The root is above every path.
         (
             "nc_webdav_copy_resource",

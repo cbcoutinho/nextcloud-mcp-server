@@ -1650,7 +1650,7 @@ def configure_webdav_tools(mcp: MCPServer):
 
         Raises ``ToolError`` when ``EXCLUDED_TAGS`` is configured and either
         the source or destination path (or one of their ancestor folders)
-        carries an excluded system tag, or the source has an excluded entry
+        carries an excluded system tag, or either has an excluded entry
         anywhere inside it.
 
         Args:
@@ -1688,6 +1688,8 @@ def configure_webdav_tools(mcp: MCPServer):
         policy.check(source_path)
         policy.check(destination_path)
         policy.check_contents(source_path)
+        # An overwrite replaces the destination, deleting what is inside it.
+        policy.check_contents(destination_path)
 
         result = await client.webdav.move_resource(
             source_path,
@@ -1725,7 +1727,7 @@ def configure_webdav_tools(mcp: MCPServer):
 
         Raises ``ToolError`` when ``EXCLUDED_TAGS`` is configured and either
         the source or destination path (or one of their ancestor folders)
-        carries an excluded system tag, or the source has an excluded entry
+        carries an excluded system tag, or either has an excluded entry
         anywhere inside it.
 
         Args:
@@ -1763,6 +1765,8 @@ def configure_webdav_tools(mcp: MCPServer):
         policy.check(source_path)
         policy.check(destination_path)
         policy.check_contents(source_path)
+        # An overwrite replaces the destination, deleting what is inside it.
+        policy.check_contents(destination_path)
 
         result = await client.webdav.copy_resource(
             source_path,
