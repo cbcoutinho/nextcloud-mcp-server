@@ -167,8 +167,9 @@ async def test_update_operations_not_idempotent(nc_mcp_client: ClientSession):
     # same fields sent twice leave the same end state, because there is no
     # version for the first call to have invalidated. The Shopping List app
     # stores neither on a list or an item, and neither do Lucarne's catalogues
-    # and playlists.
+    # and playlists, or Pantry on a checklist item.
     idempotent_exceptions = {
+        "nc_pantry_update_item",
         "nc_shopping_list_update_list",
         "nc_shopping_list_update_item",
         "nc_lucarne_update_catalog",
