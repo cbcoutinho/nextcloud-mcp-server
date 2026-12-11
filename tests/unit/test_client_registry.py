@@ -332,3 +332,35 @@ def test_validate_redirect_uri_valid_port_accepted(monkeypatch):
     )
     assert valid is True
     assert err is None
+
+
+@pytest.mark.parametrize("allow_dcr", [True, False])
+def test_validate_client_rejects_unregistered_client(monkeypatch, allow_dcr):
+    """ENABLE_DCR must not make registration optional: an unknown client_id
+    would otherwise be sent the code at any redirect_uri."""
+    monkeypatch.delenv("ALLOWED_MCP_CLIENTS", raising=False)
+    registry = registry_mod.ClientRegistry(allow_dynamic_registration=allow_dcr)
+
+    ok, err = registry.validate_client(
+        "invented-client", redirect_uri="https://attacker.example/steal"
+    )
+
+    assert not ok
+    assert "Unknown client_id" in err
+
+
+def test_validate_client_accepts_dcr_registered_client_only_at_its_redirect():
+    """A client registered through /oauth/register is accepted, but only at
+    the redirect URIs it registered."""
+    registry = registry_mod.ClientRegistry(allow_dynamic_registration=True)
+    registry.register_proxy_client(
+        "dcr-client", redirect_uris=["https://app.example/callback"]
+    )
+
+    assert registry.validate_client(
+        "dcr-client", redirect_uri="https://app.example/callback"
+    ) == (True, None)
+    ok, _ = registry.validate_client(
+        "dcr-client", redirect_uri="https://attacker.example/steal"
+    )
+    assert not ok
