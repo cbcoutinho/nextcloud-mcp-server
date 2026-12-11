@@ -437,8 +437,8 @@ _DEFAULTS: dict[str, Any] = {
     # enabled. Empty means "the SDK's own defaults".
     "mcp_allowed_hosts": "",
     "mcp_allowed_origins": "",
-    # Comma-separated CORS origin allowlist. "*" preserves today's behaviour.
-    "cors_allow_origins": "*",
+    # Comma-separated CORS origin allowlist. Empty means no browser origin.
+    "cors_allow_origins": "",
     # Page ceiling for markdown reconstruction (see document_markdown_max_pages).
     "document_markdown_max_pages": 150,
     # Pages per pypdfium2 extraction window (see document_parse_page_window).
@@ -1640,8 +1640,8 @@ class Settings:
     mcp_dns_rebinding_protection: bool = False
     mcp_allowed_hosts: str = ""
     mcp_allowed_origins: str = ""
-    # CORS origin allowlist; "*" is today's behaviour.
-    cors_allow_origins: str = "*"
+    # CORS origin allowlist; empty means no browser origin.
+    cors_allow_origins: str = ""
     # Page ceiling above which the structured tier skips pymupdf4llm.to_markdown
     # and returns the raw text layer instead. 0 disables markdown entirely
     # (every document takes the raw-text path), matching how

@@ -98,4 +98,4 @@ def test_allowlist_without_protection_warns(clean_settings, caplog):
         settings = _build_transport_security()
 
     assert settings.enable_dns_rebinding_protection is False
-    assert any("have no effect" in r.message for r in caplog.records)
+    assert any("has no effect" in r.message for r in caplog.records)
