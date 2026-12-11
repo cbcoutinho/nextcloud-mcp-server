@@ -1817,7 +1817,7 @@ account with Talk disabled sees no Talk tools while their colleague does.
   payload, unparseable version), the tool stays listed. Availability beats
   precision — an instance we can't interrogate behaves exactly as before.
 - Only apps that actually publish a capability block are gated: **Notes, Tables,
-  Deck, Cookbook, Talk** (`spreed`) **and Activity**. Calendar and Contacts tools speak
+  Deck, Cookbook, Talk** (`spreed`), **Activity and Pantry**. Calendar and Contacts tools speak
   CalDAV/CardDAV and keep working with those web apps uninstalled, so they are
   never gated; Collectives, News, Mail, Shopping List, Whiteboard and Lucarne (an
   AppAPI external app, which publishes no capability block) have nothing to gate on.
