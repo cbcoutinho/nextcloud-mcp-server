@@ -1653,6 +1653,15 @@ def _build_transport_security() -> TransportSecuritySettings:
             "port, e.g. 'localhost:*')."
         )
 
+    if enabled and "*" in origins:
+        # The SDK matches "*" literally, so it would refuse every Origin the
+        # middleware lets through.
+        raise ValueError(
+            "A '*' origin cannot be combined with MCP_DNS_REBINDING_PROTECTION: "
+            "the MCP SDK has no origin wildcard. List the origins in "
+            "CORS_ALLOW_ORIGINS / MCP_ALLOWED_ORIGINS instead."
+        )
+
     kwargs: dict[str, Any] = {"enable_dns_rebinding_protection": enabled}
     if enabled:
         kwargs["allowed_hosts"] = hosts

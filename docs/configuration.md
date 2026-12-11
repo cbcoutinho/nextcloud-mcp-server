@@ -2459,7 +2459,9 @@ CORS_ALLOW_ORIGINS=http://localhost:6274
 ```
 
 A `:*` suffix allows any port (`http://localhost:*`). `*` allows every origin,
-logs a warning, and is never combined with CORS credentials.
+logs a warning, and is never combined with CORS credentials. It cannot be
+combined with `MCP_DNS_REBINDING_PROTECTION` (startup fails), because the SDK
+has no origin wildcard.
 
 ### Host check (opt-in)
 
