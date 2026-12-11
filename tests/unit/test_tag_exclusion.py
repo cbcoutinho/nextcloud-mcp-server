@@ -14,9 +14,11 @@ import anyio
 import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
+from mcp.server.mcpserver.exceptions import ToolError
 
 from nextcloud_mcp_server.config import _reload_config
 from nextcloud_mcp_server.server.tag_exclusion import (
+    FileAccessPolicy,
     _normalise_path,
     get_excluded_file_paths,
     get_excluded_tag_names,
@@ -465,3 +467,32 @@ class TestGetExcludedFilePaths:
         }
         assert "Tag exclusion lookup failed" in caplog.text
         assert "broken" in caplog.text
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("allowed", [None, {"AI"}])
+@pytest.mark.parametrize(
+    ("path", "refused"),
+    [
+        ("AI/Proj", True),
+        ("./AI//Proj/", True),
+        ("AI", True),
+        ("/", True),
+        ("", True),
+        ("AI/Proj/Private", False),  # the excluded folder itself: check() refuses it
+        ("AI/Proj/Private/x.txt", False),
+        ("AI/Proj/notes.txt", False),
+        ("AI/Projects", False),
+    ],
+)
+def test_check_contents_refuses_only_folders_above_an_excluded_entry(
+    allowed, path, refused
+):
+    """With or without ALLOWED_TAGS, only a path strictly above an excluded
+    entry is refused, in any spelling."""
+    policy = FileAccessPolicy(excluded={"AI/Proj/Private"}, allowed=allowed)
+    if refused:
+        with pytest.raises(ToolError, match="contains a path tagged"):
+            policy.check_contents(path)
+    else:
+        policy.check_contents(path)

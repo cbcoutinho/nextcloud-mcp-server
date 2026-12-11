@@ -1548,3 +1548,57 @@ async def test_page_range_without_documents_extra_says_what_to_install(
             path="/report.pdf", ctx=_mock_ctx(fake_client), page_start=2
         )
     fake_client.webdav.stream_to_file.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("tool", "method", "kwargs"),
+    [
+        ("nc_webdav_delete_resource", "delete_resource", {"path": "/Work"}),
+        (
+            "nc_webdav_move_resource",
+            "move_resource",
+            {"source_path": "Work", "destination_path": "Elsewhere"},
+        ),
+        (
+            "nc_webdav_copy_resource",
+            "copy_resource",
+            {"source_path": "Work/", "destination_path": "Work-backup"},
+        ),
+        # The root is above every path.
+        (
+            "nc_webdav_copy_resource",
+            "copy_resource",
+            {"source_path": "/", "destination_path": "Backup"},
+        ),
+    ],
+)
+async def test_subtree_ops_refuse_folder_with_excluded_descendant(
+    webdav_tools, fake_client, patch_get_client, patch_excluded, tool, method, kwargs
+):
+    """An untagged folder holding an excluded one cannot be copied, moved or
+    deleted: a copy gets new file ids without the tags, so the excluded files
+    would come back readable at the new path."""
+    patch_get_client(fake_client)
+    patch_excluded({"Work/Private"})
+
+    fn = webdav_tools[tool].fn
+    with pytest.raises(ToolError, match="contains a path tagged"):
+        await fn(**kwargs, ctx=_mock_ctx(fake_client))
+
+    getattr(fake_client.webdav, method).assert_not_called()
+
+
+@pytest.mark.parametrize("source", ["Work/notes.txt", "Workshop"])
+async def test_copy_resource_allows_source_beside_excluded_folder(
+    webdav_tools, fake_client, patch_get_client, patch_excluded, source
+):
+    """A sibling of the excluded folder, or a name sharing its prefix, is
+    not above it and still copies."""
+    patch_get_client(fake_client)
+    patch_excluded({"Work/Private"})
+    fake_client.webdav.copy_resource.return_value = {"status_code": 201}
+
+    fn = webdav_tools["nc_webdav_copy_resource"].fn
+    await fn(source_path=source, destination_path="Copy", ctx=_mock_ctx(fake_client))
+
+    fake_client.webdav.copy_resource.assert_called_once()
