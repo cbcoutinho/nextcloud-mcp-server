@@ -120,10 +120,16 @@ def test_native_application_type_never_raises(body):
 
 
 @pytest.fixture(autouse=True)
-def _reset_registry():
-    """Reset the singleton registry before each test."""
+def _reset_registry(monkeypatch):
+    """Reset the singleton registry before each test, with ENABLE_DCR on."""
+    from nextcloud_mcp_server.config import _reload_config
+
+    monkeypatch.setenv("ENABLE_DCR", "true")
+    _reload_config()
     registry_mod._registry = None
     yield
+    monkeypatch.undo()
+    _reload_config()
     registry_mod._registry = None
 
 
@@ -289,3 +295,42 @@ async def test_no_static_client_falls_through_to_idp_proxy(monkeypatch):
     mock_discovery.assert_called_once()
     assert response.status_code == 400
     assert json.loads(response.body)["error"] == "registration_not_supported"
+
+
+async def test_register_refused_with_dcr_off_even_if_idp_offers_it(monkeypatch):
+    """With ENABLE_DCR off, nothing is forwarded upstream and nothing is enrolled."""
+    monkeypatch.delenv("ALLOWED_MCP_CLIENTS", raising=False)
+    monkeypatch.setenv("ENABLE_DCR", "false")
+    from nextcloud_mcp_server.config import _reload_config
+
+    _reload_config()
+    registry_mod._registry = None
+
+    # An IdP that would accept the registration, so only the gate can refuse it.
+    accepted = MagicMock(status_code=201)
+    accepted.json.return_value = {"client_id": "idp-issued", "redirect_uris": []}
+    http = AsyncMock()
+    http.post = AsyncMock(return_value=accepted)
+    http.__aenter__.return_value = http
+    request = _make_request(
+        body=_DCR_BODY,
+        oauth_config={
+            "discovery_url": "https://idp.example.com/.well-known/openid-configuration"
+        },
+    )
+    discovery = AsyncMock(
+        return_value={"registration_endpoint": "https://idp.example.com/register"}
+    )
+    with (
+        patch("nextcloud_mcp_server.auth.oauth_routes.get_oidc_discovery", discovery),
+        patch(
+            "nextcloud_mcp_server.auth.oauth_routes.nextcloud_httpx_client",
+            return_value=http,
+        ),
+    ):
+        response = await oauth_register_proxy(request)
+
+    assert response.status_code == 400
+    assert json.loads(response.body)["error"] == "registration_not_supported"
+    http.post.assert_not_called()
+    assert all(c.is_static for c in registry_mod.get_client_registry().list_clients())
