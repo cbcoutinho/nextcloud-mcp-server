@@ -104,6 +104,10 @@ Client registration requests at `/oauth/register` are proxied to Nextcloud's DCR
 
 The `ClientRegistry` — and therefore `ALLOWED_MCP_CLIENTS` — gates **only** these AS-proxy endpoints. `/mcp` never consults it: it authorizes by audience and `sub`, so a client that obtains its token straight from the IdP (as the Astrolabe Nextcloud app does) needs no entry. See [ADR-005 → *Client Identity Is Not an Authorization Gate on `/mcp`*](ADR-005-token-audience-validation.md#client-identity-is-not-an-authorization-gate-on-mcp).
 
+#### 5. Resource Indicators (RFC 8707)
+
+`/oauth/authorize` and both token grants accept a `resource` parameter only if it names this server: the `<NEXTCLOUD_MCP_SERVER_URL>/mcp` resource advertised in the protected-resource metadata, or the server origin. Scheme and host case and default ports are ignored. Any other value is answered with `invalid_target` (RFC 8707 §2) before a proxy code is consumed or the IdP is contacted. At `/oauth/authorize` that error is redirected to the client with its `state` and `iss`, and the token endpoint returns it as a 400. Omitting `resource` keeps working.
+
 ## Alternatives Considered
 
 ### 1. Relax Audience Validation
