@@ -423,6 +423,19 @@ class FileAccessPolicy:
         if error is not None:
             raise error
 
+    def check_contents(self, path: str) -> None:
+        """Refuse a folder with an excluded entry anywhere below it.
+
+        Copy, move and delete act on the whole subtree, and a copy gets new
+        file ids without the system tags, so the excluded content would come
+        back at a path no tag covers. The root is above every path.
+        """
+        normalised = _normalise_path(path)
+        if any(_is_strict_ancestor(normalised, exc) for exc in self.excluded):
+            raise ToolError(
+                f"Access denied: {path!r} contains a path tagged with an excluded tag"
+            )
+
 
 async def file_access_policy(
     webdav: WebDAVClient, excluded: set[str]
