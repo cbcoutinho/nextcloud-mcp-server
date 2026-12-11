@@ -209,7 +209,7 @@ jobs:
           - nextcloud_version: "34"
             nextcloud_image: "docker.io/library/nextcloud:34.0.6@sha256:143c5910670b7364debbbbe99a82924d96dfe0a5fcc00c2c8639b366ffc4916c"
           - nextcloud_version: "35"
-            nextcloud_image: "docker.io/library/nextcloud:35.0.3@sha256:8b59ac6b521409e84ae084429f1cc9e4b381aa39d836ac38f7a03e9fb913fd9f"
+            nextcloud_image: "docker.io/library/nextcloud:35.0.4@sha256:44580008a8e335bcaff0d0c4342e011389576b84c8593d01c1f335c158520447"
 
           # Mode-specific properties
           - mode: single-user
