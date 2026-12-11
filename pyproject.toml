@@ -7,7 +7,7 @@ authors = [
 ]
 readme = "README.md"
 license = {text = "AGPL-3.0-only"}
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.15"  # onnxruntime has no cp315 wheels yet
 keywords = ["nextcloud", "mcp", "model-context-protocol", "llm", "ai", "claude", "webdav", "caldav", "carddav"]
 dependencies = [
     # The Nextcloud API clients (packages/nextcloud-client, a workspace member).
@@ -149,6 +149,13 @@ DEP001 = ["pytesseract"]
 [build-system]
 requires = ["uv_build>=0.13.3,<0.14.0"]
 build-backend = "uv_build"
+
+[tool.uv]
+# GHSA-4cp4-cfhh-fjr3: orjson has unpatched critical CVEs. Only langsmith (via
+# langchain-text-splitters), niquests and python-json-logger use it, and all
+# three fall back to stdlib json. shortcut: covers uv.lock + the Docker image,
+# not `pip install` from PyPI; drop once orjson ships a fixed release.
+exclude-dependencies = ["orjson"]
 
 [tool.uv.build-backend]
 module-name = "nextcloud_mcp_server"
