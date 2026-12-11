@@ -5,6 +5,19 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.263.0 (2026-12-11)
+
+### BREAKING CHANGE
+
+- in login_flow mode, MCP clients that register themselves
+on first connect (RFC 7591 through /oauth/register) are refused unless
+ENABLE_DCR=true. Set it to keep accepting them, or list the clients in
+ALLOWED_MCP_CLIENTS.
+
+### Fix
+
+- **auth**: make ENABLE_DCR govern client registration through the AS proxy
+
 ## v0.262.3 (2026-12-11)
 
 ### Fix
