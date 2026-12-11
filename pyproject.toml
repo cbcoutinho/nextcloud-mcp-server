@@ -220,7 +220,7 @@ dev = [
     "pyroscope-io>=0.8.0",
     # Upper bound is renovate-managed (one minor at a time), so a bump arrives
     # as a PR whose CI run shows whether new strategies/shrinking surface failures.
-    "hypothesis>=6.170.15,<6.171",
+    "hypothesis>=6.173,<6.174",
 ]
 # Local-only lint tools, kept out of the default `dev` group on purpose.
 # actionlint-py ships only an sdist, which downloads the actionlint binary when
