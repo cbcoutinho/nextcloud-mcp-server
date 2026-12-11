@@ -29,6 +29,7 @@ from .news import NewsClient
 from .notes import NotesClient
 from .notes_search import NotesSearchController
 from .ocs import OCS_REQUEST_HEADERS
+from .photos import PhotosClient
 from .sharing import SharingClient
 from .shopping_list import ShoppingListClient
 from .tables import TablesClient
@@ -225,6 +226,7 @@ class NextcloudClient:
         self.shopping_list = ShoppingListClient(self._client, username)
         self.lucarne = LucarneClient(self._client, username)
         self.activity = ActivityClient(self._client, username)
+        self.photos = PhotosClient(self._client, username)
 
         # Initialize controllers
         self._notes_search = NotesSearchController()

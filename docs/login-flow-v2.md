@@ -386,6 +386,7 @@ Scopes are **per-app** and follow an `<app>.<read|write>` pattern. There is no `
 | `collectives.read` / `collectives.write` | Collectives |
 | `shopping_list.read` / `shopping_list.write` | Shopping List |
 | `whiteboard.read` / `whiteboard.write` | Whiteboard. Reads and changes board files without `files.read` / `files.write` |
+| `photos.read` / `photos.write` | Photos albums (see [photos.md](photos.md)). Reveals file paths without `files.read`; tag lists still apply |
 | `lucarne.read` / `lucarne.write` | Lucarne |
 | `activity.read` | Activity stream (read-only). Reveals file paths and who changed them; `EXCLUDED_TAGS` still applies |
 | `news.read` | News (read-only) |
