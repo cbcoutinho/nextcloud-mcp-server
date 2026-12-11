@@ -405,6 +405,42 @@ async def test_talk_reaction_round_trip(
     assert json.loads(removed.content[0].text)["reactions"] == {}
 
 
+async def test_talk_get_messages_shows_reactions_and_reply_parent(
+    nc_mcp_client: ClientSession, temporary_conversation: dict
+):
+    """talk_get_messages reports a message's reaction counts and a reply's
+    parent -- the read-side counterpart of the reaction and reply_to writes."""
+    token = temporary_conversation["token"]
+    emoji = "\N{THUMBS UP SIGN}"
+
+    async def call(tool: str, arguments: dict) -> dict:
+        result = await nc_mcp_client.call_tool(tool, {"token": token, **arguments})
+        assert result.is_error is False, result.content[0].text
+        return json.loads(result.content[0].text)
+
+    root = (await call("talk_send_message", {"message": "Lunch at noon?"}))["message"]
+    await call("talk_react", {"message_id": root["id"], "reaction": emoji})
+    reply = (
+        await call(
+            "talk_send_message", {"message": "Count me in", "reply_to": root["id"]}
+        )
+    )["message"]
+
+    page = await call("talk_get_messages", {"limit": 50})
+    by_id = {m["id"]: m for m in page["results"]}
+
+    got_root = by_id[root["id"]]
+    assert got_root["reactions"] == {emoji: 1}
+    assert got_root["reactionsSelf"] == [emoji]
+    assert got_root.get("parent") is None
+
+    got_reply = by_id[reply["id"]]
+    assert got_reply["reactions"] == {}
+    assert got_reply["parent"]["id"] == root["id"]
+    assert got_reply["parent"]["message"] == "Lunch at noon?"
+    assert got_reply["parent"]["reactions"] == {emoji: 1}
+
+
 async def test_talk_add_participant_rejects_blank_participant(
     nc_mcp_client: ClientSession, temporary_conversation: dict
 ):
