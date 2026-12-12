@@ -82,10 +82,9 @@ then index (`occ fulltextsearch:index`). The provider then shows up in
 `nc_search_list_providers` as `fulltextsearch`, and `nc_search` uses it by
 default. The MCP server needs no configuration for this.
 
-Current fulltextsearch_elasticsearch releases need **Elasticsearch 9**, despite
-the app's README naming 8: the bundled elasticsearch-php 9 client sends
-`compatible-with=9`, which an Elasticsearch 8 server rejects with
-`400 Invalid media-type value`.
+Elasticsearch 8 and 9 both work: fulltextsearch_elasticsearch bundles an
+elasticsearch-php client for each (`lib/Vendor8` and `lib/Vendor`). The
+compose profile below uses 9.
 
 To try it locally, the `fulltextsearch` compose profile starts Elasticsearch and
 a post-installation hook sets up the three apps:
