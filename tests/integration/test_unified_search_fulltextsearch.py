@@ -17,9 +17,9 @@ contract for the fulltextsearch provider's entries.
 
 import json
 import logging
-import subprocess
 import uuid
 
+import anyio
 import pytest
 from mcp import ClientSession
 from nextcloud_client import NextcloudClient
@@ -34,17 +34,17 @@ def _json(result) -> dict:
     return json.loads(content.text if hasattr(content, "text") else str(content))
 
 
-def _index(user: str) -> None:
+async def _index(user: str) -> None:
     """Index ``user``'s files now (fulltextsearch otherwise indexes from cron)."""
-    proc = subprocess.run(
-        ["docker", "compose", "exec", "-T", "-u", "www-data", "app", "php", "occ"]
-        + ["fulltextsearch:index", json.dumps({"user": user}), "--no-readline"],
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
+    with anyio.fail_after(300):
+        proc = await anyio.run_process(
+            ["docker", "compose", "exec", "-T", "-u", "www-data", "app", "php", "occ"]
+            + ["fulltextsearch:index", json.dumps({"user": user}), "--no-readline"],
+            check=False,
+        )
     assert proc.returncode == 0, (
-        f"occ fulltextsearch:index failed:\n{proc.stdout}\n{proc.stderr}"
+        f"occ fulltextsearch:index failed:\n{proc.stdout.decode()}\n"
+        f"{proc.stderr.decode()}"
     )
 
 
@@ -76,7 +76,7 @@ async def content_only_file(fulltextsearch_available, nc_client: NextcloudClient
     await nc_client.webdav.write_file(
         path, f"the body mentions {term} only here".encode(), "text/plain"
     )
-    _index(nc_client.username)
+    await _index(nc_client.username)
     yield term, f"/{path}"
     try:
         await nc_client.webdav.delete_resource(folder)
