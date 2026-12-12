@@ -3,7 +3,8 @@
 Uploads a file with a unique, invented name, finds it with ``nc_search``
 through the core ``files`` provider, and opens the returned ``path`` with
 ``nc_webdav_read_file``. The ``files`` provider matches names, so the hit does
-not depend on a fulltextsearch backend (that lane is a separate follow-up).
+not depend on a fulltextsearch backend (content search is covered by
+test_unified_search_fulltextsearch.py).
 
 Upstream Nextcloud is not a Pact participant (ADR-029): this lane is the
 contract for the OCS search routes.
