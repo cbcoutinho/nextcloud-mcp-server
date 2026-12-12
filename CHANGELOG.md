@@ -5,6 +5,20 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.264.0 (2026-12-12)
+
+### BREAKING CHANGE
+
+- browser-based MCP clients (for example MCP Inspector) are
+refused by default. List their origin in CORS_ALLOW_ORIGINS, e.g.
+CORS_ALLOW_ORIGINS=http://localhost:6274. CORS_ALLOW_ORIGINS no longer
+defaults to "*", and an empty value now means no origin rather than "*".
+
+### Fix
+
+- **security**: refuse to start with a '*' origin and Host checking both on
+- **security**: refuse browser origins on /mcp and stop wildcard CORS by default
+
 ## v0.263.0 (2026-12-11)
 
 ### BREAKING CHANGE
