@@ -30,6 +30,7 @@ from opentelemetry.instrumentation.httpx import (
 )
 from pydantic import AnyHttpUrl
 from starlette.applications import Starlette
+from starlette.datastructures import Headers
 from starlette.middleware.authentication import AuthenticationMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.cors import CORSMiddleware
@@ -1619,20 +1620,21 @@ def _build_transport_security() -> TransportSecuritySettings:
     Keeping the default preserves every existing deployment's behaviour; the
     point of this is that re-enabling it no longer requires editing the source.
 
-    ``allowed_hosts``/``allowed_origins`` are only meaningful when the protection
-    is on, so an allowlist set without it is a misconfiguration worth warning
-    about rather than silently ignoring.
+    ``allowed_hosts`` is only meaningful when the protection is on, so setting
+    it without the protection is a misconfiguration worth a warning. Origin is
+    checked either way, by ``OriginCheckMiddleware``.
     """
     settings = get_settings()
     enabled = settings.mcp_dns_rebinding_protection
     hosts = split_csv(settings.mcp_allowed_hosts)
-    origins = split_csv(settings.mcp_allowed_origins)
+    # The same list OriginCheckMiddleware enforces, so the two never disagree.
+    origins = _browser_origins()
 
-    if not enabled and (hosts or origins):
+    if not enabled and hosts:
         logger.warning(
-            "MCP_ALLOWED_HOSTS/MCP_ALLOWED_ORIGINS are set but "
-            "MCP_DNS_REBINDING_PROTECTION is false, so they have no effect. "
-            "Set MCP_DNS_REBINDING_PROTECTION=true to enforce them."
+            "MCP_ALLOWED_HOSTS is set but MCP_DNS_REBINDING_PROTECTION is false, "
+            "so it has no effect. Set MCP_DNS_REBINDING_PROTECTION=true to "
+            "enforce it."
         )
 
     if enabled and not hosts:
@@ -1651,17 +1653,70 @@ def _build_transport_security() -> TransportSecuritySettings:
             "port, e.g. 'localhost:*')."
         )
 
+    if enabled and "*" in origins:
+        # The SDK matches "*" literally, so it would refuse every Origin the
+        # middleware lets through.
+        raise ValueError(
+            "A '*' origin cannot be combined with MCP_DNS_REBINDING_PROTECTION: "
+            "the MCP SDK has no origin wildcard. List the origins in "
+            "CORS_ALLOW_ORIGINS / MCP_ALLOWED_ORIGINS instead."
+        )
+
     kwargs: dict[str, Any] = {"enable_dns_rebinding_protection": enabled}
     if enabled:
         kwargs["allowed_hosts"] = hosts
-        if origins:
-            kwargs["allowed_origins"] = origins
+        kwargs["allowed_origins"] = origins
         logger.info(
             "DNS rebinding protection enabled (allowed_hosts=%s, allowed_origins=%s)",
             hosts,
-            origins or "any (Origin unset or unchecked)",
+            origins or "none (requests carrying an Origin are refused)",
         )
     return TransportSecuritySettings(**kwargs)
+
+
+def _browser_origins() -> list[str]:
+    """Origins a browser may call /mcp from: MCP_ALLOWED_ORIGINS plus CORS_ALLOW_ORIGINS."""
+    settings = get_settings()
+    return split_csv(settings.mcp_allowed_origins) + split_csv(
+        settings.cors_allow_origins
+    )
+
+
+def _origin_allowed(origin: str, allowed: list[str]) -> bool:
+    """Exact match, or a ``scheme://host:*`` entry for any port, or ``*``."""
+    return any(
+        entry in ("*", origin)
+        or (entry.endswith(":*") and origin.startswith(entry[:-1]))
+        for entry in allowed
+    )
+
+
+class OriginCheckMiddleware:
+    """Refuse /mcp requests that carry an Origin not on the allowlist (403).
+
+    The MCP Streamable HTTP transport requires this. A request with no Origin
+    (CLI and server-side clients) passes. Browsers send Origin on every POST,
+    including a DNS-rebound one, so a page the user merely visits cannot drive
+    /mcp, which in single-user BasicAuth mode has no client authentication.
+    Unlike MCP_DNS_REBINDING_PROTECTION this needs no Host allowlist, so it is
+    always on.
+    """
+
+    def __init__(self, app: ASGIApp, allowed_origins: list[str]) -> None:
+        self.app = app
+        self.allowed_origins = allowed_origins
+
+    async def __call__(
+        self, scope: StarletteScope, receive: Receive, send: Send
+    ) -> None:
+        if scope["type"] == "http" and scope["path"].startswith("/mcp"):
+            origin = Headers(scope=scope).get("origin")
+            if origin and not _origin_allowed(origin, self.allowed_origins):
+                logger.warning("Refused /mcp request from Origin %r", origin)
+                response = Response("Invalid Origin header", status_code=403)
+                await response(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
 
 
 def _lazy_endpoint(module: str, name: str) -> Callable[[Request], Awaitable[Response]]:
@@ -3366,30 +3421,26 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
 
     app.add_middleware(BaseHTTPMiddleware, dispatch=log_client_user_agent)  # type: ignore[invalid-argument-type]
 
-    # Add CORS middleware to allow browser-based clients like MCP Inspector.
-    #
-    # The default is still "*", so behaviour is unchanged — but it is now a
-    # setting rather than a literal, and the wildcard is called out at startup.
-    # "*" together with allow_credentials=True is not the permissive-but-inert
-    # combination it looks like: Starlette echoes the request's Origin back
-    # instead of "*" (a bare "*" is invalid with credentials per the CORS spec),
-    # so *any* origin may send credentialed requests. Fine behind a private
-    # network or for local Inspector use; not something to leave unexamined on a
-    # server reachable from a browser.
+    app.add_middleware(OriginCheckMiddleware, allowed_origins=_browser_origins())  # type: ignore[invalid-argument-type]
+
+    # CORS for browser-based clients such as MCP Inspector. No origin is allowed
+    # unless CORS_ALLOW_ORIGINS lists it; empty means none. A "*" entry never
+    # gets credentials: Starlette would echo the caller's Origin back with
+    # Allow-Credentials, letting any page send credentialed requests.
     cors_origins = split_csv(get_settings().cors_allow_origins)
-    if "*" in cors_origins:
+    wildcard = "*" in cors_origins
+    if wildcard:
         logger.warning(
-            "CORS allows any origin with credentials (CORS_ALLOW_ORIGINS='*'). "
-            "Set CORS_ALLOW_ORIGINS to an explicit comma-separated list if this "
-            "server is reachable from a browser."
+            "CORS_ALLOW_ORIGINS='*': any web page may call this server from a "
+            "browser. List the origins that need access instead."
         )
     app.add_middleware(
         CORSMiddleware,  # type: ignore[invalid-argument-type]
-        allow_origins=cors_origins or ["*"],
-        allow_credentials=True,
+        allow_origins=cors_origins,
+        allow_credentials=not wildcard,
         allow_methods=["*"],
         allow_headers=["*"],
-        expose_headers=["*"],
+        expose_headers=["mcp-session-id", "mcp-protocol-version", "www-authenticate"],
     )
 
     # Add observability middleware (metrics + tracing)

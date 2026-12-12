@@ -2442,42 +2442,56 @@ Use Docker secrets for sensitive values in production (`TOKEN_ENCRYPTION_KEY`, `
 
 ## Transport security
 
-The MCP SDK's DNS-rebinding protection validates the `Host` and `Origin` headers.
-It is **off by default**, which is what this server hardcoded before these
-settings existed: MCP SDK 1.23+ auto-enables localhost-only host checking, and
-that breaks Kubernetes/Docker service DNS names (see
+### Origin check (always on)
+
+`/mcp` refuses with 403 any request whose `Origin` header is not on the
+allowlist, as the MCP Streamable HTTP transport requires. The allowlist is
+`MCP_ALLOWED_ORIGINS` plus `CORS_ALLOW_ORIGINS`, and **both are empty by
+default**, so no web page can call `/mcp` from a browser. Clients that send no
+`Origin` (Claude Code, Python and CLI clients, Astrolabe's server-side calls)
+are unaffected. This closes cross-site and DNS-rebinding requests, which matter
+most in single-user BasicAuth mode, where `/mcp` has no client authentication.
+
+To use a browser-based client such as MCP Inspector, list its origin:
+
+```bash
+CORS_ALLOW_ORIGINS=http://localhost:6274
+```
+
+A `:*` suffix allows any port (`http://localhost:*`). `*` allows every origin,
+logs a warning, and is never combined with CORS credentials. It cannot be
+combined with `MCP_DNS_REBINDING_PROTECTION` (startup fails), because the SDK
+has no origin wildcard.
+
+### Host check (opt-in)
+
+The MCP SDK's DNS-rebinding protection also validates the `Host` header.
+It is **off by default**: MCP SDK 1.23+ auto-enables localhost-only host
+checking, and that breaks Kubernetes/Docker service DNS names (see
 `docs/MCP-1.23-DNS-REBINDING-FIX.md`).
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `MCP_DNS_REBINDING_PROTECTION` | `false` | Enable `Host`/`Origin` validation |
+| `MCP_DNS_REBINDING_PROTECTION` | `false` | Enable `Host` validation |
 | `MCP_ALLOWED_HOSTS` | *(empty)* | Comma-separated `Host` allowlist. **Required** when the protection is on |
-| `MCP_ALLOWED_ORIGINS` | *(empty)* | Comma-separated `Origin` allowlist. Optional |
-| `CORS_ALLOW_ORIGINS` | `*` | Comma-separated CORS origin allowlist |
+| `MCP_ALLOWED_ORIGINS` | *(empty)* | Comma-separated `Origin` allowlist for `/mcp`, always enforced |
+| `CORS_ALLOW_ORIGINS` | *(empty)* | Comma-separated CORS origin allowlist; also allowed by the `Origin` check |
 
 ```bash
 MCP_DNS_REBINDING_PROTECTION=true
 MCP_ALLOWED_HOSTS=mcp.example.com,mcp.svc.cluster.local,localhost:*
 ```
 
-A `:*` suffix allows any port (`localhost:*`).
-
 **Enabling the protection without `MCP_ALLOWED_HOSTS` fails at startup**, on
 purpose. The SDK rejects any `Host` not in the allowlist, and the default list is
 empty — so the flag alone would produce a server that rejects every request,
-which presents as a total outage rather than a misconfiguration. `MCP_ALLOWED_ORIGINS`
-has no such requirement: `Origin` is absent on same-origin requests and the SDK
-allows that case.
+which presents as a total outage rather than a misconfiguration.
 
-Setting either allowlist while the protection is off logs a warning, since the
-values have no effect.
+Setting `MCP_ALLOWED_HOSTS` while the protection is off logs a warning, since
+the value has no effect.
 
 ### CORS
 
-`CORS_ALLOW_ORIGINS` defaults to `*`, unchanged from before. Note that `*`
-combined with credentials is not the inert wildcard it appears to be: Starlette
-echoes the request's `Origin` back rather than `*` (a bare `*` is invalid with
-credentials per the CORS spec), so **any** origin may send credentialed requests.
-That is fine on a private network or for local MCP Inspector use; set an explicit
-list if the server is reachable from a browser. A warning is logged at startup
-while the wildcard is in effect.
+`CORS_ALLOW_ORIGINS` is empty by default: no origin gets CORS headers. Listed
+origins get credentialed CORS. Only `mcp-session-id`, `mcp-protocol-version`
+and `www-authenticate` are exposed to the page.
