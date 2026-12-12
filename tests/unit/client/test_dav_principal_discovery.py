@@ -474,6 +474,71 @@ async def test_caldav_discovery_failure_retries_on_next_call(mocker):
     ]
 
 
+async def test_caldav_discovered_home_is_reused_by_the_next_client_of_the_same_account(
+    mocker,
+):
+    """Multi-user modes build a client per request: discovery runs once per account."""
+    client, dav_client = _calendar_client_with_principal(mocker, "alice_1234")
+    await client.list_calendars()
+
+    from nextcloud_client.calendar import CalendarClient
+
+    again = CalendarClient("https://cloud.example.org", "alice", password=_APP_PW)
+    await again.list_calendars()
+
+    dav_client.get_principal.assert_awaited_once()
+    assert [call.args[0] for call in dav_client.propfind.await_args_list] == [
+        "https://cloud.example.org/remote.php/dav/calendars/alice_1234/",
+    ] * 2
+
+
+async def test_caldav_discovered_home_is_discovered_again_after_the_ttl(mocker):
+    """A home can move (user_ldap remap, user_oidc recreate): the cache expires."""
+    from nextcloud_client import calendar
+
+    clock = mocker.patch.object(calendar.time, "monotonic", return_value=1000.0)
+    client, dav_client = _calendar_client_with_principal(mocker, "alice_1234")
+    await client.list_calendars()
+
+    clock.return_value = 1000.0 + calendar.CALENDAR_HOME_TTL - 1
+    await calendar.CalendarClient(
+        "https://cloud.example.org", "alice", password=_APP_PW
+    ).list_calendars()
+    assert dav_client.get_principal.await_count == 1
+
+    clock.return_value = 1000.0 + calendar.CALENDAR_HOME_TTL
+    await calendar.CalendarClient(
+        "https://cloud.example.org", "alice", password=_APP_PW
+    ).list_calendars()
+    assert dav_client.get_principal.await_count == 2
+
+
+async def test_caldav_discovered_home_is_not_shared_with_another_account(mocker):
+    client, dav_client = _calendar_client_with_principal(mocker, "alice_1234")
+    await client.list_calendars()
+
+    from nextcloud_client.calendar import CalendarClient
+
+    other = CalendarClient("https://cloud.example.org", "bob", password=_APP_PW)
+    await other.list_calendars()
+
+    assert dav_client.get_principal.await_count == 2
+
+
+async def test_caldav_fallback_to_username_path_is_not_reused(mocker):
+    client, dav_client = _calendar_client_with_principal(mocker, "alice")
+    dav_client.get_principal.side_effect = caldav_error.DAVError("temporary failure")
+    await client.list_calendars()
+
+    from nextcloud_client.calendar import CalendarClient
+
+    await CalendarClient(
+        "https://cloud.example.org", "alice", password=_APP_PW
+    ).list_calendars()
+
+    assert dav_client.get_principal.await_count == 2
+
+
 async def test_caldav_create_calendar_uses_discovered_home_url(mocker):
     client, dav_client = _calendar_client_with_principal(mocker, "alice_1234")
     dav_client.mkcalendar = mocker.AsyncMock(return_value=SimpleNamespace(status=201))

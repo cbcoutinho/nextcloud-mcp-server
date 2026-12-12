@@ -6,7 +6,9 @@ import inspect
 import logging
 import re
 import ssl
+import time
 import uuid
+from http.cookiejar import DefaultCookiePolicy
 from typing import Any
 from urllib.parse import unquote, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -34,6 +36,7 @@ from .availability import (
 )
 from .dav_errors import DavPreconditionFailed, dav_error_from_response
 from .dav_urls import encode_dav_url
+from .http import Unclosable, loop_shared
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +45,19 @@ logger = logging.getLogger(__name__)
 # dozens of calendars would hammer the Nextcloud instance for no gain, since
 # the win is already had after a handful run in parallel.
 CALENDAR_FANOUT = 8
+
+# Calendar home per (base URL, credential identity), with the time it was
+# discovered. A client is built per request in the multi-user modes, so without
+# this every tool call repeated the two sequential principal PROPFINDs before
+# its own requests. A discovery that falls back to the username path is not
+# kept, so it is tried again on the next client.
+_CALENDAR_HOMES: dict[tuple[str, str], tuple[str, float]] = {}
+
+# How long a discovered calendar home is reused, in seconds. A home can move
+# when an account's UID changes (a user_ldap remap, or a user deleted and
+# recreated through user_oidc); after this long the next client discovers it
+# again instead of using the old home until a restart.
+CALENDAR_HOME_TTL = 300.0
 
 # Per-calendar event cap when computing availability. The default listing cap
 # of 50 is fine for "show me what's on", but availability has to see *every*
@@ -92,6 +108,32 @@ def _address_key(address: Any) -> str:
     if text.lower().startswith(_MAILTO):
         text = text[len(_MAILTO) :]
     return text.lower()
+
+
+def _refuse_cookies(session: Any) -> None:
+    """Make *session* drop every cookie a server sets.
+
+    Works for both caldav backends: niquests keeps a ``CookieJar`` on
+    ``session.cookies``, httpx wraps one in ``session.cookies.jar``.
+    """
+    cookies = session.cookies
+    getattr(cookies, "jar", cookies).set_policy(DefaultCookiePolicy(allowed_domains=[]))
+
+
+def _todo_order(todo: dict[str, Any]) -> tuple[str, int]:
+    """Sort key for parsed todos: due, then priority.
+
+    The order caldav's ``todos()`` gave by default (``sort_keys=("due",
+    "priority")``), with its defaults: no due date sorts as 2050-01-01, no
+    priority as 0, and dates and date-times compare on ``%F%H%M%S`` text so a
+    date and a timestamp on the same day do not raise.
+    """
+    due = todo.get("due")
+    if due:
+        due = (
+            dt.datetime.fromisoformat(due) if "T" in due else dt.date.fromisoformat(due)
+        ).strftime("%F%H%M%S")
+    return (due or "2050-01-01", todo.get("priority", 0))
 
 
 async def _maybe_await(result: Any) -> Any:
@@ -561,8 +603,38 @@ class CalendarClient:
             headers={"X-NC-CalDAV-Webcal-Caching": "On"},
             **auth_kwargs,
         )
+        # Auth and headers go on each request, so one caldav session per event
+        # loop serves every client (see http.loop_shared). Its httpx backend
+        # builds TLS settings and the timeout into the session, so the key
+        # carries every setting the session was built with.
+        own = self._dav_client.session
+        dav = self._dav_client
+        self._dav_client.session = loop_shared(
+            (
+                "caldav",
+                type(own),
+                bool(dav._http2),
+                dav._ssl_verify_cert,
+                dav._ssl_cert,
+                repr(dav._timeout),
+            ),
+            lambda: Unclosable(own),
+        )
+        # caldav replaces this session in one place: the HTTP/2 retry after a
+        # 401 (``await self.close(); self._create_session()``) gives this one
+        # client a session of its own, neither shared nor cookie-refusing. It
+        # only happens when multiplexing was auto-detected, and only for that
+        # client.
+        # Same rule as AsyncDisableCookieTransport on the httpx2 client: every
+        # request already authenticates, and a Nextcloud session cookie makes
+        # the server answer this client's requests one at a time (PHP holds the
+        # session lock for the whole request), which serialises the per-calendar
+        # REPORT fan-out. On a shared session it would also carry one user's
+        # session into another user's requests.
+        _refuse_cookies(self._dav_client.session)
         self._calendar_home_url = f"{base_url}/remote.php/dav/calendars/{username}/"
         self._principal_resolved = False
+        self._home_key = (base_url, auth_username or "")
 
     def _calendar_home_url_from_home_set(self, home_set: Any) -> str | None:
         """Normalize a caldav CalendarSet or URL into an absolute home URL."""
@@ -622,6 +694,11 @@ class CalendarClient:
         """Discover and cache the authenticated user's CalDAV calendar home."""
         if self._principal_resolved:
             return
+        known = _CALENDAR_HOMES.get(self._home_key)
+        if known is not None and time.monotonic() - known[1] < CALENDAR_HOME_TTL:
+            self._calendar_home_url = known[0]
+            self._principal_resolved = True
+            return
 
         try:
             get_principal = getattr(self._dav_client, "get_principal", None)
@@ -634,6 +711,7 @@ class CalendarClient:
             if calendar_home_url:
                 self._calendar_home_url = calendar_home_url
                 self._principal_resolved = True
+                _CALENDAR_HOMES[self._home_key] = (calendar_home_url, time.monotonic())
                 return
 
             principal_url = getattr(principal, "url", None)
@@ -645,6 +723,10 @@ class CalendarClient:
                     f"{self.base_url}/remote.php/dav/calendars/{principal_id}/"
                 )
                 self._principal_resolved = True
+                _CALENDAR_HOMES[self._home_key] = (
+                    self._calendar_home_url,
+                    time.monotonic(),
+                )
         except (caldav_error.DAVError, httpx2.HTTPError, ValueError) as e:
             logger.warning(
                 "CalDAV principal discovery failed; using username path: %s", e
@@ -1807,9 +1889,13 @@ class CalendarClient:
         await self._ensure_calendar_home()
         calendar = await self._get_calendar(calendar_name)
 
-        # Get all todos including completed ones (filtering is done client-side)
+        # Get all todos including completed ones (filtering is done client-side).
+        # No caldav sort: sorting parses every object into an icalendar
+        # instance, and ``.data`` then serialises it back for
+        # _parse_ical_todo to parse again -- two parses and a serialisation per
+        # todo. The parsed dicts are ordered below by the same keys instead.
         try:
-            todos = await calendar.todos(include_completed=True)  # type: ignore[misc]  # ty: ignore[invalid-await]  # dual-mode
+            todos = await calendar.todos(include_completed=True, sort_keys=())  # type: ignore[misc]  # ty: ignore[invalid-await]  # dual-mode
         except caldav_error.NotFoundError as e:
             raise CalendarNotFoundError(calendar_name) from e
 
@@ -1839,6 +1925,7 @@ class CalendarClient:
                 if not filters or self._todo_matches_filters(todo_dict, filters):
                     result.append(todo_dict)
 
+        result.sort(key=_todo_order)
         logger.debug("Found %s todos", len(result))
         return result
 

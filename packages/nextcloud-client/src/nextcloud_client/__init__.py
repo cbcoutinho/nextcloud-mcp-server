@@ -22,7 +22,12 @@ from .contacts import ContactsClient
 from .cookbook import CookbookClient
 from .deck import DeckClient
 from .groups import GroupsClient
-from .http import nextcloud_httpx_client, nextcloud_httpx_transport
+from .http import (
+    DEFAULT_MAX_CONNECTIONS,
+    loop_shared,
+    nextcloud_httpx_client,
+    nextcloud_httpx_transport,
+)
 from .lucarne import LucarneClient
 from .mail import MailClient
 from .news import NewsClient
@@ -172,10 +177,13 @@ class NextcloudClient:
         token: str | None = None,
         verify: bool | ssl.SSLContext = True,
         keepalive: bool = True,
+        max_connections: int = DEFAULT_MAX_CONNECTIONS,
     ):
         # ``verify`` is httpx2's: False disables TLS verification, and an
         # SSLContext carries a custom CA. ``keepalive=False`` opens a fresh
-        # connection per request (see ``http.nextcloud_httpx_transport``).
+        # connection per request, and ``max_connections`` caps the pool that
+        # every client on the event loop shares (see
+        # ``http.nextcloud_httpx_transport``).
         #
         # ``username`` is the Nextcloud UID and DAV path fallback. Discovery can
         # replace that fallback with the canonical principal id when Nextcloud
@@ -192,8 +200,19 @@ class NextcloudClient:
             base_url=base_url,
             auth=auth,
             verify=verify,
-            transport=AsyncDisableCookieTransport(
-                nextcloud_httpx_transport(verify=verify, keepalive=keepalive)
+            # One pool per event loop and TLS/keep-alive setting for every
+            # client: the multi-user modes build a client per request.
+            # AsyncDisableCookieTransport has no aclose(), so closing this
+            # client leaves the pool to the next one.
+            transport=loop_shared(
+                ("httpx", verify, keepalive, max_connections),
+                lambda: AsyncDisableCookieTransport(
+                    nextcloud_httpx_transport(
+                        verify=verify,
+                        keepalive=keepalive,
+                        max_connections=max_connections,
+                    )
+                ),
             ),
             event_hooks={"request": [log_request], "response": [log_response]},
             timeout=Timeout(timeout=30, connect=5),
@@ -242,6 +261,7 @@ class NextcloudClient:
         *,
         verify: bool | ssl.SSLContext = True,
         keepalive: bool = True,
+        max_connections: int = DEFAULT_MAX_CONNECTIONS,
     ):
         """Create NextcloudClient with OAuth bearer token.
 
@@ -251,6 +271,7 @@ class NextcloudClient:
             username: Nextcloud username
             verify: TLS verification, as for ``__init__``
             keepalive: Connection reuse, as for ``__init__``
+            max_connections: Shared pool cap, as for ``__init__``
 
         Returns:
             NextcloudClient configured with bearer token authentication
@@ -263,6 +284,7 @@ class NextcloudClient:
             token=token,
             verify=verify,
             keepalive=keepalive,
+            max_connections=max_connections,
         )
 
     async def capabilities(self):

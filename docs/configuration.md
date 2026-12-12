@@ -258,6 +258,7 @@ NEXTCLOUD_VERIFY_SSL=false
 | `NEXTCLOUD_VERIFY_SSL` | ⚠️ Optional | `true` | Set to `false` to disable TLS certificate verification |
 | `NEXTCLOUD_CA_BUNDLE` | ⚠️ Optional | - | Path to a PEM CA bundle file for custom certificate authorities |
 | `NEXTCLOUD_HTTP_KEEPALIVE` | ⚠️ Optional | `true` | Reuse pooled keep-alive connections for the Nextcloud httpx client. Set to `false` to open a fresh connection per request. See the note below. |
+| `NEXTCLOUD_HTTP_MAX_CONNECTIONS` | ⚠️ Optional | `200` | Cap on open connections to Nextcloud for the whole process. One pool serves every user's client, so size it for concurrent users; a request waits for a free connection for up to 30 s. See the note below. |
 
 > **`NEXTCLOUD_HTTP_KEEPALIVE`** — With the default (`true`) the httpx client pools
 > and reuses connections. Setting it to `false` builds the transport with
@@ -269,6 +270,17 @@ NEXTCLOUD_VERIFY_SSL=false
 > mirrors the `DATABASE_POOL_SIZE`→`NullPool` precedent at the HTTP layer. The
 > trade-off is a TLS handshake per request, which is negligible for a background
 > indexer.
+>
+> The pool is shared: every Nextcloud client on the server's event loop (one per
+> request in the multi-user modes) uses the same connections, and so does the
+> CalDAV session. A pooled connection poisoned as in #965 can therefore fail a
+> request from any user, not only the one whose response was truncated. If you
+> see empty or truncated responses, `NEXTCLOUD_HTTP_KEEPALIVE=false` still
+> turns pooled reuse off for everyone.
+
+> **`NEXTCLOUD_HTTP_MAX_CONNECTIONS`** — Because the pool is shared, this is a
+> cap for all users together, not per user. With keep-alive on, up to this many
+> connections are kept open for reuse.
 
 ### Scope
 

@@ -21,7 +21,7 @@ import certifi
 import httpx2
 import pytest
 from nextcloud_client import NextcloudClient
-from nextcloud_client.http import nextcloud_httpx_transport
+from nextcloud_client.http import DEFAULT_MAX_CONNECTIONS, nextcloud_httpx_transport
 
 from nextcloud_mcp_server import http as http_module
 from nextcloud_mcp_server.config import (
@@ -214,14 +214,20 @@ class TestHTTPKeepalive:
     unlikely, and these tests would catch one immediately.
     """
 
-    def test_default_keeps_pooled_connections(self):
-        """Default (keep-alive enabled) leaves httpx2's default pool limits."""
-        assert nextcloud_httpx_transport()._pool._max_keepalive_connections == 20
+    def test_default_keeps_every_pooled_connection(self):
+        """One pool serves every client, so its cap is explicit, not httpx2's 100/20."""
+        pool = nextcloud_httpx_transport()._pool
+        assert pool._max_connections == DEFAULT_MAX_CONNECTIONS
+        assert pool._max_keepalive_connections == DEFAULT_MAX_CONNECTIONS
+
+    def test_max_connections_caps_the_pool(self):
+        pool = nextcloud_httpx_transport(max_connections=5)._pool
+        assert (pool._max_connections, pool._max_keepalive_connections) == (5, 5)
 
     def test_disabled_forces_fresh_connection_per_request(self):
         """keepalive=False → max_keepalive_connections=0."""
-        transport = nextcloud_httpx_transport(keepalive=False)
-        assert transport._pool._max_keepalive_connections == 0
+        pool = nextcloud_httpx_transport(keepalive=False, max_connections=5)._pool
+        assert (pool._max_connections, pool._max_keepalive_connections) == (5, 0)
 
     def test_caller_supplied_limits_take_precedence(self):
         """An explicit limits kwarg is not overridden even when keep-alive is off."""
@@ -230,7 +236,9 @@ class TestHTTPKeepalive:
         )
         assert transport._pool._max_keepalive_connections == 7
 
-    @pytest.mark.parametrize(("keepalive", "expected"), [(True, 20), (False, 0)])
+    @pytest.mark.parametrize(
+        ("keepalive", "expected"), [(True, DEFAULT_MAX_CONNECTIONS), (False, 0)]
+    )
     def test_setting_reaches_nextcloud_client(self, keepalive, expected):
         """NEXTCLOUD_HTTP_KEEPALIVE → nextcloud_client_kwargs → the client's pool."""
         with patch(
@@ -241,6 +249,27 @@ class TestHTTPKeepalive:
                 "https://nc.example", "alice", **nextcloud_client_kwargs()
             )
         assert _pool_keepalive(client) == expected
+
+
+class TestHTTPMaxConnections:
+    def test_setting_reaches_nextcloud_client(self):
+        """NEXTCLOUD_HTTP_MAX_CONNECTIONS → nextcloud_client_kwargs → the client's pool."""
+        with patch(
+            "nextcloud_mcp_server.http.get_nextcloud_http_max_connections",
+            return_value=7,
+        ):
+            client = NextcloudClient(
+                "https://nc.example", "alice", **nextcloud_client_kwargs()
+            )
+        pool = client._client._transport.transport._pool  # ty: ignore[unresolved-attribute]
+        assert pool._max_connections == 7
+
+    @patch.dict(os.environ, {"NEXTCLOUD_HTTP_MAX_CONNECTIONS": "0"}, clear=True)
+    def test_zero_is_rejected(self):
+        from dynaconf import ValidationError
+
+        with pytest.raises(ValidationError, match="NEXTCLOUD_HTTP_MAX_CONNECTIONS"):
+            _reload_config()
 
 
 class TestNextcloudClientKwargs:
