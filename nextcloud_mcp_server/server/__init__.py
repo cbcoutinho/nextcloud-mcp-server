@@ -23,6 +23,7 @@ from .sharing import configure_sharing_tools
 from .shopping_list import configure_shopping_list_tools
 from .tables import configure_tables_tools
 from .talk import configure_talk_tools
+from .unified_search import configure_unified_search_tools
 from .webdav import configure_webdav_tools
 from .whiteboard import configure_whiteboard_tools
 
@@ -51,6 +52,7 @@ AVAILABLE_APPS: dict[str, Callable[[MCPServer], None]] = {
     "lucarne": configure_lucarne_tools,
     "activity": configure_activity_tools,
     "photos": configure_photos_tools,
+    "unified_search": configure_unified_search_tools,
 }
 
 # App name → the key it publishes on /ocs/v2.php/cloud/capabilities, for apps
@@ -75,6 +77,7 @@ AVAILABLE_APPS: dict[str, Callable[[MCPServer], None]] = {
 #   photos                           → publishes no capability block
 #   lucarne                          → an AppAPI ExApp, not an app with capabilities
 #   webdav / sharing                 → core `files`/`files_sharing`, always there
+#   unified_search                   → core OCS search routes, always there
 APP_CAPABILITY_KEY: dict[str, str] = {
     "notes": "notes",
     "tables": "tables",
@@ -136,6 +139,7 @@ __all__ = [
     "configure_activity_tools",
     "configure_tables_tools",
     "configure_talk_tools",
+    "configure_unified_search_tools",
     "configure_webdav_tools",
     "configure_whiteboard_tools",
 ]
