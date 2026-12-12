@@ -10,6 +10,7 @@ contract for the OCS search routes.
 """
 
 import json
+import logging
 import uuid
 
 import pytest
@@ -17,6 +18,7 @@ from mcp import ClientSession
 from nextcloud_client import NextcloudClient
 
 pytestmark = pytest.mark.integration
+logger = logging.getLogger(__name__)
 
 
 def _json(result) -> dict:
@@ -35,8 +37,8 @@ async def searchable_file(nc_client: NextcloudClient):
     yield token, f"/{path}"
     try:
         await nc_client.webdav.delete_resource(folder)
-    except Exception:
-        pass  # cleanup is best effort
+    except Exception:  # cleanup is best effort
+        logger.debug("Could not delete %s", folder, exc_info=True)
 
 
 async def test_files_provider_hit_opens_with_webdav(

@@ -358,6 +358,15 @@ async def _search_one(
         logger.warning("Unified Search provider %r sent bad JSON: %s", provider.id, e)
         group.error = "Provider returned an unreadable response"
         return group
+    except Exception:  # keep one provider's failure out of the others' groups
+        logger.warning(
+            "Unified Search provider %r failed unexpectedly", provider.id, exc_info=True
+        )
+        group.error = "Provider failed unexpectedly"
+        return group
+    if not isinstance(data, dict):
+        group.error = "Provider returned an unreadable response"
+        return group
     name = data.get("name")
     if isinstance(name, str) and name:
         group.name = name
@@ -432,7 +441,8 @@ def configure_unified_search_tools(mcp: MCPServer) -> None:
             person: Only results involving this user id, where supported
             limit: Results per provider, 1-25 (Nextcloud caps it, 25 by default)
             cursor: A group's ``cursor``, to read its next page, only with
-                exactly one provider
+                exactly one provider. If that provider is unknown, excluded or
+                skipped for a filter, its group carries the ``error`` instead
         """
         if not term.strip():
             raise ToolError("term must not be blank")

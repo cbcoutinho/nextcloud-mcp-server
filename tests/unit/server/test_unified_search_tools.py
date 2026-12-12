@@ -358,6 +358,8 @@ async def test_provider_without_a_requested_filter_is_skipped(client, tools):
         ),
         httpx2.ReadTimeout("timed out"),
         UnifiedSearchError(400, "Unsupported filter"),
+        KeyError("data"),  # unexpected error, e.g. from a malformed envelope
+        ["not", "a", "result", "object"],  # payload that is not an object
     ],
 )
 async def test_one_failing_provider_leaves_the_others(client, tools, failure):
