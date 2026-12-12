@@ -21,6 +21,7 @@ from .collectives import CollectivesClient
 from .contacts import ContactsClient
 from .cookbook import CookbookClient
 from .deck import DeckClient
+from .fulltext import FullTextSearchClient
 from .groups import GroupsClient
 from .http import nextcloud_httpx_client, nextcloud_httpx_transport
 from .lucarne import LucarneClient
@@ -223,6 +224,7 @@ class NextcloudClient:
         self.talk = TalkClient(self._client, username)
         self.users = UsersClient(self._client, username)
         self.groups = GroupsClient(self._client, username)
+        self.fulltext = FullTextSearchClient(self._client, username)
         self.sharing = SharingClient(self._client, username)
         self.shopping_list = ShoppingListClient(self._client, username)
         self.pantry = PantryClient(self._client, username)

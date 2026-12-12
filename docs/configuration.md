@@ -1818,7 +1818,8 @@ account with Talk disabled sees no Talk tools while their colleague does.
   payload, unparseable version), the tool stays listed. Availability beats
   precision — an instance we can't interrogate behaves exactly as before.
 - Only apps that actually publish a capability block are gated: **Notes, Tables,
-  Deck, Cookbook, Talk** (`spreed`), **Activity and Pantry**. Calendar and Contacts tools speak
+  Deck, Cookbook, Talk** (`spreed`), **Activity, Pantry and Full Text Search**
+  (`fulltextsearch`). Calendar and Contacts tools speak
   CalDAV/CardDAV and keep working with those web apps uninstalled, so they are
   never gated; Collectives, News, Mail, Shopping List, Whiteboard and Lucarne (an
   AppAPI external app, which publishes no capability block) have nothing to gate on.
@@ -1919,6 +1920,40 @@ disabled, that scope is no longer advertised in `scopes_supported`.
   a tool you disable, that Astrolabe feature stops working.
 
 Wildcards, an allowlist and per-user lists are not supported.
+
+## Full-Text Content Search (Optional)
+
+`nc_webdav_fulltext_search` finds files by their **contents** through
+Nextcloud's own [Full Text Search](https://apps.nextcloud.com/apps/fulltextsearch)
+index. It complements `nc_webdav_search_files` (names and metadata) and
+`nc_semantic_search` (this server's own Qdrant index), and needs no vector
+database: if your instance already indexes its files for the search bar, the
+tool searches that same index.
+
+Requirements on the Nextcloud side: `fulltextsearch`, `files_fulltextsearch`
+and a search platform app (for example `fulltextsearch_elasticsearch`), with
+files indexed (`occ fulltextsearch:index`, kept current by the app's cron job).
+Nothing to configure on the server: the tool is
+[capability-gated](#capability-gated-tools) on `fulltextsearch`, so it appears
+for exactly the accounts that have the app enabled.
+
+How it behaves:
+
+- The query goes to `GET /apps/fulltextsearch/v1/remote` **as the calling
+  user**. The search platform is never contacted directly, so Nextcloud's
+  sharing rules decide which documents come back.
+- Each hit's file id is then resolved to a path in the caller's own file tree
+  (one WebDAV `SEARCH` per call). A hit that no longer resolves (deleted,
+  unshared since it was indexed) is dropped. If the resolution itself fails, the
+  call fails rather than returning paths it could not check.
+- [`EXCLUDED_TAGS` and `ALLOWED_TAGS`](#tag-based-file-exclusion-optional) apply
+  to the resolved paths, as for every other file tool. A file reachable at
+  several paths is dropped if any of them is excluded.
+- `path` restricts results to one folder. It is applied after the search, so a
+  page can hold fewer than `limit` results while `has_more` is still true.
+- If the app is disabled but gating is off or capabilities are unreadable,
+  the tool returns an empty result with a message. If the search platform is
+  down, it returns the error Nextcloud reports.
 
 ## Tag-Based File Exclusion (Optional)
 

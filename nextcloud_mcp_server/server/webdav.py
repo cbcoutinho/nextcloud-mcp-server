@@ -77,6 +77,9 @@ from nextcloud_mcp_server.server.tag_exclusion import (
 from nextcloud_mcp_server.server.webdav_download import (
     configure_webdav_download_tools,
 )
+from nextcloud_mcp_server.server.webdav_fulltext import (
+    configure_webdav_fulltext_tools,
+)
 from nextcloud_mcp_server.server.webdav_image import configure_webdav_image_tools
 from nextcloud_mcp_server.utils.text_edit import (
     EditError,
@@ -2783,3 +2786,4 @@ def configure_webdav_tools(mcp: MCPServer):
 
     configure_webdav_image_tools(mcp)
     configure_webdav_download_tools(mcp)
+    configure_webdav_fulltext_tools(mcp)

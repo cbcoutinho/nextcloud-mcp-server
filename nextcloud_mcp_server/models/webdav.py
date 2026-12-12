@@ -423,6 +423,32 @@ class SearchFilesResponse(BaseResponse):
     )
 
 
+class FullTextHit(BaseModel):
+    """One file matched by full-text search."""
+
+    path: str = Field(description="File path, usable with the other WebDAV tools")
+    file_id: int = Field(description="Nextcloud file ID")
+    name: str = Field(description="File name")
+    score: float = Field(
+        description=(
+            "Relevance score from the search platform. 0 when the platform "
+            "does not score (results then keep the platform's order)"
+        )
+    )
+    excerpt: str = Field(default="", description="First matching excerpt, if any")
+
+
+class FullTextSearchResponse(BaseResponse):
+    """Response model for full-text content search."""
+
+    results: list[FullTextHit] = Field(description="Matching files")
+    page: int = Field(description="Page number (1-based)")
+    has_more: bool = Field(description="Whether a further page may have results")
+    message: str | None = Field(
+        None, description="Why the result is empty or incomplete, when relevant"
+    )
+
+
 class TrashEntry(BaseModel):
     """One item in the trash bin."""
 
