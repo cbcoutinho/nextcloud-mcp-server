@@ -22,7 +22,11 @@ from mcp.server.mcpserver import Context, MCPServer
 from mcp.types import LATEST_PROTOCOL_VERSION
 
 from nextcloud_mcp_server.auth.scope_authorization import InsufficientScopeError
-from nextcloud_mcp_server.models.mail import MailRecipient, SaveDraftResponse
+from nextcloud_mcp_server.models.mail import (
+    MailRecipient,
+    SaveDraftResponse,
+    UpdateDraftResponse,
+)
 from nextcloud_mcp_server.server.mail import configure_mail_tools
 
 pytestmark = pytest.mark.unit
@@ -108,18 +112,46 @@ async def test_draft_scope_alone_is_enough_to_save_a_draft(tools, fake_mail):
     fake_mail.save_draft.assert_awaited_once()
 
 
-async def test_send_write_and_read_scopes_do_not_grant_drafts(tools, fake_mail):
+async def test_draft_scope_alone_is_enough_to_update_a_draft(tools, fake_mail):
+    """Revising a draft needs neither mail.read nor mail.write, although the
+    tool reads the draft and deletes it once the revision is stored."""
+    fake_mail.get_message_body.return_value = {
+        "accountId": 1,
+        "mailboxId": 9,
+        "uid": 5,
+        "hasAiGeneratedHeader": True,
+        "subject": "Hi",
+        "attachments": [],
+    }
+    fake_mail.list_accounts.return_value = [{"id": 1, "draftsMailboxId": 9}]
+    fake_mail.list_messages.return_value = []
+    with _authenticated_with(["openid", "mail.draft"]):
+        result = await tools["nc_mail_update_draft"](
+            message_id=77, body="new body", ctx=_make_ctx()
+        )
+
+    assert isinstance(result, UpdateDraftResponse)
+    fake_mail.save_draft.assert_awaited_once()
+    fake_mail.delete_message.assert_awaited_once_with(77)
+    fake_mail.send_message.assert_not_awaited()
+
+
+@pytest.mark.parametrize("tool", ["nc_mail_save_draft", "nc_mail_update_draft"])
+async def test_send_write_and_read_scopes_do_not_grant_drafts(tools, fake_mail, tool):
     """mail.draft is not implied by any other mail scope."""
-    save_draft = tools["nc_mail_save_draft"]
+    fn = tools[tool]
+    kwargs = (
+        {"account_id": 1, "to": _RECIPIENTS, "subject": "Hi", "body": "body"}
+        if tool == "nc_mail_save_draft"
+        else {"message_id": 77, "body": "body"}
+    )
     ctx = _make_ctx()
     with _authenticated_with(["openid", "mail.read", "mail.write", "mail.send"]):
         with pytest.raises(InsufficientScopeError) as exc_info:
-            await save_draft(
-                account_id=1, to=_RECIPIENTS, subject="Hi", body="body", ctx=ctx
-            )
+            await fn(**kwargs, ctx=ctx)
 
     assert exc_info.value.missing_scopes == ["mail.draft"]
-    fake_mail.save_draft.assert_not_awaited()
+    assert fake_mail.mock_calls == []
 
 
 async def test_draft_scope_does_not_grant_sending(tools, fake_mail):
