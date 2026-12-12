@@ -3349,6 +3349,16 @@ class CalendarClient:
                 # Due / start dates, paired the same way as
                 # _create_ical_todo — except a side that isn't being
                 # updated votes with the value type already stored.
+                # An explicit empty string clears the property. Without
+                # this, "" was dropped by the truthiness filter below and
+                # a stored DUE/DTSTART could never be removed.
+                for prop in ("due", "dtstart"):
+                    if todo_data.get(prop) == "":
+                        component.pop(prop.upper(), None)
+                        logger.debug("Removed %s", prop.upper())
+                if "RRULE" in component and "DTSTART" not in component:
+                    raise ValueError(_TODO_RRULE_NEEDS_DTSTART)
+
                 supplied = {
                     prop: todo_data[prop]
                     for prop in ("due", "dtstart")
