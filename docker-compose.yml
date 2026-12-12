@@ -673,6 +673,32 @@ services:
     profiles:
       - ldap
 
+  # Search platform for Nextcloud Full Text Search (`fulltextsearch` lane): the
+  # app-hook post-installation/15-setup-fulltextsearch.sh installs
+  # fulltextsearch + files_fulltextsearch + fulltextsearch_elasticsearch and
+  # points them here, for tests/integration/test_fulltext_search.py. No data
+  # volume: the index is rebuilt by the tests that need it.
+  elasticsearch:
+    image: docker.io/library/elasticsearch:8.15.0@sha256:310b9fc03b0657b0708c22b13cf3920f424c482a23f16a439d93c89636cb564c
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - xpack.ml.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+    ports:
+      - 127.0.0.1:9200:9200
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -fsS 'http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=5s' >/dev/null",
+        ]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+    profiles:
+      - fulltextsearch
+
 volumes:
   nextcloud:
   db:
