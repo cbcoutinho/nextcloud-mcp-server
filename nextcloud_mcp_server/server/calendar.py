@@ -1374,9 +1374,12 @@ def configure_calendar_tools(mcp: MCPServer):
             priority: New priority (0-9)
             percent_complete: New completion percentage (0-100)
             due: New due date/time (ISO format). Date-only means whole-day.
+                Pass an empty string to remove the due date.
             dtstart: New start date/time (ISO format). Date-only means whole-day.
                 A side left unchanged keeps the stored kind, so a bare date
                 still becomes a date-time on an existing timed todo.
+                Pass an empty string to remove it (refused while the todo
+                recurs unless recurrence_rule="" is passed as well).
             completed: Completion timestamp (ISO format)
             categories: New categories (comma-separated)
             reminders: Replacement alarm list. Omit to keep the stored alarms,
