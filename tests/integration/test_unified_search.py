@@ -20,7 +20,7 @@ pytestmark = pytest.mark.integration
 
 
 def _json(result) -> dict:
-    assert not result.isError, result.content
+    assert not result.is_error, result.content
     content = result.content[0]
     return json.loads(content.text if hasattr(content, "text") else str(content))
 
