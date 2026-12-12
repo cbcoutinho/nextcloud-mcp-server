@@ -35,6 +35,7 @@ from .sharing import SharingClient
 from .shopping_list import ShoppingListClient
 from .tables import TablesClient
 from .talk import TalkClient
+from .unified_search import UnifiedSearchClient
 from .users import UsersClient
 from .webdav import WebDAVClient
 
@@ -229,6 +230,7 @@ class NextcloudClient:
         self.lucarne = LucarneClient(self._client, username)
         self.activity = ActivityClient(self._client, username)
         self.photos = PhotosClient(self._client, username)
+        self.unified_search = UnifiedSearchClient(self._client, username)
 
         # Initialize controllers
         self._notes_search = NotesSearchController()

@@ -79,6 +79,9 @@ async def test_mcp_connectivity(nc_mcp_client: ClientSession):
         "nc_cookbook_get_recipes_with_keywords",
         "nc_cookbook_set_config",
         "nc_cookbook_reindex",
+        # Unified Search tools (core routes, no vector sync needed)
+        "nc_search_list_providers",
+        "nc_search",
     ]
 
     for expected_tool in expected_tools:

@@ -2435,6 +2435,7 @@ Use Docker secrets for sensitive values in production (`TOKEN_ENCRYPTION_KEY`, `
 - [Configuration Migration Guide v2](configuration-migration-v2.md) - **New in v0.58.0:** Migrate from old variable names
 - [Authentication](authentication.md) - Authentication modes comparison
 - [Login Flow v2](login-flow-v2.md) - Recommended multi-user setup
+- [Unified Search](unified-search.md) - `nc_search` over Nextcloud's own search providers (no vector sync needed)
 - [Running the Server](running.md) - Starting the server with different configurations
 - [Troubleshooting](troubleshooting.md) - Common configuration issues
 - [ADR-021](ADR-021-configuration-consolidation.md) - Configuration consolidation architecture decision

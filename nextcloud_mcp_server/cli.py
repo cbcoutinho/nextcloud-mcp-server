@@ -53,7 +53,7 @@ DEFAULT_OIDC_SCOPES = (
     " news.read news.write mail.read mail.write mail.send mail.draft"
     " talk.read talk.write collectives.read collectives.write"
     " shopping_list.read shopping_list.write pantry.read pantry.write whiteboard.read whiteboard.write"
-    " lucarne.read lucarne.write activity.read"
+    " lucarne.read lucarne.write activity.read search.read"
     " photos.read photos.write"
     " semantic.read sar.read sar.write"
 )
