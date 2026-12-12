@@ -2007,5 +2007,43 @@ def test_clearing_dtstart_of_a_recurring_todo_is_rejected():
         "uid-todo-clear-recurring",
     )
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="cannot remove dtstart"):
         client._merge_ical_todo_properties(stored, {"dtstart": ""})
+
+
+def test_clearing_dtstart_and_recurrence_together_works():
+    client = _pure_client()
+    stored = client._create_ical_todo(
+        {
+            "summary": "Monthly",
+            "due": "2026-08-01",
+            "dtstart": "2026-08-01",
+            "recurrence_rule": "FREQ=MONTHLY",
+        },
+        "uid-todo-clear-series",
+    )
+
+    merged = client._merge_ical_todo_properties(
+        stored, {"dtstart": "", "recurrence_rule": ""}
+    )
+
+    assert "RRULE" not in merged
+    assert "DTSTART" not in merged
+    assert client._parse_ical_todo(merged)["due"] == "2026-08-01"
+
+
+def test_unrelated_update_of_rrule_todo_without_dtstart_still_works():
+    """Other clients store recurring todos with RRULE + DUE but no DTSTART."""
+    client = _pure_client()
+    stored = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+        "BEGIN:VTODO\r\nUID:uid-todo-rrule-no-start\r\nDTSTAMP:20260801T000000Z\r\n"
+        "SUMMARY:Water plants\r\nDUE;VALUE=DATE:20260801\r\nRRULE:FREQ=WEEKLY\r\n"
+        "END:VTODO\r\nEND:VCALENDAR\r\n"
+    )
+
+    merged = client._merge_ical_todo_properties(stored, {"status": "COMPLETED"})
+    assert "STATUS:COMPLETED" in merged
+
+    merged = client._merge_ical_todo_properties(stored, {"summary": "x"})
+    assert "SUMMARY:x" in merged
