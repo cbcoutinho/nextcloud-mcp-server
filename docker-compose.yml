@@ -673,6 +673,34 @@ services:
     profiles:
       - ldap
 
+  # Search platform for Nextcloud Full Text Search (`fulltextsearch` profile).
+  # app-hooks/post-installation/15-setup-fulltextsearch.sh installs
+  # fulltextsearch + files_fulltextsearch + fulltextsearch_elasticsearch and
+  # points them here, for tests/integration/test_unified_search_fulltextsearch.py.
+  # 9.x because fulltextsearch_elasticsearch requires elasticsearch-php ^9.2 on
+  # every supported Nextcloud (stable33-35). No data volume: tests index what
+  # they create. Adapted from the compose lane in PR #2152.
+  elasticsearch:
+    image: docker.io/library/elasticsearch:9.5.7@sha256:6a49bc82dbe14b1619032578b0769e0ae56f0ddec5e4fe9e3eea1bf468e22500
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - xpack.ml.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+    ports:
+      - 127.0.0.1:9200:9200
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -fsS 'http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=5s' >/dev/null",
+        ]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+    profiles:
+      - fulltextsearch
+
 volumes:
   nextcloud:
   db:
