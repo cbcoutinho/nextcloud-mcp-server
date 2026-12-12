@@ -27,8 +27,10 @@ import base64
 import logging
 import re
 import time
+from collections import Counter
 from datetime import UTC, date, datetime, timedelta
 from email.message import Message
+from pathlib import PurePosixPath
 from typing import Any, Literal
 from urllib.parse import quote
 
@@ -53,6 +55,126 @@ _DATE_BOUND = re.compile(r"(?<!\S)(start|end):(\S+)")
 
 class InvalidSearchFilter(ValueError):
     """A Mail search filter the client refuses to send."""
+
+
+class DraftAttachmentsMissing(Exception):
+    """The Mail app staged a draft without some of the attachments asked for.
+
+    ``DraftsController::create`` never reports a Files attachment it could not
+    read: ``AttachmentService::handleCloudAttachment`` returns ``null`` for a
+    path that does not exist, is a folder, or is a share without download
+    permission, and the draft is staged without it. :meth:`MailClient.save_draft`
+    raises this instead of moving such a draft, after deleting the staged
+    record (best effort), so nothing reaches the Drafts mailbox.
+
+    Attributes:
+        missing: The requested attachments that are not on the staged draft:
+            the Files path for a Files attachment, the file name for one copied
+            from an existing message.
+    """
+
+    def __init__(self, missing: list[str]) -> None:
+        self.missing = missing
+        super().__init__(f"Attachments missing from the staged draft: {missing!r}")
+
+
+def cloud_attachment(path: str) -> dict[str, str]:
+    """A draft attachment taken from the user's Nextcloud Files.
+
+    Mail treats every attachment type it does not know as a Files attachment
+    (the web UI sends ``"cloud"``), resolving ``fileName`` against the user's
+    Files root (``/Documents/report.pdf``). The attachment keeps the file's own
+    name.
+
+    Args:
+        path: The file's path relative to the user's Files root.
+    """
+    return {"type": "cloud", "fileName": path}
+
+
+def message_attachment(
+    mailbox_id: int, uid: int, attachment_id: str, file_name: str | None
+) -> dict[str, Any]:
+    """A draft attachment copied from a message that is already on IMAP.
+
+    ``AttachmentService::handleForwardedAttachment`` fetches the part
+    ``attachment_id`` of message ``uid`` in mailbox ``mailbox_id`` from IMAP and
+    stores a copy with the part's own name, MIME type, disposition and
+    Content-ID, so the source message may be deleted afterwards. Mail ignores
+    ``fileName`` for this type; it is carried so the staged draft can be
+    checked against what was asked for (:func:`missing_attachments`).
+
+    Args:
+        mailbox_id: Database id of the mailbox holding the source message.
+        uid: IMAP UID of the source message in that mailbox.
+        attachment_id: The attachment's ``id`` from the source message.
+        file_name: The attachment's ``fileName`` from the source message.
+    """
+    spec: dict[str, Any] = {
+        "type": "message-attachment",
+        "mailboxId": mailbox_id,
+        "uid": uid,
+        "id": attachment_id,
+    }
+    if file_name is not None:
+        spec["fileName"] = file_name
+    return spec
+
+
+def _expected_attachment_name(spec: dict[str, Any]) -> str:
+    """The name Mail gives the attachment built from ``spec``.
+
+    A Files attachment is named after the file (``File::getName``), so the
+    basename of the requested path. A copied IMAP part keeps its own name, or
+    ``unknown`` when it has none (``handleForwardedAttachment``).
+    """
+    name = spec.get("fileName")
+    if spec.get("type") == "message-attachment":
+        return name if isinstance(name, str) and name else "unknown"
+    return PurePosixPath(name).name if isinstance(name, str) else ""
+
+
+def attachment_names(draft: dict[str, Any]) -> list[str]:
+    """File names of the attachments on a staged draft (``LocalMessage``).
+
+    ``DraftsService::saveMessage`` puts the stored ``LocalAttachment`` rows
+    (``{"id", "type": "local", "fileName", ...}``) on the returned message. An
+    entry without a string ``fileName`` is skipped rather than guessed at.
+    """
+    attachments = draft.get("attachments")
+    if not isinstance(attachments, list):
+        return []
+    return [
+        a["fileName"]
+        for a in attachments
+        if isinstance(a, dict) and isinstance(a.get("fileName"), str)
+    ]
+
+
+def missing_attachments(
+    requested: list[dict[str, Any]], draft: dict[str, Any]
+) -> list[str]:
+    """Requested attachments that the staged ``draft`` does not carry.
+
+    Matched by name as a multiset, so two requested files of the same name need
+    two attachments of that name. A response without an ``attachments`` list
+    counts as carrying none: Mail drops unreadable files without a word, so an
+    unverifiable draft is treated as incomplete rather than trusted.
+
+    Returns:
+        For each attachment not found, the requested Files path (Files
+        attachments) or file name (copied IMAP parts), in request order.
+    """
+    available = Counter(attachment_names(draft))
+    missing: list[str] = []
+    for spec in requested:
+        name = _expected_attachment_name(spec)
+        if available[name] > 0:
+            available[name] -= 1
+        else:
+            label = spec.get("fileName")
+            missing.append(label if isinstance(label, str) and label else name)
+    return missing
 
 
 class MailboxNotCachedError(Exception):
@@ -503,6 +625,38 @@ class MailClient(BaseNextcloudClient):
         data = await self._ocs_get(f"/message/{message_id}")
         return data if isinstance(data, dict) else {}
 
+    async def get_message_body(self, message_id: int) -> dict[str, Any]:
+        """Get a message the way the Mail web UI loads it, with its location.
+
+        Uses the direct route ``GET /index.php/apps/mail/api/messages/{id}/body``
+        (``MessagesController::getBody``). The payload is the same
+        ``IMAPMessage::getFullMessage`` data as :meth:`get_message`, plus what
+        the OCS route leaves out: ``accountId`` and ``mailboxId`` (the
+        message's database location) and ``databaseId``. That location is what
+        tells a draft (a message in the account's ``draftsMailboxId``) apart
+        from any other message.
+
+        Shape notes, from the Mail 5.x source:
+
+        - ``body`` is display-ready, not the stored text: an HTML body is
+          sanitized for the web UI (remote images proxied, ``cid:`` references
+          rewritten to download URLs), and a plain body has its links turned
+          into HTML anchors and the ``-- `` signature split off into
+          ``signature``. Use :meth:`get_message_raw` for the stored text.
+        - For an HTML message, ``attachments`` holds the regular attachments
+          and ``inlineAttachments`` the parts the HTML body embeds. For a plain
+          message both are merged into ``attachments``.
+        - Mail answers 403 (not 404) for an id it does not know.
+
+        Args:
+            message_id: The message database ID.
+
+        Returns:
+            The message dict, or ``{}`` if the response is not a JSON object.
+        """
+        data = await self._api_get(f"/messages/{message_id}/body")
+        return data if isinstance(data, dict) else {}
+
     async def download_attachment(
         self, message_id: int, attachment_id: str
     ) -> tuple[bytes, str, str]:
@@ -596,6 +750,7 @@ class MailClient(BaseNextcloudClient):
         bcc: list[dict[str, str]] | None,
         in_reply_to: str | None = None,
         ai_generated: bool = False,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Build the request body shared by ``POST /api/outbox`` and ``POST /api/drafts``.
 
@@ -604,7 +759,16 @@ class MailClient(BaseNextcloudClient):
         builder keeps the two from drifting apart. ``bodyPlain``/``bodyHtml``
         exist since Mail 4.2.0; earlier versions took a single ``body``.
         ``isAiGenerated`` exists since Mail 5.12.0 and is sent only for drafts
-        (``ai_generated``), so the outbox body stays as it was.
+        (``ai_generated``), so the outbox body stays as it was. ``attachments``
+        is only passed for drafts too (see :func:`cloud_attachment` and
+        :func:`message_attachment` for the entry shapes).
+
+        ``draftId`` is deliberately never sent. On create it triggers Mail's
+        ``DeleteDraftListener``, which flags the given message's UID as deleted
+        *in the account's Drafts mailbox* without checking that the message
+        lives there, and does so at create time, before the new draft has
+        reached IMAP. Replacing a draft is done by deleting the old message
+        after the new one is safely stored instead.
         """
         payload: dict[str, Any] = {
             "accountId": account_id,
@@ -626,6 +790,8 @@ class MailClient(BaseNextcloudClient):
             payload["inReplyToMessageId"] = in_reply_to
         if ai_generated:
             payload["isAiGenerated"] = True
+        if attachments:
+            payload["attachments"] = attachments
         return payload
 
     async def send_message(
@@ -704,6 +870,7 @@ class MailClient(BaseNextcloudClient):
         is_html: bool = False,
         cc: list[dict[str, str]] | None = None,
         bcc: list[dict[str, str]] | None = None,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Stage a draft in the Mail app's database. Never sends anything.
 
@@ -722,6 +889,12 @@ class MailClient(BaseNextcloudClient):
         ``X-AI-Generated: 1`` header into the IMAP draft and shows the marker,
         which the person sending can remove. Older versions ignore the field.
 
+        Attachments are copied into Mail's own attachment storage while the
+        draft is staged, so the move writes them into the IMAP draft. Mail
+        silently leaves out a Files attachment it cannot read; compare the
+        returned ``attachments`` with what was asked for
+        (:func:`missing_attachments`), as :meth:`save_draft` does.
+
         Args:
             account_id: The mail account the draft belongs to.
             to: Recipients ``[{"label": "...", "email": "..."}]`` (may be empty).
@@ -730,9 +903,12 @@ class MailClient(BaseNextcloudClient):
             is_html: Whether ``body`` contains HTML.
             cc: Optional CC recipients (same format as ``to``).
             bcc: Optional BCC recipients (same format as ``to``).
+            attachments: Optional attachment entries, built with
+                :func:`cloud_attachment` or :func:`message_attachment`.
 
         Returns:
-            The staged ``LocalMessage`` dict (``id``, ``accountId``, ``subject``, ...).
+            The staged ``LocalMessage`` dict (``id``, ``accountId``, ``subject``,
+            ``attachments``, ...).
 
         Raises:
             RequestError: If the response carries no numeric draft id.
@@ -746,6 +922,7 @@ class MailClient(BaseNextcloudClient):
             cc=cc,
             bcc=bcc,
             ai_generated=True,
+            attachments=attachments,
         )
         result = await self._api_write("POST", "/drafts", json_data=payload)
         draft = result.get("data") if isinstance(result, dict) else None
@@ -798,6 +975,7 @@ class MailClient(BaseNextcloudClient):
         is_html: bool = False,
         cc: list[dict[str, str]] | None = None,
         bcc: list[dict[str, str]] | None = None,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Save a draft to the account's IMAP Drafts mailbox without sending it.
 
@@ -810,6 +988,11 @@ class MailClient(BaseNextcloudClient):
         local drafts and the background move skips failed ones, it would be
         orphaned in the database.
 
+        With ``attachments``, the staged draft is checked before the move: if
+        Mail left any out (it drops unreadable Files attachments silently), the
+        staged record is deleted and :class:`DraftAttachmentsMissing` raised,
+        so an incomplete draft never reaches the Drafts mailbox.
+
         Args:
             account_id: The mail account the draft belongs to.
             to: Recipients ``[{"label": "...", "email": "..."}]`` (may be empty).
@@ -818,11 +1001,19 @@ class MailClient(BaseNextcloudClient):
             is_html: Whether ``body`` contains HTML.
             cc: Optional CC recipients (same format as ``to``).
             bcc: Optional BCC recipients (same format as ``to``).
+            attachments: Optional attachment entries, built with
+                :func:`cloud_attachment` or :func:`message_attachment`.
 
         Returns:
             ``{"draft", "response"}``: the staged ``LocalMessage`` dict, and the
             move step's response body. The staged record's ``id`` is stale once
-            the move succeeds, since Mail deletes the record.
+            the move succeeds, since Mail deletes the record; its
+            ``attachments`` (see :func:`attachment_names`) are what the IMAP
+            draft carries.
+
+        Raises:
+            DraftAttachmentsMissing: If the staged draft lacks a requested
+                attachment. Nothing was written to IMAP.
         """
         draft = await self.create_draft(
             account_id,
@@ -832,8 +1023,14 @@ class MailClient(BaseNextcloudClient):
             is_html=is_html,
             cc=cc,
             bcc=bcc,
+            attachments=attachments,
         )
         draft_id = draft["id"]
+        if attachments:
+            missing = missing_attachments(attachments, draft)
+            if missing:
+                await self._discard_staged_draft(draft_id)
+                raise DraftAttachmentsMissing(missing)
         try:
             move_result = await self.move_draft_to_imap(draft_id)
         except (HTTPStatusError, RequestError):
@@ -842,17 +1039,19 @@ class MailClient(BaseNextcloudClient):
         return {"draft": draft, "response": move_result}
 
     async def _discard_staged_draft(self, draft_id: int) -> None:
-        """Best-effort removal of a staged draft after its move failed.
+        """Best-effort removal of a staged draft that must not reach IMAP.
 
-        Fail-open on purpose: the move error is what the caller needs to see,
-        so a cleanup failure is logged instead of replacing it. A 404 here
-        usually means the move did complete and only its response was lost.
+        Called after a failed move, or when the staged draft lacks requested
+        attachments. Fail-open on purpose: the original error is what the
+        caller needs to see, so a cleanup failure is logged instead of
+        replacing it. After a failed move, a 404 here usually means the move
+        did complete and only its response was lost.
         """
         try:
             await self.delete_local_draft(draft_id)
         except (HTTPStatusError, RequestError) as e:
             logger.warning(
-                "Could not discard staged mail draft %s after a failed move: %s",
+                "Could not discard staged mail draft %s: %s",
                 draft_id,
                 e,
             )

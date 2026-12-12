@@ -1,12 +1,15 @@
 """MCP tools for Nextcloud Mail app (read, send, drafts, flags, tags, move, delete)."""
 
+import email
+import email.policy
 import html
 import logging
 import mimetypes
 import re
 from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
-from typing import Annotated
+from email.message import EmailMessage
+from typing import Annotated, Any
 
 from httpx2 import HTTPStatusError, RequestError
 from mcp.server.mcpserver import Context, MCPServer
@@ -15,8 +18,12 @@ from mcp.types import CallToolResult, ToolAnnotations
 from nextcloud_client import NextcloudClient
 from nextcloud_client.mail import (
     DEFAULT_TAG_COLOR,
+    DraftAttachmentsMissing,
     InvalidSearchFilter,
     MailboxNotCachedError,
+    attachment_names,
+    cloud_attachment,
+    message_attachment,
 )
 from pydantic import Field
 
@@ -40,6 +47,7 @@ from nextcloud_mcp_server.models.mail import (
     MailTagResponse,
     SaveDraftResponse,
     SendMessageResponse,
+    UpdateDraftResponse,
     ViewMailAttachmentResponse,
 )
 from nextcloud_mcp_server.observability.metrics import instrument_tool
@@ -61,6 +69,10 @@ logger = logging.getLogger(__name__)
 # address, or a list encoded twice fails that validation with an error naming
 # the parameter, before any request reaches the Mail app.
 Recipients = list[MailRecipient]
+
+# A file in the user's Nextcloud Files, by its path from the Files root
+# ("/Documents/report.pdf"), as the draft tools take attachments.
+FilesPaths = list[Annotated[str, Field(min_length=1)]]
 
 # How long nc_mail_list_messages waits for Mail to fetch a mailbox's changes
 # from IMAP before it answers from the cache. Long enough for an ordinary
@@ -193,10 +205,18 @@ async def _compose_body(
     """
     if is_html is not None and not include_signature:
         return body, is_html
-    account = next(
-        (a for a in await client.mail.list_accounts() if a.get("id") == account_id),
-        None,
-    )
+    account = await _find_account(client, account_id)
+    return _format_for_account(account, account_id, body, is_html, include_signature)
+
+
+def _format_for_account(
+    account: dict[str, Any] | None,
+    account_id: int,
+    body: str,
+    is_html: bool | None,
+    include_signature: bool,
+) -> tuple[str, bool]:
+    """:func:`_compose_body` for an account already fetched (``None``: not listed)."""
     if account is None:
         # Mail rejects an unknown account on the write itself; this only picks
         # the defaults the request goes out with.
@@ -209,11 +229,174 @@ async def _compose_body(
         is_html = account.get("editorMode") == "richtext"
         if is_html and not _looks_like_html(body):
             body = _plain_to_html(body)
-    signature = account.get("signature")
-    signature = signature.strip() if isinstance(signature, str) else ""
+    signature = _account_signature(account)
     if include_signature and signature:
         body = _append_signature(body, is_html, signature)
     return body, is_html
+
+
+async def _find_account(
+    client: NextcloudClient, account_id: int
+) -> dict[str, Any] | None:
+    """The account dict from ``/api/accounts`` with ``account_id``, if listed."""
+    return next(
+        (a for a in await client.mail.list_accounts() if a.get("id") == account_id),
+        None,
+    )
+
+
+def _account_signature(account: dict[str, Any]) -> str:
+    """The account's signature, stripped, or ``""`` when it has none."""
+    signature = account.get("signature")
+    return signature.strip() if isinstance(signature, str) else ""
+
+
+def _drafts_mailbox_id(account: dict[str, Any] | None) -> int | None:
+    """The account's Drafts mailbox id (``draftsMailboxId``), if it has one.
+
+    ``None`` both for an account without a Drafts mailbox yet (Mail creates
+    one on the first draft save) and for a value that is not an integer.
+    """
+    value = account.get("draftsMailboxId") if account else None
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _int_field(data: dict[str, Any], key: str) -> int | None:
+    """``data[key]`` if it is an integer (not a bool), else ``None``."""
+    value = data.get(key)
+    return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+# How many of the newest messages in the Drafts mailbox are compared to find a
+# draft just saved (the listing maximum). The new draft carries the newest
+# Date header, so on Mail's default newest-first listing it is on this page.
+_DRAFT_LOOKUP_LIMIT = 100
+
+# Sync rounds the lookup waits for a Drafts mailbox Mail is still caching
+# (sync_mailbox's own default is 20).
+_DRAFT_SYNC_ROUNDS = 2
+
+# Appended to a response when the new draft's id is unknown.
+_FIND_IT_YOURSELF = (
+    "Find it in the Drafts mailbox (nc_mail_list_mailboxes, then "
+    "nc_mail_list_messages)."
+)
+
+
+class _NewDraftLookup:
+    """Best-effort identification of the draft a save writes to IMAP.
+
+    The Mail app returns no id for it: the move to IMAP deletes the staged
+    record, and the IMAP copy only gets a database id once Mail syncs the
+    Drafts mailbox. So the ids of the Drafts messages with the draft's subject
+    are recorded before the save (:meth:`snapshot`), the mailbox is synced
+    after it, and the one id that appeared is the new draft (:meth:`resolve`).
+
+    Conservative by design: anything but exactly one new message with that
+    subject yields no id. That covers a draft another client saved meanwhile,
+    a Drafts mailbox Mail had not synced before the save (older drafts with
+    the subject then show up as "new" too), and a listing that may have
+    missed the draft. A failed request yields no id either, never an error:
+    the draft is saved at that point, and the save must not be reported as
+    failed.
+    """
+
+    def __init__(
+        self,
+        client: NextcloudClient,
+        account_id: int,
+        subject: str,
+        drafts_mailbox_id: int | None = None,
+    ) -> None:
+        self._client = client
+        self._account_id = account_id
+        self._subject = subject.strip()
+        self._mailbox_id = drafts_mailbox_id
+        self._before: set[int] = set()
+
+    async def snapshot(self) -> None:
+        """Record the Drafts messages that already carry the subject.
+
+        Fail-open: without the record, :meth:`resolve` still accepts a match
+        when it is the only draft with the subject in the listing, so the
+        lookup degrades to "unknown" rather than to a wrong id.
+        """
+        try:
+            if self._mailbox_id is None:
+                self._mailbox_id = _drafts_mailbox_id(
+                    await _find_account(self._client, self._account_id)
+                )
+            if self._mailbox_id is not None:
+                self._before = await self._ids_with_subject(self._mailbox_id) or set()
+        except (HTTPStatusError, RequestError, ValueError) as e:
+            logger.warning(
+                "Could not list drafts of account %s before saving: %s",
+                self._account_id,
+                e,
+            )
+
+    async def resolve(self, exclude: int | None = None) -> tuple[int | None, str]:
+        """The new draft's id, or ``None`` and the reason it is unknown.
+
+        Args:
+            exclude: A message id that is not the new draft even if it looks
+                like one (the draft being replaced).
+        """
+        try:
+            if self._mailbox_id is None:
+                # The move creates a Drafts mailbox for an account without one.
+                self._mailbox_id = _drafts_mailbox_id(
+                    await _find_account(self._client, self._account_id)
+                )
+            if self._mailbox_id is None:
+                return None, "the account reports no Drafts mailbox"
+            # Few rounds: a Drafts mailbox still in its first sync is the
+            # rare case, and an unlisted draft only leaves its id unknown.
+            await self._client.mail.sync_mailbox(
+                self._mailbox_id, max_rounds=_DRAFT_SYNC_ROUNDS
+            )
+            listed = await self._ids_with_subject(self._mailbox_id)
+        except (HTTPStatusError, RequestError, ValueError) as e:
+            # Fail-open: the draft is already saved; only its id is unknown.
+            # ValueError covers a response body that is not JSON.
+            logger.warning(
+                "Could not look up the new draft of account %s: %s",
+                self._account_id,
+                e,
+            )
+            return None, f"looking it up failed ({e})"
+        if listed is None:
+            return None, "the Drafts listing is sorted oldest first and full"
+        candidates = listed - self._before - {exclude}
+        if len(candidates) == 1:
+            return candidates.pop(), ""
+        if not candidates:
+            return None, "it is not in the Drafts mailbox listing yet"
+        return (
+            None,
+            f"{len(candidates)} new drafts in the Drafts mailbox share its subject",
+        )
+
+    async def _ids_with_subject(self, mailbox_id: int) -> set[int] | None:
+        """Ids of the listed Drafts messages whose subject matches.
+
+        ``None`` when the listing may not contain the newest drafts: Mail sorts
+        by the user's ``sort-order`` preference, so a full page in oldest-first
+        order says nothing about the newest messages.
+        """
+        listing = await self._client.mail.list_messages(
+            mailbox_id, limit=_DRAFT_LOOKUP_LIMIT, view="singleton"
+        )
+        messages = [m for m in listing if isinstance(m, dict)]
+        dates = [d for m in messages if (d := _int_field(m, "dateInt")) is not None]
+        if len(messages) >= _DRAFT_LOOKUP_LIMIT and dates and dates[0] < dates[-1]:
+            return None
+        return {
+            message_id
+            for m in messages
+            if (message_id := _int_field(m, "databaseId")) is not None
+            and str(m.get("subject") or "").strip() == self._subject
+        }
 
 
 @require_scopes("mail.read")
@@ -622,6 +805,37 @@ def _recipient_dicts(recipients: list[MailRecipient] | None) -> list[dict[str, s
     ]
 
 
+def _missing_attachments_error(missing: list[str], *, replacing: bool) -> MCPError:
+    """The error for a draft Mail staged without some requested attachments."""
+    unchanged = "The old draft is unchanged. " if replacing else ""
+    return MCPError(
+        code=-1,
+        message="The Mail app could not attach "
+        + ", ".join(repr(m) for m in missing)
+        + ": a Files path must name an existing file you may download (Mail "
+        "leaves out any other without an error). The draft was discarded, not "
+        f"saved. {unchanged}Nothing was sent.",
+    )
+
+
+def _move_confirmation(result: dict[str, Any]) -> str | None:
+    """The Mail app's confirmation from a ``save_draft`` result, if any.
+
+    Mail 3.3-6.0 answer the move with {"status", "data": "Message moved to
+    IMAP"}. The confirmation is informational only, so an unexpected shape
+    leaves it empty rather than failing a save that already succeeded.
+    """
+    move_response = result.get("response")
+    move_result = move_response.get("data") if isinstance(move_response, dict) else None
+    return move_result if isinstance(move_result, str) else None
+
+
+def _saved_attachment_names(result: dict[str, Any]) -> list[str]:
+    """Attachment names on the staged draft of a ``save_draft`` result."""
+    draft = result.get("draft")
+    return attachment_names(draft) if isinstance(draft, dict) else []
+
+
 @require_scopes("mail.draft")
 @instrument_tool
 async def nc_mail_save_draft(
@@ -634,6 +848,7 @@ async def nc_mail_save_draft(
     cc: Recipients | None = None,
     bcc: Recipients | None = None,
     include_signature: bool = True,
+    attachments: FilesPaths | None = None,
 ) -> SaveDraftResponse:
     """Save an email as a draft WITHOUT sending it (requires mail.draft scope).
 
@@ -655,9 +870,18 @@ async def nc_mail_save_draft(
     mailbox, so a reply sent from the draft is not linked to the original
     message by those headers.
 
-    Every call saves a new draft. A saved draft cannot be changed through this
-    tool. To revise one, save a new draft and ask the user to discard the old
-    one.
+    Every call saves a new draft. To revise a saved draft, pass its
+    ``message_id`` to nc_mail_update_draft.
+
+    Files from the user's Nextcloud Files can be attached by path. The Mail
+    app silently leaves out a path that is not a file the user may download,
+    so the draft is checked: if any requested file is missing from it, the
+    draft is discarded and the call fails naming the files.
+
+    To find the new draft's id, the Drafts mailbox is listed before the save
+    and synced and listed again after it (a few extra requests). If the
+    draft cannot be identified with certainty, ``message_id`` is null and
+    ``message`` says why. The draft is saved either way.
 
     The draft is marked as AI-generated, which Nextcloud Mail (5.12 and
     later) shows when the draft is opened. The person sending it can remove
@@ -677,20 +901,31 @@ async def nc_mail_save_draft(
         include_signature: Append the account's signature, converted to the
             body format, as the Mail app does (default true). No-op when the
             account has none.
+        attachments: Optional array of Nextcloud Files paths to attach, from
+            the Files root (e.g. ``["/Documents/offer.pdf"]``). Each file is
+            attached under its own name.
 
     Returns:
-        SaveDraftResponse confirming the draft was saved. Find the draft in
-        the account's Drafts mailbox.
+        SaveDraftResponse confirming the draft was saved, with the names of
+        its attachments and, when it could be identified, its ``message_id``
+        in the Drafts mailbox.
     """
     to_list = _recipient_dicts(to)
     cc_list = _recipient_dicts(cc)
     bcc_list = _recipient_dicts(bcc)
+    attachment_specs = [cloud_attachment(path) for path in attachments or []]
 
     client = await get_client(ctx)
     try:
-        body, is_html = await _compose_body(
-            client, account_id, body, is_html, include_signature
+        # One account fetch serves both the body format and the draft lookup.
+        account = await _find_account(client, account_id)
+        body, is_html = _format_for_account(
+            account, account_id, body, is_html, include_signature
         )
+        lookup = _NewDraftLookup(
+            client, account_id, subject, _drafts_mailbox_id(account)
+        )
+        await lookup.snapshot()
         result = await client.mail.save_draft(
             account_id=account_id,
             to=to_list,
@@ -699,7 +934,10 @@ async def nc_mail_save_draft(
             is_html=is_html,
             cc=cc_list or None,
             bcc=bcc_list or None,
+            attachments=attachment_specs or None,
         )
+    except DraftAttachmentsMissing as e:
+        raise _missing_attachments_error(e.missing, replacing=False) from e
     except RequestError as e:
         raise MCPError(
             code=-1, message=f"Network error saving draft: {e}. Nothing was sent."
@@ -711,17 +949,421 @@ async def nc_mail_save_draft(
             f"{e.response.text[:500]}. Nothing was sent.",
         ) from e
 
-    # Mail 3.3-6.0 answer the move with {"status", "data": "Message moved to
-    # IMAP"}. The confirmation is informational only, so an unexpected shape
-    # leaves it empty rather than failing a save that already succeeded.
-    move_response = result.get("response")
-    move_result = move_response.get("data") if isinstance(move_response, dict) else None
+    message_id, unknown_reason = await lookup.resolve()
+    message = f"Draft saved to the Drafts mailbox of account {account_id}. "
+    if message_id is None:
+        message += (
+            f"Its id could not be determined: {unknown_reason}. {_FIND_IT_YOURSELF} "
+        )
     return SaveDraftResponse(
         account_id=account_id,
         subject=subject,
-        move_result=move_result if isinstance(move_result, str) else None,
-        message=f"Draft saved to the Drafts mailbox of account {account_id}. "
-        "Nothing was sent.",
+        move_result=_move_confirmation(result),
+        attachments=_saved_attachment_names(result),
+        message_id=message_id,
+        message=message + "Nothing was sent.",
+    )
+
+
+class _BodyNotReusable(Exception):
+    """The stored body of a draft cannot be carried into its replacement."""
+
+
+def _stored_body(raw: str | None) -> tuple[str, bool]:
+    """The body a draft is stored with on IMAP, and whether it is HTML.
+
+    Read from the draft's RFC 2822 source, because the body the Mail app's
+    message routes return is display-ready rather than stored: HTML sanitized
+    for the web UI (remote images proxied, ``cid:`` references rewritten),
+    plain text with links turned into anchors and the signature split off.
+    Writing that back would corrupt the draft.
+
+    The HTML alternative is preferred, as Mail's own composer writes the HTML
+    part last (preferred) and derives the plain part from it.
+
+    Raises:
+        _BodyNotReusable: If there is no source or no text body part (an
+            encrypted draft, say), if the plain text is ``format=flowed``
+            (its soft line breaks would turn hard), or if the HTML embeds
+            inline images by ``cid:`` (they cannot be carried over reliably).
+    """
+    if not raw:
+        raise _BodyNotReusable("the Mail app returned no source for it")
+    try:
+        # Parse bytes, not the str: for an 8bit part (Mail writes UTF-8 drafts
+        # with Content-Transfer-Encoding: 8bit) the str parser turns every
+        # non-ASCII character into U+FFFD ("löschen" -> "l�schen").
+        parsed = email.message_from_bytes(
+            raw.encode("utf-8", "surrogateescape"),
+            _class=EmailMessage,
+            policy=email.policy.default,
+        )
+        part = parsed.get_body(preferencelist=("html", "plain"))
+        content = part.get_content() if part is not None else None
+    except (LookupError, ValueError, TypeError) as e:
+        # LookupError: an unknown charset; the others: a malformed part.
+        raise _BodyNotReusable(f"its body could not be decoded ({e})") from e
+    if part is None or not isinstance(content, str):
+        raise _BodyNotReusable("it has no plain-text or HTML body part")
+    is_html = part.get_content_subtype() == "html"
+    if not is_html and str(part.get_param("format", "")).lower() == "flowed":
+        raise _BodyNotReusable("its plain-text body is format=flowed")
+    if is_html and "cid:" in content.lower():
+        raise _BodyNotReusable("its HTML body embeds inline images")
+    return content.replace("\r\n", "\n"), is_html
+
+
+def _existing_recipients(addresses: Any) -> list[dict[str, str]]:
+    """Recipient dicts for ``to``/``cc``/``bcc`` read back from a message.
+
+    Mail returns addresses as ``[{"label", "email"}]``, with the address
+    itself as the label when there is no display name. Entries without an
+    address are skipped; a label equal to the address is dropped, as
+    :func:`_recipient_dicts` does for an empty one.
+    """
+    result: list[dict[str, str]] = []
+    for entry in addresses if isinstance(addresses, list) else []:
+        address = entry.get("email") if isinstance(entry, dict) else None
+        if not isinstance(address, str) or not address.strip():
+            continue
+        label = entry.get("label")
+        if isinstance(label, str) and label.strip() and label != address:
+            result.append({"email": address, "label": label})
+        else:
+            result.append({"email": address})
+    return result
+
+
+def _nothing_changed(text: str) -> MCPError:
+    return MCPError(code=-1, message=f"{text} Nothing was changed. Nothing was sent.")
+
+
+async def _load_draft(
+    client: NextcloudClient, message_id: int
+) -> tuple[dict[str, Any], dict[str, Any], int]:
+    """Fetch a message and prove it is a draft: ``(message, account, mailbox)``.
+
+    A draft here is a message in the Drafts mailbox of its own account
+    (``mailboxId == draftsMailboxId``), as both come from the Mail app's
+    database. Anything else is refused before any change, without echoing the
+    message's content, so the replacing tool can never be used to delete (or
+    read) other mail.
+
+    The draft must also carry Mail's AI marker (``X-AI-Generated: 1``, read
+    back as ``hasAiGeneratedHeader`` since Mail 5.12.0). ``mail.draft`` only
+    covers drafts an assistant wrote: a draft a person wrote, or one whose
+    marker the person removed, is theirs and is refused, as is every draft on
+    a Mail too old to report the marker.
+    """
+    try:
+        message = await client.mail.get_message_body(message_id)
+        account_id = _int_field(message, "accountId")
+        mailbox_id = _int_field(message, "mailboxId")
+        account = (
+            await _find_account(client, account_id) if account_id is not None else None
+        )
+    except RequestError as e:
+        raise _nothing_changed(f"Network error loading draft {message_id}: {e}.") from e
+    except ValueError as e:
+        # The body route answered with something that is not JSON.
+        raise _nothing_changed(
+            f"Unexpected response loading draft {message_id}: {e}."
+        ) from e
+    except HTTPStatusError as e:
+        if e.response.status_code in (403, 404):
+            # Mail answers 403 for a message id it does not know.
+            raise _nothing_changed(f"Message {message_id} not found.") from e
+        raise _nothing_changed(
+            f"Failed to load draft {message_id}: HTTP {e.response.status_code}."
+        ) from e
+    if account_id is None or mailbox_id is None or account is None:
+        raise _nothing_changed(
+            f"Could not determine the account and mailbox of message {message_id}."
+        )
+    drafts_id = _drafts_mailbox_id(account)
+    if drafts_id is None or mailbox_id != drafts_id:
+        raise _nothing_changed(
+            f"Message {message_id} is not in the Drafts mailbox of account "
+            f"{account_id}; nc_mail_update_draft only replaces drafts."
+        )
+    if message.get("hasAiGeneratedHeader") is not True:
+        raise _nothing_changed(
+            f"Draft {message_id} is not marked as AI-generated (or Nextcloud "
+            "Mail is older than 5.12), so it is the user's own; "
+            "nc_mail_update_draft only replaces drafts an assistant saved. "
+            "Save a new draft with nc_mail_save_draft instead."
+        )
+    return message, account, mailbox_id
+
+
+def _carried_attachments(
+    message: dict[str, Any],
+    mailbox_id: int,
+    remove: list[str],
+    message_id: int,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """Attachment entries copying the old draft's attachments, and warnings.
+
+    Every attachment is copied from the old draft on IMAP
+    (``message-attachment``) unless its file name is in ``remove``. The parts
+    an HTML body embeds (``inlineAttachments``) are not copied: a reused body
+    that references them is refused by :func:`_stored_body`, and a new body
+    does not reference them. Dropping them is reported as a warning.
+
+    Raises:
+        MCPError: For a name in ``remove`` the draft has no attachment of, or
+            an attachment that cannot be copied (no id, or no IMAP UID).
+    """
+    existing = [a for a in message.get("attachments") or [] if isinstance(a, dict)]
+    names = {a.get("fileName") for a in existing}
+    unknown = [name for name in remove if name not in names]
+    if unknown:
+        raise _nothing_changed(
+            f"Draft {message_id} has no attachment named "
+            + ", ".join(repr(n) for n in unknown)
+            + ". Its attachments: "
+            + (", ".join(repr(n) for n in sorted(map(str, names))) or "none")
+            + "."
+        )
+    kept = [a for a in existing if a.get("fileName") not in remove]
+    uid = _int_field(message, "uid")
+    specs: list[dict[str, Any]] = []
+    for attachment in kept:
+        attachment_id = attachment.get("id")
+        file_name = attachment.get("fileName")
+        if not isinstance(attachment_id, str) or not attachment_id or uid is None:
+            raise _nothing_changed(
+                f"Attachment {file_name!r} of draft {message_id} cannot be "
+                "copied into the new draft. Remove it with remove_attachments, "
+                "or edit the draft in Nextcloud Mail."
+            )
+        specs.append(
+            message_attachment(
+                mailbox_id,
+                uid,
+                attachment_id,
+                file_name if isinstance(file_name, str) else None,
+            )
+        )
+    inline = [a for a in message.get("inlineAttachments") or [] if isinstance(a, dict)]
+    warnings = (
+        [
+            f"{len(inline)} inline image(s) embedded in the old draft's HTML body "
+            "were not carried over."
+        ]
+        if inline
+        else []
+    )
+    return specs, warnings
+
+
+@require_scopes("mail.draft")
+@instrument_tool
+async def nc_mail_update_draft(
+    message_id: int,
+    ctx: Context,
+    subject: str | None = None,
+    body: str | None = None,
+    is_html: bool | None = None,
+    to: Recipients | None = None,
+    cc: Recipients | None = None,
+    bcc: Recipients | None = None,
+    add_attachments: FilesPaths | None = None,
+    remove_attachments: list[str] | None = None,
+    include_signature: bool = False,
+) -> UpdateDraftResponse:
+    """Revise a saved draft WITHOUT sending it (requires mail.draft scope).
+
+    Nothing is delivered to anyone. IMAP messages cannot be edited in place,
+    so the draft is replaced, the way mail clients save an edited draft: a new
+    draft with the changes is written to the Drafts mailbox, and only once it
+    is stored is the old one deleted (moved to the account's trash). The new
+    draft gets a new ``message_id``.
+
+    Only drafts an assistant saved can be revised: ``message_id`` must be a
+    message in its account's Drafts mailbox that carries the AI-generated
+    marker. Every draft nc_mail_save_draft writes carries it, on Nextcloud
+    Mail 5.12 or later. A draft the user wrote, or whose marker they
+    removed, is refused, as is any other message, and nothing changes.
+
+    Every field you omit is kept from the old draft: subject, body and its
+    format, To/Cc/Bcc and attachments. Recipients you pass replace that list
+    entirely (``[]`` clears it). Attachments are kept unless named in
+    ``remove_attachments``, and ``add_attachments`` adds files from Nextcloud
+    Files. As with nc_mail_save_draft, the new draft is discarded and the
+    call fails, leaving the old draft as it was, if the Mail app leaves out
+    any attachment.
+
+    The old body is reused as it is stored on IMAP. A body that cannot be
+    reused faithfully (encrypted, format=flowed plain text, or HTML with
+    inline images) is refused: pass ``body`` then. The old body already
+    contains any signature it had, so ``include_signature`` defaults to false.
+
+    Requests: the draft, its source when the body is kept, the account list,
+    the save itself, the delete, and the Drafts listing used to identify the
+    new draft. If the old draft cannot be deleted, the call still succeeds:
+    both drafts then exist, which ``warnings`` says, with both ids.
+
+    The new draft is marked as AI-generated, like every draft these tools save.
+
+    Args:
+        message_id: Database id of the draft to revise (``database_id`` from
+            nc_mail_list_messages on the Drafts mailbox, or ``message_id``
+            from nc_mail_save_draft)
+        subject: New subject. Omit to keep the old one.
+        body: New body without a signature. Omit to keep the old one.
+        is_html: Whether ``body`` is HTML. Omit to keep the old draft's
+            format (a plain body is converted for an HTML draft). Without
+            ``body``, it must be omitted or match the old format.
+        to: New array of To recipients. Omit to keep the old ones.
+        cc: New array of CC recipients. Omit to keep the old ones.
+        bcc: New array of BCC recipients. Omit to keep the old ones.
+        add_attachments: Nextcloud Files paths to attach, from the Files root
+            (e.g. ``["/Documents/offer.pdf"]``)
+        remove_attachments: File names of the old draft's attachments to
+            leave out (every attachment with that name)
+        include_signature: Append the account's signature to the body
+            (default false)
+
+    Returns:
+        UpdateDraftResponse with the old and (when it could be identified)
+        the new ``message_id``, the new draft's attachment names, and any
+        warnings.
+    """
+    if (
+        subject is None
+        and body is None
+        and is_html is None
+        and to is None
+        and cc is None
+        and bcc is None
+        and not add_attachments
+        and not remove_attachments
+        and not include_signature
+    ):
+        raise _nothing_changed("No changes given.")
+
+    client = await get_client(ctx)
+    message, account, mailbox_id = await _load_draft(client, message_id)
+    account_id: int = account["id"]
+    old_is_html = message.get("hasHtmlBody") is True
+
+    if body is None:
+        try:
+            raw = await client.mail.get_message_raw(message_id)
+            body, stored_is_html = _stored_body(raw)
+        except _BodyNotReusable as e:
+            raise _nothing_changed(
+                f"The body of draft {message_id} cannot be kept: {e}. Pass body."
+            ) from e
+        except RequestError as e:
+            raise _nothing_changed(
+                f"Network error loading the body of draft {message_id}: {e}."
+            ) from e
+        except HTTPStatusError as e:
+            raise _nothing_changed(
+                f"Failed to load the body of draft {message_id}: "
+                f"HTTP {e.response.status_code}."
+            ) from e
+        if is_html is not None and is_html != stored_is_html:
+            raise _nothing_changed(
+                "is_html differs from the draft's format; pass the body in the "
+                "new format as well."
+            )
+        is_html = stored_is_html
+    elif is_html is None:
+        is_html = old_is_html
+        if is_html and not _looks_like_html(body):
+            body = _plain_to_html(body)
+    signature = _account_signature(account)
+    if include_signature and signature:
+        body = _append_signature(body, is_html, signature)
+
+    new_subject = subject if subject is not None else str(message.get("subject") or "")
+    carried, warnings = _carried_attachments(
+        message, mailbox_id, remove_attachments or [], message_id
+    )
+    specs = carried + [cloud_attachment(path) for path in add_attachments or []]
+
+    # Omitted lists are kept from the old draft; a passed one replaces it.
+    to_list = _recipient_dicts(to) if to is not None else None
+    cc_list = _recipient_dicts(cc) if cc is not None else None
+    bcc_list = _recipient_dicts(bcc) if bcc is not None else None
+    if to_list is None:
+        to_list = _existing_recipients(message.get("to"))
+    if cc_list is None:
+        cc_list = _existing_recipients(message.get("cc"))
+    if bcc_list is None:
+        bcc_list = _existing_recipients(message.get("bcc"))
+
+    lookup = _NewDraftLookup(client, account_id, new_subject, mailbox_id)
+    await lookup.snapshot()
+    try:
+        result = await client.mail.save_draft(
+            account_id=account_id,
+            to=to_list,
+            subject=new_subject,
+            body=body,
+            is_html=is_html,
+            cc=cc_list or None,
+            bcc=bcc_list or None,
+            attachments=specs or None,
+        )
+    except DraftAttachmentsMissing as e:
+        raise _missing_attachments_error(e.missing, replacing=True) from e
+    except RequestError as e:
+        raise _nothing_changed(f"Network error saving the revised draft: {e}.") from e
+    except HTTPStatusError as e:
+        raise _nothing_changed(
+            f"Failed to save the revised draft: {e.response.status_code} "
+            f"{e.response.text[:500]}."
+        ) from e
+
+    # The new draft is on IMAP; only now may the old one go. This delete is
+    # restricted to the message _load_draft verified to be a draft.
+    old_draft_deleted = True
+    try:
+        await client.mail.delete_message(message_id)
+    except (HTTPStatusError, RequestError) as e:
+        # Fail-open: the revision is saved, so the call must not read as a
+        # failure; the caller is told to remove the duplicate instead.
+        logger.warning("Could not delete replaced draft %s: %s", message_id, e)
+        old_draft_deleted = False
+
+    new_id, unknown_reason = await lookup.resolve(exclude=message_id)
+    if not old_draft_deleted:
+        warnings.append(
+            f"The old draft (message_id {message_id}) could not be deleted, so "
+            "both drafts now exist: the old one and the revised one (message_id "
+            f"{new_id if new_id is not None else 'unknown'}). Delete the old one "
+            "in the mail client."
+        )
+
+    if old_draft_deleted:
+        message_text = (
+            f"Draft {message_id} replaced by a revised draft in the Drafts "
+            f"mailbox of account {account_id}; the old one was moved to trash. "
+        )
+    else:
+        message_text = (
+            f"Revised draft saved to the Drafts mailbox of account {account_id}, "
+            f"but the old draft {message_id} is still there (see warnings). "
+        )
+    if new_id is None:
+        message_text += (
+            f"The new draft's id could not be determined: {unknown_reason}. "
+            f"{_FIND_IT_YOURSELF} "
+        )
+    return UpdateDraftResponse(
+        account_id=account_id,
+        old_message_id=message_id,
+        old_draft_deleted=old_draft_deleted,
+        message_id=new_id,
+        subject=new_subject,
+        attachments=_saved_attachment_names(result),
+        move_result=_move_confirmation(result),
+        warnings=warnings,
+        message=message_text + "Nothing was sent.",
     )
 
 
@@ -1119,6 +1761,19 @@ def configure_mail_tools(mcp: MCPServer):
             open_world_hint=True,
         ),
     )(nc_mail_save_draft)
+
+    mcp.tool(
+        title="Update Mail Draft",
+        annotations=ToolAnnotations(
+            # Replaces the draft: the old message is deleted (moved to trash)
+            # once the revision is stored.
+            destructive_hint=True,
+            # Not idempotent: each call writes a new draft under a new id and
+            # deletes the one passed in, so a retry with the same id is refused.
+            idempotent_hint=False,
+            open_world_hint=True,
+        ),
+    )(nc_mail_update_draft)
 
     mcp.tool(
         title="Get Mail Attachment",
