@@ -33,7 +33,7 @@ for attempt in $(seq 1 60); do
         echo "  Elasticsearch is ready (attempt ${attempt})"
         break
     fi
-    if [ "${attempt}" -eq 60 ]; then
+    if [[ "${attempt}" -eq 60 ]]; then
         echo "  Elasticsearch did not become ready at ${ELASTIC_URL}" >&2
         exit 1
     fi

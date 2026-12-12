@@ -13,7 +13,7 @@ and a disabled app answers 404, which the client turns into an empty result.
 
 import logging
 import posixpath
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 from httpx2 import HTTPStatusError, RequestError
 from mcp.server.mcpserver import Context, MCPServer
@@ -31,6 +31,9 @@ from nextcloud_mcp_server.server.tag_exclusion import (
     FileAccessPolicy,
     get_file_access_policy,
 )
+
+if TYPE_CHECKING:  # pragma: no cover - import cycle guard, as in server/webdav.py
+    from nextcloud_client import NextcloudClient
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +73,69 @@ def _pick_path(paths: list[str], policy: FileAccessPolicy, prefix: str) -> str |
     if policy.allowlist_active:
         candidates = [p for p in candidates if policy.permits(p)]
     return candidates[0] if candidates else None
+
+
+async def _search(
+    client: "NextcloudClient", query: str, page: int, limit: int
+) -> dict[str, Any]:
+    """Run the search, turning HTTP and transport errors into ``ToolError``."""
+    try:
+        return await client.fulltext.search_files(query, page=page, size=limit)
+    except HTTPStatusError as e:
+        status = e.response.status_code
+        if status in (401, 403):
+            raise ToolError(
+                f"Authentication failed for full-text search (HTTP {status})"
+            ) from e
+        detail = server_error_detail(e.response)
+        logger.warning("Full-text search failed (HTTP %s): %s", status, detail)
+        raise ToolError(
+            f"Full-text search failed (HTTP {status})"
+            + (f": {detail}" if detail else "")
+        ) from e
+    except RequestError as e:
+        logger.warning("Full-text search request failed: %s", e)
+        raise ToolError(f"Full-text search request failed: {e}") from e
+
+
+async def _resolve_paths(
+    client: "NextcloudClient", hits: list[dict[str, Any]]
+) -> dict[int, list[str]]:
+    """Every path in the caller's tree for each hit's file id.
+
+    Fails closed: without paths, neither the tag policy nor the path filter
+    can be applied, so returning the hits would be unsafe.
+    """
+    try:
+        rows = await client.webdav.find_files_by_ids([h["file_id"] for h in hits])
+    except (HTTPStatusError, RequestError, RuntimeError) as e:
+        logger.warning("Could not resolve full-text hits to paths: %s", e)
+        raise ToolError("Could not resolve full-text results to paths") from e
+    return _paths_by_id(rows)
+
+
+def _to_results(
+    hits: list[dict[str, Any]],
+    paths: dict[int, list[str]],
+    policy: FileAccessPolicy,
+    prefix: str,
+) -> list[FullTextHit]:
+    results: list[FullTextHit] = []
+    for hit in hits:
+        # No paths: deleted, unshared, or otherwise outside the user's tree.
+        file_path = _pick_path(paths.get(hit["file_id"], []), policy, prefix)
+        if file_path is None:
+            continue
+        results.append(
+            FullTextHit(
+                path=file_path,
+                file_id=hit["file_id"],
+                name=posixpath.basename(file_path.rstrip("/")) or hit["title"],
+                score=hit["score"],
+                excerpt=hit["excerpt"],
+            )
+        )
+    return results
 
 
 def configure_webdav_fulltext_tools(mcp: MCPServer) -> None:
@@ -123,24 +189,7 @@ def configure_webdav_fulltext_tools(mcp: MCPServer) -> None:
         if path:
             policy.check(path, navigable=True)
 
-        try:
-            found = await client.fulltext.search_files(query, page=page, size=limit)
-        except HTTPStatusError as e:
-            status = e.response.status_code
-            if status in (401, 403):
-                raise ToolError(
-                    f"Authentication failed for full-text search (HTTP {status})"
-                ) from e
-            detail = server_error_detail(e.response)
-            logger.warning("Full-text search failed (HTTP %s): %s", status, detail)
-            raise ToolError(
-                f"Full-text search failed (HTTP {status})"
-                + (f": {detail}" if detail else "")
-            ) from e
-        except RequestError as e:
-            logger.warning("Full-text search request failed: %s", e)
-            raise ToolError(f"Full-text search request failed: {e}") from e
-
+        found = await _search(client, query, page, limit)
         hits = found["hits"]
         if not hits:
             return FullTextSearchResponse(
@@ -150,30 +199,8 @@ def configure_webdav_fulltext_tools(mcp: MCPServer) -> None:
                 message=found.get("message") or "No matching files.",
             )
 
-        # Fail closed: without paths, neither EXCLUDED_TAGS nor the path filter
-        # can be applied, so returning the hits would be unsafe.
-        try:
-            rows = await client.webdav.find_files_by_ids([h["file_id"] for h in hits])
-        except (HTTPStatusError, RequestError, RuntimeError) as e:
-            logger.warning("Could not resolve full-text hits to paths: %s", e)
-            raise ToolError("Could not resolve full-text results to paths") from e
-        paths = _paths_by_id(rows)
-
-        results: list[FullTextHit] = []
-        for hit in hits:
-            # No paths: deleted, unshared, or otherwise outside the user's tree.
-            file_path = _pick_path(paths.get(hit["file_id"], []), policy, path)
-            if file_path is None:
-                continue
-            results.append(
-                FullTextHit(
-                    path=file_path,
-                    file_id=hit["file_id"],
-                    name=posixpath.basename(file_path.rstrip("/")) or hit["title"],
-                    score=hit["score"],
-                    excerpt=hit["excerpt"],
-                )
-            )
+        paths = await _resolve_paths(client, hits)
+        results = _to_results(hits, paths, policy, path)
 
         return FullTextSearchResponse(
             results=results,

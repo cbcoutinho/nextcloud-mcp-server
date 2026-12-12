@@ -70,6 +70,28 @@ def _parse_document(doc: Any) -> dict[str, Any] | None:
     }
 
 
+def _provider_total(provider_result: dict[str, Any]) -> int:
+    """``meta.total`` of one provider group, 0 when absent or not an int."""
+    meta = provider_result.get("meta")
+    total = meta.get("total") if isinstance(meta, dict) else None
+    if isinstance(total, int) and not isinstance(total, bool):
+        return total
+    return 0
+
+
+def _provider_hits(provider_result: dict[str, Any]) -> list[dict[str, Any]]:
+    """The usable documents of one provider group, others skipped (logged)."""
+    documents = provider_result.get("documents")
+    hits: list[dict[str, Any]] = []
+    for doc in documents if isinstance(documents, list) else []:
+        hit = _parse_document(doc)
+        if hit is None:
+            logger.debug("Skipping unusable full-text document: %r", doc)
+            continue
+        hits.append(hit)
+    return hits
+
+
 def parse_search_response(data: Any, page: int, size: int) -> dict[str, Any]:
     """Map the ``/v1/remote`` body to ``{"hits": [...], "has_more": bool}``.
 
@@ -77,23 +99,12 @@ def parse_search_response(data: Any, page: int, size: int) -> dict[str, Any]:
     shape, are skipped (logged at debug). Each hit carries ``file_id``,
     ``title``, ``score`` and the first ``excerpt`` ("" if none).
     """
-    hits: list[dict[str, Any]] = []
-    total = 0
     results = data.get("result") if isinstance(data, dict) else None
-    for provider_result in results if isinstance(results, list) else []:
-        if not isinstance(provider_result, dict):
-            continue
-        meta = provider_result.get("meta")
-        provider_total = meta.get("total") if isinstance(meta, dict) else None
-        if isinstance(provider_total, int) and not isinstance(provider_total, bool):
-            total += provider_total
-        documents = provider_result.get("documents")
-        for doc in documents if isinstance(documents, list) else []:
-            hit = _parse_document(doc)
-            if hit is None:
-                logger.debug("Skipping unusable full-text document: %r", doc)
-                continue
-            hits.append(hit)
+    groups = (
+        [r for r in results if isinstance(r, dict)] if isinstance(results, list) else []
+    )
+    hits = [hit for group in groups for hit in _provider_hits(group)]
+    total = sum(_provider_total(group) for group in groups)
     return {"hits": hits, "has_more": page * size < total}
 
 
