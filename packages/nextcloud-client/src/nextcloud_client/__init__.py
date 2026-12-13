@@ -27,7 +27,6 @@ from .lucarne import LucarneClient
 from .mail import MailClient
 from .news import NewsClient
 from .notes import NotesClient
-from .notes_search import NotesSearchController
 from .ocs import OCS_REQUEST_HEADERS
 from .pantry import PantryClient
 from .photos import PhotosClient
@@ -232,9 +231,6 @@ class NextcloudClient:
         self.photos = PhotosClient(self._client, username)
         self.unified_search = UnifiedSearchClient(self._client, username)
 
-        # Initialize controllers
-        self._notes_search = NotesSearchController()
-
     @classmethod
     def from_token(
         cls,
@@ -315,11 +311,6 @@ class NextcloudClient:
                 if value:
                     enabled.add(value)
         return enabled
-
-    async def notes_search_notes(self, *, query: str):
-        """Search notes using token-based matching with relevance ranking."""
-        all_notes = self.notes.get_all_notes()
-        return await self._notes_search.search_notes(all_notes, query)
 
     async def _walk_tagged_dir(
         self,
