@@ -481,7 +481,7 @@ class MixedOAuthWorkload:
         operations = [
             (
                 "search_notes",
-                lambda: user.call_tool("nc_notes_search_notes", {"query": ""}),
+                lambda: user.call_tool("nc_notes_search_notes", {"query": "test"}),
             ),
             ("list_files", lambda: user.call_tool("nc_webdav_list", {"path": "/"})),
             ("get_capabilities", lambda: user.read_resource("nc://capabilities")),

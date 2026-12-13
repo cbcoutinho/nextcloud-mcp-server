@@ -132,9 +132,16 @@ class AppendContentResponse(BaseResponse):
 class SearchNotesResponse(BaseResponse):
     """Response model for note search."""
 
-    results: List[NoteSearchResult] = Field(description="Search results")
+    results: List[NoteSearchResult] = Field(
+        description=(
+            "Matching notes, newest modified first. With `limit` set, at most "
+            "`limit` of them, so possibly fewer than `total_found`"
+        )
+    )
     query: str = Field(description="The search query used")
-    total_found: int = Field(description="Total number of notes found")
+    total_found: int = Field(
+        description="Number of notes matching the query; never cut by `limit`"
+    )
 
 
 class ListNotesResponse(BaseResponse):
