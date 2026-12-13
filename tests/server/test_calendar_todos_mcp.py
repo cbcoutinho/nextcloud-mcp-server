@@ -710,3 +710,109 @@ async def test_stale_etag_refuses_the_write_end_to_end(
     finally:
         if todo_uid:
             await nc_client.calendar.delete_todo(calendar_name, todo_uid)
+
+
+async def _stored_todo(nc_client: NextcloudClient, calendar_name: str, uid: str):
+    todos = await nc_client.calendar.list_todos(calendar_name)
+    return next(t for t in todos if t["uid"] == uid)
+
+
+async def test_empty_due_clears_the_stored_due_date(
+    nc_mcp_client: ClientSession, nc_client: NextcloudClient, temporary_calendar: str
+):
+    """GH #2153: due="" removes DUE on the server instead of being ignored."""
+    created = await nc_client.calendar.create_todo(
+        temporary_calendar, {"summary": "Clear my due", "due": "2026-12-04"}
+    )
+
+    result = await nc_mcp_client.call_tool(
+        "nc_calendar_update_todo",
+        {"calendar_name": temporary_calendar, "todo_uid": created["uid"], "due": ""},
+    )
+
+    assert result.is_error is False
+    stored = await _stored_todo(nc_client, temporary_calendar, created["uid"])
+    assert "due" not in stored
+    assert stored["summary"] == "Clear my due"
+
+
+async def test_empty_dtstart_clears_the_start_and_keeps_due(
+    nc_mcp_client: ClientSession, nc_client: NextcloudClient, temporary_calendar: str
+):
+    created = await nc_client.calendar.create_todo(
+        temporary_calendar,
+        {"summary": "Window", "dtstart": "2026-08-01", "due": "2026-08-08"},
+    )
+
+    result = await nc_mcp_client.call_tool(
+        "nc_calendar_update_todo",
+        {
+            "calendar_name": temporary_calendar,
+            "todo_uid": created["uid"],
+            "dtstart": "",
+        },
+    )
+
+    assert result.is_error is False
+    stored = await _stored_todo(nc_client, temporary_calendar, created["uid"])
+    assert "dtstart" not in stored
+    assert stored["due"] == "2026-08-08"
+
+
+async def test_empty_dtstart_on_a_recurring_todo_is_refused(
+    nc_mcp_client: ClientSession, nc_client: NextcloudClient, temporary_calendar: str
+):
+    created = await nc_client.calendar.create_todo(
+        temporary_calendar,
+        {
+            "summary": "Monthly",
+            "dtstart": "2026-08-01",
+            "due": "2026-08-01",
+            "recurrence_rule": "FREQ=MONTHLY",
+        },
+    )
+
+    result = await nc_mcp_client.call_tool(
+        "nc_calendar_update_todo",
+        {
+            "calendar_name": temporary_calendar,
+            "todo_uid": created["uid"],
+            "dtstart": "",
+        },
+    )
+
+    assert result.is_error is True
+    assert "cannot remove dtstart" in result.content[0].text
+    stored = await _stored_todo(nc_client, temporary_calendar, created["uid"])
+    assert stored["dtstart"] == "2026-08-01"
+    assert stored["recurrence_rule"] == "FREQ=MONTHLY"
+
+
+async def test_empty_dtstart_with_empty_recurrence_rule_removes_both(
+    nc_mcp_client: ClientSession, nc_client: NextcloudClient, temporary_calendar: str
+):
+    created = await nc_client.calendar.create_todo(
+        temporary_calendar,
+        {
+            "summary": "Monthly",
+            "dtstart": "2026-08-01",
+            "due": "2026-08-01",
+            "recurrence_rule": "FREQ=MONTHLY",
+        },
+    )
+
+    result = await nc_mcp_client.call_tool(
+        "nc_calendar_update_todo",
+        {
+            "calendar_name": temporary_calendar,
+            "todo_uid": created["uid"],
+            "dtstart": "",
+            "recurrence_rule": "",
+        },
+    )
+
+    assert result.is_error is False
+    stored = await _stored_todo(nc_client, temporary_calendar, created["uid"])
+    assert "dtstart" not in stored
+    assert "recurrence_rule" not in stored
+    assert stored["due"] == "2026-08-01"
