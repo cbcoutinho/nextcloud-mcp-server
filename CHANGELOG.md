@@ -5,6 +5,23 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.266.0 (2026-12-13)
+
+### BREAKING CHANGE
+
+- nc_notes_search_notes changes behaviour:
+- matching is AND (every term must match) instead of OR (any term);
+- terms match as case-insensitive substrings instead of whole tokens, over
+  title, category and content;
+- results are ordered by last modified (newest first) instead of by score;
+- `score` is always null and `category` always empty in search results;
+- an empty or whitespace-only query is rejected with an error pointing to
+  nc_notes_list_notes instead of listing every note.
+
+### Feat
+
+- **notes**: back nc_notes_search_notes with the Notes Unified Search provider
+
 ## v0.265.0 (2026-12-12)
 
 ### Feat
