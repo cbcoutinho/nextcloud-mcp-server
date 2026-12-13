@@ -66,8 +66,26 @@ async def fulltextsearch_available(
     assert "fulltextsearch" in [p["id"] for p in data["providers"]]
 
 
+async def _wait_until_searchable(session: ClientSession, term: str) -> None:
+    """Wait for the indexed file to show up in fulltextsearch.
+
+    ``occ fulltextsearch:index`` returns before the backend makes the document
+    searchable (Elasticsearch refreshes about once a second), so a search sent
+    straight away can miss it.
+    """
+    args = {"term": term, "providers": ["fulltextsearch"]}
+    with anyio.fail_after(30):
+        while True:
+            data = _json(await session.call_tool("nc_search", args))
+            if data["results"][0]["entries"]:
+                return
+            await anyio.sleep(0.5)
+
+
 @pytest.fixture
-async def content_only_file(fulltextsearch_available, nc_client: NextcloudClient):
+async def content_only_file(
+    fulltextsearch_available, nc_client: NextcloudClient, nc_mcp_client: ClientSession
+):
     token = uuid.uuid4().hex[:10]
     term = f"qorvanthe{token}"
     folder = f"Fulltext search {token}"
@@ -77,6 +95,7 @@ async def content_only_file(fulltextsearch_available, nc_client: NextcloudClient
         path, f"the body mentions {term} only here".encode(), "text/plain"
     )
     await _index(nc_client.username)
+    await _wait_until_searchable(nc_mcp_client, term)
     yield term, f"/{path}"
     try:
         await nc_client.webdav.delete_resource(folder)

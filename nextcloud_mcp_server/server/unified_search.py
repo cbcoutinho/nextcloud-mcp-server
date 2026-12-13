@@ -434,7 +434,9 @@ def configure_unified_search_tools(mcp: MCPServer) -> None:
         provider failed or was skipped.
 
         Args:
-            term: What to search for (not blank)
+            term: What to search for (not blank). For fulltextsearch, several
+                words match ANY of them. Use +word to require a word, -word to
+                exclude one, "two words" for a phrase and prefix* for a prefix
             providers: Provider ids to query. Omit for the default above
             since: ISO 8601 lower bound. Providers without this filter are skipped
             until: ISO 8601 upper bound. Providers without this filter are skipped
