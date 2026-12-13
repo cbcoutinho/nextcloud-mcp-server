@@ -5,6 +5,13 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.266.1 (2026-12-13)
+
+### Fix
+
+- **calendar**: only refuse clearing dtstart when the todo still recurs
+- **calendar**: allow clearing todo due/dtstart with an empty string
+
 ## v0.266.0 (2026-12-13)
 
 ### BREAKING CHANGE
