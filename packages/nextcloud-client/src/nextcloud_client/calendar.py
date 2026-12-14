@@ -34,6 +34,7 @@ from .availability import (
 )
 from .dav_errors import DavPreconditionFailed, dav_error_from_response
 from .dav_urls import encode_dav_url
+from .http import USER_AGENT
 
 logger = logging.getLogger(__name__)
 
@@ -509,7 +510,7 @@ class CalendarClient:
         password: str | None = None,
         token: str | None = None,
         verify: bool | ssl.SSLContext = True,
-        user_agent: str | None = None,
+        user_agent: str = USER_AGENT,
     ):
         """Initialize CalendarClient with AsyncDAVClient.
 
@@ -529,8 +530,8 @@ class CalendarClient:
             token: OAuth bearer token — selects ``auth_type="bearer"``
             verify: TLS verification: False disables it, an SSLContext carries
                 a custom CA
-            user_agent: ``User-Agent`` for CalDAV requests; ``None`` keeps
-                caldav's default
+            user_agent: ``User-Agent`` for CalDAV requests
+                (``http.USER_AGENT`` unless given)
 
         Pass exactly one of ``password`` or ``token``. Passing neither leaves
         the underlying client unauthenticated.
@@ -561,9 +562,7 @@ class CalendarClient:
         # the same mechanism desktop clients (Evolution/KDE) rely on (issue #830).
         # list_calendars() overrides this header to "Off" on its own PROPFIND so
         # it can still detect subscriptions and flag them read-only.
-        dav_headers = {"X-NC-CalDAV-Webcal-Caching": "On"}
-        if user_agent is not None:
-            dav_headers["User-Agent"] = user_agent
+        dav_headers = {"X-NC-CalDAV-Webcal-Caching": "On", "User-Agent": user_agent}
         self._dav_client = AsyncDAVClient(
             url=f"{base_url}/remote.php/dav/",
             username=auth_username,

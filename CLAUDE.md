@@ -147,9 +147,10 @@ Use the authenticated **SonarQube CLI** (`sonar`, on `PATH` via
   - **Outbound `User-Agent` is `Nextcloud MCP Server/<version>`**, spelled only
     in `nextcloud_mcp_server/user_agent.py` (`USER_AGENT`). Nextcloud-bound
     clients get it from `nextcloud_client_kwargs()` / the server's
-    `nextcloud_httpx_client` (the client package takes it as `user_agent=`).
-    Build clients for other services with `user_agent.service_httpx_client`,
-    never a raw `httpx2.AsyncClient`. `tests/unit/test_user_agent.py` and
+    `nextcloud_httpx_client` (the client package takes it as `user_agent=`;
+    without one it sends its own `nextcloud-client/<version>`). Build clients
+    for other services with `user_agent.service_httpx_client`, never a raw
+    `httpx2.AsyncClient`. `tests/unit/test_user_agent.py` and
     `tests/unit/test_ocs_headers_are_shared.py` enforce this.
   - **Known exception**: `CalendarClient` talks CalDAV via its own `caldav` session,
     not the shared Nextcloud HTTP client, so it does not extend `BaseNextcloudClient`.
