@@ -5,6 +5,13 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.268.1 (2026-12-14)
+
+### Fix
+
+- **search**: log tracebacks for tag lookup failures in file verification
+- **search**: apply Collectives tags to file results in EXCLUDED_TAGS-only verification
+
 ## v0.268.0 (2026-12-14)
 
 ### Feat
