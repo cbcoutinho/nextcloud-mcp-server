@@ -17,7 +17,6 @@ Shared helper functions for other API modules are also exported from here:
 
 import logging
 import time
-from importlib.metadata import version
 from typing import Any
 
 from starlette.requests import Request
@@ -27,12 +26,10 @@ from nextcloud_mcp_server.config import Settings, get_settings
 from nextcloud_mcp_server.config_validators import AuthMode, detect_auth_mode
 from nextcloud_mcp_server.features import rerank_available
 from nextcloud_mcp_server.plugins import load_plugins
+from nextcloud_mcp_server.user_agent import __version__
 
 logger = logging.getLogger(__name__)
 
-
-# Get package version from metadata
-__version__ = version("nextcloud-mcp-server")
 
 # Track server start time for uptime calculation
 _server_start_time = time.time()

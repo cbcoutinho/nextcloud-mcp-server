@@ -172,10 +172,13 @@ class NextcloudClient:
         token: str | None = None,
         verify: bool | ssl.SSLContext = True,
         keepalive: bool = True,
+        user_agent: str | None = None,
     ):
         # ``verify`` is httpx2's: False disables TLS verification, and an
         # SSLContext carries a custom CA. ``keepalive=False`` opens a fresh
         # connection per request (see ``http.nextcloud_httpx_transport``).
+        # ``user_agent`` is sent as ``User-Agent`` on every request, CalDAV
+        # included. ``None`` keeps each HTTP library's default.
         #
         # ``username`` is the Nextcloud UID and DAV path fallback. Discovery can
         # replace that fallback with the canonical principal id when Nextcloud
@@ -192,6 +195,7 @@ class NextcloudClient:
             base_url=base_url,
             auth=auth,
             verify=verify,
+            user_agent=user_agent,
             transport=AsyncDisableCookieTransport(
                 nextcloud_httpx_transport(verify=verify, keepalive=keepalive)
             ),
@@ -213,6 +217,7 @@ class NextcloudClient:
             password=password,
             token=token,
             verify=verify,
+            user_agent=user_agent,
         )
         self.contacts = ContactsClient(self._client, username)
         self.cookbook = CookbookClient(self._client, username)
@@ -240,6 +245,7 @@ class NextcloudClient:
         *,
         verify: bool | ssl.SSLContext = True,
         keepalive: bool = True,
+        user_agent: str | None = None,
     ):
         """Create NextcloudClient with OAuth bearer token.
 
@@ -249,6 +255,7 @@ class NextcloudClient:
             username: Nextcloud username
             verify: TLS verification, as for ``__init__``
             keepalive: Connection reuse, as for ``__init__``
+            user_agent: ``User-Agent`` header, as for ``__init__``
 
         Returns:
             NextcloudClient configured with bearer token authentication
@@ -261,6 +268,7 @@ class NextcloudClient:
             token=token,
             verify=verify,
             keepalive=keepalive,
+            user_agent=user_agent,
         )
 
     async def capabilities(self):

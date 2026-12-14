@@ -35,6 +35,8 @@ from typing import Any
 import anyio
 import httpx2
 
+from nextcloud_mcp_server.user_agent import service_httpx_client
+
 from ..config import Settings
 from ..providers.openai import OpenAIProvider
 from .base import ImageInput, ImageInputLimits, ImageInputRejected
@@ -109,7 +111,7 @@ class GatewayTokenProvider:
             if self.scope:
                 data["scope"] = self.scope
 
-            async with httpx2.AsyncClient(
+            async with service_httpx_client(
                 timeout=httpx2.Timeout(self.timeout, connect=5.0)
             ) as client:
                 resp = await client.post(
@@ -303,7 +305,7 @@ class GatewayProvider(OpenAIProvider):
 
     async def _fetch_models(self) -> list[dict[str, Any]]:
         """``GET /v1/models`` → its ``data`` list. Raises on any failure."""
-        async with httpx2.AsyncClient(
+        async with service_httpx_client(
             timeout=httpx2.Timeout(10.0, connect=5.0)
         ) as client:
             resp = await client.get(
@@ -414,7 +416,7 @@ class GatewayProvider(OpenAIProvider):
             body["dimensions"] = self._requested_image_dimensions
         # ponytail: one client per request; image ingest is one call per
         # document, so pooling only matters if that rate grows.
-        async with httpx2.AsyncClient(timeout=self._timeout) as client:
+        async with service_httpx_client(timeout=self._timeout) as client:
             resp = await client.post(
                 self._url("embeddings"), json=body, headers=await self._auth_headers()
             )

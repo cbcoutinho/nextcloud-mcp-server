@@ -25,24 +25,36 @@ NEXTCLOUD_DEFAULT_HEADERS: Mapping[str, str] = MappingProxyType(
 )
 
 
-def nextcloud_httpx_client(**kwargs: Any) -> httpx2.AsyncClient:
+def nextcloud_httpx_client(
+    *, user_agent: str | None = None, **kwargs: Any
+) -> httpx2.AsyncClient:
     """Create an httpx2.AsyncClient that sends ``NEXTCLOUD_DEFAULT_HEADERS``.
 
     The default headers are client defaults, and caller-supplied ``headers``
     are merged over them.
 
+    ``user_agent`` is added to the defaults as ``User-Agent``, so a
+    ``User-Agent`` in ``headers`` (or on a single request) still wins. Without
+    it the package sends no ``User-Agent`` of its own and httpx2's default
+    stays. The MCP server passes its own identifier here.
+
     This factory is Nextcloud-specific. Build clients for other services
     (Qdrant, the embedding gateway, document processors, ...) with
-    ``httpx2.AsyncClient`` directly. The configured OIDC provider is the one
+    ``httpx2.AsyncClient`` directly (the MCP server uses
+    ``nextcloud_mcp_server.user_agent.service_httpx_client``, which adds its
+    ``User-Agent``). The configured OIDC provider is the one
     sanctioned exception: it shares Nextcloud's TLS settings and ignores the
     extra header.
 
     Args:
+        user_agent: ``User-Agent`` to send by default, or ``None`` for httpx2's.
         **kwargs: Forwarded to ``httpx2.AsyncClient()``.
     """
     # httpx2.Headers: case-insensitive override, and accepts every header shape
     # httpx2 does (mapping, Headers, list of tuples).
     headers = httpx2.Headers(NEXTCLOUD_DEFAULT_HEADERS)
+    if user_agent is not None:
+        headers["User-Agent"] = user_agent
     headers.update(kwargs.get("headers") or {})
     kwargs["headers"] = headers
     return httpx2.AsyncClient(**kwargs)

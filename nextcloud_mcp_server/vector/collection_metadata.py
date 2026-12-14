@@ -24,6 +24,8 @@ from typing import Any
 import httpx2
 from qdrant_client import AsyncQdrantClient, models
 
+from nextcloud_mcp_server.user_agent import service_httpx_client
+
 from ..config import Settings, get_settings
 from .payload_keys import EMBEDDING_IDENTITY
 
@@ -159,7 +161,7 @@ async def _read_from_api(
     if client is not None:
         return await _do(client)
     # httpx2 verifies TLS by default (verify=True); stated here to be explicit.
-    async with httpx2.AsyncClient(
+    async with service_httpx_client(
         timeout=httpx2.Timeout(10.0, connect=5.0), verify=True
     ) as owned:
         return await _do(owned)

@@ -509,6 +509,7 @@ class CalendarClient:
         password: str | None = None,
         token: str | None = None,
         verify: bool | ssl.SSLContext = True,
+        user_agent: str | None = None,
     ):
         """Initialize CalendarClient with AsyncDAVClient.
 
@@ -528,6 +529,8 @@ class CalendarClient:
             token: OAuth bearer token — selects ``auth_type="bearer"``
             verify: TLS verification: False disables it, an SSLContext carries
                 a custom CA
+            user_agent: ``User-Agent`` for CalDAV requests; ``None`` keeps
+                caldav's default
 
         Pass exactly one of ``password`` or ``token``. Passing neither leaves
         the underlying client unauthenticated.
@@ -558,11 +561,14 @@ class CalendarClient:
         # the same mechanism desktop clients (Evolution/KDE) rely on (issue #830).
         # list_calendars() overrides this header to "Off" on its own PROPFIND so
         # it can still detect subscriptions and flag them read-only.
+        dav_headers = {"X-NC-CalDAV-Webcal-Caching": "On"}
+        if user_agent is not None:
+            dav_headers["User-Agent"] = user_agent
         self._dav_client = AsyncDAVClient(
             url=f"{base_url}/remote.php/dav/",
             username=auth_username,
             ssl_verify_cert=verify,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]  # caldav types say bool|str but passes through to niquests which accepts SSLContext
-            headers={"X-NC-CalDAV-Webcal-Caching": "On"},
+            headers=dav_headers,
             **auth_kwargs,
         )
         self._calendar_home_url = f"{base_url}/remote.php/dav/calendars/{username}/"
