@@ -364,6 +364,7 @@ async def _verify_files(
                     "EXCLUDED_TAGS lookup failed during verification (%s); "
                     "proceeding without exclusion filter",
                     e,
+                    exc_info=True,
                 )
             # Without ALLOWED_TAGS, the policy adds the paths of Collectives
             # pages whose Collectives tags carry an excluded name, so such a
@@ -381,6 +382,7 @@ async def _verify_files(
                         "Collectives tag lookup failed during verification "
                         "(%s); proceeding with system tags only",
                         e,
+                        exc_info=True,
                     )
 
     # A valid id absent from `visible` is untagged/deleted/unshared — drop it
