@@ -336,7 +336,7 @@ def _mock_dns(*addresses: str) -> AsyncMock:
     ("first", "second"),
     [
         ("2606:4700:4700::1111", "8.8.8.8"),
-        ("1.1.1.1", "2606:4700:4700::1111"),
+        ("8.8.8.8", "2606:4700:4700::1111"),
         ("2606:4700:4700::1111", "2606:4700:4700::2222"),
     ],
 )
@@ -372,17 +372,22 @@ async def test_mixed_public_and_private_answers_block_all_attempts():
     client.assert_not_called()
 
 
-async def test_fetch_exhausts_addresses_on_connect_timeout():
+@pytest.mark.parametrize(("count", "expected_timeout"), [(2, 2.5), (8, 1.0)])
+async def test_fetch_exhausts_addresses_on_connect_timeout(
+    count: int, expected_timeout: float
+):
+    resolve = _mock_dns(*(f"8.8.8.{i}" for i in range(1, count + 1)))
     respond = MagicMock(side_effect=httpx2.ConnectTimeout("timed out"))
     client = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
     with (
-        patch.object(anyio, "getaddrinfo", _mock_dns("1.1.1.1", "8.8.8.8")),
-        patch.object(cimd, "service_httpx_client", return_value=client),
+        patch.object(anyio, "getaddrinfo", resolve),
+        patch.object(cimd, "service_httpx_client", return_value=client) as factory,
         pytest.raises(cimd.CIMDError, match="failed to fetch") as error,
     ):
         await cimd.get_client_metadata(CLIENT_ID)
     assert isinstance(error.value.__cause__, httpx2.ConnectTimeout)
-    assert respond.call_count == 2
+    assert respond.call_count == count
+    assert factory.call_args.kwargs["timeout"].connect == expected_timeout
 
 
 async def test_fetch_stops_at_first_http_response():

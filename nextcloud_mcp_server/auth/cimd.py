@@ -125,7 +125,7 @@ async def _resolve_public_addresses(host: str, port: int) -> list[str]:
     except OSError as e:
         raise CIMDError(f"cannot resolve client_id host {host!r}") from e
 
-    addresses = sorted({str(info[4][0]) for info in infos})
+    addresses = list(dict.fromkeys(str(info[4][0]) for info in infos))
     if not addresses:
         raise CIMDError(f"cannot resolve client_id host {host!r}")
     for address in addresses:
@@ -138,10 +138,11 @@ async def _fetch(parts: SplitResult) -> bytes:
     port = parts.port or 443
     hostname = parts.hostname or ""
     addresses = await _resolve_public_addresses(hostname, port)
-    # Leave time for fallback if a route silently drops packets. The outer
-    # deadline still bounds DNS, all attempts and the response body together.
+    # Allow at least a second for TCP and TLS even with many DNS answers.
+    # The outer deadline still bounds DNS, all attempts and the response body.
     timeout = httpx2.Timeout(
-        _FETCH_TIMEOUT_SECONDS, connect=_FETCH_TIMEOUT_SECONDS / len(addresses)
+        _FETCH_TIMEOUT_SECONDS,
+        connect=max(1.0, _FETCH_TIMEOUT_SECONDS / len(addresses)),
     )
     try:
         async with service_httpx_client(
