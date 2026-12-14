@@ -138,6 +138,7 @@ from nextcloud_mcp_server.server.auth_tools import register_auth_tools
 from nextcloud_mcp_server.server.disabled_tools import remove_disabled_tools
 from nextcloud_mcp_server.server.oauth_tools import register_oauth_tools
 from nextcloud_mcp_server.server.tag_exclusion import log_allowlist_mode
+from nextcloud_mcp_server.user_agent import service_httpx_client
 from nextcloud_mcp_server.utils.parsing import split_csv
 
 # The vector/semantic-search stack (vector/, search/, document_processors/,
@@ -625,7 +626,7 @@ async def _check_qdrant_health() -> None:
         probe_url = f"{qdrant_url}/collections/{quote(collection, safe='')}"
         probe_desc = f"collection {collection}"
 
-        async with httpx2.AsyncClient(timeout=2.0) as client:
+        async with service_httpx_client(timeout=2.0) as client:
             response = await client.get(probe_url, headers=headers)
         healthy = response.status_code == 200
         # Keep the healthy detail exactly "ok" — the control plane's rotate-verify

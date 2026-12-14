@@ -18,6 +18,8 @@ from typing import Any, Optional
 
 import httpx2
 
+from nextcloud_mcp_server.user_agent import service_httpx_client
+
 from .base import DocumentProcessor, ProcessingResult, ProcessorError
 from .presentation import PPTX_MIME
 from .spreadsheet import XLSX_MIME
@@ -55,7 +57,7 @@ async def convert(
     # The part's filename matters: its extension selects the import filter.
     files = {"data": (f"document.{source_ext}", content)}
     try:
-        async with httpx2.AsyncClient(
+        async with service_httpx_client(
             timeout=httpx2.Timeout(timeout, connect=_CONNECT_TIMEOUT_SECONDS)
         ) as client:
             response = await client.post(url, files=files)
@@ -144,7 +146,7 @@ class CollaboraProcessor(DocumentProcessor):
         """coolwsd advertises whether this client may use convert-to."""
         url = f"{self._api_url.rstrip('/')}/hosting/capabilities"
         try:
-            async with httpx2.AsyncClient(timeout=_CONNECT_TIMEOUT_SECONDS) as client:
+            async with service_httpx_client(timeout=_CONNECT_TIMEOUT_SECONDS) as client:
                 response = await client.get(url)
                 response.raise_for_status()
                 return bool(response.json().get("convert-to", {}).get("available"))

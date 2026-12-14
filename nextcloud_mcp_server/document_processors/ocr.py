@@ -37,6 +37,7 @@ import anyio
 import httpx2
 
 from nextcloud_mcp_server.config import Settings, get_settings
+from nextcloud_mcp_server.user_agent import service_httpx_client
 from nextcloud_mcp_server.utils.parsing import split_csv
 
 from .base import (
@@ -308,7 +309,7 @@ class _GatewayOcrBackend(_OcrBackend):
         # honoured; a live tenant change still needs a restart because the backend
         # instance itself is cached for the pod's lifetime.
         ocr_timeout = get_settings().document_ocr_timeout_seconds
-        async with httpx2.AsyncClient(
+        async with service_httpx_client(
             timeout=httpx2.Timeout(ocr_timeout, connect=_OCR_CONNECT_TIMEOUT_SECONDS)
         ) as client:
             resp = await client.post(self._url, json=payload, headers=headers)

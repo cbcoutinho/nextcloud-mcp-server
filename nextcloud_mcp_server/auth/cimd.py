@@ -31,6 +31,7 @@ import anyio
 import httpx2
 
 from nextcloud_mcp_server.config import cfg
+from nextcloud_mcp_server.user_agent import service_httpx_client
 from nextcloud_mcp_server.utils.parsing import split_csv
 
 logger = logging.getLogger(__name__)
@@ -141,7 +142,7 @@ async def _fetch(parts: SplitResult) -> bytes:
     pinned_url = parts._replace(netloc=f"{literal}:{port}").geturl()
 
     try:
-        async with httpx2.AsyncClient(
+        async with service_httpx_client(
             timeout=_FETCH_TIMEOUT_SECONDS, follow_redirects=False
         ) as client:
             async with client.stream(
