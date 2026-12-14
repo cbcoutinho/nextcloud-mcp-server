@@ -64,14 +64,16 @@ async def collective_page_policy(client: _HasWebDAV) -> FileAccessPolicy | None:
     # Lazy import: server.tag_exclusion pulls the server package, which the
     # search layer must not load at module import (same cycle as verification).
     from nextcloud_mcp_server.server.tag_exclusion import (  # noqa: PLC0415
-        get_file_access_policy,
+        configured_page_access_policy,
         tag_policy_configured,
     )
 
     if not tag_policy_configured():
         return None
     try:
-        policy = await get_file_access_policy(client.webdav)
+        # The page's own Collectives tags are checked by the caller, so the
+        # policy skips listing every collective's pages for them.
+        policy = await configured_page_access_policy(client.webdav)
     except Exception as e:
         raise CollectivePagePolicyUnavailable("tag policy lookup failed") from e
     if policy is not None and policy.deny_all:

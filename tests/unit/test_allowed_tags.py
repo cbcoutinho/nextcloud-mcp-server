@@ -98,6 +98,19 @@ def settings(mocker):
 
 
 @pytest.fixture(autouse=True)
+def no_collectives(mocker):
+    """The user sees no collectives, so no Collectives tag adds a path.
+
+    Without this, the policy's Collectives lookup would go to the fake WebDAV
+    client's HTTP client and fail, which in allowlist mode denies everything.
+    """
+    collectives = AsyncMock()
+    collectives.get_collectives.return_value = []
+    mocker.patch(f"{TE}._collectives_client", return_value=collectives)
+    return collectives
+
+
+@pytest.fixture(autouse=True)
 def basicauth_mode(mocker):
     mocker.patch(
         "nextcloud_mcp_server.auth.scope_authorization.get_settings",
