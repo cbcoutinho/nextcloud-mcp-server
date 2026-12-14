@@ -43,7 +43,7 @@ from nextcloud_mcp_server.models.webdav import FileEdit
 from nextcloud_mcp_server.observability.metrics import instrument_tool
 from nextcloud_mcp_server.server.tag_exclusion import (
     FileAccessPolicy,
-    configured_file_access_policy,
+    configured_page_access_policy,
 )
 from nextcloud_mcp_server.utils.text_edit import EditError, TextEdit, apply_edits
 
@@ -152,7 +152,7 @@ async def _page_guard(client: "NextcloudClient") -> _PageGuard | None:
     a policy that cannot be built refuses the call.
     """
     try:
-        policy = await configured_file_access_policy(client.webdav)
+        policy = await configured_page_access_policy(client.webdav)
     except Exception as e:
         logger.warning(
             "EXCLUDED_TAGS / ALLOWED_TAGS lookup failed: %s", e, exc_info=True

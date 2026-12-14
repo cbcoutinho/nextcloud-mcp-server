@@ -13,7 +13,10 @@ MCP server, then tagged with fresh names:
   untagged page still reads;
 - one page's file gets an allowed system tag, another page a Collectives tag
   with the allowed name. With that name in ``ALLOWED_TAGS`` both read, and the
-  untagged page is not found.
+  untagged page is not found;
+- a page that carries only a Collectives tag with the excluded name is
+  refused by ``nc_webdav_read_file`` and ``nc_webdav_delete_resource`` and
+  left out of its collective folder's ``nc_webdav_list_directory``.
 
 ``EXCLUDED_TAGS`` is patched at the config layer, as in
 ``test_tag_exclusion.py``: the MCP container keeps its own environment, so the
@@ -41,6 +44,7 @@ from nextcloud_mcp_server.models.collectives import PageInfo, page_file_path
 from nextcloud_mcp_server.search.algorithms import SearchResult
 from nextcloud_mcp_server.search.verification import verify_search_results
 from nextcloud_mcp_server.server.collectives import configure_collectives_tools
+from nextcloud_mcp_server.server.webdav import configure_webdav_tools
 from tests.integration._search_helpers import document_is_searchable
 
 logger = logging.getLogger(__name__)
@@ -252,6 +256,98 @@ async def test_tags_from_either_source_hide_or_admit_a_collectives_page(
                 await nc_client.webdav.remove_tag_from_file(file_id, tag_id)
             except Exception as e:
                 logger.warning("failed to untag page file: %s", e)
+        await nc_mcp_client.call_tool(
+            "collectives_trash_collective", {"collective_id": cid}
+        )
+        await nc_mcp_client.call_tool(
+            "collectives_delete_collective", {"collective_id": cid}
+        )
+
+
+async def test_collectives_tag_hides_the_page_file_from_the_webdav_tools(
+    nc_mcp_client, nc_client: NextcloudClient, mocker
+):
+    """GHSA-595j-6r48-4344: a page with only a Collectives tag whose name is in
+    ``EXCLUDED_TAGS`` is refused by the WebDAV tools too, not only by the
+    Collectives tools, and its file is left out of its folder's listing."""
+    probe = await nc_mcp_client.call_tool("collectives_get_collectives", {})
+    if probe.is_error:
+        pytest.skip("Collectives app not available")
+
+    suffix = uuid.uuid4().hex[:12]
+    excluded_name = f"mcp-no-ai-{suffix}"
+    collective = await _call(
+        nc_mcp_client,
+        "collectives_create_collective",
+        {"name": f"Handbook {suffix[-8:]}"},
+    )
+    cid = collective["id"]
+    try:
+        pages = await _call(
+            nc_mcp_client, "collectives_get_pages", {"collective_id": cid}
+        )
+        landing_id = next(p["id"] for p in pages["pages"] if p["parentId"] == 0)
+        ids: dict[str, int] = {}
+        for title in ("Onboarding", "Holiday Plan"):
+            created = await _call(
+                nc_mcp_client,
+                "collectives_create_page",
+                {
+                    "collective_id": cid,
+                    "parent_id": landing_id,
+                    "title": f"{title} {suffix}",
+                    "content": f"{title} notes.",
+                },
+            )
+            ids[title] = created["id"]
+        made = await nc_mcp_client.call_tool(
+            "collectives_create_tag",
+            {"collective_id": cid, "name": excluded_name, "color": ""},
+        )
+        if made.is_error:
+            pytest.skip("Collectives tags not available")
+        await _call(
+            nc_mcp_client,
+            "collectives_assign_tag",
+            {
+                "collective_id": cid,
+                "page_id": ids["Onboarding"],
+                "tag_id": json.loads(made.content[0].text)["id"],
+            },
+        )
+        paths = {}
+        for title, page_id in ids.items():
+            raw = await nc_client.collectives.get_page(cid, page_id)
+            paths[title] = page_file_path(PageInfo(**raw))
+            assert paths[title] is not None
+        folder = paths["Onboarding"].rsplit("/", 1)[0]
+
+        mocker.patch(
+            "nextcloud_mcp_server.auth.scope_authorization.get_settings",
+            return_value=SimpleNamespace(enable_login_flow=False),
+        )
+        mocker.patch(
+            "nextcloud_mcp_server.server.webdav.get_client",
+            mocker.AsyncMock(return_value=nc_client),
+        )
+        mcp = MCPServer(name="test-collectives-webdav-tag-policy-integration")
+        configure_webdav_tools(mcp)
+        tools = {t.name: t.fn for t in mcp._tool_manager.list_tools()}
+        ctx = SimpleNamespace(request_context=SimpleNamespace())
+        mocker.patch(f"{TE}.get_excluded_tag_names", return_value=[excluded_name])
+
+        with pytest.raises(ToolError, match="excluded tag"):
+            await tools["nc_webdav_read_file"](path=paths["Onboarding"], ctx=ctx)
+        with pytest.raises(ToolError, match="excluded tag"):
+            await tools["nc_webdav_delete_resource"](path=paths["Onboarding"], ctx=ctx)
+        listing = await tools["nc_webdav_list_directory"](path=folder, ctx=ctx)
+        listed = {f.path.strip("/") for f in listing.files}
+        assert paths["Onboarding"] not in listed
+        assert paths["Holiday Plan"] in listed
+        # Refused, so the page file is still there.
+        assert await nc_client.webdav.get_file_info(paths["Onboarding"])
+    finally:
+        mocker.stopall()
         await nc_mcp_client.call_tool(
             "collectives_trash_collective", {"collective_id": cid}
         )

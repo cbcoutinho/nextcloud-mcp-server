@@ -25,6 +25,12 @@ set, the file tools show only entries that carry an allowed tag themselves or
 through an ancestor folder. Unlike the exclusion lookup it fails *closed*: any
 lookup error denies every path for that call. :class:`FileAccessPolicy`
 combines both lists, and exclusion wins over the allowlist.
+
+Collectives tags (GHSA-595j-6r48-4344): a Collectives page is also a file
+under ``.Collectives/<collective>/``, and its Collectives tags count like
+system tags. While a policy is set, :func:`file_access_policy` adds the files
+(or, for a page with subpages, the folders) of pages whose Collectives tags
+carry a configured name to the path sets, so every path check sees them.
 """
 
 import logging
@@ -35,9 +41,15 @@ from typing import Any
 import anyio
 from httpx2 import HTTPStatusError
 from mcp.server.mcpserver.exceptions import ToolError
+from nextcloud_client.collectives import CollectivesClient, OCSError
 from nextcloud_client.webdav import WebDAVClient
 
 from nextcloud_mcp_server.config import get_settings
+from nextcloud_mcp_server.models.collectives import (
+    CollectiveTagNames,
+    page_record_path,
+    page_tag_ids,
+)
 from nextcloud_mcp_server.utils.parsing import split_csv
 
 logger = logging.getLogger(__name__)
@@ -437,20 +449,178 @@ class FileAccessPolicy:
             )
 
 
-async def file_access_policy(
-    webdav: WebDAVClient, excluded: set[str]
-) -> FileAccessPolicy:
-    """Build the call's :class:`FileAccessPolicy` from its *excluded* paths.
+def _collectives_client(webdav: WebDAVClient) -> CollectivesClient:
+    """A Collectives client on the WebDAV client's HTTP client and user.
 
-    The caller resolves *excluded* itself, with its own
-    ``get_excluded_file_paths``, so the exclusion lookup stays where it was.
-    Makes no request when ``ALLOWED_TAGS`` is empty.
+    Every app client extends ``BaseNextcloudClient``, so the policy builders
+    reach the Collectives API without a new parameter at their call sites.
     """
+    return CollectivesClient(webdav._client, webdav.username)
+
+
+@dataclass(frozen=True)
+class _CollectivesOnly:
+    """The ``client.collectives`` holder :class:`CollectiveTagNames` expects."""
+
+    collectives: CollectivesClient
+
+
+class _CollectivesLookupFailed(Exception):
+    """A Collectives lookup for the tag policy failed."""
+
+
+def _is_missing_app(e: Exception) -> bool:
+    """Whether *e* says the Collectives app is not installed or not enabled."""
+    if isinstance(e, HTTPStatusError):
+        return e.response.status_code == 404
+    return isinstance(e, OCSError) and e.status_code == 404
+
+
+def _page_scope_path(raw_page: dict[str, Any], file_path: str) -> str:
+    """The path a page's Collectives tags cover: its file, or its folder.
+
+    A page with subpages is stored as ``<Page>/Readme.md`` with its children
+    beside it, so the folder ``<Page>`` is returned and prefix matching covers
+    the subpages, as a system tag on that folder would. A leaf page
+    (``<Page>.md``) and the collective's landing page (``Readme.md`` at the
+    collective's root) cover only their file.
+    """
+    normalised = _normalise_path(file_path)
+    if raw_page.get("fileName") == "Readme.md" and _normalise_path(
+        str(raw_page.get("filePath") or "")
+    ):
+        return normalised.rsplit("/", 1)[0]
+    return normalised
+
+
+async def _collective_page_paths(
+    client: CollectivesClient,
+    tag_names: CollectiveTagNames,
+    collective_id: int,
+    names: tuple[frozenset[str], frozenset[str]],
+    out: tuple[set[str], set[str]],
+) -> None:
+    """Add one collective's excluded and allowed page paths to *out*.
+
+    Raises:
+        _CollectivesLookupFailed: If its pages or tag list cannot be fetched,
+            or a matching page has no file path.
+    """
+    excluded_names, allowed_names = names
+    try:
+        raw_pages = await client.get_pages(collective_id)
+        for raw in raw_pages if isinstance(raw_pages, list) else []:
+            ids = page_tag_ids(raw)
+            if not ids:
+                continue
+            page_names = set(await tag_names.names(collective_id, ids))
+            hit_excluded = bool(page_names & excluded_names)
+            hit_allowed = bool(page_names & allowed_names)
+            if not (hit_excluded or hit_allowed):
+                continue
+            path = page_record_path(raw)
+            if path is None:
+                raise _CollectivesLookupFailed(
+                    f"A tagged page of collective {collective_id} has no file path"
+                )
+            scope = _page_scope_path(raw, path)
+            if hit_excluded:
+                out[0].add(scope)
+            if hit_allowed:
+                out[1].add(scope)
+    except _CollectivesLookupFailed:
+        raise
+    except Exception as e:
+        raise _CollectivesLookupFailed(
+            f"Collectives tag lookup of collective {collective_id} failed"
+        ) from e
+
+
+def _failure_consequence(strict: bool) -> str:
+    if strict:
+        return "denying all file access for this call"
+    return "pages with an excluded Collectives tag will be visible"
+
+
+async def _collectives_tag_paths(
+    webdav: WebDAVClient,
+    excluded_names: frozenset[str],
+    allowed_names: frozenset[str],
+) -> tuple[set[str], set[str]] | None:
+    """Paths of the pages whose Collectives tags carry a configured name.
+
+    Returns the ``(excluded, allowed)`` path sets. Lists the user's
+    collectives and each one's pages; a collective's tag list is fetched only
+    when one of its pages carries tags, at most once (:class:`CollectiveTagNames`).
+    A missing Collectives app (404) contributes nothing. Any other failure is
+    logged as a warning and fails open for that collective with
+    ``EXCLUDED_TAGS`` only, but returns ``None`` (deny all) when
+    ``ALLOWED_TAGS`` is set: an allowed page could carry an unseen excluded
+    name.
+    """
+    strict = bool(allowed_names)
+    client = _collectives_client(webdav)
+    out: tuple[set[str], set[str]] = (set(), set())
+    try:
+        collectives = await client.get_collectives()
+    except Exception as e:
+        if _is_missing_app(e):
+            logger.debug("Collectives app unavailable (404): no Collectives tags")
+            return out
+        logger.warning(
+            "Could not list the collectives for EXCLUDED_TAGS / ALLOWED_TAGS (%s); %s",
+            e,
+            _failure_consequence(strict),
+            exc_info=True,
+        )
+        return None if strict else out
+
+    tag_names = CollectiveTagNames(_CollectivesOnly(client))
+    failed: list[int] = []
+
+    async def one(collective_id: int) -> None:
+        try:
+            await _collective_page_paths(
+                client, tag_names, collective_id, (excluded_names, allowed_names), out
+            )
+        except _CollectivesLookupFailed as e:
+            failed.append(collective_id)
+            logger.warning("%s; %s", e, _failure_consequence(strict), exc_info=True)
+
+    async with anyio.create_task_group() as tg:
+        for collective in collectives if isinstance(collectives, list) else []:
+            cid = collective.get("id") if isinstance(collective, dict) else None
+            if isinstance(cid, int):
+                tg.start_soon(one, cid)
+    if failed and strict:
+        return None
+    return out
+
+
+async def _build_policy(
+    webdav: WebDAVClient, excluded: set[str], *, collectives_tags: bool
+) -> FileAccessPolicy:
+    """:func:`file_access_policy`, with or without the Collectives page paths."""
     excluded_names = frozenset(get_excluded_tag_names())
     allowed_names = frozenset(get_allowed_tag_names())
+    allowed: set[str] | None = None
+    if allowed_names:
+        allowed = await get_allowed_file_paths(webdav)
+    # Skipped after a failed allowlist lookup: everything is denied anyway.
+    if (
+        collectives_tags
+        and (excluded_names or allowed_names)
+        and (allowed is not None or not allowed_names)
+    ):
+        found = await _collectives_tag_paths(webdav, excluded_names, allowed_names)
+        if found is None:
+            allowed = None
+        else:
+            excluded = excluded | found[0]
+            if allowed is not None:
+                allowed = allowed | found[1]
     if not allowed_names:
         return FileAccessPolicy(excluded=excluded, excluded_names=excluded_names)
-    allowed = await get_allowed_file_paths(webdav)
     return FileAccessPolicy(
         excluded=excluded,
         allowed=allowed,
@@ -458,6 +628,21 @@ async def file_access_policy(
         excluded_names=excluded_names,
         allowed_names=allowed_names,
     )
+
+
+async def file_access_policy(
+    webdav: WebDAVClient, excluded: set[str]
+) -> FileAccessPolicy:
+    """Build the call's :class:`FileAccessPolicy` from its *excluded* paths.
+
+    The caller resolves *excluded* itself, with its own
+    ``get_excluded_file_paths``, so the exclusion lookup stays where it was.
+    While a policy is set, the files (or folders) of Collectives pages whose
+    Collectives tags carry a configured name join the path sets (see
+    :func:`_collectives_tag_paths`). Makes no request when neither
+    ``EXCLUDED_TAGS`` nor ``ALLOWED_TAGS`` is set.
+    """
+    return await _build_policy(webdav, excluded, collectives_tags=True)
 
 
 async def get_file_access_policy(webdav: WebDAVClient) -> FileAccessPolicy:
@@ -482,6 +667,21 @@ async def configured_file_access_policy(
     if not tag_policy_configured():
         return None
     return await get_file_access_policy(webdav)
+
+
+async def configured_page_access_policy(
+    webdav: WebDAVClient,
+) -> FileAccessPolicy | None:
+    """:func:`configured_file_access_policy` without the Collectives page paths.
+
+    For the callers that check each page's Collectives tags themselves with
+    :meth:`FileAccessPolicy.page_denial` (the Collectives tools and the
+    Collectives indexer), so they do not list every collective's pages again.
+    """
+    if not tag_policy_configured():
+        return None
+    excluded = await get_excluded_file_paths(webdav)
+    return await _build_policy(webdav, excluded, collectives_tags=False)
 
 
 def _normalise_path(path: str) -> str:

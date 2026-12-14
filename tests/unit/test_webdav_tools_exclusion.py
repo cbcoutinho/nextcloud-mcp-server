@@ -21,8 +21,19 @@ import pytest
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from nextcloud_mcp_server.models.webdav import WriteFileResponse
+from nextcloud_mcp_server.models.webdav import FileEdit, WriteFileResponse
 from nextcloud_mcp_server.server.webdav import configure_webdav_tools
+from tests.unit._collectives_policy_fakes import (
+    AI_OK_TAG,
+    COLLECTIVE_PATH,
+    HOLIDAY_PLAN,
+    NO_AI_TAG,
+    ONBOARDING,
+    holiday_plan,
+    install_collectives,
+    onboarding,
+    set_tag_settings,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -1613,3 +1624,117 @@ async def test_copy_resource_allows_source_beside_excluded_folder(
     await fn(source_path=source, destination_path="Copy", ctx=_mock_ctx(fake_client))
 
     fake_client.webdav.copy_resource.assert_called_once()
+
+
+# ── Collectives tags (GHSA-595j-6r48-4344) ──────────────────────────────
+
+
+@pytest.fixture
+def collectives_tagged(mocker, fake_client, patch_get_client, patch_excluded):
+    """``EXCLUDED_TAGS=no-ai``; only a Collectives tag marks ``Onboarding``.
+
+    No system tag exists, so the page is denied by its Collectives tag alone.
+    """
+    patch_get_client(fake_client)
+    patch_excluded(set())
+    fake_client.webdav.get_tag_by_name = AsyncMock(return_value=None)
+    set_tag_settings(mocker, excluded="no-ai")
+    install_collectives(mocker, [onboarding([NO_AI_TAG]), holiday_plan([])])
+    return fake_client
+
+
+async def test_list_directory_omits_collectives_tagged_page(
+    webdav_tools, collectives_tagged
+):
+    collectives_tagged.webdav.list_directory = AsyncMock(
+        return_value=[
+            {"path": f"/{ONBOARDING}", "name": "Onboarding.md", "is_directory": False},
+            {
+                "path": f"/{HOLIDAY_PLAN}",
+                "name": "Holiday Plan.md",
+                "is_directory": False,
+            },
+        ]
+    )
+
+    fn = webdav_tools["nc_webdav_list_directory"].fn
+    result = await fn(path=f"/{COLLECTIVE_PATH}", ctx=_mock_ctx(collectives_tagged))
+
+    assert [f.path for f in result.files] == [f"/{HOLIDAY_PLAN}"]
+
+
+@pytest.mark.parametrize(
+    ("tool", "client_method", "kwargs"),
+    [
+        ("nc_webdav_read_file", "stream_to_file", {"path": f"/{ONBOARDING}"}),
+        (
+            "nc_webdav_edit_file",
+            "stream_to_file",
+            {
+                "path": f"/{ONBOARDING}",
+                "edits": [FileEdit(old_string="a", new_string="b")],
+            },
+        ),
+        (
+            "nc_webdav_write_file",
+            "write_file",
+            {"path": f"/{ONBOARDING}", "content": "x"},
+        ),
+        ("nc_webdav_delete_resource", "delete_resource", {"path": f"/{ONBOARDING}"}),
+        (
+            "nc_webdav_move_resource",
+            "move_resource",
+            {"source_path": f"/{ONBOARDING}", "destination_path": "/Public/x.md"},
+        ),
+        (
+            "nc_webdav_move_resource",
+            "move_resource",
+            {"source_path": "/Public/x.md", "destination_path": f"/{ONBOARDING}"},
+        ),
+        (
+            "nc_webdav_copy_resource",
+            "copy_resource",
+            {"source_path": f"/{ONBOARDING}", "destination_path": "/Public/x.md"},
+        ),
+    ],
+)
+async def test_file_tools_refuse_collectives_tagged_page(
+    webdav_tools, collectives_tagged, tool, client_method, kwargs
+):
+    fn = webdav_tools[tool].fn
+    with pytest.raises(ToolError, match="excluded tag"):
+        await fn(ctx=_mock_ctx(collectives_tagged), **kwargs)
+
+    getattr(collectives_tagged.webdav, client_method).assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("tags", "readable"),
+    [([AI_OK_TAG], True), ([AI_OK_TAG, NO_AI_TAG], False)],
+)
+async def test_allowed_collectives_tag_admits_a_page_to_read(
+    mocker,
+    webdav_tools,
+    fake_client,
+    patch_get_client,
+    patch_excluded,
+    parsing,
+    tags,
+    readable,
+):
+    patch_get_client(fake_client)
+    patch_excluded(set())
+    fake_client.webdav.get_tag_by_name = AsyncMock(return_value=None)
+    set_tag_settings(mocker, excluded="no-ai", allowed="ai-ok")
+    install_collectives(mocker, [onboarding(tags)])
+    parsing(parseable=False)
+    _spool(fake_client, b"welcome", "text/markdown", "e1")
+
+    fn = webdav_tools["nc_webdav_read_file"].fn
+    if readable:
+        result = await fn(path=f"/{ONBOARDING}", ctx=_mock_ctx(fake_client))
+        assert result.content == "welcome"
+    else:
+        with pytest.raises(ToolError, match="excluded tag"):
+            await fn(path=f"/{ONBOARDING}", ctx=_mock_ctx(fake_client))
+        fake_client.webdav.stream_to_file.assert_not_called()
