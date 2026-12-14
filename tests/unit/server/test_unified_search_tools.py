@@ -32,6 +32,15 @@ from nextcloud_mcp_server.server.unified_search import (
     parse_entry,
 )
 from tests.strategies import json_values
+from tests.unit._collectives_policy_fakes import (
+    HOLIDAY_PLAN,
+    NO_AI_TAG,
+    ONBOARDING,
+    holiday_plan,
+    install_collectives,
+    onboarding,
+    set_tag_settings,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -668,3 +677,28 @@ def test_tools_register_with_vector_sync_disabled(monkeypatch):
         _reload_config()
     assert {"nc_search", "nc_search_list_providers"} <= names
     assert "nc_semantic_search" not in names
+
+
+async def test_files_hit_on_a_collectives_tagged_page_is_withheld(
+    client, tools, mocker
+):
+    """GHSA-595j-6r48-4344: the page's ``.md`` file is withheld and counted."""
+    set_tag_settings(mocker, excluded="no-ai")
+    install_collectives(mocker, [onboarding([NO_AI_TAG]), holiday_plan([])])
+    client.webdav.get_tag_by_name = AsyncMock(return_value=None)
+    _serve(
+        client,
+        [_provider("files")],
+        {
+            "files": _result(
+                "Files",
+                [_files_entry(f"/{ONBOARDING}", 21), _files_entry(f"/{HOLIDAY_PLAN}")],
+            )
+        },
+    )
+
+    result = await tools.nc_search(CTX, term="plan", providers=["files"])
+
+    (files,) = result.results
+    assert [e.path for e in files.entries] == [f"/{HOLIDAY_PLAN}"]
+    assert files.withheld_count == 1
