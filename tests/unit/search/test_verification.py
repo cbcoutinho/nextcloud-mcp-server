@@ -21,6 +21,20 @@ from nextcloud_mcp_server.search.verification import (
 )
 from nextcloud_mcp_server.vector.mail_content import MAIL_SCAN_MAX_PER_MAILBOX
 from nextcloud_mcp_server.vector.scanner import INDEXED_DOC_TYPES
+from tests.unit._collectives_policy_fakes import (
+    COLLECTIVE_PATH,
+    HOLIDAY_PLAN,
+    NO_AI_TAG,
+    ONBOARDING,
+    PROJECTS_README,
+    ROADMAP,
+    holiday_plan,
+    install_collectives,
+    not_found,
+    onboarding,
+    projects,
+    set_tag_settings,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -895,6 +909,158 @@ async def test_verify_files_non_numeric_id_keeps(mocker):
     )
 
     assert result == {"not-a-file-id"}
+
+
+# ---------------------------------------------------------------------------
+# File verifier: Collectives tags (EXCLUDED_TAGS / ALLOWED_TAGS)
+# ---------------------------------------------------------------------------
+
+
+def _collectives_file_client(mocker, files: dict[int, str]):
+    """A file client on which each of *files* ({id: path}) is index-tagged."""
+    return _file_client(
+        mocker, tagged=[_tagged_file(i, f"/{p}") for i, p in files.items()]
+    )
+
+
+@pytest.mark.unit
+async def test_verify_files_drops_a_page_with_an_excluded_collectives_tag(mocker):
+    """EXCLUDED_TAGS only: the file of a leaf page whose Collectives tags carry
+    an excluded name is dropped and evicted; an untagged sibling page stays."""
+    set_tag_settings(mocker, excluded="no-ai")
+    _patch_excluded(mocker)
+    install_collectives(mocker, [onboarding([NO_AI_TAG]), holiday_plan([])])
+    evict = mocker.patch.object(verification, "delete_document_points", AsyncMock())
+    client = _collectives_file_client(mocker, {100: ONBOARDING, 200: HOLIDAY_PLAN})
+
+    kept, dropped = await verify_search_results(
+        client,
+        [_make_result(100, doc_type="file"), _make_result(200, doc_type="file")],
+    )
+
+    assert [r.id for r in kept] == ["200"]
+    assert dropped == 1
+    evict.assert_awaited_once_with("100", "file", "alice")
+
+
+@pytest.mark.unit
+async def test_verify_files_drops_a_subpage_of_an_excluded_page_folder(mocker):
+    """A page with subpages (``<Page>/Readme.md``) covers its folder, so a
+    subpage's file under ``<Page>/`` is dropped too."""
+    set_tag_settings(mocker, excluded="no-ai")
+    _patch_excluded(mocker)
+    install_collectives(mocker, [projects([NO_AI_TAG]), holiday_plan([])])
+    client = _collectives_file_client(
+        mocker, {100: ROADMAP, 101: PROJECTS_README, 200: HOLIDAY_PLAN}
+    )
+
+    result = await _verify_files(
+        client, [_make_result(i, doc_type="file") for i in (100, 101, 200)], _sem()
+    )
+
+    assert result == {"200"}
+
+
+@pytest.mark.unit
+async def test_verify_files_allowlist_withholds_collectives_page_without_eviction(
+    mocker,
+):
+    """ALLOWED_TAGS set: a file of a page with an excluded Collectives tag is
+    withheld by the allowlist check, not evicted, and the collectives are
+    listed once for the whole search."""
+    set_tag_settings(mocker, excluded="no-ai", allowed="ai-ok")
+    collectives = install_collectives(
+        mocker, [onboarding([NO_AI_TAG]), holiday_plan([])]
+    )
+    evict = mocker.patch.object(verification, "delete_document_points", AsyncMock())
+    tags = {"vector-index": 1, "keyword-index": 2, "ai-ok": 3}
+    files_by_tag = {
+        1: [_tagged_file(100, f"/{ONBOARDING}"), _tagged_file(200, f"/{HOLIDAY_PLAN}")],
+        2: [],
+        # The system tag allows the whole collective folder.
+        3: [{"id": 5, "path": f"/{COLLECTIVE_PATH}", "is_directory": True}],
+    }
+    client = SimpleNamespace(
+        webdav=SimpleNamespace(
+            get_tag_by_name=AsyncMock(
+                side_effect=lambda name: (
+                    {"id": tags[name], "name": name} if name in tags else None
+                )
+            ),
+            get_files_by_tag=AsyncMock(side_effect=lambda tag_id: files_by_tag[tag_id]),
+            find_files_by_ids=AsyncMock(
+                return_value=[_tree_row(100, ONBOARDING), _tree_row(200, HOLIDAY_PLAN)]
+            ),
+        ),
+        username="alice",
+    )
+
+    kept, dropped = await verify_search_results(
+        client,
+        [_make_result(100, doc_type="file"), _make_result(200, doc_type="file")],
+    )
+
+    assert [r.id for r in kept] == ["200"]
+    assert dropped == 0
+    evict.assert_not_called()
+    assert collectives.get_collectives.await_count <= 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("error", [RuntimeError("collectives down"), not_found()])
+async def test_verify_files_collectives_lookup_failure_keeps_system_tag_result(
+    mocker, error
+):
+    """EXCLUDED_TAGS only: a failed Collectives lookup fails open, and a 404
+    (no Collectives app) adds nothing; the system-tag exclusion still holds."""
+    set_tag_settings(mocker, excluded="no-ai")
+    _patch_excluded(mocker, {"Secret"})
+    collectives = install_collectives(mocker, [onboarding([NO_AI_TAG])])
+    collectives.get_collectives.side_effect = error
+    client = _collectives_file_client(
+        mocker, {100: ONBOARDING, 200: HOLIDAY_PLAN, 300: "Secret/a.pdf"}
+    )
+
+    result = await _verify_files(
+        client, [_make_result(i, doc_type="file") for i in (100, 200, 300)], _sem()
+    )
+
+    assert result == {"100", "200"}
+    collectives.get_collectives.assert_awaited_once()
+
+
+@pytest.mark.unit
+async def test_verify_files_policy_error_keeps_system_tag_result(mocker):
+    """An exception escaping ``file_access_policy`` is logged, and the
+    verifier keeps what the system tags alone would keep."""
+    set_tag_settings(mocker, excluded="no-ai")
+    _patch_excluded(mocker, {"Secret"})
+    mocker.patch(
+        "nextcloud_mcp_server.server.tag_exclusion.file_access_policy",
+        AsyncMock(side_effect=RuntimeError("policy blew up")),
+    )
+    client = _collectives_file_client(mocker, {100: ONBOARDING, 300: "Secret/a.pdf"})
+
+    result = await _verify_files(
+        client, [_make_result(i, doc_type="file") for i in (100, 300)], _sem()
+    )
+
+    assert result == {"100"}
+
+
+@pytest.mark.unit
+async def test_verify_files_no_tag_settings_makes_no_collectives_request(mocker):
+    """With neither EXCLUDED_TAGS nor ALLOWED_TAGS set, no Collectives call."""
+    set_tag_settings(mocker)
+    _patch_excluded(mocker)
+    collectives = install_collectives(mocker, [onboarding([NO_AI_TAG])])
+    client = _collectives_file_client(mocker, {100: ONBOARDING})
+
+    result = await _verify_files(client, [_make_result(100, doc_type="file")], _sem())
+
+    assert result == {"100"}
+    collectives.get_collectives.assert_not_called()
+    collectives.get_pages.assert_not_called()
 
 
 # ---------------------------------------------------------------------------

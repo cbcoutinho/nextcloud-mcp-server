@@ -36,12 +36,16 @@ The ``file`` verifier is the exception to the first rule: it gates on current
 index-tag membership (direct or via a tagged folder), so a file is
 dropped+evicted when it is not tagged, not in the user's tree (deleted or
 unshared), or under an ``EXCLUDED_TAGS`` folder — not on a per-file 403/404.
-A failed tag fetch still fails open. See ``_verify_files`` for the full
-contract.
+Without ``ALLOWED_TAGS``, a Collectives page's file (or a page folder with
+subpages) whose Collectives tags carry an ``EXCLUDED_TAGS`` name counts as
+excluded too. A failed tag fetch still fails open. See ``_verify_files`` for
+the full contract.
 
 ``ALLOWED_TAGS`` is checked after the verifiers, and fails closed: a file
 result outside the allowlist, or every file result when the allowlist lookup
-fails, is withheld without eviction (``_allowlist_withheld_files``).
+fails, is withheld without eviction (``_allowlist_withheld_files``). Its
+policy includes the Collectives tags, so in this mode the file of a page with
+an excluded Collectives tag is withheld there, not evicted.
 
 Collectives pages take ``EXCLUDED_TAGS`` / ``ALLOWED_TAGS`` inside
 ``_verify_collective_pages``, on the page path its listing reports and the
@@ -260,6 +264,15 @@ async def _verify_files(
     folder — and it is not under an ``EXCLUDED_TAGS`` folder: parity with the
     scanner's indexing rules.
 
+    When ``ALLOWED_TAGS`` is not set, exclusion is decided by
+    ``FileAccessPolicy.is_excluded`` from ``file_access_policy``, which adds
+    the Collectives pages whose Collectives tags carry an ``EXCLUDED_TAGS``
+    name (a page with subpages as its folder). Such a file is dropped and
+    evicted like a system-tagged one. When ``ALLOWED_TAGS`` is set, the raw
+    system-tag set is used here, and ``_allowlist_withheld_files`` withholds
+    the Collectives-tagged files without eviction, so one search lists the
+    collectives at most once.
+
     This is the verify-on-read fix for stale tags (ADR-019): a file removed from
     both index tags (``vector-index``/``keyword-index``), moved out of a tagged
     folder, unshared or deleted is dropped and scheduled for eviction by the
@@ -274,7 +287,9 @@ async def _verify_files(
     search — tens of seconds on a large tenant, and past Astrolabe's timeout.)
 
     Failure policy mirrors ``_verify_news_items``: if a tag or file lookup
-    fails we keep every file result (fail-open, the next query re-verifies),
+    fails we keep every file result (fail-open, the next query re-verifies);
+    a failed ``EXCLUDED_TAGS`` or Collectives tag lookup falls back to the
+    exclusion that did resolve (none, or the system tags only),
     and malformed/non-numeric doc_ids are kept (defense-in-depth — producer-
     side validation is the real boundary, so false-positive is preferred over
     false-negative).
@@ -284,6 +299,8 @@ async def _verify_files(
     # ``server.tag_exclusion`` at module load time would re-enter a
     # partially-initialised ``server`` package depending on import order.
     from nextcloud_mcp_server.server.tag_exclusion import (  # noqa: PLC0415
+        file_access_policy,
+        get_allowed_tag_names,
         get_excluded_file_paths,
         is_path_excluded,
     )
@@ -301,7 +318,8 @@ async def _verify_files(
 
     # One semaphore slot for the whole verification, as in _verify_news_items:
     # it caps how many *searches* verify files concurrently. The EXCLUDED_TAGS
-    # lookup fans out 2×len(EXCLUDED_TAGS) WebDAV calls within it — see
+    # lookup fans out 2×len(EXCLUDED_TAGS) WebDAV calls within it, plus the
+    # Collectives enumeration (collectives, their pages, tag lists) — see
     # configuration.md → "Files caveat".
     async with semaphore:
         try:
@@ -346,7 +364,26 @@ async def _verify_files(
                     "EXCLUDED_TAGS lookup failed during verification (%s); "
                     "proceeding without exclusion filter",
                     e,
+                    exc_info=True,
                 )
+            # Without ALLOWED_TAGS, the policy adds the paths of Collectives
+            # pages whose Collectives tags carry an excluded name, so such a
+            # page's file is dropped and evicted like a system-tagged one.
+            # With ALLOWED_TAGS set, _allowlist_withheld_files builds the same
+            # policy and withholds it without eviction; skipping it here keeps
+            # the Collectives enumeration to one per search. A failure keeps
+            # the system-tag result above (fail open, as for EXCLUDED_TAGS).
+            if not get_allowed_tag_names():
+                try:
+                    policy = await file_access_policy(client.webdav, excluded_paths)
+                    excluded_paths = policy.excluded
+                except Exception as e:
+                    logger.warning(
+                        "Collectives tag lookup failed during verification "
+                        "(%s); proceeding with system tags only",
+                        e,
+                        exc_info=True,
+                    )
 
     # A valid id absent from `visible` is untagged/deleted/unshared — drop it
     # and let the caller schedule eviction.

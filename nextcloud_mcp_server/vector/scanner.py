@@ -1043,8 +1043,15 @@ async def _filter_by_file_access(
     resolved this raises :class:`AllowlistUnavailable`, so the caller indexes
     nothing and, because the deletion reconcile is skipped too, evicts nothing.
 
+    The policy from ``file_access_policy`` includes Collectives tags: the
+    ``.md`` file of a page whose Collectives tags carry an ``EXCLUDED_TAGS``
+    name (or, for a page with subpages, everything under its folder) is
+    dropped, so the deletion reconcile purges a copy indexed earlier; with
+    ``ALLOWED_TAGS`` set, an allowed Collectives tag admits the page too.
+
     Raises:
-        AllowlistUnavailable: If the ``ALLOWED_TAGS`` lookup failed.
+        AllowlistUnavailable: If the ``ALLOWED_TAGS`` lookup failed, the
+            Collectives tag lookup included.
     """
     try:
         excluded_paths = await get_excluded_file_paths(nc_client.webdav)
