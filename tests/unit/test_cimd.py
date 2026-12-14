@@ -180,7 +180,7 @@ def _nat64(v4: ipaddress.IPv4Address) -> str:
 async def test_non_public_address_is_refused(address, via_nat64):
     host = _nat64(address) if via_nat64 and address.version == 4 else str(address)
     with pytest.raises(cimd.CIMDError, match="not publicly routable"):
-        await cimd._resolve_public_address(host, 443)
+        await cimd._resolve_public_addresses(host, 443)
 
 
 @given(st.ip_addresses(v=4))
@@ -328,13 +328,89 @@ def test_a_registered_port_matches_exactly(port):
     )
 
 
+def _mock_dns(*addresses: str) -> AsyncMock:
+    return AsyncMock(return_value=[(0, 0, 0, "", (ip, 443)) for ip in addresses])
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("2606:4700:4700::1111", "8.8.8.8"),
+        ("8.8.8.8", "2606:4700:4700::1111"),
+        ("2606:4700:4700::1111", "2606:4700:4700::2222"),
+    ],
+)
+async def test_fetch_falls_back_to_another_pinned_address(first: str, second: str):
+    resolve = _mock_dns(first, first, second)
+    attempts = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        attempts.append(request.url.host)
+        assert request.headers["Host"] == "client.example.com"
+        assert request.extensions["sni_hostname"] == "client.example.com"
+        if request.url.host == first:
+            raise httpx2.ConnectError("Network is unreachable")
+        return httpx2.Response(200, json=DOCUMENT)
+
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    with (
+        patch.object(anyio, "getaddrinfo", resolve),
+        patch.object(cimd, "service_httpx_client", return_value=client),
+    ):
+        assert await cimd.get_client_metadata(CLIENT_ID) == DOCUMENT
+    resolve.assert_awaited_once()
+    assert attempts == [first, second]
+
+
+async def test_mixed_public_and_private_answers_block_all_attempts():
+    with (
+        patch.object(anyio, "getaddrinfo", _mock_dns("1.1.1.1", "::1")),
+        patch.object(cimd, "service_httpx_client") as client,
+        pytest.raises(cimd.CIMDError, match="not publicly routable"),
+    ):
+        await cimd.get_client_metadata(CLIENT_ID)
+    client.assert_not_called()
+
+
+@pytest.mark.parametrize(("count", "expected_timeout"), [(2, 2.5), (8, 1.0)])
+async def test_fetch_exhausts_addresses_on_connect_timeout(
+    count: int, expected_timeout: float
+):
+    resolve = _mock_dns(*(f"8.8.8.{i}" for i in range(1, count + 1)))
+    respond = MagicMock(side_effect=httpx2.ConnectTimeout("timed out"))
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    with (
+        patch.object(anyio, "getaddrinfo", resolve),
+        patch.object(cimd, "service_httpx_client", return_value=client) as factory,
+        pytest.raises(cimd.CIMDError, match="failed to fetch") as error,
+    ):
+        await cimd.get_client_metadata(CLIENT_ID)
+    assert isinstance(error.value.__cause__, httpx2.ConnectTimeout)
+    assert respond.call_count == count
+    assert factory.call_args.kwargs["timeout"].connect == expected_timeout
+
+
+async def test_fetch_stops_at_first_http_response():
+    respond = MagicMock(
+        return_value=httpx2.Response(302, headers={"Location": CLIENT_ID})
+    )
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    with (
+        patch.object(anyio, "getaddrinfo", _mock_dns("1.1.1.1", "8.8.8.8")),
+        patch.object(cimd, "service_httpx_client", return_value=client),
+        pytest.raises(cimd.CIMDError, match="HTTP 302"),
+    ):
+        await cimd.get_client_metadata(CLIENT_ID)
+    respond.assert_called_once()
+
+
 async def test_slow_fetch_is_bounded_by_one_overall_deadline(monkeypatch):
-    async def slow_resolve(host: str, port: int) -> str:
+    async def slow_resolve(host: str, port: int) -> list[str]:
         await anyio.sleep(10)
-        return "93.184.215.14"
+        return ["93.184.215.14"]
 
     monkeypatch.setattr(cimd, "_FETCH_TIMEOUT_SECONDS", 0.05)
-    monkeypatch.setattr(cimd, "_resolve_public_address", slow_resolve)
+    monkeypatch.setattr(cimd, "_resolve_public_addresses", slow_resolve)
     with pytest.raises(cimd.CIMDError, match="timed out"):
         await cimd.get_client_metadata(CLIENT_ID)
 
