@@ -259,8 +259,11 @@ async def test_mcp_search_todos_across_calendars(
         found_uids = {t["uid"] for t in data["todos"]}
         assert result1["uid"] in found_uids
         assert result2["uid"] in found_uids
-        # Every calendar was readable, so nothing was silently skipped
-        assert data["errors"] == []
+        # Our calendars were readable. Others may not be: parallel Deck tests
+        # delete boards (exposed as calendars) mid-search, which is reported.
+        failed = {e["calendar_name"] for e in data["errors"]}
+        assert cal1_name not in failed
+        assert cal2_name not in failed
 
         # A percent-encoded calendar name (as it appears in hrefs) resolves to
         # the same calendar instead of being encoded a second time.
