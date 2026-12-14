@@ -1573,6 +1573,13 @@ aware of:
   REPORT) *per excluded tag*, concurrently, while holding a single verification
   slot. A deployment with a long `EXCLUDED_TAGS` list may want to **lower
   `VERIFICATION_CONCURRENCY`** so that fan-out does not overwhelm the backend.
+  While `EXCLUDED_TAGS` or `ALLOWED_TAGS` is set, verifying a search with a
+  surviving `file` result also applies
+  [Collectives tags](#collectives-pages): it lists the user's collectives,
+  then each collective's pages, plus one tag-list request per collective with
+  tagged pages, all inside the same verification slot. This happens whether or
+  not any result is a Collectives page, once per search in either mode, and
+  nothing is cached across searches.
 - **Shared files**: a file an owner tagged and shared with the searcher only
   survives verification if the owner's tag is user-visible (access level
   `public` or `restricted`) and so surfaces in the *searcher's* tag REPORT.
@@ -2063,11 +2070,22 @@ list), the server logs a warning and:
   `ALLOWED_TAGS` lookup does.
 
 A server without the Collectives app (its API answers 404) is not a failure:
-nothing changes. Semantic search of indexed `file` documents does not yet
-apply Collectives tags: the search verifier checks a `file` result against
-system tags only. The Collectives tools and semantic search of
-`collective_page` documents are not affected, as they check each page's
-Collectives tags themselves.
+nothing changes.
+
+Semantic search of indexed `file` documents applies Collectives tags too:
+
+- The scanner does not index the `.md` file of a page a Collectives tag hides
+  (or a file under the folder of such a page with subpages), and its sweep
+  removes one indexed before the tag was added.
+- The search verifier withholds such a file in both modes. With
+  `EXCLUDED_TAGS` only, it drops the result and evicts it from the index, as
+  for a system-tagged file. With `ALLOWED_TAGS` set, it withholds the result
+  without eviction, and the scanner's sweep removes it later.
+- The indexing tags `VECTOR_SYNC_TAG` / `VECTOR_SYNC_KEYWORD_TAG` still match
+  system tags only (see below).
+
+The Collectives tools and semantic search of `collective_page` documents check
+each page's Collectives tags themselves.
 
 While `EXCLUDED_TAGS` or `ALLOWED_TAGS` is set, the Collectives tools fail
 closed: a page whose file path Nextcloud does not report, a tag lookup that
