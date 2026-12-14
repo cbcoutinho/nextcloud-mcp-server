@@ -22,7 +22,7 @@ from .contacts import ContactsClient
 from .cookbook import CookbookClient
 from .deck import DeckClient
 from .groups import GroupsClient
-from .http import nextcloud_httpx_client, nextcloud_httpx_transport
+from .http import USER_AGENT, nextcloud_httpx_client, nextcloud_httpx_transport
 from .lucarne import LucarneClient
 from .mail import MailClient
 from .news import NewsClient
@@ -172,13 +172,13 @@ class NextcloudClient:
         token: str | None = None,
         verify: bool | ssl.SSLContext = True,
         keepalive: bool = True,
-        user_agent: str | None = None,
+        user_agent: str = USER_AGENT,
     ):
         # ``verify`` is httpx2's: False disables TLS verification, and an
         # SSLContext carries a custom CA. ``keepalive=False`` opens a fresh
         # connection per request (see ``http.nextcloud_httpx_transport``).
         # ``user_agent`` is sent as ``User-Agent`` on every request, CalDAV
-        # included. ``None`` keeps each HTTP library's default.
+        # included. It defaults to ``http.USER_AGENT`` (``nextcloud-client/<version>``).
         #
         # ``username`` is the Nextcloud UID and DAV path fallback. Discovery can
         # replace that fallback with the canonical principal id when Nextcloud
@@ -245,7 +245,7 @@ class NextcloudClient:
         *,
         verify: bool | ssl.SSLContext = True,
         keepalive: bool = True,
-        user_agent: str | None = None,
+        user_agent: str = USER_AGENT,
     ):
         """Create NextcloudClient with OAuth bearer token.
 

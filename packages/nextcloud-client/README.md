@@ -52,6 +52,16 @@ NextcloudClient(..., verify=False)  # self-signed dev instances only
 NextcloudClient(..., keepalive=False)  # fresh connection per request
 ```
 
+### User-Agent
+
+Every request, CalDAV included, sends `User-Agent: nextcloud-client/<version>`
+(`nextcloud_client.http.USER_AGENT`), so Nextcloud's access logs can tell this
+client apart from other scripts. Pass your own application's name instead:
+
+```python
+NextcloudClient(..., user_agent="My Sync Tool/1.2")
+```
+
 ### Long Deck comments
 
 Nextcloud rejects comments over 1000 characters (`HTTP 400 "Message exceeds

@@ -1,7 +1,8 @@
 """The server identifies itself as ``Nextcloud MCP Server/<version>`` (Deck card #2097).
 
-Nextcloud and ingress access logs otherwise show httpx2's generic UA for the
-server's requests. These tests check the header on the wire (through
+The ``nextcloud_client`` package defaults to ``nextcloud-client/<version>``
+(Deck card #2327), and the server overrides it, so neither shows up in Nextcloud
+and ingress access logs as httpx2's generic UA. These tests check the header on the wire (through
 ``httpx2.MockTransport``) for each kind of client the server builds, and that
 the string is spelled in one module only.
 """
@@ -18,6 +19,7 @@ import nextcloud_client
 import pytest
 from nextcloud_client import NextcloudClient
 from nextcloud_client.calendar import CalendarClient
+from nextcloud_client.http import USER_AGENT as CLIENT_USER_AGENT
 from nextcloud_client.http import nextcloud_httpx_client
 
 import nextcloud_mcp_server
@@ -33,7 +35,6 @@ from nextcloud_mcp_server.user_agent import USER_AGENT, service_httpx_client
 pytestmark = pytest.mark.unit
 
 EXAMPLE_UA = "Example Agent/9.9.9"
-HTTPX2_DEFAULT_UA = f"python-httpx2/{httpx2.__version__}"
 
 #: Modules that build clients for services other than Nextcloud.
 SERVICE_CLIENT_MODULES = {
@@ -155,11 +156,14 @@ async def test_client_factory_sends_the_given_user_agent_and_ocs_header():
     assert request.headers["OCS-APIRequest"] == "true"
 
 
-async def test_client_factory_keeps_httpx2_default_without_user_agent():
-    assert await _ua_through(nextcloud_httpx_client) == HTTPX2_DEFAULT_UA
-    assert await _ua_through(nextcloud_httpx_client, user_agent=None) == (
-        HTTPX2_DEFAULT_UA
-    )
+def test_client_user_agent_is_the_package_and_its_version():
+    """The package's own default, for users of ``nextcloud-client`` without the server."""
+    assert re.fullmatch(r"nextcloud-client/\d+\.\d+\.\d+", CLIENT_USER_AGENT)
+    assert CLIENT_USER_AGENT == f"nextcloud-client/{version('nextcloud-client')}"
+
+
+async def test_client_factory_defaults_to_the_package_user_agent():
+    assert await _ua_through(nextcloud_httpx_client) == CLIENT_USER_AGENT
 
 
 async def test_client_factory_caller_header_overrides_user_agent():
@@ -210,10 +214,11 @@ async def test_from_token_forwards_user_agent(mock_nextcloud):
     assert mock_nextcloud.user_agents == [EXAMPLE_UA]
 
 
-async def test_standalone_client_keeps_httpx2_default(mock_nextcloud):
+async def test_standalone_client_sends_the_package_user_agent(mock_nextcloud):
     client = NextcloudClient(base_url="https://nc.example.com", username="alice")
     await client.notes.get_note(note_id=1)
-    assert mock_nextcloud.user_agents == [HTTPX2_DEFAULT_UA]
+    assert mock_nextcloud.user_agents == [CLIENT_USER_AGENT]
+    assert client.calendar._dav_client.headers["User-Agent"] == CLIENT_USER_AGENT
 
 
 # --- CalendarClient ---------------------------------------------------------
@@ -228,9 +233,9 @@ def test_calendar_client_sends_user_agent_beside_webcal_header():
     assert headers["X-NC-CalDAV-Webcal-Caching"] == "On"
 
 
-def test_calendar_client_keeps_caldav_default_without_user_agent():
+def test_calendar_client_defaults_to_the_package_user_agent():
     cal = CalendarClient("https://nc.example.com", "alice", password="pw")
-    assert "Nextcloud MCP Server" not in cal._dav_client.headers["User-Agent"]
+    assert cal._dav_client.headers["User-Agent"] == CLIENT_USER_AGENT
 
 
 # --- the server's wrappers --------------------------------------------------
