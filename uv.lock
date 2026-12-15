@@ -760,7 +760,7 @@ wheels = [
 
 [[package]]
 name = "fastembed"
-version = "0.9.1"
+version = "0.10.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "huggingface-hub" },
@@ -775,9 +775,9 @@ dependencies = [
     { name = "tokenizers" },
     { name = "tqdm" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/75/36/e5faec3c37878a22216241f32e375a754fb519db4564fefd1ba0e9135547/fastembed-0.9.1.tar.gz", hash = "sha256:8b4b2881ea85a4d36e8f284466671437b3fed869c33cdc71d6f6c48ddff115c7", size = 106290, upload-time = "2026-10-24T18:23:46.233Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/01/35/f6aab5d1bdeee5084cb10b7c55967370feb43d8e9a8139f3b0a7bb7649d1/fastembed-0.10.0.tar.gz", hash = "sha256:1822bb6e61bbce2acd26176450b537fef984a03260a5260c870c001aa2712987", size = 137312, upload-time = "2026-12-14T14:10:38.884Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/25/9f/04650110be2c2554655e8b2c216567e6028cc767a2a0ad26f84972829c60/fastembed-0.9.1-py3-none-any.whl", hash = "sha256:95042ac7f685bda6697861066d49f8b119fbde8b75ed5162bbb7e84e2dad0e1d", size = 150228, upload-time = "2026-10-24T18:23:45.012Z" },
+    { url = "https://files.pythonhosted.org/packages/99/66/f266db67c83a625598a0eab3c9b5343c6ab8f6541ac57306f0d260b59875/fastembed-0.10.0-py3-none-any.whl", hash = "sha256:441aac5bd639e9d2a3297890cdbbed883f38c2ec78e72491ebc89ec74f24af04", size = 185464, upload-time = "2026-12-14T14:10:37.233Z" },
 ]
 
 [[package]]
@@ -2284,7 +2284,7 @@ requires-dist = [
     { name = "click", specifier = ">=8.1.8" },
     { name = "cryptography", specifier = ">=42.0" },
     { name = "dynaconf", specifier = ">=3.2.13,<4.0" },
-    { name = "fastembed", marker = "extra == 'semantic'", specifier = ">=0.9.0,<0.10" },
+    { name = "fastembed", marker = "extra == 'semantic'", specifier = ">=0.10,<0.11" },
     { name = "httpx2", specifier = ">=2.5.0" },
     { name = "jinja2", specifier = ">=3.1.6" },
     { name = "langchain-text-splitters", specifier = ">=1.0.0" },
