@@ -64,6 +64,18 @@ _GATEWAY_IMAGE_MAX_BATCH = 16
 _PERMANENT_IMAGE_CODES = frozenset({"invalid_image", "unsupported_mime_type"})
 
 
+class EmbeddingUpstreamUnavailable(RuntimeError):
+    """The embedding upstream could not produce a probe embed, so the
+    embedding dimension is unknown.
+
+    Raised by :meth:`GatewayProvider._detect_dimension` (ingest / vector-sync
+    bootstrap) after the model catalogue and the probe embed both failed.
+    A ``RuntimeError`` so existing ``except RuntimeError`` handlers still catch
+    it. Distinct from ``search.algorithms.QueryEmbeddingUnavailable``, which is
+    the query-time, budget-bound case.
+    """
+
+
 class GatewayTokenProvider:
     """Caches a gateway M2M access token via the ``client_credentials`` grant.
 
@@ -239,59 +251,108 @@ class GatewayProvider(OpenAIProvider):
             self.client.api_key = await self._token_provider.get_token()
 
     async def _detect_dimension(self) -> None:
-        """Resolve the embedding dimension from the gateway's ``GET /v1/models``
-        before the first embed.
+        """Resolve the embedding dimension before the first real embed.
 
         Qdrant collection init needs the vector size at startup (it calls
         ``get_dimension()`` before any ``embed()``); the vector-sync bootstrap
         invokes this hook first (``vector/qdrant_client.py`` —
         ``hasattr(provider, "_detect_dimension")``). The gateway is the
-        authority on the dimensions of the models it serves, so we read it from
-        there rather than hardcoding (``mistral-embed`` isn't an OpenAI model,
-        so the OpenAI-wire base class can't know its size statically).
+        authority on the dimensions of the models it serves (``mistral-embed``
+        isn't an OpenAI model, so the OpenAI-wire base class can't know its
+        size statically).
 
-        Best-effort: any failure (old gateway without /v1/models, model absent,
-        network) leaves ``_dimension`` unset so the inherited lazy
-        detect-on-first-embed path still applies. Never raises.
+        Order:
+
+        1. The gateway's ``GET /v1/models`` catalogue, when it lists
+           ``embedding_model`` with an integer ``dimension``. No embed is made.
+        2. Otherwise (the request fails or times out, the model is not listed,
+           or it is listed without an integer ``dimension``), exactly one probe
+           embed through the inherited :meth:`OpenAIProvider._detect_dimension`,
+           with the provider's normal timeout and ``_retry_transient`` retries.
+           A configured truncation (``embedding_dimensions``) skips step 1: the
+           catalogue reports each model's full width.
+
+        The dimension is never guessed: ``_dimension`` is only set from the
+        catalogue or from a real embed's vector length.
+
+        Raises:
+            EmbeddingUpstreamUnavailable: the probe embed failed too.
         """
         if self._dimension is not None:
             return  # already known (e.g. an OpenAI model in the static map)
 
         if self._requested_dimensions is not None:
             # The catalogue reports each model's FULL width, so it cannot answer
-            # for a truncated request. Fall through to the inherited probe,
-            # which reads the width off an actual embedding — and therefore also
-            # catches a gateway that accepted `dimensions` and ignored it
-            # (measured 2026-08-15: it does, silently, on every backend path).
-            await super()._detect_dimension()
+            # for a truncated request. Go straight to the probe, which reads the
+            # width off an actual embedding — and therefore also catches a
+            # gateway that accepted `dimensions` and ignored it (measured
+            # 2026-08-15: it does, silently, on every backend path).
+            await self._probe_dimension()
             return
 
         try:
-            for entry in await self._fetch_models():
-                if entry.get("id") == self.embedding_model:
-                    dim = entry.get("dimension")
-                    if isinstance(dim, int):
-                        self._dimension = dim
-                        logger.info(
-                            "Resolved embedding dimension %d for model %s via "
-                            "gateway /v1/models",
-                            dim,
-                            self.embedding_model,
-                        )
-                        return
-            logger.warning(
-                "Gateway /v1/models reported no dimension for model %s; "
-                "falling back to lazy detection on first embed",
-                self.embedding_model,
+            # An unparseable body (not JSON, ``data`` not a list) counts as a
+            # failed request, so the scan sits inside the ``try`` too.
+            entry = next(
+                (
+                    e
+                    for e in await self._fetch_models()
+                    if isinstance(e, dict) and e.get("id") == self.embedding_model
+                ),
+                None,
             )
         except Exception as exc:  # noqa: BLE001
-            # Best-effort, never fatal.
             logger.warning(
                 "Could not fetch model dimensions from gateway %s: %s; "
-                "falling back to lazy detection on first embed",
+                "measuring the dimension of model %s with one probe embed",
                 self._url("models"),
                 exc,
+                self.embedding_model,
             )
+            await self._probe_dimension()
+            return
+
+        dim = entry.get("dimension") if entry is not None else None
+        # bool is an int subclass; a JSON true/false is not a width.
+        if isinstance(dim, int) and not isinstance(dim, bool):
+            self._dimension = dim
+            logger.info(
+                "Resolved embedding dimension %d for model %s via gateway /v1/models",
+                dim,
+                self.embedding_model,
+            )
+            return
+
+        if entry is None:
+            reason = "does not list model"
+        elif "dimension" not in entry:
+            reason = "lists no dimension for model"
+        else:
+            reason = "lists a non-integer dimension for model"
+        logger.warning(
+            "Gateway %s %s %s; measuring the dimension with one probe embed",
+            self._url("models"),
+            reason,
+            self.embedding_model,
+        )
+        await self._probe_dimension()
+
+    async def _probe_dimension(self) -> None:
+        """Run the inherited one-embed probe; wrap its failure.
+
+        The single place both :meth:`_detect_dimension` paths measure the
+        dimension. Uses the provider's normal embed timeout and retries. The
+        message names the upstream (the gateway base URL) and the model, never
+        the bearer.
+        """
+        try:
+            await super()._detect_dimension()
+        except Exception as exc:
+            raise EmbeddingUpstreamUnavailable(
+                f"Embedding upstream {str(self.client.base_url).rstrip('/')} "
+                f"could not embed with model {self.embedding_model}: "
+                f"{type(exc).__name__}"
+            ) from exc
 
     def _url(self, path: str) -> str:
         # Siblings of ``embeddings`` under the base the OpenAI client uses, so
