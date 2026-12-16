@@ -308,6 +308,9 @@ def retry_on_429(func):
       ``retry_budget`` (a shared :class:`ServerErrorRetryBudget`); both are
       consumed here and not passed on.
 
+    A call whose ``content`` is not ``bytes`` or ``str`` (a streamed body) is
+    sent once and never retried, because a retry could not resend the body.
+
     The budgets are counted separately: a lock wait is not a rate-limit
     attempt, and spending one on the other would make either failure arrive
     early. Neither is spent by a 5xx or transport retry.
@@ -328,6 +331,13 @@ def retry_on_429(func):
         if budget is None:
             app = getattr(args[0], "app_name", None) if args else None
             budget = ServerErrorRetryBudget(operation=operation, app=app)
+
+        content = kwargs.get("content")
+        if content is not None and not isinstance(content, (bytes, str)):
+            # A streamed body is used up by the first attempt, so a retry
+            # would send it empty and could overwrite a file with 0 bytes
+            # (GH #1681). Send it once and let any error surface.
+            return await func(*args, **kwargs)
 
         def should_retry(error: Exception) -> bool:
             return _is_retryable_failure(error) and (
