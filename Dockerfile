@@ -14,6 +14,9 @@ COPY --from=ghcr.io/astral-sh/uv:0.13.16@sha256:492bbd8e3e2c99944a4c1d7b27710e89
 # The base image's pip is removed: nothing runs it (the app lives in
 # /opt/venv, managed by uv), and its vendored urllib3/msgpack/setuptools copies
 # lag upstream and show up as High CVEs in the scan.
+#
+# The base image ships its standard library uncompiled, so compile it here; see
+# UV_COMPILE_BYTECODE below for why.
 RUN apt-get update && apt-get upgrade -y \
  && apt-get install --no-install-recommends --no-install-suggests -y \
     curl \
@@ -23,13 +26,18 @@ RUN apt-get update && apt-get upgrade -y \
  && apt-get clean && rm -rf /var/lib/apt/lists/* \
  && rm -rf /usr/local/bin/pip* /usr/local/lib/python3.*/site-packages/pip \
     /usr/local/lib/python3.*/site-packages/pip-*.dist-info \
-    /usr/local/lib/python3.*/ensurepip/_bundled
+    /usr/local/lib/python3.*/ensurepip/_bundled \
+ && python -m compileall -q /usr/local/lib/python3.*
 
 # Build in /src, run in /app, keep the venv in /opt/venv. The three have
 # different lifetimes: /opt/venv is immutable code, /app is mutable runtime
 # state (settings.toml, data/), /src is build-only. UV_PROJECT_ENVIRONMENT is
 # what stops uv defaulting the environment to <project>/.venv.
 ENV UV_PROJECT_ENVIRONMENT=/opt/venv
+# The runtime user cannot write bytecode caches into these root-owned paths, so
+# without this every new process, each PDF worker included, recompiles all it
+# imports.
+ENV UV_COMPILE_BYTECODE=1
 WORKDIR /src
 
 COPY pyproject.toml uv.lock README.md .
