@@ -32,11 +32,6 @@ class AuthMode(Enum):
     LOGIN_FLOW_STATELESS = "login_flow_stateless"
 
 
-# Upstreams the stateless facade can take the Nextcloud credential from
-# (ADR-045). See auth/stateless_upstreams.py.
-STATELESS_UPSTREAMS = ("login_flow_v2", "nc_oauth2")
-
-
 @dataclass
 class ModeRequirements:
     """Requirements for a deployment mode.
@@ -453,14 +448,35 @@ def _validate_stateless(settings: Settings) -> list[str]:
             "(or CIMD_ALLOWED_HOSTS) — no MCP client could authorize otherwise"
         )
 
+    # A wildcard makes every website a client. The facade has no consent page
+    # of its own, and Nextcloud's grant page names this server, not the MCP
+    # client, so a hostile site could get a one-click grant. Trust named
+    # hosts only.
+    cimd_hosts = [
+        h.strip() for h in str(cfg("CIMD_ALLOWED_HOSTS", "") or "").split(",")
+    ]
+    if "*" in cimd_hosts:
+        errors.append(
+            f"{prefix} CIMD_ALLOWED_HOSTS=* is not allowed in this mode: list "
+            "the MCP client hosts you trust (e.g. claude.ai,chatgpt.com)"
+        )
+
+    # Deferred: the upstream module pulls in the HTTP and template stack,
+    # which validating any other mode does not need. It is the one place the
+    # upstream names are spelled.
+    from nextcloud_mcp_server.auth.stateless_upstreams import (  # noqa: PLC0415
+        UPSTREAMS,
+        NcOAuth2Upstream,
+    )
+
     upstream = (settings.stateless_upstream or "").strip().lower()
-    if upstream not in STATELESS_UPSTREAMS:
+    if upstream not in UPSTREAMS:
         errors.append(
             f"{prefix} Invalid MCP_STATELESS_UPSTREAM: "
             f"'{settings.stateless_upstream}'. Valid values: "
-            f"{', '.join(STATELESS_UPSTREAMS)}"
+            f"{', '.join(UPSTREAMS)}"
         )
-    if upstream == "nc_oauth2" and not (
+    if upstream == NcOAuth2Upstream.name and not (
         settings.nc_oauth2_client_id and settings.nc_oauth2_client_secret
     ):
         errors.append(

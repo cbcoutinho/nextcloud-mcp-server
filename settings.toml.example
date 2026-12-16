@@ -138,7 +138,9 @@ enable_login_flow = true
 [login_flow_stateless]
 # Stateless OAuth 2.1 facade (ADR-045, docs/stateless-oauth.md). Requires
 # NEXTCLOUD_HOST, NEXTCLOUD_MCP_SERVER_URL, TOKEN_ENCRYPTION_KEY and
-# ALLOWED_MCP_CLIENTS (or CIMD_ALLOWED_HOSTS). No storage is used.
+# ALLOWED_MCP_CLIENTS (or CIMD_ALLOWED_HOSTS). No storage is used, so the
+# [default] token_storage_db is unset here (the mode refuses to start with it).
+token_storage_db = "@none"
 mcp_stateless_upstream = "login_flow_v2"  # or "nc_oauth2"
 stateless_access_token_ttl = 3600
 stateless_refresh_token_ttl = 2592000

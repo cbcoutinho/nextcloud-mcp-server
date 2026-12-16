@@ -38,6 +38,11 @@ result by redirect in the user's own browser and is not affected.
 example an intranet or a personal deployment. Details:
 [ADR-045, *Security*](ADR-045-stateless-oauth-facade.md#security).
 
+**Only list MCP clients you trust**, with either upstream. Nextcloud's grant
+page names this server, not the MCP client, so any allowed client can get a
+grant with one click. `CIMD_ALLOWED_HOSTS=*` is therefore refused in this
+mode; name the hosts (e.g. `claude.ai,chatgpt.com`).
+
 ## Configuration
 
 Required:
@@ -128,13 +133,22 @@ are not affected.
 
 ## Behind a reverse proxy
 
-The rate limits count per client IP, and the server takes the IP from the TCP
-connection, not from `X-Forwarded-For` (which any caller can forge). Behind a
-reverse proxy every request comes from the proxy, so each limit applies to the
-whole deployment: with the defaults, about four users can be connecting at the
-same moment (each connect page polls 30 times a minute). Raise
-`STATELESS_POLL_RATE_LIMIT` and `STATELESS_TOKEN_RATE_LIMIT` to fit, and
-rate-limit per client at the proxy instead.
+The rate limits count per client IP. Without further configuration that is
+the TCP peer, so behind a reverse proxy every request comes from the proxy and
+each limit applies to the whole deployment. Anyone, unauthenticated, can then
+use up the shared `/oauth/authorize` and `/oauth/token` budget and keep real
+users from connecting or refreshing for a minute at a time.
+
+Set `FORWARDED_ALLOW_IPS` to your proxy's address. The server then takes the
+client IP from the proxy's `X-Forwarded-For`, and each limit counts per real
+client again. Do not set it to `*` unless only the proxy can reach the server:
+otherwise any caller can forge the header and pick a new identity per
+request.
+
+If you cannot do that, rate-limit per client at the proxy and raise
+`STATELESS_POLL_RATE_LIMIT` and `STATELESS_TOKEN_RATE_LIMIT` to fit: with the
+defaults, about four users can be connecting at the same moment (each connect
+page polls 30 times a minute).
 
 ## Revocation
 

@@ -26,22 +26,42 @@ fi
 SERVER_URL="${STATELESS_NC_OAUTH2_MCP_SERVER_URL:-http://localhost:8007}"
 
 # Recreated on every start so a changed secret or URL always takes effect.
+# Written through the query builder, not OCA\OAuth2\Db\Client: that entity is
+# an Entity with setters up to Nextcloud 34 and a final class with public
+# properties from 35 on, while the oauth2_clients table is the same in both.
+# Removing the old row also drops its access tokens (oauth2_access_tokens);
+# the app passwords those tokens map to are left for the per-run container to
+# discard.
 php -r '
 require "/var/www/html/lib/base.php";
 $id = getenv("STATELESS_NC_OAUTH2_CLIENT_ID");
 $secret = getenv("STATELESS_NC_OAUTH2_CLIENT_SECRET");
-$mapper = \OCP\Server::get(\OCA\OAuth2\Db\ClientMapper::class);
-try {
-    \OCP\Server::get(\OCA\OAuth2\Service\ClientService::class)
-        ->deleteClient($mapper->getByIdentifier($id)->getId());
-} catch (\OCA\OAuth2\Exceptions\ClientNotFoundException $e) {
+$db = \OCP\Server::get(\OCP\IDBConnection::class);
+$crypto = \OCP\Server::get(\OCP\Security\ICrypto::class);
+
+$qb = $db->getQueryBuilder();
+$qb->select("id")->from("oauth2_clients")
+    ->where($qb->expr()->eq("client_identifier", $qb->createNamedParameter($id)));
+$old = $qb->executeQuery()->fetchOne();
+if ($old !== false) {
+    $qb = $db->getQueryBuilder();
+    $qb->delete("oauth2_access_tokens")
+        ->where($qb->expr()->eq("client_id", $qb->createNamedParameter((int)$old, \OCP\DB\QueryBuilder\IQueryBuilder::PARAM_INT)))
+        ->executeStatement();
+    $qb = $db->getQueryBuilder();
+    $qb->delete("oauth2_clients")
+        ->where($qb->expr()->eq("id", $qb->createNamedParameter((int)$old, \OCP\DB\QueryBuilder\IQueryBuilder::PARAM_INT)))
+        ->executeStatement();
 }
-$client = new \OCA\OAuth2\Db\Client();
-$client->setName("Nextcloud MCP Server (stateless, dev)");
-$client->setRedirectUri($argv[1]);
-$client->setClientIdentifier($id);
-$client->setSecret(bin2hex(\OCP\Server::get(\OCP\Security\ICrypto::class)->calculateHMAC($secret)));
-$mapper->insert($client);
+
+// Hashed exactly as ClientService::addClient does (hex HMAC via ICrypto).
+$qb = $db->getQueryBuilder();
+$qb->insert("oauth2_clients")->values([
+    "name" => $qb->createNamedParameter("Nextcloud MCP Server (stateless, dev)"),
+    "redirect_uri" => $qb->createNamedParameter($argv[1]),
+    "client_identifier" => $qb->createNamedParameter($id),
+    "secret" => $qb->createNamedParameter(bin2hex($crypto->calculateHMAC($secret))),
+])->executeStatement();
 ' "${SERVER_URL}/oauth/callback"
 
 echo "Stateless nc_oauth2 client ready: ${STATELESS_NC_OAUTH2_CLIENT_ID} (redirect ${SERVER_URL}/oauth/callback)"

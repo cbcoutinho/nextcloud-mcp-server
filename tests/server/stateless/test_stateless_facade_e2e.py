@@ -34,6 +34,7 @@ import anyio
 import httpx2
 import pytest
 from mcp import ClientSession
+from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
 from tests.conftest import create_mcp_client_session
 from tests.server.login_flow.conftest import _complete_login_flow_v2
@@ -95,7 +96,7 @@ async def _grant_nc_oauth2(page) -> None:
     confirm = page.get_by_role("dialog").get_by_role("textbox", name="Password")
     try:
         await confirm.wait_for(timeout=5000)
-    except Exception:  # noqa: BLE001 - no password confirmation this time
+    except PlaywrightTimeoutError:
         logger.info("No password confirmation dialog")
         return
     await confirm.fill(password)
@@ -155,13 +156,13 @@ async def _token(
     )
 
 
-async def _revoke(facade: Facade, token: str) -> int:
+async def _revoke(facade: Facade, token: str) -> None:
     async with httpx2.AsyncClient(timeout=30) as http:
         response = await http.post(
             f"{facade.base_url}/oauth/revoke",
             data={"token": token, "client_id": CLIENT_ID},
         )
-    return response.status_code
+    response.raise_for_status()
 
 
 async def _connect(browser, facade: Facade) -> dict[str, str]:
@@ -222,7 +223,17 @@ async def stateless_tokens(anyio_backend, browser, facade) -> AsyncIterator[dict
     yield tokens
     # Clean up the Nextcloud credential; also exercises /oauth/revoke with a
     # refresh token (the access token may have been rotated away by now).
-    assert await _revoke(facade, tokens["refresh_token"]) == 200
+    # Revoke answers 200 whatever happened (RFC 7009 §2.2), so check the
+    # effect: the refresh token no longer works.
+    await _revoke(facade, tokens["refresh_token"])
+    async with httpx2.AsyncClient(timeout=30) as http:
+        after = await _token(
+            http,
+            facade,
+            {"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"]},
+        )
+    assert after.status_code == 400, after.text
+    assert after.json()["error"] == "invalid_grant"
 
 
 @pytest.fixture
@@ -307,7 +318,7 @@ async def test_revoke_ends_access(anyio_backend, browser, facade):
     """
     tokens = await _connect(browser, facade)
 
-    assert await _revoke(facade, tokens["access_token"]) == 200
+    await _revoke(facade, tokens["access_token"])  # always 200; check the effect
 
     status = await _ping_until_401(facade, tokens["access_token"])
     async with httpx2.AsyncClient(timeout=30) as http:

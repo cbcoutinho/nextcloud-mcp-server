@@ -42,8 +42,11 @@
 <body>
 <main>
     <h1>Connect your Nextcloud account</h1>
-    <p>An application wants to access your Nextcloud through the MCP server.
-       Log in to Nextcloud and grant access in the window that opens.</p>
+    <p>An application wants to access your Nextcloud through the MCP server:</p>
+    <p><strong id="client-id">{{ client_id }}</strong><br>
+       returning to <strong id="redirect-host">{{ redirect_host }}</strong></p>
+    <p>Continue only if you started this from that application. Log in to
+       Nextcloud and grant access in the window that opens.</p>
     <p>
         <a id="connect" class="button" href="{{ login_url }}" target="_blank"
            rel="noopener noreferrer">Connect Nextcloud</a>

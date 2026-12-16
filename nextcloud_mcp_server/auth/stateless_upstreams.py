@@ -35,6 +35,7 @@ from nextcloud_mcp_server.auth.login_flow import LoginFlowV2Client
 from nextcloud_mcp_server.auth.sealed_tokens import TYP_LOGIN_FLOW, TokenSealer
 from nextcloud_mcp_server.config import Settings, get_nextcloud_ssl_verify
 from nextcloud_mcp_server.http import nextcloud_httpx_client
+from nextcloud_mcp_server.user_agent import APP_PASSWORD_NAME
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +114,8 @@ async def validate_credential(
         auth=credential_auth(scheme, login, cred),
     )
     if error is not None or not uid:
+        # _validate_nextcloud_credentials answers 401 for Nextcloud's 401 *and*
+        # 403 (a disabled account), 502 for everything transient.
         rejected = error is not None and error.status_code == 401
         raise UpstreamError("credential validation failed", rejected=rejected)
     return uid
@@ -159,6 +162,14 @@ def same_origin(a: str, b: str) -> bool:
         return False
 
 
+@dataclass(frozen=True)
+class ClientInfo:
+    """The validated MCP client an authorization is for, for display only."""
+
+    client_id: str
+    redirect_uri: str
+
+
 class StatelessUpstream(Protocol):
     """One source of per-user Nextcloud credentials.
 
@@ -173,7 +184,9 @@ class StatelessUpstream(Protocol):
     # Seconds the sealed authorization request must stay valid.
     state_ttl: int
 
-    async def begin(self, request: Request, sealed_state: str) -> Response:
+    async def begin(
+        self, request: Request, sealed_state: str, client: ClientInfo
+    ) -> Response:
         """Start the browser leg; ``sealed_state`` resumes it afterwards."""
         ...
 
@@ -215,8 +228,13 @@ class LoginFlowV2Upstream:
             public_host=self.public_host,
         )
 
-    async def begin(self, request: Request, sealed_state: str) -> Response:
+    async def begin(
+        self, request: Request, sealed_state: str, client: ClientInfo
+    ) -> Response:
         """Start a flow and serve the "connect Nextcloud" page.
+
+        The page names the MCP client and where it sends the result: Nextcloud's
+        grant page only names this server.
 
         The page holds the poll handle sealed together with the authorization
         request, so the poll route needs nothing from server memory.
@@ -224,9 +242,11 @@ class LoginFlowV2Upstream:
         try:
             # The user agent names the app password in Nextcloud's
             # "Devices & sessions" list.
-            init = await self._client().initiate(user_agent="Nextcloud MCP Server")
-        except (httpx2.HTTPError, ValueError) as exc:
-            logger.error("Stateless login flow: initiate failed: %s", exc)
+            init = await self._client().initiate(user_agent=APP_PASSWORD_NAME)
+        except (httpx2.HTTPError, ValueError):
+            # The initiate request carries no credential, so the traceback is
+            # safe to log.
+            logger.exception("Stateless login flow: initiate failed")
             return JSONResponse(
                 {
                     "error": "temporarily_unavailable",
@@ -244,7 +264,10 @@ class LoginFlowV2Upstream:
             ttl=LOGIN_FLOW_POLL_TTL,
         )
         html = TEMPLATES.get_template("stateless_connect.html").render(
-            login_url=init.login_url, poll_handle=handle
+            login_url=init.login_url,
+            poll_handle=handle,
+            client_id=client.client_id,
+            redirect_host=urlsplit(client.redirect_uri).hostname or "",
         )
         return HTMLResponse(
             html,
@@ -307,9 +330,29 @@ class LoginFlowV2Upstream:
             )
             raise UpstreamError("grant is for another server", rejected=True)
 
-        uid = await validate_credential(
-            self.nextcloud_host, "basic", result.login_name, result.app_password
-        )
+        try:
+            uid = await validate_credential(
+                self.nextcloud_host, "basic", result.login_name, result.app_password
+            )
+        except UpstreamError as exc:
+            # Nextcloud hands the result out exactly once: further polls are
+            # 404 (pending) until the flow expires. A retry cannot recover
+            # this grant, so end the login now, and delete the app password
+            # rather than leave it orphaned in the user's device list.
+            if not exc.rejected:
+                logger.warning(
+                    "Stateless login flow: Nextcloud unavailable right after "
+                    "the grant; discarding the app password"
+                )
+                await revoke_credential(
+                    self.nextcloud_host,
+                    "basic",
+                    result.login_name,
+                    result.app_password,
+                )
+            raise UpstreamError(
+                "granted app password not usable", rejected=True
+            ) from exc
         return UpstreamGrant(
             sub=uid,
             login=result.login_name,
@@ -363,7 +406,10 @@ class NcOAuth2Upstream:
         self.client_id = settings.nc_oauth2_client_id or ""
         self.client_secret = settings.nc_oauth2_client_secret or ""
 
-    async def begin(self, request: Request, sealed_state: str) -> Response:
+    async def begin(
+        self, request: Request, sealed_state: str, client: ClientInfo
+    ) -> Response:
+        del client  # Nextcloud's own pages follow; nothing of ours to show
         params = {
             "response_type": "code",
             "client_id": self.client_id,
@@ -470,11 +516,16 @@ class NcOAuth2Upstream:
         )
 
 
+# MCP_STATELESS_UPSTREAM values; the config validator checks against these.
+UPSTREAMS: dict[str, type[LoginFlowV2Upstream] | type[NcOAuth2Upstream]] = {
+    cls.name: cls for cls in (LoginFlowV2Upstream, NcOAuth2Upstream)
+}
+DEFAULT_UPSTREAM = LoginFlowV2Upstream.name
+
+
 def get_upstream(
     settings: Settings, sealer: TokenSealer
 ) -> LoginFlowV2Upstream | NcOAuth2Upstream:
-    """The upstream selected by ``MCP_STATELESS_UPSTREAM``."""
-    name = (settings.stateless_upstream or "login_flow_v2").strip().lower()
-    if name == "nc_oauth2":
-        return NcOAuth2Upstream(settings, sealer)
-    return LoginFlowV2Upstream(settings, sealer)
+    """The upstream selected by ``MCP_STATELESS_UPSTREAM`` (validated at startup)."""
+    name = (settings.stateless_upstream or DEFAULT_UPSTREAM).strip().lower()
+    return UPSTREAMS[name](settings, sealer)

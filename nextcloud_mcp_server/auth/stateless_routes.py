@@ -63,6 +63,7 @@ from nextcloud_mcp_server.auth.sealed_tokens import (
 )
 from nextcloud_mcp_server.auth.stateless_upstreams import (
     TEMPLATES,
+    ClientInfo,
     LoginFlowV2Upstream,
     NcOAuth2Upstream,
     UpstreamError,
@@ -274,6 +275,16 @@ def _cache_material(scheme: str, login: str, cred: str) -> bytes:
     return f"{scheme}\0{login}\0{cred}".encode()
 
 
+def _cache_material_of(payload: dict[str, Any]) -> bytes | None:
+    """Cache key of the credential in a sealed payload, if it carries one."""
+    scheme, login, cred = (payload.get(k) for k in ("scheme", "login", "cred"))
+    if not (
+        isinstance(scheme, str) and isinstance(login, str) and isinstance(cred, str)
+    ):
+        return None
+    return _cache_material(scheme, login, cred)
+
+
 class SealedTokenVerifier:
     """MCP ``TokenVerifier`` for sealed access tokens (ADR-045).
 
@@ -409,7 +420,11 @@ async def stateless_authorize(request: Request) -> Response:
         validated.client_id,
         facade.upstream.name,
     )
-    return await facade.upstream.begin(request, sealed_state)
+    return await facade.upstream.begin(
+        request,
+        sealed_state,
+        ClientInfo(validated.client_id, validated.redirect_uri),
+    )
 
 
 # ── /oauth/lf2/poll ────────────────────────────────────────────────────────
@@ -438,7 +453,7 @@ async def stateless_lf2_poll(request: Request) -> JSONResponse:
         return JSONResponse(
             {"error": "too_many_requests", "error_description": "Slow down"},
             status_code=429,
-            headers={"Retry-After": "5", **_NO_STORE},
+            headers={"Retry-After": str(_RATE_LIMIT_WINDOW), **_NO_STORE},
         )
 
     form = await request.form()
@@ -461,7 +476,8 @@ async def stateless_lf2_poll(request: Request) -> JSONResponse:
             logger.info("Stateless login flow failed: %s", exc)
             return _oauth_error(
                 "access_denied",
-                "Nextcloud did not grant access. Start again from your application.",
+                "The connection to Nextcloud could not be completed. "
+                "Start again from your application.",
             )
         logger.warning("Stateless login flow poll failed: %s", exc)
         return _oauth_error(
@@ -703,9 +719,19 @@ async def _token_refresh(
         # cannot be refreshed through the new upstream.
         return _oauth_error("invalid_grant", "Refresh token from another upstream")
 
+    # A refresh token whose credential Nextcloud just refused is not asked
+    # again: every refused check is a failed login at Nextcloud from this
+    # server's IP (see credential_is_valid). nc_oauth2 refresh tokens carry
+    # no credential to look up; Nextcloud's token endpoint is not throttled
+    # on a used refresh token the way logins are.
+    cached = _cache_material_of(payload)
+    if cached is not None and facade.credential_cache.is_rejected(cached):
+        return _oauth_error("invalid_grant", "Nextcloud no longer accepts this grant")
     try:
         grant = await facade.upstream.refresh(payload)
     except UpstreamError as exc:
+        if exc.rejected and cached is not None:
+            facade.credential_cache.reject(cached)
         if exc.rejected:
             logger.info(
                 "Stateless refresh: Nextcloud rejected the credential for %s",
@@ -779,12 +805,10 @@ async def stateless_revoke(request: Request) -> Response:
         # current upstream cannot speak for the old credential.
         logger.warning("Stateless revoke: token from another upstream ignored")
         return Response(status_code=200, headers=_NO_STORE)
-    if all(isinstance(payload.get(k), str) for k in ("scheme", "login", "cred")):
+    if (material := _cache_material_of(payload)) is not None:
         # Stop honouring it on this replica now, not when the cache entry ages
         # out; other replicas still take up to the cache TTL (ADR-045).
-        facade.credential_cache.forget(
-            _cache_material(payload["scheme"], payload["login"], payload["cred"])
-        )
+        facade.credential_cache.forget(material)
     try:
         await facade.upstream.revoke(payload)
     except KeyError:

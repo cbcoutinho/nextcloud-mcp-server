@@ -249,13 +249,18 @@ def _get_client_from_sealed_token(ctx: Context) -> NextcloudClient:
 
     access_token = get_access_token()
     facade = get_stateless_facade()
-    if facade is None or access_token is None:
+    if facade is None:
+        raise ValueError("Stateless facade not installed (wiring bug)")
+    if access_token is None:
         raise ValueError("No verified sealed access token on this request")
     payload = facade.verifier.unseal(access_token.token)
     if payload is None:
         # The auth middleware admitted the request, so this is a wiring bug,
         # not a user error. Fail closed.
-        raise ValueError("No verified sealed access token on this request")
+        raise ValueError(
+            "The verified access token did not unseal (wiring bug: verifier "
+            "and facade disagree)"
+        )
 
     user_id = payload["sub"]
     login = payload["login"]

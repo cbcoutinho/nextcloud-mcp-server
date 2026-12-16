@@ -45,7 +45,7 @@ payload:
 |---|---|
 | `v` | payload version (1) |
 | `typ` | `state`, `lf2`, `code`, `at` or `rt` |
-| `exp`, `iat` | checked by us (30 s clock skew), on top of Fernet's timestamp |
+| `exp`, `iat` | `exp` is the only expiry check (30 s clock skew); Fernet's own timestamp is not used (`decrypt` without `ttl`) |
 | `jti` | random id; single use of codes |
 | `aud` | `at`, `rt` and `code`, the types that carry a credential: `<NEXTCLOUD_MCP_SERVER_URL>/mcp` |
 | `cid` | the MCP client the token was issued to |
@@ -172,7 +172,10 @@ read-only working directory, confirmed the flow end to end for both upstreams
   account**: whoever holds it can unseal any token. Rotating it invalidates
   every token, and every user connects again.
 - Tokens, credentials and payloads never appear in logs, error messages,
-  spans or metrics; logs name the UID and the client id only.
+  spans or metrics; logs name the UID and the client id only. That includes
+  the `nextcloud_client` DEBUG request log, which now redacts
+  `Authorization` (keeping the scheme) and `Cookie`; it used to print the
+  header in full, in every mode.
 - `typ` is checked on every unseal, `aud` on every credential-bearing one
   (`at`, `rt`, `code`), so two deployments that share a key cannot accept
   each other's tokens.
@@ -193,11 +196,22 @@ read-only working directory, confirmed the flow end to end for both upstreams
   page, which names the requesting app ("Nextcloud MCP Server") but not the
   party that will receive the credential. This cannot be fixed in the facade:
   Login Flow v2 has no way to bind the grant to the initiating browser.
-  `nc_oauth2` is not affected, because its code returns by redirect to the
-  registered callback in the victim's own browser, and from there only to the
-  redirect URI sealed in the `state`. Hence: `login_flow_v2` remains the
-  default for intranet and single-tenant use, and `docs/stateless-oauth.md`
-  recommends `nc_oauth2` for deployments reachable from the internet. The same
+  `nc_oauth2` is not affected by *this* attack, because its code returns by
+  redirect to the registered callback in the victim's own browser, and from
+  there only to the redirect URI sealed in the `state`. Hence:
+  `login_flow_v2` remains the default for intranet and single-tenant use, and
+  `docs/stateless-oauth.md` recommends `nc_oauth2` for deployments reachable
+  from the internet.
+- **Both upstreams trust the MCP client list.** The facade has no consent
+  page of its own, and Nextcloud's grant page names this server, not the MCP
+  client. Whoever may act as an MCP client (its redirect URI is accepted) can
+  send a user a link to `/oauth/authorize` and receive the grant after one
+  click on Nextcloud's page, with either upstream. So the client list is the
+  trust boundary: `CIMD_ALLOWED_HOSTS=*`, which would make every website a
+  client, is refused in this mode, and the Login Flow v2 connect page names
+  the client id and the host the result returns to. A consent page of the
+  facade's own would need a session to bind it to; none exists by design. The
+  same
   property exists in the stored `login_flow` mode's provisioning link, where
   `grant_belongs_to_caller` can compare identities because the caller is
   already authenticated; the stateless facade has no prior identity to
@@ -207,9 +221,21 @@ read-only working directory, confirmed the flow end to end for both upstreams
   `/oauth/token` (30/min), configurable with
   `STATELESS_{AUTHORIZE,POLL,TOKEN}_RATE_LIMIT`. The IP is the TCP peer, not
   `X-Forwarded-For` (which callers can forge), so behind a reverse proxy each
-  limit applies to the whole deployment. One login polls 30 times a minute,
-  so the default poll limit allows about four concurrent logins behind a
-  proxy; size the limits for the expected load.
+  limit applies to the whole deployment, and anonymous requests can exhaust
+  the shared authorize/token budget. The fix is the existing
+  `FORWARDED_ALLOW_IPS` (uvicorn's trusted-proxy list), which makes the TCP
+  peer the real client again; the docs say so. Without it, one login polls 30
+  times a minute, so the default poll limit allows about four concurrent
+  logins behind a proxy.
+- `/oauth/revoke` accepts a token without `client_id` (RFC 7009 §2.1 lets
+  the server decide how a public client authenticates; there is no client
+  authentication here). Holding the token is the authorization; with a
+  `client_id`, a token of another client is ignored. It is not rate limited:
+  each call needs a valid token, and only its owner's grant is affected.
+- **A Login Flow v2 grant is handed out once.** If Nextcloud cannot confirm
+  the new app password right after the grant (an outage at that moment), the
+  poll ends the login with an error and deletes the app password rather than
+  leave it in the user's device list; the user starts again.
 - **Authorization codes** live 60 s and are single use through an in-memory
   `jti` set. With several replicas a code could in theory be redeemed once per
   replica; PKCE (the attacker also needs the verifier) and the 60 s window
@@ -271,6 +297,7 @@ read-only working directory, confirmed the flow end to end for both upstreams
   `mcp-stateless-oauth2` (`nc_oauth2`), whose Nextcloud OAuth2 client
   `app-hooks/before-starting/28-create-stateless-oauth2-client.sh` creates
   with per-run credentials.
-- `/api/v1/status` reports `auth_mode: login_flow_stateless` (Astrolabe only
-  displays the value); `/health/live` reports the coarse `mode: oauth`, as for
+- `/api/v1/status` reports `auth_mode: login_flow_stateless`. Astrolabe only
+  displays the value (`src/components/admin/AdminSettings.vue`, checked on
+  its master); `/health/live` reports the coarse `mode: oauth`, as for
   `login_flow`.

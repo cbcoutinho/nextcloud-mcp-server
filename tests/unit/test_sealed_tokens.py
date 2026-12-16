@@ -160,12 +160,69 @@ def test_tokens_fit_in_a_header(sealer):
 
 @given(st.text(max_size=300))
 def test_unseal_never_raises_anything_but_seal_error(token):
-    """Garbage from a client is always a SealError, never a crash."""
+    """Garbage from a client is always a SealError, never a crash.
+
+    Random text never decrypts, so this only reaches the Fernet check; the
+    property below covers everything after decryption.
+    """
     try:
         TokenSealer(KEY).unseal(token, typ=TYP_ACCESS, aud=AUD)
     except SealError:
         return
     pytest.fail("garbage was accepted")
+
+
+_json = st.recursive(
+    st.none()
+    | st.booleans()
+    | st.integers()
+    | st.floats()  # json.dumps writes NaN/Infinity, json.loads reads them
+    | st.text(max_size=20),
+    lambda inner: (
+        st.lists(inner, max_size=4)
+        | st.dictionaries(st.text(max_size=8), inner, max_size=4)
+    ),
+    max_leaves=12,
+)
+
+# Validly encrypted bodies: arbitrary JSON, non-JSON bytes, and payloads close
+# to a real one with single fields replaced, so the version/type/audience/
+# expiry checks each get exercised.
+_payloads = st.one_of(
+    _json.map(lambda v: json.dumps(v).encode()),
+    st.binary(max_size=64),
+    st.fixed_dictionaries(
+        {
+            "v": st.sampled_from([1, 1, 1, 2, "1", None]),
+            "typ": st.sampled_from([TYP_ACCESS, TYP_ACCESS, TYP_REFRESH, "x", None]),
+            "aud": st.sampled_from([AUD, AUD, "https://other/mcp", None, 1]),
+            "exp": st.one_of(
+                # Mostly near now, so the accepting branch is reached too.
+                st.integers(-120, 3600).map(lambda d: int(time.time()) + d),
+                st.integers(),
+                st.floats(),
+                st.text(max_size=5),
+                st.none(),
+            ),
+        }
+    ).map(lambda d: json.dumps(d).encode()),
+)
+
+
+@given(_payloads)
+def test_unseal_of_any_decryptable_body_raises_only_seal_error(raw):
+    """Behind a valid Fernet layer (a leaked key, an older release), the
+    payload checks still only ever raise SealError or return a dict whose
+    type, audience and expiry are the expected ones."""
+    token = Fernet(KEY).encrypt(raw).decode()
+    try:
+        payload = TokenSealer(KEY).unseal(token, typ=TYP_ACCESS, aud=AUD)
+    except SealError:
+        return
+    assert payload["typ"] == TYP_ACCESS
+    assert payload["aud"] == AUD
+    assert isinstance(payload["exp"], int)
+    assert payload["exp"] + CLOCK_SKEW_SECONDS >= time.time()
 
 
 def test_used_jti_set_is_single_use():

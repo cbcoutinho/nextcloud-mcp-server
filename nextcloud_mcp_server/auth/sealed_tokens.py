@@ -11,8 +11,9 @@ credential: it has to stay confidential, not merely tamper-evident.
 
 Every token carries a ``typ`` and is only accepted where that type is expected,
 so a refresh token can never be presented as an access token, a ``state`` never
-as a ``code``, and so on. ``exp`` is checked here, with a small clock-skew
-allowance, on top of Fernet's own timestamp check.
+as a ``code``, and so on. Expiry is the ``exp`` claim, checked here with a
+small clock-skew allowance. Fernet's own timestamp is not used for it:
+``decrypt`` is called without a ``ttl``, so this check is the only one.
 
 Never log a sealed token or a payload: both are credentials.
 """
@@ -77,6 +78,7 @@ class TokenSealer:
                 audience (when ``aud`` is given) or expired.
         """
         try:
+            # No ttl: expiry is the exp claim below, the only age check.
             raw = self._fernet.decrypt(token.encode("ascii"))
         except (InvalidToken, UnicodeEncodeError, ValueError, TypeError):
             raise SealError("invalid token") from None
@@ -115,7 +117,11 @@ class UsedJtiSet:
         self._used: dict[str, float] = {}
 
     def consume(self, jti: str, expires_at: float) -> bool:
-        """Mark ``jti`` used. Returns False if it already was."""
+        """Mark ``jti`` used. Returns False if it already was.
+
+        No lock: the check and the update run without an ``await`` between
+        them, so no other task can interleave on the event loop.
+        """
         now = time.time()
         if len(self._used) >= self._PRUNE_AT:
             self._used = {k: t for k, t in self._used.items() if t > now}

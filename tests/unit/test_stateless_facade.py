@@ -327,6 +327,17 @@ def test_authorize_serves_the_connect_page(lf2):
     assert "poll-tok" not in response.text
 
 
+def test_connect_page_names_the_client_and_where_it_returns(lf2):
+    """Nextcloud's grant page names only this server, so ours names the MCP
+    client and the host the result goes to (escaped)."""
+    _, challenge = _pkce()
+
+    response = lf2.client.get("/oauth/authorize", params=_authorize_params(challenge))
+
+    assert f'<strong id="client-id">{CLIENT_ID}</strong>' in response.text
+    assert '<strong id="redirect-host">127.0.0.1</strong>' in response.text
+
+
 def test_connect_script_is_served(lf2):
     response = lf2.client.get("/oauth/static/stateless_connect.js")
 
@@ -379,6 +390,23 @@ def test_poll_survives_a_nextcloud_hiccup(lf2, status):
     assert hiccup.status_code == 503
     assert hiccup.json()["error"] == "temporarily_unavailable"
     assert result["redirect"].startswith(f"{REDIRECT}?")
+
+
+def test_poll_does_not_strand_a_grant_nextcloud_cannot_confirm(lf2):
+    """Nextcloud hands the app password out once. If checking it fails
+    transiently, no later poll can recover it: end the login at once and
+    delete the app password instead of polling a dead flow for 20 minutes."""
+    _, challenge = _pkce()
+    page = lf2.client.get("/oauth/authorize", params=_authorize_params(challenge))
+    handle = _poll_handle(page.text)
+    lf2.nc.grant()
+    lf2.nc.ocs_status = 503
+
+    response = lf2.client.post("/oauth/lf2/poll", data={"s": handle})
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "access_denied"
+    assert lf2.nc.app_passwords == set()
 
 
 def test_poll_ends_on_an_expired_flow(lf2):
@@ -567,6 +595,35 @@ def test_refresh_after_revocation_in_nextcloud_is_invalid_grant(lf2):
 
     assert response.status_code == 400
     assert response.json()["error"] == "invalid_grant"
+
+
+@pytest.mark.parametrize("status", [401, 403])
+def test_refresh_of_a_refused_credential_is_invalid_grant(lf2, status):
+    """403 is a refusal too (a disabled account), not an outage: the client
+    must drop its tokens rather than retry for 30 days."""
+    verifier, challenge = _pkce()
+    tokens = _token(lf2, _lf2_code(lf2, challenge), verifier).json()
+    lf2.nc.ocs_status = status
+
+    response = _refresh(lf2, tokens["refresh_token"])
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid_grant"
+
+
+def test_refresh_remembers_a_refused_credential(lf2):
+    """A client retrying a dead refresh token must not cost a failed login at
+    Nextcloud per attempt (brute-force throttle, per IP of this server)."""
+    verifier, challenge = _pkce()
+    tokens = _token(lf2, _lf2_code(lf2, challenge), verifier).json()
+    lf2.nc.app_passwords.clear()
+
+    first = _refresh(lf2, tokens["refresh_token"])
+    checks = lf2.nc.calls.count("GET /ocs/v2.php/cloud/user")
+    second = _refresh(lf2, tokens["refresh_token"])
+
+    assert first.json()["error"] == second.json()["error"] == "invalid_grant"
+    assert lf2.nc.calls.count("GET /ocs/v2.php/cloud/user") == checks
 
 
 def test_refresh_during_nextcloud_outage_keeps_the_grant(lf2):

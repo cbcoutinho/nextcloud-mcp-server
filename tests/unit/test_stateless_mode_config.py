@@ -2,16 +2,19 @@
 ``get_app`` wiring, and that nothing touches the filesystem."""
 
 import os
+import shutil
+from pathlib import Path
 from typing import Any
 
 import pytest
 from cryptography.fernet import Fernet
 from starlette.testclient import TestClient
 
+from nextcloud_mcp_server import config as config_mod
 from nextcloud_mcp_server.auth import client_registry as registry_mod
 from nextcloud_mcp_server.auth import stateless_routes
 from nextcloud_mcp_server.auth.storage import RefreshTokenStorage
-from nextcloud_mcp_server.config import Settings, _reload_config
+from nextcloud_mcp_server.config import Settings, _reload_config, get_settings
 from nextcloud_mcp_server.config_validators import AuthMode, validate_configuration
 
 pytestmark = pytest.mark.unit
@@ -35,6 +38,35 @@ def _settings(**overrides) -> Settings:
 def clients(monkeypatch):
     monkeypatch.setenv("ALLOWED_MCP_CLIENTS", "claude-code")
     _reload_config()
+
+
+def test_settings_example_starts_in_this_mode(monkeypatch, tmp_path):
+    """The compose services mount settings.toml.example as /app/settings.toml;
+    a [default] key the mode forbids kept every stateless container from
+    starting."""
+    for name, value in {
+        "MCP_DEPLOYMENT_MODE": "login_flow_stateless",
+        "NEXTCLOUD_HOST": "http://nc.test",
+        "NEXTCLOUD_MCP_SERVER_URL": MCP,
+        "TOKEN_ENCRYPTION_KEY": KEY,
+        "ALLOWED_MCP_CLIENTS": "claude-code",
+    }.items():
+        monkeypatch.setenv(name, value)
+    # Dynaconf picks the loader by extension, hence the copy to ``.toml``.
+    path = tmp_path / "settings.toml"
+    shutil.copy(Path(__file__).parents[2] / "settings.toml.example", path)
+    dynaconf = config_mod._dynaconf
+    try:
+        dynaconf.SETTINGS_FILE_FOR_DYNACONF = [str(path)]
+        _reload_config()
+
+        mode, errors = validate_configuration(get_settings())
+    finally:
+        dynaconf.SETTINGS_FILE_FOR_DYNACONF = []
+        _reload_config()
+
+    assert mode == AuthMode.LOGIN_FLOW_STATELESS
+    assert errors == []
 
 
 def test_mode_is_detected_and_flag_derived(clients):
@@ -113,6 +145,17 @@ def test_cimd_alone_is_enough(monkeypatch):
     _, errors = validate_configuration(_settings())
 
     assert errors == []
+
+
+@pytest.mark.parametrize("hosts", ["*", "claude.ai, *"])
+def test_cimd_wildcard_is_refused(monkeypatch, hosts):
+    """No consent page names the MCP client, so every client must be named."""
+    monkeypatch.setenv("CIMD_ALLOWED_HOSTS", hosts)
+    _reload_config()
+
+    _, errors = validate_configuration(_settings())
+
+    assert any("CIMD_ALLOWED_HOSTS=*" in err for err in errors)
 
 
 def test_invalid_encryption_key(clients):
@@ -209,6 +252,62 @@ def test_get_app_mounts_the_facade_and_nothing_stateful(stateless_env):
 
     status = client.get("/api/v1/status").json()
     assert status["auth_mode"] == "login_flow_stateless"
+
+
+def test_mcp_accepts_a_sealed_access_token(stateless_env, monkeypatch):
+    """The positive side of the 401s above: a token the facade sealed passes
+    the SDK's bearer middleware and reaches the MCP handler. Without it, a
+    wiring change that rejects every token (e.g. resource validation against
+    an AccessToken.resource that carries the UID) would stay green here."""
+    from nextcloud_mcp_server.app import get_app  # noqa: PLC0415
+    from nextcloud_mcp_server.auth import stateless_upstreams  # noqa: PLC0415
+
+    checked: list[tuple[str, str]] = []
+
+    async def nextcloud_accepts(host, scheme, login, cred):
+        checked.append((scheme, login))
+        return "alice"
+
+    monkeypatch.setattr(stateless_routes, "validate_credential", nextcloud_accepts)
+    monkeypatch.setattr(stateless_upstreams, "validate_credential", nextcloud_accepts)
+
+    app = get_app()
+    with TestClient(app) as client:
+        facade = stateless_routes.get_stateless_facade()
+        assert facade is not None
+        tokens = facade.issue_tokens(
+            {
+                "up": "login_flow_v2",
+                "sub": "alice",
+                "login": "alice",
+                "scheme": "basic",
+            },
+            "app-password",
+            None,
+            None,
+            "claude-code",
+        )
+        response = client.post(
+            "/mcp",
+            headers={
+                "Authorization": f"Bearer {tokens['access_token']}",
+                "Accept": "application/json, text/event-stream",
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "unit", "version": "0"},
+                },
+            },
+        )
+
+    assert response.status_code == 200, response.text
+    assert "serverInfo" in response.text
+    assert checked == [("basic", "alice")]
 
 
 def test_get_app_and_lifespan_write_nothing(stateless_env, monkeypatch, tmp_path):
