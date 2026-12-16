@@ -10,7 +10,8 @@ plugin's `sar_redact` processor.
 Tracked on Deck board 12, card #1379. Reference key, as in ADR-043: `#N` is a
 Deck card, `PR #N` a GitHub pull request in this repo. A proof of concept ran
 on the dev stack (branch `poc/basket-workflow`); its measurements are quoted
-below.
+below. A second one, a file renaming plugin (#2371, branch `poc/rename-plugin`),
+tested whether the design holds for a workflow unlike SAR: see §1a.
 
 ## Context
 
@@ -85,13 +86,79 @@ The POC's workflows, as they would ship:
 | `sar` (SAR plugin) | Collecting ⇄ In review → Redacting → Ready for audit → Disclosed; Ready for audit → In review (rework); Collecting/In review → Withdrawn | `sar_redact` |
 
 ADR-041's `copy`, `move` and `nc_task` processors keep their design (resolve
-paths by file id at run time, `move` is destructive and needs elicitation).
+paths by file id at run time, `move` is destructive and needs an approval (§1a) or elicitation).
 They are added as transitions of the `basket` workflow when built.
 
 **Workflow versions.** A basket records its workflow's `id` and `version`. A
 new version may add states and transitions. It may only remove or rename a
 state with a `renamed: {old: new}` map. A basket whose state no longer exists
 loads read-only and can only be closed, rather than failing.
+
+### 1a. What a second workflow changed: renaming files
+
+The design above came from one workflow. To test it, a second plugin was built
+that shares as little with SAR as possible: pick files, propose a name for each
+from what the document says, review, rename, undo.
+
+| | SAR | Renaming |
+|---|---|---|
+| Files come from | searches, so the index | a folder; **no index needed** |
+| A run works on | the whole set (a name found in one document is redacted in all) | each file on its own |
+| A person decides | once per basket | once per file |
+| Result | a new archive | **existing files change** |
+| Page | the core Baskets page | its own |
+
+**What carried over unchanged:** the states, transitions and registration
+checks, locking a basket while a run works, background runs with the starter's
+credentials, per-item outcomes, history, and opening from Astrolabe's
+navigation. Astrolabe needed no change.
+
+**What the engine was missing.** These become part of §1:
+
+1. **Items carry `data`**: a workflow's proposal, the user's decision and the
+   result, per item. `basket_items` gains a `data` (JSON) column.
+2. **Two kinds of processor.** `run` gets the whole set, as before. `run_item`
+   handles one item, and the engine then owns concurrency, progress and turning
+   an error into that item's outcome. Renaming uses it for all three of its
+   processors. SAR keeps `run`, because its second pass needs the names found
+   by the first (§5a).
+3. **`in_place` transitions.** A transition that changes existing files is
+   refused unless the calling tool checked the user's approval. The generic
+   `basket_transition` cannot take one, so a model cannot either.
+4. **A workflow may name its own `page`.** The Baskets page still lists those
+   baskets, but leaves creating and processing them to that page. A template
+   designer or a table of editable names does not belong in a generic view.
+
+**Approving in-place changes without elicitation.** ADR-043 §4 refuses an
+in-place tool unless the client can elicit, which Astrolabe cannot. For a
+plugin's own page there is now a second route: a read-only tool returns the
+exact changes with a token bound to the user, the tool and a digest of those
+changes. It works once and expires after ten minutes. The tool that makes the
+changes computes the digest again under the basket's lock and refuses if it
+differs. Such tools are visible to the page only, and refused for a client that
+cannot show one.
+
+This proves that the caller was given exactly these changes moments ago. It does
+**not** prove that a person clicked: that rests on the host, which asks the user
+to confirm every write and keeps these tools from the model. All other in-place
+tools keep the elicitation rule.
+
+**What stays in the plugin:** the template model, reading fields with a chat
+model, the naming rules, duplicates, undo, and the designer. That is about 1,800
+lines, against about 400 added to core, of which only the engine changes above
+and two helpers (a file's text without the index, approvals) are general.
+
+**Measured on the dev stack**, with a small chat model through the embedding
+gateway: 8 one-page files read and named in 11 s, one of them a scan that went
+through OCR (6 s of that). Renaming and undoing 7 files took under 5 s each, and
+file ids did not change. Larger batches have not been measured.
+
+**What this says about plugins (ADR-044).** It supports them: renaming reuses
+the engine, ships its own page and settings, is off unless enabled, and leaves
+no code in core or Astrolabe. It also shows the cost: the plugin needed
+fourteen more names in `plugin_api`, each a promise to keep, and none of the
+four engine gaps showed while SAR was the only workflow. `plugin_api`
+should therefore not be declared stable on the strength of SAR alone.
 
 ### 2. Baskets live in the server's database, outputs in Nextcloud
 
@@ -105,7 +172,8 @@ baskets          id, owner_uid, name, workflow, workflow_version, state,
                  data (JSON), output_folder, archived_at,
                  created_*, updated_*, row_version
 basket_members   basket_id, principal_type (user|group), principal_id, role (viewer|editor)
-basket_items     basket_id, doc_type, doc_id, title, path, added_by, added_at   PK (basket_id, doc_type, doc_id)
+basket_items     basket_id, doc_type, doc_id, title, path, added_by, added_at,
+                 data (JSON)                                  PK (basket_id, doc_type, doc_id)
 basket_queries   basket_id, n, text, filters (JSON), hits, by, at
 basket_events    basket_id, at, by, transition, from_state, to_state
 basket_runs      basket_id, n, transition, processor, from_state, state,
@@ -198,7 +266,7 @@ core view `ui://nextcloud-mcp/baskets.html`, whose launch tool publishes
 | `basket_cancel` | record | Editors: ask the running processor to stop (§4a) |
 | `basket_archive` | record | Owner: archive or unarchive a basket in a final state (§4a) |
 | `basket_search` | read | Search, one row per document, marking hits already in the basket |
-| `basket_transition` | copy, or in_place when the processor is destructive | Take a transition. One with a processor runs in the background |
+| `basket_transition` | copy | Take a transition. One with a processor runs in the background. An `in_place` one is refused here: it needs an approval (§1a) |
 
 - **`effect="record"`** is new. It means the tool writes only server-side
   records the caller is allowed to change (basket rows), never a Nextcloud
@@ -270,7 +338,7 @@ Cancel (§4a) must be checked in both passes. Tracked as Deck #2282.
 
 ### 6. What a host must provide (Astrolabe)
 
-The POC found four host-side problems that the basket view makes visible.
+The POCs found five host-side problems that the basket view makes visible.
 They are Astrolabe's to fix (its ADR-0002), and they apply to every view:
 
 1. **Reuse MCP sessions and tokens across requests.** Each relayed call opens
@@ -284,6 +352,9 @@ They are Astrolabe's to fix (its ADR-0002), and they apply to every view:
    plugin page until the cache expired.
 4. **Name the view in its confirmation.** "The document viewer wants to…" is
    shown for every view. Honour `effect="record"` (§4) by not confirming.
+5. **Say what to do when access is missing.** A user who has not given the
+   server an app password sees "You no longer have access to this document" on
+   every plugin page, instead of being sent to the Astrolabe settings.
 
 ### 7. Migration from SAR cases
 
@@ -356,3 +427,9 @@ They are Astrolabe's to fix (its ADR-0002), and they apply to every view:
    even if every item failed, so the basket would move to "Ready for audit".
    Options: treat an all-failed run as failed, or require the failures to be
    acknowledged before disclosure.
+4. Whether renaming may also move files into folders named by a template, and
+   whether a template may run by itself on new files. Both were left out of the
+   POC: every batch is started and approved by hand.
+5. How a page picks a model. The renaming plugin takes it from a setting, since
+   the gateway's model list does not say which models support structured output
+   (#2372).
