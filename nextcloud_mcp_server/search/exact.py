@@ -47,6 +47,8 @@ MAX_EXACT_DOCUMENTS = 20_000
 MAX_EXACT_CHUNKS = 10 * MAX_EXACT_DOCUMENTS
 _SCROLL_PAGE = 1000
 _PAYLOAD = [
+    "user_id",
+    "owner_id",
     "doc_id",
     "doc_type",
     "title",

@@ -7,9 +7,13 @@ import anyio
 import httpx2
 import pytest
 from httpx2 import HTTPStatusError
+from qdrant_client.models import ScoredPoint
 
-from nextcloud_mcp_server.search import verification
-from nextcloud_mcp_server.search.algorithms import SearchResult
+from nextcloud_mcp_server.search import exact, verification
+from nextcloud_mcp_server.search.algorithms import (
+    SearchResult,
+    build_search_result_from_point,
+)
 from nextcloud_mcp_server.search.verification import (
     _verify_deck_cards,
     _verify_files,
@@ -51,6 +55,8 @@ def _make_result(
     chunk_index: int = 0,
     score: float = 0.9,
     metadata: dict | None = None,
+    user_id: str | None = None,
+    owner_id: str | None = None,
 ) -> SearchResult:
     # Mirror the producer-side stringification (scanner writes str(note["id"])
     # etc. into Qdrant payloads). Tests pass int literals for readability;
@@ -63,6 +69,8 @@ def _make_result(
         score=score,
         chunk_index=chunk_index,
         metadata=metadata,
+        user_id=user_id,
+        owner_id=owner_id,
     )
 
 
@@ -1509,8 +1517,8 @@ async def test_verify_search_results_no_eviction_when_disabled(mocker):
 
 
 @pytest.mark.unit
-async def test_verify_search_results_unknown_doc_type_passes_through(mocker, caplog):
-    """No verifier registered for doc_type → keep, log a warning."""
+async def test_verify_search_results_unknown_doc_type_keeps_own_only(mocker):
+    """No verifier registered for doc_type → keep only the caller's own."""
     spy_evict = mocker.AsyncMock()
     mocker.patch.object(verification, "delete_document_points", spy_evict)
     # Ensure no verifier for "calendar"
@@ -1520,35 +1528,125 @@ async def test_verify_search_results_unknown_doc_type_passes_through(mocker, cap
         clear=True,
     )
 
-    results = [_make_result(1, doc_type="calendar")]
+    results = [
+        _make_result(1, doc_type="calendar", user_id="alice"),
+        _make_result(2, doc_type="calendar", user_id="bob"),
+    ]
     client = SimpleNamespace(username="alice")
 
     kept, dropped_count = await verify_search_results(client, results)
 
-    assert len(kept) == 1
+    assert [r.id for r in kept] == ["1"]
     assert dropped_count == 0
     spy_evict.assert_not_awaited()
 
 
 @pytest.mark.unit
-async def test_verify_search_results_verifier_blowup_keeps_all(mocker):
-    """A verifier raising an unexpected exception must not silently drop results."""
+async def test_verify_search_results_verifier_blowup_keeps_own_only(mocker):
+    """A verifier crash keeps the caller's results and withholds the rest."""
     spy_evict = mocker.AsyncMock()
     mocker.patch.object(verification, "delete_document_points", spy_evict)
     note_verifier = mocker.AsyncMock(side_effect=RuntimeError("qdrant down"))
     mocker.patch.dict(verification._VERIFIERS, {"note": note_verifier}, clear=False)
 
     results = [
-        _make_result(1, doc_type="note"),
-        _make_result(2, doc_type="note"),
+        _make_result(1, user_id="alice", owner_id="alice"),
+        # Alice's document, first indexed by a user she shared it with.
+        _make_result(2, user_id="bob", owner_id="alice"),
+        _make_result(3, user_id="bob", owner_id="bob"),
+        _make_result(4),  # owner unknown
     ]
     client = SimpleNamespace(username="alice")
 
     kept, dropped_count = await verify_search_results(client, results)
 
     assert [r.id for r in kept] == ["1", "2"]
-    assert dropped_count == 0  # fail-open: nothing dropped
+    assert dropped_count == 0
     spy_evict.assert_not_awaited()
+
+
+_DOC_METADATA = {
+    "deck_card": {"board_id": 1, "stack_id": 2},
+    "mail_message": {"mailbox_id": 10},
+    "collective_page": {"collective_id": 5},
+}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("doc_type", sorted(get_supported_doc_types()))
+@pytest.mark.parametrize(
+    "error", [_http_error(503), _http_error(401), RuntimeError("connection reset")]
+)
+async def test_backend_error_withholds_other_users_documents(mocker, doc_type, error):
+    """Nextcloud failing must not expose a candidate from another user's corpus,
+    nor evict it. Covers every registered verifier."""
+    spy_evict = mocker.AsyncMock()
+    mocker.patch.object(verification, "delete_document_points", spy_evict)
+    failing = mocker.AsyncMock(side_effect=error)
+    client = SimpleNamespace(
+        username="alice",
+        notes=SimpleNamespace(get_note=failing),
+        deck=SimpleNamespace(get_card=failing),
+        news=SimpleNamespace(get_items=failing),
+        collectives=SimpleNamespace(get_pages=failing),
+        mail=SimpleNamespace(list_messages=failing),
+        webdav=SimpleNamespace(
+            get_tag_by_name=failing,
+            get_files_by_tag=failing,
+            find_files_by_ids=failing,
+        ),
+    )
+    metadata = _DOC_METADATA.get(doc_type)
+    results = [
+        _make_result(1, doc_type, metadata=metadata, user_id="alice"),
+        _make_result(2, doc_type, metadata=metadata, user_id="bob", owner_id="bob"),
+    ]
+
+    kept, dropped_count = await verify_search_results(client, results)
+
+    assert failing.await_count >= 1
+    assert [r.id for r in kept] == ["1"]
+    assert dropped_count == 0
+    spy_evict.assert_not_awaited()
+
+
+@pytest.mark.unit
+async def test_shared_note_files_check_error_withholds_other_users_note(mocker):
+    """Notes API 404, then the Files fallback fails: still unverified."""
+    spy_evict = mocker.AsyncMock()
+    mocker.patch.object(verification, "delete_document_points", spy_evict)
+    client = SimpleNamespace(
+        username="alice",
+        notes=SimpleNamespace(get_note=mocker.AsyncMock(side_effect=_http_error(404))),
+        webdav=SimpleNamespace(
+            file_accessible_by_id=mocker.AsyncMock(side_effect=_http_error(503))
+        ),
+    )
+    results = [_make_result(1, user_id="alice"), _make_result(2, user_id="bob")]
+
+    kept, _ = await verify_search_results(client, results)
+
+    assert [r.id for r in kept] == ["1"]
+    spy_evict.assert_not_awaited()
+
+
+@pytest.mark.unit
+def test_exact_search_fetches_the_ownership_fields():
+    """Without them every result looks like someone else's when a check fails."""
+    assert {"user_id", "owner_id"} <= set(exact._PAYLOAD)
+
+
+@pytest.mark.unit
+def test_search_result_carries_the_ownership_fields():
+    point = ScoredPoint(
+        id=1,
+        version=1,
+        score=0.5,
+        payload={"doc_id": "7", "user_id": "bob", "owner_id": "carol"},
+    )
+    result = build_search_result_from_point(point)
+    assert result is not None
+    assert (result.user_id, result.owner_id) == ("bob", "carol")
 
 
 @pytest.mark.unit

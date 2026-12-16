@@ -100,9 +100,9 @@ from nextcloud_mcp_server.search.algorithms import SearchResult
 # semaphore caps concurrent Nextcloud round-trips across all verifier types.
 #
 # - Definitive 403/404 → omit the id from the returned set (drop the result).
-# - Transient error (5xx, network, parse) → include the id (fail-open keep).
-# - Verifier crash → caught by the dispatcher and treated as transient
-#   (all results for that type are kept; logged distinctly).
+# - Transient error (5xx, network, parse) → include the id and mark the result
+#   unverified: kept only when it is the caller's own, withheld otherwise.
+# - Verifier crash → caught by the dispatcher and treated as transient.
 BatchVerifier = Callable[
     ["NextcloudClientProtocol", list[SearchResult], anyio.Semaphore],
     Awaitable[set[int | str]],

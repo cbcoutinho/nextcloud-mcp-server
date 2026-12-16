@@ -1601,10 +1601,12 @@ aware of:
   in the background on a lifespan-owned task group — fire-and-forget, does
   **not** block the search response. Eviction failures are logged but never
   propagated; the next query will re-verify and re-attempt (self-healing).
-- **Failure modes**: transient errors (5xx, network) keep results visible
-  (fail open) so a flaky link does not silently shrink result pages; only
-  *definitive* misses (404 / 403, or a file no longer in the tag set) drop them.
-  If the file tag REPORT itself errors, all file results are kept (fail open).
+- **Failure modes**: when access cannot be checked (5xx, 401, network, a failed
+  file tag REPORT), the caller's own documents stay visible. Documents that
+  belong to or were indexed by someone else are withheld until a later search can
+  check them, so shared results can be missing during a Nextcloud outage. Nothing
+  is evicted for a failed check; only *definitive* misses (404 / 403, or a file no
+  longer in the tag set) are dropped and evicted.
 
 If eviction ever needs to be disabled (debugging, benchmarking), the
 `evict_on_missing=False` keyword argument on `verify_search_results()` skips

@@ -228,6 +228,9 @@ class SearchResult:
         chunk_index: Zero-based index of this chunk in the document
         total_chunks: Total number of chunks in the document
         point_id: Qdrant point ID for batch vector retrieval (None if not from Qdrant)
+        user_id: User whose scan indexed the document (None if unknown)
+        owner_id: Owner of the document (None if unknown)
+        unverified: Set by a verifier that could not check access
     """
 
     id: str
@@ -263,6 +266,9 @@ class SearchResult:
     chunk_index: int = 0
     total_chunks: int = 1
     point_id: str | None = None
+    user_id: str | None = None
+    owner_id: str | None = None
+    unverified: bool = False
 
     def __post_init__(self):
         """Validate score is non-negative.
@@ -356,6 +362,8 @@ def build_search_result_from_point(
         chunk_index=point.payload.get("chunk_index", 0),
         total_chunks=point.payload.get("total_chunks", 1),
         point_id=str(point.id),
+        user_id=point.payload.get("user_id"),
+        owner_id=point.payload.get("owner_id"),
     )
 
 
