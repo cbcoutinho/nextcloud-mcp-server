@@ -29,7 +29,9 @@ with one fixed lifecycle (`open → processing → done → closed`), stored as
 `basket.json` in a Nextcloud folder.
 
 This ADR turns that into a building block for plugins: **a plugin declares a
-workflow, and core runs it**. Three things changed since ADR-041:
+workflow, and core runs it**. Core offers a library, not a feature: it has no
+basket tools, routes, pages or workflows of its own. What users and models see is
+always the plugin's, in the plugin's terms. Three things changed since ADR-041:
 
 1. **Workflows differ in their steps.** One needs a review before it runs,
    another an audit afterwards, a third can be undone. A fixed four-state
@@ -57,7 +59,7 @@ workflow, and core runs it**. Three things changed since ADR-041:
 ### 1. A workflow is declarative: states, transitions, processors
 
 ```
-Workflow   id, version, title, description, page?
+Workflow   id, version, title, description
            states:      [State(id, label, editable, final)]
            initial:     state id
            transitions: [Transition(id, label, sources, target, processor?,
@@ -94,26 +96,21 @@ Processor  id, title, item_types, options: [DataField], and one of
 - **`fields`** are the basket data a workflow needs at creation (a reference
   number, a person's name, a target folder). They are editable while the state is editable, and
   frozen otherwise. They are applied when a processor runs, as in ADR-041.
-- **`page`** names the plugin's own page, when creating and reviewing its baskets
-  needs more than the generic one. The generic page still lists them.
 - **Validation happens at registration**, so a malformed workflow (an unknown
   state, a processor without a running state, an exit from a final state, an
   unregistered processor) stops the server rather than failing at runtime.
-- **Registry.** Core registers the `basket` workflow and `tag` processor.
-  Plugins register theirs through `plugin_api.register_workflow` and
+- **Registry.** Plugins register theirs through `plugin_api.register_workflow` and
   `register_processor`, from their `register_tools` hook, so the plugin's
-  availability gates them.
+  availability gates them. Core registers none.
 
-Core's own workflow, and one a plugin could declare:
+An example, for a plugin whose result needs review and audit:
 
-| Workflow | States (→ transitions) | Processor |
-|---|---|---|
-| `basket` (core) | Collecting → Tagging → Done → Closed; Done → Collecting (reopen) | `tag` |
-| a plugin's, with review and audit | Collecting ⇄ In review → Processing → Ready for audit → Released; Ready for audit → In review (rework); Collecting/In review → Withdrawn | the plugin's own |
+| States (→ transitions) | Processor |
+|---|---|
+| Collecting ⇄ In review → Processing → Ready for audit → Released; Ready for audit → In review (rework); Collecting/In review → Withdrawn | Builds the result from the whole set |
 
-ADR-041's `copy`, `move` and `nc_task` processors keep their design (resolve
-paths by file id at run time, `move` is destructive and needs an approval (§1a) or elicitation).
-They are added as transitions of the `basket` workflow when built.
+ADR-041's `tag`, `copy`, `move` and `nc_task` processors are not part of core. A
+plugin can bring them when somebody needs them.
 
 **Workflow versions.** A basket records its workflow's `id` and `version`. A
 new version may add states and transitions. It may only remove or rename a
@@ -133,9 +130,10 @@ one that has since changed or moved on.
 
 - Tokens are rows in the database (`basket_approvals`, stored as a hash), so they
   work once across replicas too.
-- As tools, these calls are visible to the page only, and refused for a client
-  that cannot show one. The generic `basket_transition` never takes an approval,
-  so a model cannot either. A native page uses the same two steps over HTTP.
+- As tools, these calls are visible to the plugin's view only, and refused for a
+  client that cannot show one. Taking an `in_place` transition without a checked
+  approval is refused by the library, whichever tool asks. A native page uses the
+  same two steps over the plugin's routes.
 
 This proves that the caller was given exactly these changes moments ago. It does
 **not** prove that a person clicked: that rests on the host. All other in-place
@@ -246,46 +244,43 @@ A file store got sharing for free from folder shares. Here it is explicit:
   shared basket shares its title and path with the members, exactly as adding
   it to a shared case folder did. The view says so when a basket has members.
 
-### 4. Tools, views and capability
+### 4. The library, and what a plugin exposes
 
-One set of operations serves every caller. Each is a function that takes a user's
-client and returns a model. The tools below and the HTTP routes (§4b) are thin
-adapters over it: they check scopes, call it and map its errors. The tools are
-bound to the core view `ui://nextcloud-mcp/baskets.html`.
+Core offers operations through `plugin_api` (ADR-044 §5). Each takes the user's
+client and the workflow's id, and returns a model:
 
-| Tool | Effect | Purpose |
-|---|---|---|
-| `basket_home` | read | Your baskets and the workflows available (navigation launch) |
-| `basket_get` | read | One basket: a page of items (`items_total`), runs, events, possible transitions |
-| `basket_create` | record | Create, with the workflow's fields |
-| `basket_items` | record | Add/remove items, log the search they came from, edit fields |
-| `basket_add_from_search` | record | Add every hit of a search, server-side (§5) |
-| `basket_add_folder` | record | Add the files under a folder, server-side (§5) |
-| `basket_members` | record | Owner only: add/remove members |
-| `basket_cancel` | record | Editors: ask the running processor to stop (§4a) |
-| `basket_archive` | record | Owner: archive or unarchive a basket in a final state (§4a) |
-| `basket_search` | read | Search, one row per document, marking hits already in the basket |
-| `basket_transition` | copy | Take a transition. One with a processor runs in the background. An `in_place` one is refused here: it needs an approval (§1a) |
+| Operation | Purpose |
+|---|---|
+| `create_basket`, `list_baskets`, `get_basket`, `read_basket` | Create with the workflow's fields; list; read one page or all items |
+| `change_basket_items`, `change_basket` | Add and remove items, log searches, edit fields; a plugin's own change in one transaction |
+| `add_from_search`, `add_folder` | Add many documents, server-side (§5) |
+| `run_transition`, `cancel_run` | Take a transition, with a processor in the background; stop it (§4a) |
+| `archive_basket` | Hide or show a finished basket (§4a) |
+| `mint_approval` | Approve changes to existing files (§1a) |
 
-- **`effect="record"`** is new. It means the tool writes only server-side
-  records the caller is allowed to change (basket rows), never a Nextcloud
-  file. It sets `read_only_hint=false`. A host **may run it without asking**,
-  unlike `copy` and `in_place`. This is what moving baskets out of Nextcloud
-  files buys: the POC's view had to batch every add behind one confirmation
-  dialog, because each add rewrote a file.
-- **`basket_transition` is `copy`**, because an effect is fixed per tool and some
-  transitions write files. An embedded view therefore confirms every transition.
-  A native page knows which one it takes, and confirms only those that declare
-  `confirm`.
-- **Capability.** `GET /api/v1/status` advertises `basket_workflows` (a list of
-  ids). Astrolabe uses it to decide
-  whether to show its basket pages (§4b).
-- **HTTP routes.** The same operations are served under `/api/v1/baskets`, for
-  native pages (§4b).
+- **Scoped to the plugin's workflow.** An operation finds only baskets of the
+  workflow it is given. One plugin's tools therefore never reach another's
+  baskets, even with a valid id.
+- **The plugin owns everything above it**: its MCP tools, its routes, its view,
+  its scopes, and the words for them. A user works with a case, a batch or a
+  request, not with a basket. A model sees a few tools that fit the job instead
+  of a generic set whose meaning depends on an id.
+- **No tools or routes in core.** A generic surface would let a model move any
+  plugin's work on without that plugin's rules, and would put a second,
+  vaguer way to do everything in every client's tool list.
+- **`effect="record"`** is new, for a plugin's tools that write only server-side
+  records the caller is allowed to change (basket rows), never a Nextcloud file.
+  It sets `read_only_hint=false`. A host **may run it without asking**, unlike
+  `copy` and `in_place`. This is what moving baskets out of Nextcloud files buys:
+  the POC's view had to batch every add behind one confirmation dialog, because
+  each add rewrote a file. An effect is fixed per tool, so a plugin whose
+  transitions differ splits them over tools.
+- **Capability.** No new status field. `<name>_available` in `/api/v1/status` and
+  the tool listing already say whether a plugin is there.
 
 ### 4a. Cancelling runs, archiving baskets
 
-- **Cancel is cooperative.** `basket_cancel` sets `cancel_requested_at`, and the
+- **Cancel is cooperative.** `cancel_run` sets `cancel_requested_at`, and the
   processor checks it between items (`report.cancelled()`). The run ends as
   `cancelled`, the basket returns to the state it came from, and the items not
   reached get no outcome. A processor that builds one output from the whole set
@@ -293,9 +288,8 @@ bound to the core view `ui://nextcloud-mcp/baskets.html`.
   processor that ignores the flag is stopped by the stale-run
   rule, as if it had crashed.
 - **Archiving hides a finished basket.** It is allowed only in a final state.
-  `basket_home` leaves archived baskets out unless asked
-  (`include_archived=true`), and the view has a filter for them. Archived
-  baskets are read-only. Unarchiving restores them unchanged. Archiving
+  `list_baskets` leaves archived baskets out unless asked
+  (`include_archived=true`). Archived baskets are read-only. Unarchiving restores them unchanged. Archiving
   touches no Nextcloud files and deletes nothing. Retention (deleting old
   baskets) is a separate decision.
 
@@ -314,7 +308,7 @@ page a user works in all day, it is not.
 |---|---|---|
 | Good for | One step with a clear result: open a document, review one proposal, pick from a short list | Lists and tables over many items, several screens, anything that needs navigation, deep links, the file picker or sharing |
 | Reached from | A chat, or inside a native page | The host's menu |
-| Calls | MCP tools | HTTP routes |
+| Calls | The plugin's MCP tools | The plugin's HTTP routes |
 | Ships with | The plugin | The host |
 | Works in other MCP clients | Yes | No |
 
@@ -322,18 +316,17 @@ Rules that keep the two from drifting apart:
 
 1. **Logic lives in the operation**, never in a tool, a route or a page. Scope
    checks, approvals (§1a) and refusals are the same on both paths.
-2. **Every operation is available as a tool**, except the approved in-place calls
-   (§1a). A native page is never the only way to do something.
-3. **Native pages are generic.** A host renders baskets from the workflow's
-   declaration: its states, transitions, fields, items and runs. It holds no
-   code for a particular plugin, so a plugin can add a workflow without a host
-   release.
-4. **What a plugin alone understands is an embedded view**, opened by the native
-   page with the basket and item it concerns. Views therefore stay small enough
-   to be composed.
-5. **Routes are a contract.** Those a host calls are versioned under `/api/v1`,
-   advertised in `/api/v1/status`, and covered by Pact on both sides. A host
-   falls back to the embedded view when a server does not advertise them.
+2. **Everything a native page can do is also possible through the plugin's tools
+   or view**, so no host is required.
+3. **A native page is a host's choice, for one plugin.** The plugin works in every
+   host through its view. A host that wants a deeper integration may build pages
+   for it, over the plugin's routes, and shows them only when the server says the
+   plugin is available. Otherwise it offers the view.
+4. **Routes are a contract.** A plugin's routes live under `/api/v1/<plugin>/`.
+   Those a host calls are covered by Pact on both sides, and follow the plugin's
+   deprecation rules (ADR-044 §7).
+5. **Views stay composable.** A step that only the plugin understands is a small
+   view of its own, so a native page can open it with the item it concerns.
 
 Where exactly the line falls for each screen is still being explored (*Open
 questions*).
@@ -342,16 +335,16 @@ questions*).
 
 The view must never be the pipe that thousands of item ids go through.
 
-- **`basket_add_from_search(basket_id, query, filters, max)`** runs the search
-  on the server and adds every hit, logging the query, its filters and its hit
+- **`add_from_search(workflow, basket_id, query, folders)`** runs the search
+  on the server and adds every hit, logging the query, its folders and its hit
   count. With `algorithm="exact"`, search returns every matching document
   (up to `MAX_EXACT_DOCUMENTS`, 20,000, and says when it was cut), so
   "everything mentioning this name" is one call.
-- **`basket_add_folder(basket_id, path, recursive, mime_types)`** adds the
+- **`add_folder(workflow, basket_id, path, recursive)`** adds the
   files under a folder (WebDAV SEARCH by path prefix), logged as a query
   (`folder: <path>`).
 - **Limits:** `BASKET_MAX_ITEMS` defaults to 10,000 (ADR-041 had 2,000; the
-  file store was the reason). Both bulk tools report how many they added,
+  file store was the reason). Both report how many they added,
   skipped as duplicates, and left out at the cap.
 
 ### 5a. Large runs (follow-up, not in this ADR's first cut)
@@ -410,15 +403,16 @@ workflow. The plugin that owns it does the move. Core knows nothing about it:
 - The feature's old tools and routes stay for one minor version after that,
   logging a deprecation warning on use, then go under a `BREAKING CHANGE:`
   footer (ADR-044 §7).
-- A host's UI for the old feature gives way to the generic pages (§4b) when
-  `basket_workflows` lists the workflow.
+- Better still, the old tools and routes keep their names and shapes and work on
+  the basket instead. A host's existing pages then need no change (§4b).
 
 ## Alternatives considered
 
 | Option | Why not |
 |---|---|
 | **MCP App views as the only plugin UI** (ADR-044 §1) | Everything a host already does well (navigation, file picking, sharing, large tables) has to be rebuilt inside a sandboxed frame, and each action is a relayed call (§4b) |
-| **A native page per plugin in Astrolabe** | Ties every plugin to an Astrolabe release, and puts private plugins' code in a public app |
+| **Native pages as the only UI** | Ties every plugin to a host's release, and it works in no other MCP client |
+| **Generic basket tools, routes and pages in core** (this ADR's first draft) | Bypasses the plugin that knows the rules, speaks of baskets where users speak of cases or batches, and adds tools to every client that no job needs (§4) |
 | **Keep `basket.json` in Nextcloud** (ADR-041) | The measurements above. Paging, concurrent edits, multi-replica locking and run recovery all fight the store. Its one real advantage, sharing through folder shares, is kept for outputs and replaced for baskets by §3 |
 | **A fixed lifecycle plus pluggable processors** (ADR-041) | Can't express review, audit or undo steps. Every new process would need its own type |
 | **Baskets in Astrolabe's tables in Nextcloud's database** | Native Nextcloud sharing and data residency, but MCP clients would need Astrolabe installed to use baskets, and core would depend on an app. That inverts ADR-044 |
@@ -426,14 +420,13 @@ workflow. The plugin that owns it does the move. Core knows nothing about it:
 
 ## Consequences
 
-- Astrolabe carries no code for a particular plugin. It may carry generic basket
-  pages, driven by the workflow's declaration, and it embeds views for the rest.
-  The same operations serve Claude and other MCP clients as tools.
+- Core gains a library and tables, and no new surface. Every tool, route and page
+  over a basket is a plugin's.
 - Two ways to reach an operation means two adapters to keep in step. Keeping all
   logic below them (§4b) is what makes that affordable.
 - A new kind of collect-then-act process is a workflow declaration and
-  possibly a processor, in core or a plugin. It is not a new storage format, API
-  or UI.
+  possibly a processor, plus the plugin's tools. It is not a new storage format or
+  run engine.
 - Baskets require a persistent database, and Postgres when replicated. That
   is a new requirement for single-user deployments that want baskets.
 - Sharing is now the server's to implement and test (§3), including group
@@ -449,16 +442,15 @@ workflow. The plugin that owns it does the move. Core knows nothing about it:
   member roles), and the run engine with a fake processor (success and
   failure paths, a run that ends after its basket moved on).
 - **Integration** against a real Nextcloud and Postgres: create → bulk add →
-  transition with `tag` → outcomes; sharing with a second user and a group;
+  transition with a test processor → outcomes; sharing with a second user and a group;
   run-as-starter refusing an item the starter cannot read; the audit snapshot
   written to the output folder.
-- **Contract:** Astrolabe's consumer pact covers every `/api/v1/baskets` route it
-  calls, verified by this server. A view's calls go through Astrolabe's generic
-  relay, which is already pacted (ADR-043 §9A). The `nextcloud-mcp-server-mcp` provider
-  verification gains states for the basket tools Astrolabe's pact uses. The
-  Astrolabe navigation e2e is tracked on board 11, card #2281.
-- The routes and tools ship with these tests in the pull requests that add them
-  (#1379). This ADR adds none.
+- **Contract:** belongs to each plugin: the routes a host calls have a consumer
+  pact there and are verified here. A view's calls go through Astrolabe's generic
+  relay, which is already pacted (ADR-043 §9A). Core adds no surface to pact.
+- **Each plugin** ships its tools and routes with their tests in the pull request
+  that adds them. This ADR adds none. The Astrolabe navigation e2e is tracked on
+  board 11, card #2281.
 
 ## Resolved questions
 
@@ -474,9 +466,7 @@ workflow. The plugin that owns it does the move. Core knows nothing about it:
 
 1. When the parallel-run work (§5a) is needed, and whether it stays on one
    replica or goes to the worker queue.
-2. Which screens are native and which are embedded (§4b). The starting point is a
-   native basket list and item table, with the document viewer and a plugin's own
-   review steps embedded. This is to be settled together with the contract
-   between Astrolabe and the server.
+2. For each plugin, which screens are native and which are embedded (§4b). This is
+   settled per plugin, with the contract for its routes.
 3. Whether a workflow may start by itself, for example on new files. For now
    every run is started by a person.

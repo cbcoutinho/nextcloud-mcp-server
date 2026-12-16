@@ -63,7 +63,8 @@ can be written, shipped and installed on its own.
 
 ## Decision drivers
 
-- **Hosts need no per-plugin code.** A server with more plugins offers more UI
+- **Hosts need no per-plugin code** to offer a plugin, though one may add its own
+  pages for it. A server with more plugins offers more UI
   without a host release. This is what makes an add-on shippable on its own
   schedule, and what lets other people build on the core.
 - **One mechanism for every plugin.** Plugins in this repository, in other
@@ -86,10 +87,11 @@ following every rule of ADR-043 (the portable contract §3, the namespaced keys
 §4, the payload rules §5, the fallbacks §6). A host needs no code for it: no
 plugin-specific panels, and no plugin-specific REST to proxy.
 
-Not every screen has to be a view. A host may also render **generic** native
-pages for what a plugin declares, over core's HTTP routes, and open the plugin's
-views from them. ADR-046 §4b defines this for basket workflows, and when each
-kind of UI fits. Either way, the host holds no code for a particular plugin.
+The view is what makes a plugin usable in every host. It does not have to be the
+only UI. A plugin may also offer its own HTTP routes (§2), and a host may build
+native pages on them where an embedded view falls short. That is the host's
+choice and the host's code. ADR-046 §4b says when each kind fits, and keeps the
+two in step.
 
 ### 2. The Plugin protocol
 
@@ -123,9 +125,9 @@ kind of UI fits. Either way, the host holds no code for a particular plugin.
   false. Validation fails startup only for a plugin the operator turned on with
   settings that don't hold together. Installing a plugin therefore never breaks
   a deployment that doesn't use it.
-- **Routes are optional.** A plugin whose UI is views, or whose workflow is shown
-  on a host's generic pages, needs none: those use core's routes. `routes()` is
-  for integrations that are not MCP clients.
+- **Routes are optional.** A plugin whose UI is views needs none. `routes()` is
+  for callers that are not MCP clients: a host's native pages, or another
+  integration. They live under `/api/v1/<name>/`.
 
 ### 3. Hosts discover entry points from the listing: `nextcloud-mcp/launch`
 
@@ -301,8 +303,8 @@ Per `docs/testing.md`, each check in the cheapest tier that catches it:
 
 ## Consequences
 
-- Hosts gain any plugin's UI without a release, and hold no code for a
-  particular plugin.
+- Hosts gain any plugin's UI without a release. Native pages for one plugin are an
+  addition a host may choose, never a requirement.
 - Contributors get `plugins/`, and others their own repositories, for features
   that don't belong in core.
 - `plugin_api` becomes a public contract: renaming a helper it exports is now a
