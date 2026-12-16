@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import importlib
 import json
 import logging
@@ -73,6 +72,7 @@ from nextcloud_mcp_server.auth.browser_oauth_routes import (
     oauth_logout,
 )
 from nextcloud_mcp_server.auth.client_registration import ensure_oauth_client
+from nextcloud_mcp_server.auth.credential_cache import ValidatedCredentialCache
 from nextcloud_mcp_server.auth.oauth_routes import (
     oauth_as_metadata,
     oauth_authorize,
@@ -860,29 +860,26 @@ class BasicAuthMiddleware:
     fail closed.
 
     The credentials are NOT stored persistently. A successful check is
-    remembered for ``_VALID_TTL`` seconds, keyed by a hash of the header, so
-    each request doesn't cost a Nextcloud round-trip. Failures are not cached:
+    remembered for the cache TTL (``ValidatedCredentialCache``, 60 s), keyed
+    by a hash of the header, so each request doesn't cost a Nextcloud
+    round-trip. Failures are not cached:
     a negative cache only dedupes an identical bad header, not varied guesses,
     and before this check every bad tool call already reached Nextcloud, whose
     brute-force protection remains the throttle.
     """
 
-    # ponytail: a revoked password stays accepted for up to this long; lower it
-    # if revocation latency matters more than one OCS call per request.
-    _VALID_TTL = 60.0
-    _PRUNE_AT = 256
-
     def __init__(self, app: ASGIApp):
         self.app = app
-        self._validated: dict[bytes, float] = {}
+        # ponytail: a revoked password stays accepted for up to the cache TTL;
+        # lower it if revocation latency matters more than one OCS call per
+        # request.
+        self._cache = ValidatedCredentialCache()
 
     async def _verify(
         self, auth_header: bytes, username: str, password: str
     ) -> JSONResponse | None:
         """Return ``None`` if the credential is valid, else the error response."""
-        key = hashlib.sha256(auth_header).digest()
-        now = time.monotonic()
-        if self._validated.get(key, 0.0) > now:
+        if self._cache.is_fresh(auth_header):
             return None
 
         _, error = await _validate_nextcloud_credentials(
@@ -894,10 +891,7 @@ class BasicAuthMiddleware:
         if error is not None:
             return error
 
-        # Drop expired entries so the map is bounded by recently-active users.
-        if len(self._validated) >= self._PRUNE_AT:
-            self._validated = {k: t for k, t in self._validated.items() if t > now}
-        self._validated[key] = now + self._VALID_TTL
+        self._cache.remember(auth_header)
         return None
 
     async def __call__(
