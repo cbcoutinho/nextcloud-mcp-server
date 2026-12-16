@@ -184,6 +184,7 @@ jobs:
           - "keycloak"
           - "ldap"
           - "login-flow-ldap"
+          - "stateless"
           - "subpath"
         # The subfolder (/nextcloud) lane (GH #2100) runs on one version only.
         exclude:
@@ -214,7 +215,7 @@ jobs:
           # Mode-specific properties
           - mode: single-user
             profile: single-user
-            markers: "(smoke and not keycloak and not login_flow and not multi_user_basic and not ldap and not login_flow_ldap) or (integration and not keycloak and not login_flow and not multi_user_basic and not ldap and not login_flow_ldap)"
+            markers: "(smoke and not keycloak and not login_flow and not multi_user_basic and not ldap and not login_flow_ldap and not stateless) or (integration and not keycloak and not login_flow and not multi_user_basic and not ldap and not login_flow_ldap and not stateless)"
             wait-port: 8000
             mcp-internal-url: "http://mcp:8000"
             needs-playwright: false
@@ -288,6 +289,17 @@ jobs:
             markers: "login_flow_ldap"
             wait-port: 8004
             mcp-internal-url: "http://mcp-login-flow:8004"
+            needs-playwright: true
+            extra-args: ""
+
+          # Stateless OAuth facade (ADR-045): mcp-stateless (8006) runs with a
+          # read-only root filesystem and no volume; Login Flow v2 needs a
+          # browser.
+          - mode: stateless
+            profile: stateless
+            markers: "stateless"
+            wait-port: 8006
+            mcp-internal-url: ""
             needs-playwright: true
             extra-args: ""
 

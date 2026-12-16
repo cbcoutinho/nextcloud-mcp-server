@@ -392,6 +392,10 @@ async def get_server_status(request: Request) -> JSONResponse:
         auth_mode = "oauth"
     elif mode == AuthMode.MULTI_USER_BASIC:
         auth_mode = "multi_user_basic"
+    elif mode == AuthMode.LOGIN_FLOW_STATELESS:
+        # Its own value, not "oauth": this mode has no authenticated
+        # management API for Astrolabe to call (ADR-045).
+        auth_mode = "login_flow_stateless"
     elif mode == AuthMode.SINGLE_USER_BASIC:
         auth_mode = "basic"
     else:

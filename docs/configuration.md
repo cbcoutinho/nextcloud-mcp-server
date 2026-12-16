@@ -32,13 +32,14 @@ Then choose your deployment mode:
 
 ## Deployment Mode Selection
 
-The server supports three deployment modes. See [Authentication](authentication.md) for the full comparison and [Login Flow v2](login-flow-v2.md) for the recommended multi-user setup.
+The server supports four deployment modes. See [Authentication](authentication.md) for the full comparison and [Login Flow v2](login-flow-v2.md) for the recommended multi-user setup.
 
 | Mode | When to use |
 |------|-------------|
 | `single_user_basic` | Personal use, dev — credentials in env vars |
 | `multi_user_basic` | Internal deployments — clients send credentials via `Authorization: Basic` header |
 | `login_flow` | Hosted / OAuth-based MCP clients (claude.ai, Astrolabe Cloud) — recommended for multi-user |
+| `login_flow_stateless` | MCP hosts that store their users' OAuth tokens (LibreChat) — no database, no volume |
 
 You can declare the mode explicitly:
 
@@ -139,6 +140,34 @@ NEXTCLOUD_PUBLIC_ISSUER_URL=https://your.nextcloud.instance.com
 > [issue #907](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/907).
 
 See [Login Flow v2](login-flow-v2.md) for full setup, scope reference, and troubleshooting.
+
+---
+
+## Stateless OAuth Mode
+
+OAuth 2.1 towards the MCP client, one browser step to Nextcloud, and no
+server-side storage: the Nextcloud credential is sealed into the tokens the
+client keeps ([ADR-045](ADR-045-stateless-oauth-facade.md)).
+
+```dotenv
+MCP_DEPLOYMENT_MODE=login_flow_stateless
+NEXTCLOUD_HOST=https://your.nextcloud.instance.com
+NEXTCLOUD_MCP_SERVER_URL=https://mcp.example.com
+TOKEN_ENCRYPTION_KEY=<fernet key>
+ALLOWED_MCP_CLIENTS=<client_id>|<redirect URI>
+```
+
+| Variable | Required | Description |
+|----------|----------|-------------|
+| `MCP_STATELESS_UPSTREAM` | Optional (default `login_flow_v2`) | `login_flow_v2` (app password) or `nc_oauth2` (Nextcloud's OAuth 2.0 clients) |
+| `STATELESS_ACCESS_TOKEN_TTL` | Optional (default `3600`) | Access token lifetime in seconds, at least 60 |
+| `STATELESS_REFRESH_TOKEN_TTL` | Optional (default `2592000`) | Refresh token lifetime in seconds, at least 60 |
+| `NC_OAUTH2_CLIENT_ID` / `NC_OAUTH2_CLIENT_SECRET` | With `nc_oauth2` | The OAuth 2.0 client registered in Nextcloud for `<NEXTCLOUD_MCP_SERVER_URL>/oauth/callback` |
+
+`TOKEN_STORAGE_DB`, `DATABASE_URL`, semantic search, background operations,
+webhooks, `NEXTCLOUD_USERNAME`/`_PASSWORD`, the OIDC client settings and
+`ENABLE_DCR=true` are rejected in this mode. See
+[Stateless OAuth](stateless-oauth.md) for setup and key handling.
 
 ---
 

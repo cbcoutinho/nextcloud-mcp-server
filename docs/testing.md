@@ -343,7 +343,7 @@ EOF
 # The single-user lane, as CI runs it
 docker compose --profile single-user --profile mail --profile qdrant up --build -d
 bash scripts/provision-greenmail-account.sh admin admin@example.org
-uv run pytest -m "integration and not keycloak and not login_flow and not multi_user_basic and not ldap and not login_flow_ldap" \
+uv run pytest -m "integration and not keycloak and not login_flow and not multi_user_basic and not ldap and not login_flow_ldap and not stateless" \
   -n 4 --dist loadfile
 ```
 

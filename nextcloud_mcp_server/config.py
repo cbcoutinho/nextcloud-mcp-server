@@ -152,6 +152,12 @@ _DEFAULTS: dict[str, Any] = {
     # Empty = CIMD disabled; "*" = any publicly routable host. See auth/cimd.py.
     "cimd_allowed_hosts": "",
     "enable_dcr": False,
+    # Stateless OAuth facade (MCP_DEPLOYMENT_MODE=login_flow_stateless, ADR-045).
+    "mcp_stateless_upstream": "login_flow_v2",
+    "stateless_access_token_ttl": 3600,
+    "stateless_refresh_token_ttl": 2592000,
+    "nc_oauth2_client_id": None,
+    "nc_oauth2_client_secret": None,
     # Container-runtime / webhook self-URL overrides (local-dev docker-compose).
     "docker_container": False,
     "nextcloud_mcp_service_name": "mcp",
@@ -781,6 +787,10 @@ _dynaconf = Dynaconf(
         Validator("INGEST_TRANSIENT_MAX_ATTEMPTS", gte=1),
         Validator("INGEST_RECLAIM_RETRY_DELAY_SECONDS", gte=0),
         Validator("OIDC_DISCOVERY_MAX_ATTEMPTS", gte=1),
+        # A sealed access token shorter than the credential cache window is
+        # pointless; 60 s is also the nc_oauth2 safety margin (ADR-045).
+        Validator("STATELESS_ACCESS_TOKEN_TTL", gte=60),
+        Validator("STATELESS_REFRESH_TOKEN_TTL", gte=60),
         Validator("OIDC_DISCOVERY_BACKOFF_BASE", gte=0),
         Validator("OIDC_DISCOVERY_BACKOFF_MAX", gte=0),
         Validator("OFFICE_CAPTION_MAX_IMAGES", gte=0),
@@ -1239,7 +1249,7 @@ class Settings:
 
     # Deployment mode (ADR-021: explicit mode selection; updated by ADR-022)
     # Optional: If not set, mode is auto-detected from other settings
-    # Valid values: single_user_basic, multi_user_basic, login_flow
+    # Valid values: single_user_basic, multi_user_basic, login_flow, login_flow_stateless
     # (ADR-022: `oauth_single_audience` was renamed to `login_flow`.)
     deployment_mode: str | None = None
 
@@ -1354,6 +1364,26 @@ class Settings:
     # LOGIN_FLOW. Kept as a field for backward compat with the runtime call
     # sites that read it (app.py, context.py, scope_authorization.py).
     enable_login_flow: bool = False
+
+    # Stateless OAuth facade derived flag (ADR-045). Internal — not
+    # user-settable. Auto-set by Settings.__post_init__ when the resolved
+    # deployment mode is LOGIN_FLOW_STATELESS.
+    enable_login_flow_stateless: bool = False
+
+    # Stateless OAuth facade (MCP_DEPLOYMENT_MODE=login_flow_stateless,
+    # ADR-045). Where the Nextcloud credential comes from:
+    # "login_flow_v2" (app password, never expires) or "nc_oauth2" (Nextcloud's
+    # built-in "OAuth 2.0 clients", access token + rotating refresh token).
+    stateless_upstream: str = "login_flow_v2"  # MCP_STATELESS_UPSTREAM
+    # Lifetime of the sealed access token handed to MCP clients (seconds).
+    stateless_access_token_ttl: int = 3600
+    # Lifetime of the sealed refresh token (seconds, default 30 days).
+    stateless_refresh_token_ttl: int = 2592000
+    # Client registered under Nextcloud → Administration → Security →
+    # OAuth 2.0 clients, redirect URI <NEXTCLOUD_MCP_SERVER_URL>/oauth/callback.
+    # Only used with MCP_STATELESS_UPSTREAM=nc_oauth2.
+    nc_oauth2_client_id: str | None = None
+    nc_oauth2_client_secret: str | None = None
 
     # Token and webhook storage settings
     # TOKEN_ENCRYPTION_KEY: Optional - Only required for OAuth token storage operations.
@@ -2167,6 +2197,7 @@ class Settings:
 
         self.enable_multi_user_basic_auth = resolved_mode == "multi_user_basic"
         self.enable_login_flow = resolved_mode == "login_flow"
+        self.enable_login_flow_stateless = resolved_mode == "login_flow_stateless"
 
     def _detect_base_provider(self) -> tuple[str, str]:
         """
@@ -2351,6 +2382,7 @@ class Settings:
 # Fields whose env var is NOT simply the upper-cased field name.
 _ENV_OVERRIDE = {
     "deployment_mode": "MCP_DEPLOYMENT_MODE",
+    "stateless_upstream": "MCP_STATELESS_UPSTREAM",
     "oidc_client_id": "NEXTCLOUD_OIDC_CLIENT_ID",
     "oidc_client_secret": "NEXTCLOUD_OIDC_CLIENT_SECRET",
     "oidc_token_type": "NEXTCLOUD_OIDC_TOKEN_TYPE",
@@ -2374,6 +2406,7 @@ _COMPUTED_FIELDS = frozenset(
         "vector_sync_enabled",
         "enable_offline_access",
         "enable_login_flow",
+        "enable_login_flow_stateless",
         "enable_multi_user_basic_auth",
     }
 )
@@ -2475,7 +2508,7 @@ def _is_multi_user_mode() -> bool:
     # alias was removed in the ADR-022 follow-up; selection is now via
     # MCP_DEPLOYMENT_MODE.
     explicit_mode = str(_dynaconf.get("MCP_DEPLOYMENT_MODE", "") or "").lower().strip()
-    if explicit_mode in {"multi_user_basic", "login_flow"}:
+    if explicit_mode in {"multi_user_basic", "login_flow", "login_flow_stateless"}:
         return True
     if explicit_mode == "single_user_basic":
         return False

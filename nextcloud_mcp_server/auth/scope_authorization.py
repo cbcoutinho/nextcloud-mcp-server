@@ -63,6 +63,21 @@ class ProvisioningRequiredError(ScopeAuthorizationError):
         )
 
 
+def _oauth_mode() -> bool:
+    """Whether every request must carry a verified OAuth token.
+
+    True in the two modes where this server is the authorization server
+    (``login_flow`` and ``login_flow_stateless``): there a missing token means
+    the auth middleware never ran, so scope checks fail closed instead of
+    allowing.
+    """
+    settings = get_settings()
+    # `is True`: tests substitute SimpleNamespace / MagicMock settings that
+    # predate the stateless flag; a missing or mocked attribute is not a mode.
+    stateless = getattr(settings, "enable_login_flow_stateless", False) is True
+    return bool(settings.enable_login_flow) or stateless
+
+
 def require_scopes(*required_scopes: str):
     """
     Decorator to require specific OAuth scopes for MCP tool execution.
@@ -139,7 +154,7 @@ def require_scopes(*required_scopes: str):
                     # because this wrapper only uses ctx for ctx.elicit().
                     ctx = current_context()
                 except LookupError:
-                    if get_settings().enable_login_flow:
+                    if _oauth_mode():
                         raise InsufficientScopeError(
                             list(required_scopes),
                             f"Access denied to {func_name}: no request context "
@@ -160,7 +175,7 @@ def require_scopes(*required_scopes: str):
                 # scopes to check, and Nextcloud enforces its own ACLs.
                 # Under OAuth a missing token means the auth middleware never
                 # populated one, so deny instead of granting every scope.
-                if get_settings().enable_login_flow:
+                if _oauth_mode():
                     logger.warning(
                         "Access denied to %s: OAuth mode but no verified access "
                         "token on this request",
@@ -481,7 +496,7 @@ def check_scopes(ctx: Context, *required_scopes: str) -> tuple[bool, set[str]]:
     # for. (A token that merely carries no scopes is a different case and is
     # still checked against the requirement below.)
     if get_access_token() is None:
-        if get_settings().enable_login_flow:
+        if _oauth_mode():
             return False, required_scopes_set
         return True, set()
 

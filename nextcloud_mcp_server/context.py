@@ -4,6 +4,7 @@ import logging
 from typing import Any, Protocol, runtime_checkable
 
 from httpx2 import BasicAuth
+from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.mcpserver import Context
 from nextcloud_client import NextcloudClient
 
@@ -63,6 +64,10 @@ async def get_client(ctx: Context) -> NextcloudClient:
     # Multi-user BasicAuth pass-through mode - extract credentials from request
     if settings.enable_multi_user_basic_auth:
         return _get_client_from_basic_auth(ctx)
+
+    # Stateless OAuth facade (ADR-045): the credential is inside the token
+    if getattr(settings, "enable_login_flow_stateless", False) is True:
+        return _get_client_from_sealed_token(ctx)
 
     lifespan_ctx: Any = ctx.request_context.lifespan_context
 
@@ -220,5 +225,56 @@ async def _get_client_from_login_flow(
         auth_username=login_name,
         auth=BasicAuth(login_name, app_password),
         password=app_password,
+        **nextcloud_client_kwargs(),
+    )
+
+
+def _get_client_from_sealed_token(ctx: Context) -> NextcloudClient:
+    """Create NextcloudClient from the credential sealed in the access token.
+
+    ``SealedTokenVerifier`` has already unsealed the token and confirmed with
+    Nextcloud that the credential works; unsealing again here is a local
+    decrypt, cheaper than caching the payload anywhere. Two identities, as in
+    ``_get_client_from_login_flow``: ``sub`` is the Nextcloud UID, ``login`` is
+    the name Nextcloud authenticates the credential against.
+    """
+    from nextcloud_mcp_server.auth.stateless_routes import (  # noqa: PLC0415
+        get_stateless_facade,
+    )
+    from nextcloud_mcp_server.auth.stateless_upstreams import (  # noqa: PLC0415
+        credential_auth,
+    )
+
+    access_token = get_access_token()
+    facade = get_stateless_facade()
+    if facade is None or access_token is None:
+        raise ValueError("No verified sealed access token on this request")
+    payload = facade.verifier.unseal(access_token.token)
+    if payload is None:
+        # The auth middleware admitted the request, so this is a wiring bug,
+        # not a user error. Fail closed.
+        raise ValueError("No verified sealed access token on this request")
+
+    user_id = payload["sub"]
+    login = payload["login"]
+    cred = payload["cred"]
+    logger.debug(
+        "Creating stateless client for %s (id=%s, login=%s, scheme=%s)",
+        facade.nextcloud_host,
+        user_id,
+        login,
+        payload["scheme"],
+    )
+    # CalDAV builds its own auth from the raw credential: ``token`` selects
+    # bearer there, ``password`` basic. A Nextcloud OAuth2 token only works as
+    # bearer against DAV (ADR-045, phase 0).
+    bearer = payload["scheme"] == "bearer"
+    return NextcloudClient(
+        base_url=facade.nextcloud_host,
+        username=user_id,
+        auth_username=login,
+        auth=credential_auth(payload["scheme"], login, cred),
+        password=None if bearer else cred,
+        token=cred if bearer else None,
         **nextcloud_client_kwargs(),
     )

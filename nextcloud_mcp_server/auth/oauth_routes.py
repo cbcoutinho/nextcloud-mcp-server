@@ -450,37 +450,31 @@ def _cleanup_expired_proxy_codes() -> None:
         del _as_proxy_sessions[k]
 
 
-async def oauth_authorize(request: Request) -> RedirectResponse | JSONResponse:
+@dataclass(frozen=True)
+class AuthorizationRequest:
+    """The validated parameters of an ``/oauth/authorize`` request."""
+
+    client_id: str
+    redirect_uri: str
+    state: str
+    code_challenge: str
+    code_challenge_method: str
+
+
+async def validate_authorization_request(
+    request: Request,
+) -> AuthorizationRequest | JSONResponse:
+    """Validate an authorization request up to and including the client.
+
+    Shared by the AS proxy (``oauth_authorize``) and the stateless facade
+    (``stateless_routes``). Checks ``response_type``, ``redirect_uri`` (HTTPS
+    unless loopback), ``state``, PKCE S256, and that the client is in
+    ``ALLOWED_MCP_CLIENTS`` / DCR or resolves through CIMD with this exact
+    redirect URI. Until the client and redirect URI are validated every error
+    is a JSON response to the browser, never a redirect (no open redirect).
+    ``resource`` is left to the caller, which redirects that error to the
+    now-validated client.
     """
-    OAuth authorization endpoint — AS Proxy intermediary (ADR-023).
-
-    The MCP server acts as its own OAuth Authorization Server, proxying
-    the authorization to Nextcloud. This ensures tokens have the correct
-    audience (MCP server's client_id) instead of the MCP client's client_id.
-
-    Flow:
-    1. Client sends authorize request with its own client_id + PKCE
-    2. Server stores client params, generates server-side state
-    3. Server redirects to Nextcloud with MCP server's own client_id
-    4. Nextcloud callback returns to /oauth/callback (flow_type=as_proxy)
-    5. Server exchanges code, generates proxy_code for client
-    6. Client exchanges proxy_code at /oauth/token
-
-    Query parameters:
-        response_type: Must be "code"
-        client_id: MCP client identifier (required)
-        redirect_uri: Client's localhost redirect URI (required)
-        scope: Requested scopes (optional, defaults to "openid profile email")
-        state: CSRF protection state (required)
-        code_challenge: PKCE code challenge from client (required)
-        code_challenge_method: PKCE method, must be "S256" (required)
-
-    Returns:
-        302 redirect to Nextcloud authorization endpoint
-    """
-    # Clean up expired entries periodically
-    _cleanup_expired_proxy_codes()
-
     # Extract parameters
     response_type = request.query_params.get("response_type")
     client_id = request.query_params.get("client_id")
@@ -601,6 +595,55 @@ async def oauth_authorize(request: Request) -> RedirectResponse | JSONResponse:
             },
             status_code=401,
         )
+
+    return AuthorizationRequest(
+        client_id=client_id,
+        redirect_uri=redirect_uri,
+        state=state,
+        code_challenge=code_challenge,
+        code_challenge_method=code_challenge_method,
+    )
+
+
+async def oauth_authorize(request: Request) -> RedirectResponse | JSONResponse:
+    """
+    OAuth authorization endpoint — AS Proxy intermediary (ADR-023).
+
+    The MCP server acts as its own OAuth Authorization Server, proxying
+    the authorization to Nextcloud. This ensures tokens have the correct
+    audience (MCP server's client_id) instead of the MCP client's client_id.
+
+    Flow:
+    1. Client sends authorize request with its own client_id + PKCE
+    2. Server stores client params, generates server-side state
+    3. Server redirects to Nextcloud with MCP server's own client_id
+    4. Nextcloud callback returns to /oauth/callback (flow_type=as_proxy)
+    5. Server exchanges code, generates proxy_code for client
+    6. Client exchanges proxy_code at /oauth/token
+
+    Query parameters:
+        response_type: Must be "code"
+        client_id: MCP client identifier (required)
+        redirect_uri: Client's localhost redirect URI (required)
+        scope: Requested scopes (optional, defaults to "openid profile email")
+        state: CSRF protection state (required)
+        code_challenge: PKCE code challenge from client (required)
+        code_challenge_method: PKCE method, must be "S256" (required)
+
+    Returns:
+        302 redirect to Nextcloud authorization endpoint
+    """
+    # Clean up expired entries periodically
+    _cleanup_expired_proxy_codes()
+
+    validated = await validate_authorization_request(request)
+    if isinstance(validated, JSONResponse):
+        return validated
+    client_id = validated.client_id
+    redirect_uri = validated.redirect_uri
+    state = validated.state
+    code_challenge = validated.code_challenge
+    code_challenge_method = validated.code_challenge_method
 
     # Get OAuth context from app state
     oauth_ctx = request.app.state.oauth_context
