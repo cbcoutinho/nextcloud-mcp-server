@@ -12,6 +12,7 @@ import html
 import json
 import re
 import secrets
+import time
 from types import SimpleNamespace
 from typing import Any, cast
 from urllib.parse import parse_qs, urlsplit
@@ -24,9 +25,10 @@ from starlette.testclient import TestClient
 
 from nextcloud_mcp_server.api import passwords
 from nextcloud_mcp_server.auth import client_registry as registry_mod
-from nextcloud_mcp_server.auth import login_flow, stateless_upstreams
+from nextcloud_mcp_server.auth import login_flow, sealed_tokens, stateless_upstreams
 from nextcloud_mcp_server.auth.sealed_tokens import (
     TYP_ACCESS,
+    TYP_LOGIN_FLOW,
     TYP_REFRESH,
     TYP_STATE,
 )
@@ -35,6 +37,7 @@ from nextcloud_mcp_server.auth.stateless_routes import (
     install_facade,
     stateless_routes,
 )
+from nextcloud_mcp_server.auth.stateless_upstreams import LOGIN_FLOW_POLL_TTL
 from nextcloud_mcp_server.config import Settings, _reload_config
 
 pytestmark = pytest.mark.unit
@@ -59,6 +62,7 @@ class FakeNextcloud:
         self.codes: set[str] = set()
         self.server = NC
         self.ocs_status: int | None = None
+        self.poll_status: int | None = None
         self.token_status: int | None = None
         self.calls: list[str] = []
 
@@ -90,6 +94,8 @@ class FakeNextcloud:
                 },
             )
         if path == "/login/v2/poll":
+            if self.poll_status is not None:
+                return httpx2.Response(self.poll_status)
             if not self.granted:
                 return httpx2.Response(404, json=[])
             self.granted = False  # Nextcloud hands the result out once
@@ -357,6 +363,56 @@ def test_poll_rejects_a_grant_for_another_server(lf2):
     assert response.json()["error"] == "access_denied"
 
 
+@pytest.mark.parametrize("status", [429, 500, 502, 503])
+def test_poll_survives_a_nextcloud_hiccup(lf2, status):
+    """429/5xx is transient: the connect page keeps polling, the login lives."""
+    _, challenge = _pkce()
+    page = lf2.client.get("/oauth/authorize", params=_authorize_params(challenge))
+    handle = _poll_handle(page.text)
+    lf2.nc.poll_status = status
+
+    hiccup = lf2.client.post("/oauth/lf2/poll", data={"s": handle})
+    lf2.nc.poll_status = None
+    lf2.nc.grant()
+    result = lf2.client.post("/oauth/lf2/poll", data={"s": handle}).json()
+
+    assert hiccup.status_code == 503
+    assert hiccup.json()["error"] == "temporarily_unavailable"
+    assert result["redirect"].startswith(f"{REDIRECT}?")
+
+
+def test_poll_ends_on_an_expired_flow(lf2):
+    _, challenge = _pkce()
+    page = lf2.client.get("/oauth/authorize", params=_authorize_params(challenge))
+    lf2.nc.poll_status = 403
+
+    response = lf2.client.post("/oauth/lf2/poll", data={"s": _poll_handle(page.text)})
+
+    assert response.status_code == 400
+    assert response.json()["error"] == "access_denied"
+
+
+def test_login_window_is_the_flow_lifetime(lf2, monkeypatch):
+    """The sealed request inside the poll handle lives as long as the handle,
+    so a login is not cut off after 10 of Nextcloud's 20 minutes."""
+    _, challenge = _pkce()
+    page = lf2.client.get("/oauth/authorize", params=_authorize_params(challenge))
+    handle = _poll_handle(page.text)
+    flow = lf2.facade.sealer.unseal(handle, typ=TYP_LOGIN_FLOW)
+    state = lf2.facade.sealer.unseal(flow["state"], typ=TYP_STATE)
+
+    assert flow["exp"] - flow["iat"] == LOGIN_FLOW_POLL_TTL
+    assert state["exp"] - state["iat"] == LOGIN_FLOW_POLL_TTL
+
+    # Fifteen minutes in, the user grants access: still accepted.
+    later = time.time() + 15 * 60
+    monkeypatch.setattr(sealed_tokens.time, "time", lambda: later)
+    lf2.nc.grant()
+    result = lf2.client.post("/oauth/lf2/poll", data={"s": handle}).json()
+
+    assert result["redirect"].startswith(f"{REDIRECT}?")
+
+
 def test_poll_rejects_a_forged_handle(lf2):
     response = lf2.client.post("/oauth/lf2/poll", data={"s": "forged"})
 
@@ -547,6 +603,10 @@ async def test_verifier_accepts_a_valid_token(lf2):
     assert access.resource == "alice"
     assert access.client_id == CLIENT_ID
     assert access.scopes == ["notes.read"]
+    # The SDK's session-owner principal is (client_id, iss, subject): two
+    # users of one MCP client must not be the same principal.
+    assert access.subject == "alice"
+    assert access.claims == {"iss": MCP}
 
 
 async def test_verifier_rejects_a_revoked_credential(lf2):
@@ -566,6 +626,43 @@ async def test_verifier_caches_a_valid_credential(lf2):
     await lf2.facade.verifier.verify_token(tokens["access_token"])
 
     assert lf2.nc.calls.count("GET /ocs/v2.php/cloud/user") == 1
+
+
+async def test_verifier_remembers_a_rejection_briefly(lf2):
+    """A client retrying a revoked token must not turn into one failed login
+    at Nextcloud per request (Nextcloud's brute-force throttle is per IP)."""
+    verifier, challenge = _pkce()
+    tokens = _token(lf2, _lf2_code(lf2, challenge), verifier).json()
+    lf2.nc.app_passwords.clear()
+    lf2.nc.calls.clear()
+
+    for _ in range(5):
+        assert await lf2.facade.verifier.verify_token(tokens["access_token"]) is None
+
+    assert lf2.nc.calls.count("GET /ocs/v2.php/cloud/user") == 1
+
+
+async def test_verifier_rechecks_after_the_rejection_expires(lf2):
+    verifier, challenge = _pkce()
+    tokens = _token(lf2, _lf2_code(lf2, challenge), verifier).json()
+    password = next(iter(lf2.nc.app_passwords))
+    lf2.nc.app_passwords.clear()
+    assert await lf2.facade.verifier.verify_token(tokens["access_token"]) is None
+    lf2.nc.app_passwords.add(password)
+    cache = lf2.facade.credential_cache
+    cache.rejected = dict.fromkeys(cache.rejected, 0.0)
+
+    assert await lf2.facade.verifier.verify_token(tokens["access_token"]) is not None
+
+
+async def test_verifier_does_not_remember_an_outage(lf2):
+    verifier, challenge = _pkce()
+    tokens = _token(lf2, _lf2_code(lf2, challenge), verifier).json()
+    lf2.nc.ocs_status = 503
+    assert await lf2.facade.verifier.verify_token(tokens["access_token"]) is None
+    lf2.nc.ocs_status = None
+
+    assert await lf2.facade.verifier.verify_token(tokens["access_token"]) is not None
 
 
 async def test_verifier_cache_expires(lf2):
@@ -658,6 +755,85 @@ def test_revoke_ignores_a_token_of_another_client(lf2):
     )
 
     assert lf2.nc.app_passwords != set()
+
+
+def test_revoke_ignores_a_token_of_another_upstream(lf2):
+    verifier, challenge = _pkce()
+    tokens = _token(lf2, _lf2_code(lf2, challenge), verifier).json()
+    payload = lf2.facade.sealer.unseal(
+        tokens["access_token"], typ=TYP_ACCESS, aud=f"{MCP}/mcp"
+    )
+    foreign = lf2.facade.sealer.seal(
+        {**payload, "up": "nc_oauth2"}, ttl=payload["exp"] - payload["iat"]
+    )
+
+    response = lf2.client.post(
+        "/oauth/revoke", data={"token": foreign, "client_id": CLIENT_ID}
+    )
+
+    assert response.status_code == 200
+    assert lf2.nc.app_passwords != set()
+
+
+# ── rate limits ──────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def limited(monkeypatch, nextcloud):
+    client, facade = _make_app(
+        monkeypatch,
+        stateless_authorize_rate_limit=2,
+        stateless_poll_rate_limit=2,
+        stateless_token_rate_limit=2,
+    )
+    yield SimpleNamespace(client=client, facade=facade, nc=nextcloud)
+    install_facade(None)
+    registry_mod._registry = None
+
+
+def test_authorize_is_rate_limited(limited):
+    _, challenge = _pkce()
+    params = _authorize_params(challenge)
+
+    statuses = [
+        limited.client.get("/oauth/authorize", params=params).status_code
+        for _ in range(3)
+    ]
+
+    assert statuses == [200, 200, 429]
+    # A limited request never reaches Nextcloud.
+    assert limited.nc.calls.count("POST /index.php/login/v2") == 2
+
+
+def test_poll_is_rate_limited(limited):
+    _, challenge = _pkce()
+    page = limited.client.get("/oauth/authorize", params=_authorize_params(challenge))
+    handle = _poll_handle(page.text)
+
+    statuses = [
+        limited.client.post("/oauth/lf2/poll", data={"s": handle}).status_code
+        for _ in range(3)
+    ]
+
+    assert statuses == [200, 200, 429]
+
+
+def test_token_is_rate_limited(limited):
+    responses = [
+        limited.client.post("/oauth/token", data={"grant_type": "password"})
+        for _ in range(3)
+    ]
+
+    assert [r.status_code for r in responses] == [400, 400, 429]
+    assert responses[2].headers["Retry-After"] == "60"
+
+
+def test_rate_limits_default_to_the_documented_values():
+    settings = _settings()
+
+    assert settings.stateless_authorize_rate_limit == 30
+    assert settings.stateless_poll_rate_limit == 120
+    assert settings.stateless_token_rate_limit == 30
 
 
 # ── metadata ─────────────────────────────────────────────────────────────

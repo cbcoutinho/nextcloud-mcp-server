@@ -26,6 +26,18 @@ Design and security rationale: [ADR-045](ADR-045-stateless-oauth-facade.md).
 
 Both work with stock Nextcloud: no `oidc` app, no `user_oidc`, no AppAPI.
 
+**Reachable from the internet? Use `nc_oauth2`.** `login_flow_v2` can be
+phished like an OAuth device flow: anyone allowed to start an authorization
+(any user of an allowed MCP host) can send a victim the Nextcloud login link
+from the connect page, and if the victim clicks "Grant access", the attacker's
+session receives the victim's credential. PKCE and the redirect-URI allowlist
+do not prevent this, because the result never passes through the victim's
+browser; Nextcloud's grant page is the only barrier. `nc_oauth2` returns the
+result by redirect in the user's own browser and is not affected.
+`login_flow_v2` is fine where users are not exposed to strangers' links, for
+example an intranet or a personal deployment. Details:
+[ADR-045, *Security*](ADR-045-stateless-oauth-facade.md#security).
+
 ## Configuration
 
 Required:
@@ -45,6 +57,9 @@ Optional:
 | `MCP_STATELESS_UPSTREAM` | `login_flow_v2` | `login_flow_v2` or `nc_oauth2` |
 | `STATELESS_ACCESS_TOKEN_TTL` | `3600` | Access token lifetime in seconds (≥ 60). With `nc_oauth2` it never outlives the Nextcloud token |
 | `STATELESS_REFRESH_TOKEN_TTL` | `2592000` (30 days) | Refresh token lifetime in seconds (≥ 60) |
+| `STATELESS_AUTHORIZE_RATE_LIMIT` | `30` | `/oauth/authorize` requests per minute and client IP |
+| `STATELESS_POLL_RATE_LIMIT` | `120` | `/oauth/lf2/poll` requests per minute and client IP; one login polls 30 times a minute |
+| `STATELESS_TOKEN_RATE_LIMIT` | `30` | `/oauth/token` requests per minute and client IP |
 | `NEXTCLOUD_PUBLIC_URL` | `NEXTCLOUD_HOST` | Nextcloud as the user's browser reaches it, if different |
 | `NC_OAUTH2_CLIENT_ID`, `NC_OAUTH2_CLIENT_SECRET` | – | Required for `nc_oauth2` |
 
@@ -93,6 +108,12 @@ NC_OAUTH2_CLIENT_SECRET=<secret>
 Nextcloud's OAuth2 app does not support PKCE; the MCP server enforces PKCE
 towards the MCP host itself.
 
+Nextcloud rotates the refresh token on every use, so each refresh token the
+host holds works **once**. A host that refreshes twice in parallel, or loses
+the response to a refresh, is left with a dead refresh token, and the user has
+to connect again. Hosts that serialize refreshes per user (the MCP SDKs do)
+are not affected.
+
 ## Endpoints
 
 | Endpoint | Purpose |
@@ -105,6 +126,16 @@ towards the MCP host itself.
 | `POST /oauth/token` | `authorization_code` and `refresh_token` grants |
 | `POST /oauth/revoke` | RFC 7009; deletes the credential in Nextcloud |
 
+## Behind a reverse proxy
+
+The rate limits count per client IP, and the server takes the IP from the TCP
+connection, not from `X-Forwarded-For` (which any caller can forge). Behind a
+reverse proxy every request comes from the proxy, so each limit applies to the
+whole deployment: with the defaults, about four users can be connecting at the
+same moment (each connect page polls 30 times a minute). Raise
+`STATELESS_POLL_RATE_LIMIT` and `STATELESS_TOKEN_RATE_LIMIT` to fit, and
+rate-limit per client at the proxy instead.
+
 ## Revocation
 
 - A user deletes the app password (or, for `nc_oauth2`, the "MCP server"
@@ -116,6 +147,14 @@ towards the MCP host itself.
 - `POST /oauth/revoke` with the access or refresh token deletes the
   credential in Nextcloud and takes effect at once on the replica that
   served it.
+- A revoked credential is remembered for 30 seconds, so a host retrying with
+  it does not cause a failed login at Nextcloud on every request (Nextcloud
+  throttles failed logins per IP, and every request comes from the MCP
+  server).
+- Refresh tokens are not rotated by the server itself (it keeps no record of
+  used ones). A leaked `login_flow_v2` refresh token stays usable until it
+  expires or the app password inside it is revoked, so revoke in Nextcloud
+  when a host is compromised.
 
 ## Key handling
 
@@ -140,11 +179,14 @@ host to request per-app scopes, use `login_flow`.
 ## Running read-only
 
 The mode writes nothing. In a container, run with a read-only root filesystem
-and a `tmpfs` at `/tmp`, without a volume; the `mcp-stateless` service in
-`docker-compose.yml` does exactly that:
+and a `tmpfs` at `/tmp`, without a volume; the `mcp-stateless` (Login Flow v2)
+and `mcp-stateless-oauth2` (`nc_oauth2`) services in `docker-compose.yml` do
+exactly that:
 
 ```bash
-docker compose --profile stateless up --build -d   # http://localhost:8006
+# STATELESS_NC_OAUTH2_CLIENT_ID/_SECRET in .env: the app container's
+# before-starting hook registers that client in Nextcloud.
+docker compose --profile stateless up --build -d   # :8006 and :8007
 ```
 
 ## Limits

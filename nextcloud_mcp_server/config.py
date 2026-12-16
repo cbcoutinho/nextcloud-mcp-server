@@ -156,6 +156,9 @@ _DEFAULTS: dict[str, Any] = {
     "mcp_stateless_upstream": "login_flow_v2",
     "stateless_access_token_ttl": 3600,
     "stateless_refresh_token_ttl": 2592000,
+    "stateless_authorize_rate_limit": 30,
+    "stateless_poll_rate_limit": 120,
+    "stateless_token_rate_limit": 30,
     "nc_oauth2_client_id": None,
     "nc_oauth2_client_secret": None,
     # Container-runtime / webhook self-URL overrides (local-dev docker-compose).
@@ -791,6 +794,9 @@ _dynaconf = Dynaconf(
         # pointless; 60 s is also the nc_oauth2 safety margin (ADR-045).
         Validator("STATELESS_ACCESS_TOKEN_TTL", gte=60),
         Validator("STATELESS_REFRESH_TOKEN_TTL", gte=60),
+        Validator("STATELESS_AUTHORIZE_RATE_LIMIT", gte=1),
+        Validator("STATELESS_POLL_RATE_LIMIT", gte=1),
+        Validator("STATELESS_TOKEN_RATE_LIMIT", gte=1),
         Validator("OIDC_DISCOVERY_BACKOFF_BASE", gte=0),
         Validator("OIDC_DISCOVERY_BACKOFF_MAX", gte=0),
         Validator("OFFICE_CAPTION_MAX_IMAGES", gte=0),
@@ -1379,6 +1385,13 @@ class Settings:
     stateless_access_token_ttl: int = 3600
     # Lifetime of the sealed refresh token (seconds, default 30 days).
     stateless_refresh_token_ttl: int = 2592000
+    # Requests per minute and client IP. The IP is the TCP peer, so behind a
+    # reverse proxy each limit applies to the whole deployment: raise them to
+    # fit the expected number of concurrent logins (docs/stateless-oauth.md).
+    # The connect page polls every 2 s, so one login costs 30 polls a minute.
+    stateless_authorize_rate_limit: int = 30
+    stateless_poll_rate_limit: int = 120
+    stateless_token_rate_limit: int = 30
     # Client registered under Nextcloud → Administration → Security →
     # OAuth 2.0 clients, redirect URI <NEXTCLOUD_MCP_SERVER_URL>/oauth/callback.
     # Only used with MCP_STATELESS_UPSTREAM=nc_oauth2.

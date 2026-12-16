@@ -72,8 +72,10 @@ def _oauth_mode() -> bool:
     allowing.
     """
     settings = get_settings()
-    # `is True`: tests substitute SimpleNamespace / MagicMock settings that
-    # predate the stateless flag; a missing or mocked attribute is not a mode.
+    # getattr + `is True` is a concession to ~50 unit-test modules whose
+    # settings doubles (SimpleNamespace / MagicMock) predate this flag. On a
+    # real Settings it equals `settings.enable_login_flow_stateless`; on a
+    # double a missing or auto-mocked attribute must not switch the mode on.
     stateless = getattr(settings, "enable_login_flow_stateless", False) is True
     return bool(settings.enable_login_flow) or stateless
 

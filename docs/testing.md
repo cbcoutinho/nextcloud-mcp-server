@@ -339,6 +339,8 @@ cat > .env <<EOF
 TOKEN_ENCRYPTION_KEY=$(openssl rand -base64 32 | tr '+/' '-_')
 LOGIN_FLOW_OIDC_CLIENT_ID=nextcloudMcpLoginFlowServer$(openssl rand -hex 4)
 LOGIN_FLOW_OIDC_CLIENT_SECRET=$(openssl rand -hex 24)
+STATELESS_NC_OAUTH2_CLIENT_ID=$(openssl rand -hex 32)
+STATELESS_NC_OAUTH2_CLIENT_SECRET=$(openssl rand -hex 32)
 EOF
 # The single-user lane, as CI runs it
 docker compose --profile single-user --profile mail --profile qdrant up --build -d

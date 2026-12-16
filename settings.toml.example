@@ -142,6 +142,10 @@ enable_login_flow = true
 mcp_stateless_upstream = "login_flow_v2"  # or "nc_oauth2"
 stateless_access_token_ttl = 3600
 stateless_refresh_token_ttl = 2592000
+# Per minute and client IP (the proxy's IP behind a reverse proxy).
+stateless_authorize_rate_limit = 30
+stateless_poll_rate_limit = 120
+stateless_token_rate_limit = 30
 
 [keycloak]
 

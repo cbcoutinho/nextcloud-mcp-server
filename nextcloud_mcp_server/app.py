@@ -865,8 +865,9 @@ class BasicAuthMiddleware:
     fail closed.
 
     The credentials are NOT stored persistently. A successful check is
-    remembered for ``_VALID_TTL`` seconds, keyed by a hash of the header, so
-    each request doesn't cost a Nextcloud round-trip. Failures are not cached:
+    remembered for the cache TTL (``ValidatedCredentialCache``, 60 s), keyed
+    by a hash of the header, so each request doesn't cost a Nextcloud
+    round-trip. Failures are not cached:
     a negative cache only dedupes an identical bad header, not varied guesses,
     and before this check every bad tool call already reached Nextcloud, whose
     brute-force protection remains the throttle.
@@ -878,14 +879,6 @@ class BasicAuthMiddleware:
         # lower it if revocation latency matters more than one OCS call per
         # request.
         self._cache = ValidatedCredentialCache()
-
-    @property
-    def _validated(self) -> dict[bytes, float]:
-        return self._cache.entries
-
-    @_validated.setter
-    def _validated(self, entries: dict[bytes, float]) -> None:
-        self._cache.entries = entries
 
     async def _verify(
         self, auth_header: bytes, username: str, password: str

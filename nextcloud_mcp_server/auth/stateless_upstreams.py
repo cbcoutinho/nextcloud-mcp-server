@@ -42,8 +42,9 @@ Scheme = Literal["basic", "bearer"]
 
 _UPSTREAM_TIMEOUT = 15.0
 
-# Lifetime of the sealed Login Flow v2 poll handle. Nextcloud keeps a flow
-# open for 20 minutes.
+# Lifetime of the sealed Login Flow v2 poll handle, and of the sealed
+# authorization request inside it: every poll unseals both. Nextcloud keeps a
+# flow open for 20 minutes.
 LOGIN_FLOW_POLL_TTL = 1200
 
 # Shared with stateless_routes (its pages use the same template directory).
@@ -159,16 +160,21 @@ def same_origin(a: str, b: str) -> bool:
 
 
 class StatelessUpstream(Protocol):
-    """One source of per-user Nextcloud credentials."""
+    """One source of per-user Nextcloud credentials.
+
+    How the browser leg *completes* differs by design and is not part of this
+    protocol: Login Flow v2 has no return URL, so the connect page polls
+    (``LoginFlowV2Upstream.poll`` behind ``/oauth/lf2/poll``); Nextcloud
+    OAuth2 redirects back (``NcOAuth2Upstream.complete`` behind
+    ``/oauth/callback``). Each route serves only its own upstream.
+    """
 
     name: str
+    # Seconds the sealed authorization request must stay valid.
+    state_ttl: int
 
     async def begin(self, request: Request, sealed_state: str) -> Response:
         """Start the browser leg; ``sealed_state`` resumes it afterwards."""
-        ...
-
-    async def complete(self, request: Request) -> UpstreamGrant:
-        """Turn the browser leg's result into a grant."""
         ...
 
     async def refresh(self, rt_payload: dict[str, Any]) -> UpstreamGrant:
@@ -186,10 +192,16 @@ class LoginFlowV2Upstream:
     ``begin`` is not a redirect: Login Flow v2 has no return URL. The facade
     serves a small page that opens Nextcloud's login page and polls
     ``/oauth/lf2/poll`` (see ``stateless_routes``), which calls ``poll``. That
-    poll is how the flow completes, so ``complete`` is not used.
+    poll is how the flow completes.
+
+    Phishable like an OAuth device flow (ADR-045, *Security*): the login URL
+    is not bound to the browser that started the authorization, so whoever
+    holds the poll handle receives the credential of whoever clicks "Grant
+    access". Nextcloud's grant page is the only defence.
     """
 
     name = "login_flow_v2"
+    state_ttl = LOGIN_FLOW_POLL_TTL
 
     def __init__(self, settings: Settings, sealer: TokenSealer):
         self.nextcloud_host = (settings.nextcloud_host or "").rstrip("/")
@@ -275,6 +287,9 @@ class LoginFlowV2Upstream:
             ) from exc
         if result.status == "pending":
             return None
+        if result.status == "unavailable":
+            # 429/5xx: a hiccup must not end a login the user is still in.
+            raise UpstreamError("Nextcloud unavailable", rejected=False)
         if result.status != "completed" or not (
             result.login_name and result.app_password
         ):
@@ -304,10 +319,6 @@ class LoginFlowV2Upstream:
             nc_refresh_token=None,
         )
 
-    async def complete(self, request: Request) -> UpstreamGrant:
-        # Login Flow v2 has no callback; it completes through poll().
-        raise NotImplementedError("login_flow_v2 completes via poll()")
-
     async def refresh(self, rt_payload: dict[str, Any]) -> UpstreamGrant:
         """Same app password, after Nextcloud confirmed it still works."""
         login, cred = rt_payload["login"], rt_payload["cred"]
@@ -325,7 +336,7 @@ class LoginFlowV2Upstream:
 
     async def revoke(self, payload: dict[str, Any]) -> None:
         await revoke_credential(
-            self.nextcloud_host, "basic", payload["login"], payload["cred"]
+            self.nextcloud_host, payload["scheme"], payload["login"], payload["cred"]
         )
 
 
@@ -340,6 +351,8 @@ class NcOAuth2Upstream:
     """
 
     name = "nc_oauth2"
+    # Only the round trip through Nextcloud's authorize page.
+    state_ttl = 600
 
     def __init__(self, settings: Settings, sealer: TokenSealer):
         del sealer  # state travels in the OAuth `state` parameter
@@ -443,7 +456,7 @@ class NcOAuth2Upstream:
         cred = payload.get("cred")
         if cred:
             await revoke_credential(
-                self.nextcloud_host, "bearer", payload["login"], cred
+                self.nextcloud_host, payload["scheme"], payload["login"], cred
             )
             return
         # A refresh token alone: trade it for an access token, then revoke that,
@@ -452,7 +465,9 @@ class NcOAuth2Upstream:
             grant = await self.refresh(payload)
         except UpstreamError:
             return
-        await revoke_credential(self.nextcloud_host, "bearer", grant.login, grant.cred)
+        await revoke_credential(
+            self.nextcloud_host, grant.scheme, grant.login, grant.cred
+        )
 
 
 def get_upstream(

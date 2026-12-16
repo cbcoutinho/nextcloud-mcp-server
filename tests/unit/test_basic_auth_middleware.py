@@ -287,7 +287,7 @@ async def test_basic_auth_middleware_cache_expires(validate):
     await middleware(_basic_scope(b"alice:right"), None, None)  # type: ignore[arg-type]
     # Expire the entry rather than patching time.monotonic, which the event
     # loop's own clock also reads.
-    middleware._validated = dict.fromkeys(middleware._validated, 0.0)
+    middleware._cache.entries = dict.fromkeys(middleware._cache.entries, 0.0)
     await middleware(_basic_scope(b"alice:right"), None, None)  # type: ignore[arg-type]
 
     assert validate.call_count == 2

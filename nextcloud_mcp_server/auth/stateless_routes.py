@@ -75,18 +75,15 @@ from nextcloud_mcp_server.observability.metrics import record_oauth_grant
 
 logger = logging.getLogger(__name__)
 
-STATE_TTL = 600
 CODE_TTL = 60
 # nc_oauth2: hand out an access token that dies this long before the Nextcloud
 # token inside it, so a request never carries an already-expired credential.
 CRED_EXPIRY_MARGIN = 60
 
-# The connect page polls every 2 s for up to 20 minutes; leave headroom for
-# a few tabs behind one NAT.
-_POLL_RATE_LIMIT_MAX = 120
-_POLL_RATE_LIMIT_WINDOW = 60
-_TOKEN_RATE_LIMIT_MAX = 30
-_TOKEN_RATE_LIMIT_WINDOW = 60
+# Per-IP sliding windows; the limits per window come from the settings
+# (STATELESS_*_RATE_LIMIT). The IP is the TCP peer (oauth_routes._client_ip),
+# so behind a reverse proxy a limit covers the whole deployment.
+_RATE_LIMIT_WINDOW = 60
 
 _STATIC_DIR = Path(__file__).parent / "static"
 
@@ -139,6 +136,7 @@ class StatelessFacade:
         self.supported_scopes: list[str] = list(supported_scopes or [])
         self.used_codes = UsedJtiSet()
         self.credential_cache = ValidatedCredentialCache()
+        self.authorize_rate_limit: dict[str, list[float]] = {}
         self.poll_rate_limit: dict[str, list[float]] = {}
         self.token_rate_limit: dict[str, list[float]] = {}
         self.verifier = SealedTokenVerifier(self)
@@ -156,7 +154,8 @@ class StatelessFacade:
                 "code_challenge": code_challenge,
                 "client_state": client_state,
             },
-            ttl=STATE_TTL,
+            # Each upstream knows how long its browser leg may take.
+            ttl=self.upstream.state_ttl,
         )
 
     def _grant_claims(self, grant: UpstreamGrant) -> dict[str, Any]:
@@ -245,7 +244,12 @@ class StatelessFacade:
     # ── verifying ──────────────────────────────────────────────────────────
 
     async def credential_is_valid(self, scheme: str, login: str, cred: str) -> bool:
-        """Whether Nextcloud still accepts ``cred``; cached for the cache TTL.
+        """Whether Nextcloud still accepts ``cred``.
+
+        A success is cached for the cache TTL, a rejection briefly too: each
+        rejected check is a failed login at Nextcloud from this server's IP,
+        and a client retrying a revoked token would otherwise feed Nextcloud's
+        brute-force throttle for every user of this deployment.
 
         Raises:
             UpstreamError: Nextcloud could not be asked (not cached).
@@ -253,10 +257,13 @@ class StatelessFacade:
         material = _cache_material(scheme, login, cred)
         if self.credential_cache.is_fresh(material):
             return True
+        if self.credential_cache.is_rejected(material):
+            return False
         try:
             await validate_credential(self.nextcloud_host, scheme, login, cred)
         except UpstreamError as exc:
             if exc.rejected:
+                self.credential_cache.reject(material)
                 return False
             raise
         self.credential_cache.remember(material)
@@ -322,6 +329,11 @@ class SealedTokenVerifier:
             scopes=list(self.facade.supported_scopes),
             expires_at=payload["exp"],
             resource=payload["sub"],
+            # The SDK binds session ownership to (client_id, iss, subject).
+            # Without a subject every user of one MCP client (a shared
+            # LibreChat, say) would be the same principal.
+            subject=payload["sub"],
+            claims={"iss": self.facade.issuer},
         )
 
 
@@ -351,6 +363,21 @@ def get_facade(request: Request) -> StatelessFacade:
 async def stateless_authorize(request: Request) -> Response:
     """Validate the MCP client, seal the request, hand over to the upstream."""
     facade = get_facade(request)
+    # Each call can open a Login Flow v2 in Nextcloud (or a CIMD fetch), so
+    # it is limited like the token endpoint. Plain 429: nothing is validated
+    # yet, so there is no redirect URI to send an error to.
+    if _rate_limit_exceeded(
+        facade.authorize_rate_limit,
+        request,
+        facade.settings.stateless_authorize_rate_limit,
+        _RATE_LIMIT_WINDOW,
+    ):
+        logger.warning("Authorize rate limit exceeded for %s", _client_ip(request))
+        return JSONResponse(
+            {"error": "too_many_requests", "error_description": "Slow down"},
+            status_code=429,
+            headers={"Retry-After": str(_RATE_LIMIT_WINDOW), **_NO_STORE},
+        )
     validated = await validate_authorization_request(request)
     if isinstance(validated, JSONResponse):
         return validated
@@ -400,7 +427,10 @@ async def stateless_lf2_poll(request: Request) -> JSONResponse:
         return _oauth_error("invalid_request", "Login Flow v2 is not enabled", 404)
 
     if _rate_limit_exceeded(
-        facade.poll_rate_limit, request, _POLL_RATE_LIMIT_MAX, _POLL_RATE_LIMIT_WINDOW
+        facade.poll_rate_limit,
+        request,
+        facade.settings.stateless_poll_rate_limit,
+        _RATE_LIMIT_WINDOW,
     ):
         logger.warning(
             "Login flow poll rate limit exceeded for %s", _client_ip(request)
@@ -552,14 +582,14 @@ async def stateless_token(request: Request) -> JSONResponse:
     if _rate_limit_exceeded(
         facade.token_rate_limit,
         request,
-        _TOKEN_RATE_LIMIT_MAX,
-        _TOKEN_RATE_LIMIT_WINDOW,
+        facade.settings.stateless_token_rate_limit,
+        _RATE_LIMIT_WINDOW,
     ):
         logger.warning("Token endpoint rate limit exceeded for %s", _client_ip(request))
         return JSONResponse(
             {"error": "too_many_requests", "error_description": "Slow down"},
             status_code=429,
-            headers={"Retry-After": str(_TOKEN_RATE_LIMIT_WINDOW), **_NO_STORE},
+            headers={"Retry-After": str(_RATE_LIMIT_WINDOW), **_NO_STORE},
         )
 
     form = await request.form()
@@ -743,6 +773,11 @@ async def stateless_revoke(request: Request) -> Response:
     if client_id and payload.get("cid") != client_id:
         # RFC 7009 §2.1: a token issued to another client is not revoked.
         logger.warning("Stateless revoke: token of another client ignored")
+        return Response(status_code=200, headers=_NO_STORE)
+    if payload.get("up") != facade.upstream.name:
+        # As in refresh: the operator switched MCP_STATELESS_UPSTREAM, and the
+        # current upstream cannot speak for the old credential.
+        logger.warning("Stateless revoke: token from another upstream ignored")
         return Response(status_code=200, headers=_NO_STORE)
     if all(isinstance(payload.get(k), str) for k in ("scheme", "login", "cred")):
         # Stop honouring it on this replica now, not when the cache entry ages

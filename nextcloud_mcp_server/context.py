@@ -65,7 +65,9 @@ async def get_client(ctx: Context) -> NextcloudClient:
     if settings.enable_multi_user_basic_auth:
         return _get_client_from_basic_auth(ctx)
 
-    # Stateless OAuth facade (ADR-045): the credential is inside the token
+    # Stateless OAuth facade (ADR-045): the credential is inside the token.
+    # getattr + `is True` for the same test doubles as
+    # scope_authorization._oauth_mode.
     if getattr(settings, "enable_login_flow_stateless", False) is True:
         return _get_client_from_sealed_token(ctx)
 
