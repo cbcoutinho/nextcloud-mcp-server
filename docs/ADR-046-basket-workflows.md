@@ -1,4 +1,4 @@
-# ADR-045: Basket workflows, stored in the server's database
+# ADR-046: Basket workflows, stored in the server's database
 
 ## Status
 
@@ -140,10 +140,13 @@ deletes the basket, and deleting the basket never deletes the folder.
 
 **Requirements this places on deployments:**
 
-- Baskets need a **persistent** database. When the server runs on the
-  per-process tempfile fallback (single-user without `TOKEN_STORAGE_DB` or
-  `DATABASE_URL`), baskets are unavailable and say why. They do not silently
-  lose data on restart.
+- Baskets need a **persistent** database. Where there is none (the
+  per-process tempfile fallback without `TOKEN_STORAGE_DB` or `DATABASE_URL`,
+  or the database-free OAuth mode proposed in PR #2191), baskets are
+  unavailable and say why. They do not silently lose data on restart.
+- A transition with a processor also needs credentials that outlive the
+  request (a background client). Without them the transition is refused
+  before the basket is locked.
 - With more than one replica, baskets need the Postgres backend (ADR-026),
   as every other piece of shared state already does.
 - Rows are keyed by the user's **canonical Nextcloud UID** (the principal id
@@ -245,18 +248,25 @@ The view must never be the pipe that thousands of item ids go through.
 ### 5a. Large runs (follow-up, not in this ADR's first cut)
 
 A processor runs its items one at a time. On the dev stack, a SAR export of
-2,000 items whose files did not exist took ~11 minutes (~0.34 s per item, all
-spent failing to fetch and rewriting the status file). Real documents add
-fetching, text extraction, NER and rendering on top. Large exports will need:
+items whose files did not exist got through 1,855 of 2,000 in ~10.5 minutes
+(~0.34 s per item), before any real work: each item is a failed read plus a
+rewrite of the status file. Real documents add fetching, text extraction, NER
+and rendering on top, which has not been measured at this size.
 
-- bounded parallelism inside the processor (an `anyio` task group with a
-  semaphore, sized against Nextcloud and NER capacity);
-- status and outcome writes batched (every N items or seconds), not per item;
-- for the largest cases, fanning items out to the existing worker queue
-  (procrastinate on Postgres) so several replicas share one run.
+The export has two passes, and they need different fixes:
 
-Tracked as its own card. The run engine's contract above (heartbeat, cancel
-between items, one outcome per item) is what those changes must keep.
+- **Pass 1, read and detect names**, waits on Nextcloud and NER, so bounded
+  concurrency helps (an `anyio` task group with a limiter sized against both).
+- **Pass 2, redact and render**, is CPU-bound PyMuPDF work. PyMuPDF is not
+  safe to call from several threads, so it already takes turns within a
+  process. Only separate processes make it faster. It also needs the complete
+  set of names from pass 1, so it cannot start early.
+- **Status and outcome writes** should be batched (every N items or seconds),
+  not made per item.
+- **The largest cases** can fan items out to the existing worker queue
+  (procrastinate on Postgres), so several replicas share one run.
+
+Cancel (§4a) must be checked in both passes. Tracked as Deck #2282.
 
 ### 6. What a host must provide (Astrolabe)
 
@@ -340,5 +350,9 @@ They are Astrolabe's to fix (its ADR-0002), and they apply to every view:
 
 1. How the basket's batch redaction and the document viewer's interactive
    redaction become one review UX (§3).
-2. When the parallel-run work (§5a) is needed, and whether it stays inside one
-   process or goes to the worker queue.
+2. When the parallel-run work (§5a) is needed, and whether it stays on one
+   replica or goes to the worker queue.
+3. Where a run with failed items should land. Today's export counts as done
+   even if every item failed, so the basket would move to "Ready for audit".
+   Options: treat an all-failed run as failed, or require the failures to be
+   acknowledged before disclosure.

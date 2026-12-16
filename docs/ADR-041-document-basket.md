@@ -2,7 +2,7 @@
 
 ## Status
 
-Superseded by [ADR-045](ADR-045-basket-workflows.md) (2026-12-10), before
+Superseded by [ADR-046](ADR-046-basket-workflows.md) (2026-12-10), before
 implementation. Was: Proposed — 2026-10-03. Supersedes the *case model* and *surfaces* sections of
 [ADR-040](ADR-040-sar-redacted-export.md). ADR-040's archive format and
 redaction rules are unchanged; they become the `sar_redact` processor.
