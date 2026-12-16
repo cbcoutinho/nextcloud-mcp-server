@@ -31,15 +31,20 @@ def sealer() -> TokenSealer:
     return TokenSealer(KEY)
 
 
+# Every scope the server declares is about 520 characters; leave headroom.
+ALL_SCOPES = " ".join(f"app{i:02d}.write" for i in range(55))
+
+
 def _access_payload() -> dict:
     return {
         "typ": TYP_ACCESS,
-        "up": "login_flow_v2",
+        "up": "nc_oauth2",
         "sub": "alice",
         "login": "alice@example.org",
         "cred": "x" * 72,
-        "scheme": "basic",
+        "scheme": "bearer",
         "cid": "claude-desktop",
+        "scope": "notes.read",
         "aud": AUD,
     }
 
@@ -143,12 +148,16 @@ def test_invalid_key_is_refused():
 
 def test_tokens_fit_in_a_header(sealer):
     """A refresh token with a 128-char Nextcloud refresh token, an access token
-    with a long login name: both stay well below 2 KB."""
-    access = {**_access_payload(), "login": "a.very.long.login.name@" + "x" * 80}
+    with a long login name, both carrying every scope: below 2 KB."""
+    access = {
+        **_access_payload(),
+        "login": "a.very.long.login.name@" + "x" * 80,
+        "scope": ALL_SCOPES,
+    }
     refresh = {
         **_access_payload(),
         "typ": TYP_REFRESH,
-        "up": "nc_oauth2",
+        "scope": ALL_SCOPES,
         "nrt": "r" * 128,
         "cid": "https://client.example.test/oauth/client-metadata.json",
     }

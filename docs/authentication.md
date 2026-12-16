@@ -9,7 +9,7 @@ The Nextcloud MCP server authenticates to Nextcloud using **app-specific passwor
 | **Single-User (BasicAuth)** | App password in environment variables | Personal use, development, single-tenant deployments |
 | **Multi-User (BasicAuth pass-through)** | MCP client sends credentials in HTTP `Authorization` header | Internal multi-user setups where users manage their own Nextcloud credentials |
 | **Multi-User (Login Flow v2)** | Per-user app password obtained via Nextcloud's [Login Flow v2](https://docs.nextcloud.com/server/latest/developer_manual/client_apis/LoginFlow/index.html#login-flow-v2), stored encrypted | Hosted deployments, OAuth-based MCP clients (claude.ai, Astrolabe Cloud), production multi-user |
-| **Multi-User (stateless OAuth)** | Per-user app password (Login Flow v2) or Nextcloud OAuth2 token, sealed into the OAuth tokens the MCP client stores; nothing stored on the server | MCP hosts that keep their users' tokens (LibreChat, web AI hosts); read-only containers without volumes |
+| **Multi-User (stateless OAuth)** | Per-user Nextcloud OAuth2 token (or, opt-in, a Login Flow v2 app password), sealed into the OAuth tokens the MCP client stores; nothing stored on the server | MCP hosts that keep their users' tokens (LibreChat, web AI hosts); read-only containers without volumes |
 
 > **OAuth-direct-to-Nextcloud is no longer supported.** It required upstream patches to `user_oidc` that were never merged. Login Flow v2 replaces it for multi-user deployments and works with stock Nextcloud 16+. See [ADR-022](ADR-022-deployment-mode-consolidation.md) for the rationale.
 
@@ -70,7 +70,7 @@ The MCP server enforces per-app scopes (`notes.read`, `talk.write`, `files.read`
 
 ## Multi-User (Stateless OAuth)
 
-Like Login Flow v2 towards the MCP client — OAuth 2.1 with PKCE — but the user connects in a single browser step and the server stores nothing. The Nextcloud credential (an app password from Login Flow v2, or an access/refresh token pair from Nextcloud's built-in OAuth 2.0 clients) is encrypted with `TOKEN_ENCRYPTION_KEY` into the access and refresh tokens the MCP client keeps.
+Like Login Flow v2 towards the MCP client — OAuth 2.1 with PKCE — but the user connects in a single browser step and the server stores nothing. The Nextcloud credential (an access/refresh token pair from Nextcloud's built-in OAuth 2.0 clients, or, opt-in, an app password from Login Flow v2) is encrypted with `TOKEN_ENCRYPTION_KEY` into the access and refresh tokens the MCP client keeps.
 
 ```bash
 NEXTCLOUD_HOST=https://your.nextcloud.example.com
@@ -78,6 +78,8 @@ MCP_DEPLOYMENT_MODE=login_flow_stateless
 NEXTCLOUD_MCP_SERVER_URL=https://mcp.example.com
 TOKEN_ENCRYPTION_KEY=<fernet key>
 ALLOWED_MCP_CLIENTS=<client_id>|<redirect URI>
+NC_OAUTH2_CLIENT_ID=<Nextcloud OAuth 2.0 client>
+NC_OAUTH2_CLIENT_SECRET=<its secret>
 ```
 
 ### Trade-offs
@@ -85,7 +87,7 @@ ALLOWED_MCP_CLIENTS=<client_id>|<redirect URI>
 - ✅ No database, no volume; runs with a read-only root filesystem
 - ✅ One-step connect; revocation in Nextcloud ends access within 70 s
 - ✅ No `oidc` app, `user_oidc` or external IdP needed
-- ❌ No per-app scope consent (all tools available; Nextcloud's own permissions apply)
+- ❌ No per-user consent page (the host may request scopes; Nextcloud's own permissions apply)
 - ❌ No semantic search or background sync
 - ❌ `TOKEN_ENCRYPTION_KEY` unlocks every connected account; rotating it disconnects all users
 

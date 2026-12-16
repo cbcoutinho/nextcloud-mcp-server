@@ -585,6 +585,8 @@ services:
       - /tmp
     environment:
       - MCP_DEPLOYMENT_MODE=login_flow_stateless
+      # Opt-in upstream (the default is nc_oauth2, below).
+      - MCP_STATELESS_UPSTREAM=login_flow_v2
       - NEXTCLOUD_HOST=http://app:80
       # The browser reaches Nextcloud here; Login Flow v2 login URLs use it.
       - NEXTCLOUD_PUBLIC_URL=http://localhost:8080

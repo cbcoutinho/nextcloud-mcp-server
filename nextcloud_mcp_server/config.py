@@ -153,7 +153,7 @@ _DEFAULTS: dict[str, Any] = {
     "cimd_allowed_hosts": "",
     "enable_dcr": False,
     # Stateless OAuth facade (MCP_DEPLOYMENT_MODE=login_flow_stateless, ADR-045).
-    "mcp_stateless_upstream": "login_flow_v2",
+    "mcp_stateless_upstream": "nc_oauth2",
     "stateless_access_token_ttl": 3600,
     "stateless_refresh_token_ttl": 2592000,
     "stateless_authorize_rate_limit": 30,
@@ -1377,10 +1377,11 @@ class Settings:
     enable_login_flow_stateless: bool = False
 
     # Stateless OAuth facade (MCP_DEPLOYMENT_MODE=login_flow_stateless,
-    # ADR-045). Where the Nextcloud credential comes from:
-    # "login_flow_v2" (app password, never expires) or "nc_oauth2" (Nextcloud's
-    # built-in "OAuth 2.0 clients", access token + rotating refresh token).
-    stateless_upstream: str = "login_flow_v2"  # MCP_STATELESS_UPSTREAM
+    # ADR-045). Where the Nextcloud credential comes from: "nc_oauth2"
+    # (Nextcloud's built-in "OAuth 2.0 clients", access token + rotating
+    # refresh token) or, opt-in only, "login_flow_v2" (app password, never
+    # expires; phishable, see docs/stateless-oauth.md).
+    stateless_upstream: str = "nc_oauth2"  # MCP_STATELESS_UPSTREAM
     # Lifetime of the sealed access token handed to MCP clients (seconds).
     stateless_access_token_ttl: int = 3600
     # Lifetime of the sealed refresh token (seconds, default 30 days).

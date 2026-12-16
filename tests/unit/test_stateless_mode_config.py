@@ -29,6 +29,9 @@ def _settings(**overrides) -> Settings:
         "nextcloud_mcp_server_url": MCP,
         "token_encryption_key": KEY,
         "deployment_mode": "login_flow_stateless",
+        # The default upstream, nc_oauth2, needs its Nextcloud client.
+        "nc_oauth2_client_id": "id",
+        "nc_oauth2_client_secret": "secret",
         **overrides,
     }
     return Settings(**values)
@@ -50,8 +53,14 @@ def test_settings_example_starts_in_this_mode(monkeypatch, tmp_path):
         "NEXTCLOUD_MCP_SERVER_URL": MCP,
         "TOKEN_ENCRYPTION_KEY": KEY,
         "ALLOWED_MCP_CLIENTS": "claude-code",
+        "NC_OAUTH2_CLIENT_ID": "id",
+        "NC_OAUTH2_CLIENT_SECRET": "secret",
     }.items():
         monkeypatch.setenv(name, value)
+    # A developer's single-user credentials would select another mode's
+    # forbidden settings (the reviewer's local failure on #2187).
+    for name in ("NEXTCLOUD_USERNAME", "NEXTCLOUD_PASSWORD", "TOKEN_STORAGE_DB"):
+        monkeypatch.delenv(name, raising=False)
     # Dynaconf picks the loader by extension, hence the copy to ``.toml``.
     path = tmp_path / "settings.toml"
     shutil.copy(Path(__file__).parents[2] / "settings.toml.example", path)
@@ -171,7 +180,9 @@ def test_unknown_upstream(clients):
 
 
 def test_nc_oauth2_needs_client_credentials(clients):
-    _, errors = validate_configuration(_settings(stateless_upstream="nc_oauth2"))
+    _, errors = validate_configuration(
+        _settings(nc_oauth2_client_id=None, nc_oauth2_client_secret=None)
+    )
 
     assert any("NC_OAUTH2_CLIENT_ID" in err for err in errors)
 
@@ -211,6 +222,8 @@ def stateless_env(monkeypatch, tmp_path):
     monkeypatch.setenv("NEXTCLOUD_MCP_SERVER_URL", MCP)
     monkeypatch.setenv("TOKEN_ENCRYPTION_KEY", KEY)
     monkeypatch.setenv("ALLOWED_MCP_CLIENTS", "claude-code")
+    monkeypatch.setenv("NC_OAUTH2_CLIENT_ID", "id")
+    monkeypatch.setenv("NC_OAUTH2_CLIENT_SECRET", "secret")
     for key in ("NEXTCLOUD_USERNAME", "NEXTCLOUD_PASSWORD", "TOKEN_STORAGE_DB"):
         monkeypatch.delenv(key, raising=False)
     _reload_config()
@@ -286,6 +299,7 @@ def test_mcp_accepts_a_sealed_access_token(stateless_env, monkeypatch):
             None,
             None,
             "claude-code",
+            "notes.read",
         )
         response = client.post(
             "/mcp",
@@ -308,6 +322,72 @@ def test_mcp_accepts_a_sealed_access_token(stateless_env, monkeypatch):
     assert response.status_code == 200, response.text
     assert "serverInfo" in response.text
     assert checked == [("basic", "alice")]
+
+
+def _initialize(client: TestClient, token: str) -> Any:
+    return client.post(
+        "/mcp",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json, text/event-stream",
+        },
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "unit", "version": "0"},
+            },
+        },
+    )
+
+
+def test_two_replicas_need_no_session_affinity(stateless_env, monkeypatch):
+    """Two app instances with the same key, as behind a load balancer
+    without sticky sessions: a session started on A must be usable on B.
+    With in-memory MCP sessions B answers 404 "Session not found"."""
+    from nextcloud_mcp_server.app import get_app  # noqa: PLC0415
+    from nextcloud_mcp_server.auth import stateless_upstreams  # noqa: PLC0415
+
+    async def nextcloud_accepts(host, scheme, login, cred):
+        return "alice"
+
+    monkeypatch.setattr(stateless_routes, "validate_credential", nextcloud_accepts)
+    monkeypatch.setattr(stateless_upstreams, "validate_credential", nextcloud_accepts)
+
+    app_a = get_app()
+    facade = stateless_routes.get_stateless_facade()
+    assert facade is not None
+    token = facade.issue_tokens(
+        {"up": "nc_oauth2", "sub": "alice", "login": "alice", "scheme": "bearer"},
+        "nc-access-token",
+        None,
+        None,
+        "claude-code",
+        "notes.read",
+    )["access_token"]
+    app_b = get_app()
+
+    with TestClient(app_a) as replica_a, TestClient(app_b) as replica_b:
+        started = _initialize(replica_a, token)
+        assert started.status_code == 200, started.text
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/json, text/event-stream",
+            "MCP-Protocol-Version": "2025-06-18",
+        }
+        if session_id := started.headers.get("mcp-session-id"):
+            headers["Mcp-Session-Id"] = session_id
+        listed = replica_b.post(
+            "/mcp",
+            headers=headers,
+            json={"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        )
+
+    assert listed.status_code == 200, listed.text
+    assert "tools" in listed.text
 
 
 def test_get_app_and_lifespan_write_nothing(stateless_env, monkeypatch, tmp_path):
@@ -345,3 +425,17 @@ def test_get_app_and_lifespan_write_nothing(stateless_env, monkeypatch, tmp_path
     assert not any(
         path.endswith((".db", ".sqlite", ".sqlite3")) for path in opened_for_write
     ), opened_for_write
+
+
+def test_default_upstream_is_nc_oauth2():
+    """Login Flow v2 can be phished (ADR-045): never the default."""
+    from nextcloud_mcp_server.auth.sealed_tokens import TokenSealer  # noqa: PLC0415
+    from nextcloud_mcp_server.auth.stateless_upstreams import (  # noqa: PLC0415
+        NcOAuth2Upstream,
+        get_upstream,
+    )
+
+    settings = Settings(nextcloud_host="http://nc.test")
+
+    assert settings.stateless_upstream == "nc_oauth2"
+    assert isinstance(get_upstream(settings, TokenSealer(KEY)), NcOAuth2Upstream)

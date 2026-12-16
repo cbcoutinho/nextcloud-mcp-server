@@ -82,3 +82,8 @@ class ValidatedCredentialCache:
         """Stop accepting ``material`` from the cache, e.g. after this server
         revoked it itself."""
         self.entries.pop(self.key(material), None)
+
+    def forget_all(self) -> None:
+        """Stop accepting any credential from the cache: every next check
+        asks Nextcloud again."""
+        self.entries.clear()

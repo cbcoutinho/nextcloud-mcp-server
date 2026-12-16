@@ -155,14 +155,16 @@ NEXTCLOUD_HOST=https://your.nextcloud.instance.com
 NEXTCLOUD_MCP_SERVER_URL=https://mcp.example.com
 TOKEN_ENCRYPTION_KEY=<fernet key>
 ALLOWED_MCP_CLIENTS=<client_id>|<redirect URI>
+NC_OAUTH2_CLIENT_ID=<Nextcloud OAuth 2.0 client>
+NC_OAUTH2_CLIENT_SECRET=<its secret>
 ```
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `MCP_STATELESS_UPSTREAM` | Optional (default `login_flow_v2`) | `login_flow_v2` (app password) or `nc_oauth2` (Nextcloud's OAuth 2.0 clients) |
+| `MCP_STATELESS_UPSTREAM` | Optional (default `nc_oauth2`) | `nc_oauth2` (Nextcloud's OAuth 2.0 clients) or, opt-in, `login_flow_v2` (app password; phishable, see [Stateless OAuth](stateless-oauth.md)) |
 | `STATELESS_ACCESS_TOKEN_TTL` | Optional (default `3600`) | Access token lifetime in seconds, at least 60 |
 | `STATELESS_REFRESH_TOKEN_TTL` | Optional (default `2592000`) | Refresh token lifetime in seconds, at least 60 |
-| `NC_OAUTH2_CLIENT_ID` / `NC_OAUTH2_CLIENT_SECRET` | With `nc_oauth2` | The OAuth 2.0 client registered in Nextcloud for `<NEXTCLOUD_MCP_SERVER_URL>/oauth/callback` |
+| `NC_OAUTH2_CLIENT_ID` / `NC_OAUTH2_CLIENT_SECRET` | With `nc_oauth2` (the default) | The OAuth 2.0 client registered in Nextcloud for `<NEXTCLOUD_MCP_SERVER_URL>/oauth/callback` |
 
 `TOKEN_STORAGE_DB`, `DATABASE_URL`, semantic search, background operations,
 webhooks, `NEXTCLOUD_USERNAME`/`_PASSWORD`, the OIDC client settings and

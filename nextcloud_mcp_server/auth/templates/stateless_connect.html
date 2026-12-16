@@ -35,7 +35,7 @@
             font-weight: bold;
         }
         .button:hover { background: #005a8a; }
-        #status { color: #6b6b6b; margin-top: 1.5rem; min-height: 1.5em; }
+        #status { display: block; color: #6b6b6b; margin-top: 1.5rem; min-height: 1.5em; }
         #status.error { color: #c00; }
     </style>
 </head>
@@ -51,7 +51,7 @@
         <a id="connect" class="button" href="{{ login_url }}" target="_blank"
            rel="noopener noreferrer">Connect Nextcloud</a>
     </p>
-    <p id="status" role="status" aria-live="polite"></p>
+    <output id="status" aria-live="polite"></output>
 </main>
 <div id="poll-handle" data-handle="{{ poll_handle }}" hidden></div>
 <script src="/oauth/static/stateless_connect.js"></script>

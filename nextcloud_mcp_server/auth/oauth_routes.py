@@ -461,6 +461,57 @@ class AuthorizationRequest:
     code_challenge_method: str
 
 
+def _bad_authorization_request(error: str, description: str) -> JSONResponse:
+    return JSONResponse(
+        {"error": error, "error_description": description}, status_code=400
+    )
+
+
+def _authorization_params(
+    request: Request,
+) -> tuple[str, str, str, str, str] | JSONResponse:
+    """The required ``/oauth/authorize`` parameters, or the 400 for the first
+    one that is missing or unacceptable. The client itself is checked by the
+    caller."""
+    response_type = request.query_params.get("response_type")
+    client_id = request.query_params.get("client_id")
+    redirect_uri = request.query_params.get("redirect_uri")
+    state = request.query_params.get("state")
+    code_challenge = request.query_params.get("code_challenge")
+    code_challenge_method = request.query_params.get("code_challenge_method", "S256")
+
+    if response_type != "code":
+        return _bad_authorization_request(
+            "unsupported_response_type", "Only 'code' response_type is supported"
+        )
+    if not redirect_uri:
+        return _bad_authorization_request("invalid_request", "redirect_uri is required")
+    # Validate redirect_uri scheme security (OAuth 2.1):
+    # - Localhost: HTTP allowed (RFC 8252 loopback exception for native clients)
+    # - Remote hosts: HTTPS required (cloud clients like Claude AI)
+    parsed_redirect = parse_url(redirect_uri)
+    is_loopback = parsed_redirect.hostname in ("localhost", "127.0.0.1")
+    if not (is_loopback or parsed_redirect.scheme == "https"):
+        return _bad_authorization_request(
+            "invalid_request", "redirect_uri must use HTTPS for non-localhost URIs"
+        )
+    if not state:
+        return _bad_authorization_request(
+            "invalid_request", "state parameter is required for CSRF protection"
+        )
+    if not code_challenge:
+        return _bad_authorization_request(
+            "invalid_request", "code_challenge is required (PKCE)"
+        )
+    if code_challenge_method != "S256":
+        return _bad_authorization_request(
+            "invalid_request", "code_challenge_method must be S256"
+        )
+    if not client_id:
+        return _bad_authorization_request("invalid_request", "client_id is required")
+    return client_id, redirect_uri, state, code_challenge, code_challenge_method
+
+
 async def validate_authorization_request(
     request: Request,
 ) -> AuthorizationRequest | JSONResponse:
@@ -475,83 +526,10 @@ async def validate_authorization_request(
     ``resource`` is left to the caller, which redirects that error to the
     now-validated client.
     """
-    # Extract parameters
-    response_type = request.query_params.get("response_type")
-    client_id = request.query_params.get("client_id")
-    redirect_uri = request.query_params.get("redirect_uri")
-    state = request.query_params.get("state")
-    code_challenge = request.query_params.get("code_challenge")
-    code_challenge_method = request.query_params.get("code_challenge_method", "S256")
-
-    # Validate required parameters
-    if response_type != "code":
-        return JSONResponse(
-            {
-                "error": "unsupported_response_type",
-                "error_description": "Only 'code' response_type is supported",
-            },
-            status_code=400,
-        )
-
-    if not redirect_uri:
-        return JSONResponse(
-            {
-                "error": "invalid_request",
-                "error_description": "redirect_uri is required",
-            },
-            status_code=400,
-        )
-
-    # Validate redirect_uri scheme security (OAuth 2.1):
-    # - Localhost: HTTP allowed (RFC 8252 loopback exception for native clients)
-    # - Remote hosts: HTTPS required (cloud clients like Claude AI)
-    parsed_redirect = parse_url(redirect_uri)
-    is_loopback = parsed_redirect.hostname in ("localhost", "127.0.0.1")
-    if not (is_loopback or parsed_redirect.scheme == "https"):
-        return JSONResponse(
-            {
-                "error": "invalid_request",
-                "error_description": "redirect_uri must use HTTPS for non-localhost URIs",
-            },
-            status_code=400,
-        )
-
-    if not state:
-        return JSONResponse(
-            {
-                "error": "invalid_request",
-                "error_description": "state parameter is required for CSRF protection",
-            },
-            status_code=400,
-        )
-
-    if not code_challenge:
-        return JSONResponse(
-            {
-                "error": "invalid_request",
-                "error_description": "code_challenge is required (PKCE)",
-            },
-            status_code=400,
-        )
-
-    if code_challenge_method != "S256":
-        return JSONResponse(
-            {
-                "error": "invalid_request",
-                "error_description": "code_challenge_method must be S256",
-            },
-            status_code=400,
-        )
-
-    # Validate client_id (required)
-    if not client_id:
-        return JSONResponse(
-            {
-                "error": "invalid_request",
-                "error_description": "client_id is required",
-            },
-            status_code=400,
-        )
+    params = _authorization_params(request)
+    if isinstance(params, JSONResponse):
+        return params
+    client_id, redirect_uri, state, code_challenge, code_challenge_method = params
 
     # Validate client: a URL client_id names its own metadata document (CIMD,
     # GH #1470); anything else must be in the registry. A client that is

@@ -64,6 +64,8 @@ class FakeNextcloud:
         self.ocs_status: int | None = None
         self.poll_status: int | None = None
         self.token_status: int | None = None
+        self.revoke_status: int | None = None
+        self.revoke_unreachable = False
         self.calls: list[str] = []
 
     def grant(self):
@@ -119,6 +121,10 @@ class FakeNextcloud:
                 )
             return httpx2.Response(401)
         if path == "/ocs/v2.php/core/apppassword" and request.method == "DELETE":
+            if self.revoke_unreachable:
+                raise httpx2.ConnectError("connection refused", request=request)
+            if self.revoke_status is not None:
+                return httpx2.Response(self.revoke_status)
             if not self._authenticated(auth):
                 return httpx2.Response(401)
             if auth.startswith("Bearer "):
@@ -198,7 +204,7 @@ def _make_app(monkeypatch, **overrides) -> tuple[TestClient, StatelessFacade]:
 
 @pytest.fixture
 def lf2(monkeypatch, nextcloud):
-    client, facade = _make_app(monkeypatch)
+    client, facade = _make_app(monkeypatch, stateless_upstream="login_flow_v2")
     yield SimpleNamespace(client=client, facade=facade, nc=nextcloud)
     install_facade(None)
     registry_mod._registry = None
@@ -409,6 +415,25 @@ def test_poll_does_not_strand_a_grant_nextcloud_cannot_confirm(lf2):
     assert lf2.nc.app_passwords == set()
 
 
+def test_poll_logs_an_app_password_it_could_not_delete(lf2, caplog):
+    """If Nextcloud is down for the deletion too, the app password stays in
+    the user's device list; that must be visible, not a silent warning."""
+    _, challenge = _pkce()
+    page = lf2.client.get("/oauth/authorize", params=_authorize_params(challenge))
+    lf2.nc.grant()
+    lf2.nc.ocs_status = 503
+    lf2.nc.revoke_status = 503
+
+    with caplog.at_level("ERROR"):
+        response = lf2.client.post(
+            "/oauth/lf2/poll", data={"s": _poll_handle(page.text)}
+        )
+
+    assert response.json()["error"] == "access_denied"
+    assert len(lf2.nc.app_passwords) == 1
+    assert "could not delete the unused app password" in caplog.text
+
+
 def test_poll_ends_on_an_expired_flow(lf2):
     _, challenge = _pkce()
     page = lf2.client.get("/oauth/authorize", params=_authorize_params(challenge))
@@ -449,7 +474,7 @@ def test_poll_rejects_a_forged_handle(lf2):
 
 
 def test_poll_rejects_a_state_token_as_handle(lf2):
-    state = lf2.facade.seal_state(CLIENT_ID, REDIRECT, "c", "s")
+    state = lf2.facade.seal_state(CLIENT_ID, REDIRECT, "c", "s", [])
 
     response = lf2.client.post("/oauth/lf2/poll", data={"s": state})
 
@@ -741,6 +766,15 @@ async def test_verifier_fails_closed_when_nextcloud_is_down(lf2):
     assert await lf2.facade.verifier.verify_token(tokens["access_token"]) is None
 
 
+async def test_verifier_rejects_a_credential_of_another_user(lf2):
+    """As refresh does: the credential must still authenticate as ``sub``."""
+    verifier, challenge = _pkce()
+    tokens = _token(lf2, _lf2_code(lf2, challenge), verifier).json()
+    lf2.nc.uid = "mallory"
+
+    assert await lf2.facade.verifier.verify_token(tokens["access_token"]) is None
+
+
 async def test_verifier_rejects_a_refresh_token(lf2):
     verifier, challenge = _pkce()
     tokens = _token(lf2, _lf2_code(lf2, challenge), verifier).json()
@@ -797,6 +831,39 @@ async def test_revoke_takes_effect_at_once_on_this_replica(lf2):
     assert await lf2.facade.verifier.verify_token(tokens["access_token"]) is None
 
 
+@pytest.mark.parametrize("failure", [429, 500, 503, "unreachable"])
+@pytest.mark.parametrize("which", ["access_token", "refresh_token"])
+def test_revoke_is_503_when_nextcloud_does_not_confirm(lf2, failure, which):
+    """RFC 7009 §2.2.1: a revocation that did not happen is not a 200. The
+    app password never expires, so a false success leaves it working."""
+    verifier, challenge = _pkce()
+    tokens = _token(lf2, _lf2_code(lf2, challenge), verifier).json()
+    if failure == "unreachable":
+        lf2.nc.revoke_unreachable = True
+    else:
+        lf2.nc.revoke_status = failure
+
+    response = lf2.client.post(
+        "/oauth/revoke", data={"token": tokens[which], "client_id": CLIENT_ID}
+    )
+
+    assert response.status_code == 503
+    assert response.json()["error"] == "temporarily_unavailable"
+    assert len(lf2.nc.app_passwords) == 1
+
+
+def test_revoke_of_an_already_dead_credential_is_200(lf2):
+    verifier, challenge = _pkce()
+    tokens = _token(lf2, _lf2_code(lf2, challenge), verifier).json()
+    lf2.nc.app_passwords.clear()  # deleted in Nextcloud: DELETE answers 401
+
+    response = lf2.client.post(
+        "/oauth/revoke", data={"token": tokens["access_token"], "client_id": CLIENT_ID}
+    )
+
+    assert response.status_code == 200
+
+
 def test_revoke_unknown_token_is_200(lf2):
     response = lf2.client.post("/oauth/revoke", data={"token": "garbage"})
 
@@ -832,6 +899,67 @@ def test_revoke_ignores_a_token_of_another_upstream(lf2):
     assert lf2.nc.app_passwords != set()
 
 
+# ── scopes ───────────────────────────────────────────────────────────────
+
+
+@pytest.fixture
+def scoped(monkeypatch, nextcloud):
+    client, facade = _make_app(monkeypatch, stateless_upstream="login_flow_v2")
+    facade.supported_scopes = ["notes.read", "notes.write", "files.read"]
+    yield SimpleNamespace(client=client, facade=facade, nc=nextcloud)
+    install_facade(None)
+    registry_mod._registry = None
+
+
+def _scoped_code(env, challenge: str, scope: str) -> str:
+    page = env.client.get(
+        "/oauth/authorize", params=_authorize_params(challenge, scope=scope)
+    )
+    assert page.status_code == 200, page.text
+    env.nc.grant()
+    result = env.client.post(
+        "/oauth/lf2/poll", data={"s": _poll_handle(page.text)}
+    ).json()
+    return parse_qs(urlsplit(result["redirect"]).query)["code"][0]
+
+
+async def test_requested_scopes_are_sealed_into_the_tokens(scoped):
+    verifier, challenge = _pkce()
+    code = _scoped_code(scoped, challenge, "notes.read openid unknown.scope")
+
+    body = _token(scoped, code, verifier).json()
+    access = await scoped.facade.verifier.verify_token(body["access_token"])
+    refreshed = _refresh(scoped, body["refresh_token"]).json()
+
+    assert body["scope"] == "notes.read"
+    assert access is not None
+    assert access.scopes == ["notes.read"]
+    # A refresh keeps the grant; it cannot widen it.
+    assert refreshed["scope"] == "notes.read"
+
+
+def test_no_scope_parameter_grants_every_scope(scoped):
+    verifier, challenge = _pkce()
+    code = _lf2_code(scoped, challenge)
+
+    body = _token(scoped, code, verifier).json()
+
+    assert body["scope"].split() == ["notes.read", "notes.write", "files.read"]
+
+
+def test_only_unknown_scopes_is_invalid_scope(scoped):
+    _, challenge = _pkce()
+
+    response = scoped.client.get(
+        "/oauth/authorize", params=_authorize_params(challenge, scope="unknown")
+    )
+
+    assert response.status_code == 302
+    query = parse_qs(urlsplit(response.headers["location"]).query)
+    assert query["error"] == ["invalid_scope"]
+    assert query["state"] == ["client-state"]
+
+
 # ── rate limits ──────────────────────────────────────────────────────────
 
 
@@ -839,6 +967,7 @@ def test_revoke_ignores_a_token_of_another_upstream(lf2):
 def limited(monkeypatch, nextcloud):
     client, facade = _make_app(
         monkeypatch,
+        stateless_upstream="login_flow_v2",
         stateless_authorize_rate_limit=2,
         stateless_poll_rate_limit=2,
         stateless_token_rate_limit=2,
@@ -1073,6 +1202,58 @@ def test_nc_oauth2_revoke_kills_the_refresh_chain(ncoauth):
 
     assert ncoauth.nc.refresh_tokens == set()
     assert ncoauth.nc.access_tokens == set()
+
+
+@pytest.mark.parametrize("failure", [429, 502, "unreachable"])
+@pytest.mark.parametrize("which", ["access_token", "refresh_token"])
+def test_nc_oauth2_revoke_is_503_when_nextcloud_does_not_confirm(
+    ncoauth, failure, which
+):
+    verifier, challenge = _pkce()
+    tokens = _token(ncoauth, _nc_code(ncoauth, challenge), verifier).json()
+    if failure == "unreachable":
+        ncoauth.nc.revoke_unreachable = True
+    elif which == "refresh_token":
+        # Revoking by refresh token first redeems it at the token endpoint.
+        ncoauth.nc.token_status = failure
+    else:
+        ncoauth.nc.revoke_status = failure
+
+    response = ncoauth.client.post(
+        "/oauth/revoke", data={"token": tokens[which], "client_id": CLIENT_ID}
+    )
+
+    assert response.status_code == 503
+    assert response.json()["error"] == "temporarily_unavailable"
+
+
+def test_nc_oauth2_revoke_of_a_dead_refresh_token_is_200(ncoauth):
+    verifier, challenge = _pkce()
+    tokens = _token(ncoauth, _nc_code(ncoauth, challenge), verifier).json()
+    ncoauth.nc.refresh_tokens.clear()
+
+    response = ncoauth.client.post(
+        "/oauth/revoke", data={"token": tokens["refresh_token"], "client_id": CLIENT_ID}
+    )
+
+    assert response.status_code == 200
+
+
+async def test_nc_oauth2_revoke_by_refresh_token_ends_the_cached_access_token(
+    ncoauth,
+):
+    """The refresh token names no access token, but the one in use may sit in
+    the verifier cache: it must stop working here at once, not after 60 s."""
+    verifier, challenge = _pkce()
+    tokens = _token(ncoauth, _nc_code(ncoauth, challenge), verifier).json()
+    assert await ncoauth.facade.verifier.verify_token(tokens["access_token"])
+
+    response = ncoauth.client.post(
+        "/oauth/revoke", data={"token": tokens["refresh_token"], "client_id": CLIENT_ID}
+    )
+
+    assert response.status_code == 200
+    assert await ncoauth.facade.verifier.verify_token(tokens["access_token"]) is None
 
 
 def test_lf2_poll_is_404_under_nc_oauth2(ncoauth):

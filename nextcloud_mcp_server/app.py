@@ -1125,6 +1125,9 @@ class StatelessAppContext:
     nextcloud_host: str
 
 
+_SERVER_NAME = "Nextcloud MCP"
+
+
 def _stateless_lifespan(nextcloud_host: str):
     @asynccontextmanager
     async def lifespan(server: MCPServer) -> AsyncGenerator[StatelessAppContext]:
@@ -1992,8 +1995,8 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
                 raise
 
     # Create MCP server based on detected mode
+    logger.info("Configuring MCP server for %s mode", mode.value)
     if mode == AuthMode.LOGIN_FLOW:
-        logger.info("Configuring MCP server for %s mode", mode.value)
         # Asynchronously get the OAuth configuration
 
         (
@@ -2067,18 +2070,17 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
                 logger.info("MCP server shutdown complete")
 
         mcp = NextcloudMCPServer(
-            "Nextcloud MCP",
+            _SERVER_NAME,
             lifespan=oauth_lifespan,
             token_verifier=token_verifier,
             auth=auth_settings,
             extensions=_app_extensions(settings),
         )
     elif stateless:
-        logger.info("Configuring MCP server for %s mode", mode.value)
         stateless_facade = StatelessFacade(settings)
         install_facade(stateless_facade)
         mcp = NextcloudMCPServer(
-            "Nextcloud MCP",
+            _SERVER_NAME,
             lifespan=_stateless_lifespan(stateless_facade.nextcloud_host),
             token_verifier=stateless_facade.verifier,
             auth=AuthSettings(
@@ -2093,9 +2095,8 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
         )
     else:
         # BasicAuth modes (single-user or multi-user)
-        logger.info("Configuring MCP server for %s mode", mode.value)
         mcp = NextcloudMCPServer(
-            "Nextcloud MCP",
+            _SERVER_NAME,
             lifespan=app_lifespan_basic,
             extensions=_app_extensions(settings),
         )
@@ -2159,8 +2160,8 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
     if stateless_facade is not None:
         stateless_facade.supported_scopes = discover_all_scopes(mcp)
 
-    # Override list_tools to filter based on user's token scopes (OAuth mode only)
-    if oauth_enabled:
+    # Override list_tools to filter based on user's token scopes (OAuth modes)
+    if oauth_enabled or stateless:
         original_list_tools = mcp._tool_manager.list_tools
 
         def list_tools_filtered():
@@ -2223,9 +2224,15 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
     # the app factory. Passing transport_security explicitly also suppresses the
     # SDK's host="127.0.0.1" auto-enable, which would break k8s/Docker service
     # DNS names (docs/MCP-1.23-DNS-REBINDING-FIX.md).
+    #
+    # The stateless facade (ADR-045) promises replicas without session
+    # affinity, so it must not keep MCP sessions in memory either: with
+    # stateless_http each request stands alone and any replica can serve it.
+    # Nothing in this mode needs a session (elicitation is login_flow only).
     mcp_app = mcp.streamable_http_app(
         transport_security=_build_transport_security(),
         max_request_body_size=_max_request_body_size(),
+        stateless_http=stateless,
     )
 
     async def _login_flow_cleanup_loop() -> None:

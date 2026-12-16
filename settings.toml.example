@@ -141,7 +141,7 @@ enable_login_flow = true
 # ALLOWED_MCP_CLIENTS (or CIMD_ALLOWED_HOSTS). No storage is used, so the
 # [default] token_storage_db is unset here (the mode refuses to start with it).
 token_storage_db = "@none"
-mcp_stateless_upstream = "login_flow_v2"  # or "nc_oauth2"
+mcp_stateless_upstream = "nc_oauth2"  # "login_flow_v2" is opt-in, see docs
 stateless_access_token_ttl = 3600
 stateless_refresh_token_ttl = 2592000
 # Per minute and client IP (the proxy's IP behind a reverse proxy).

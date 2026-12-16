@@ -124,11 +124,16 @@ async def validate_credential(
 async def revoke_credential(
     nextcloud_host: str, scheme: str, login: str, cred: str
 ) -> None:
-    """Delete the app password / OAuth2 token in Nextcloud (best effort).
+    """Delete the app password / OAuth2 token in Nextcloud.
 
     ``DELETE /ocs/v2.php/core/apppassword`` revokes the token that
     authenticates the call, for app passwords and OAuth2 access tokens alike;
     for the latter Nextcloud also kills the refresh token (ADR-045, phase 0).
+    A 401 means the credential is already dead, which is the same outcome.
+
+    Raises:
+        UpstreamError: ``rejected=False``; Nextcloud was unreachable or did
+            not confirm the deletion, so the credential may still work.
     """
     try:
         async with nextcloud_httpx_client(timeout=_UPSTREAM_TIMEOUT) as client:
@@ -139,11 +144,11 @@ async def revoke_credential(
                 headers={"Accept": "application/json"},
             )
     except httpx2.RequestError as exc:
-        logger.warning("Stateless revoke: Nextcloud unreachable: %s", exc)
-        return
+        raise UpstreamError(f"Nextcloud unreachable: {exc}", rejected=False) from exc
     if response.status_code not in (200, 401):
-        logger.warning(
-            "Stateless revoke: Nextcloud answered HTTP %s", response.status_code
+        raise UpstreamError(
+            f"Nextcloud answered HTTP {response.status_code} to the revocation",
+            rejected=False,
         )
 
 
@@ -184,9 +189,7 @@ class StatelessUpstream(Protocol):
     # Seconds the sealed authorization request must stay valid.
     state_ttl: int
 
-    async def begin(
-        self, request: Request, sealed_state: str, client: ClientInfo
-    ) -> Response:
+    async def begin(self, sealed_state: str, client: ClientInfo) -> Response:
         """Start the browser leg; ``sealed_state`` resumes it afterwards."""
         ...
 
@@ -195,7 +198,13 @@ class StatelessUpstream(Protocol):
         ...
 
     async def revoke(self, payload: dict[str, Any]) -> None:
-        """Revoke the credential in a sealed access or refresh token."""
+        """Revoke the credential in a sealed access or refresh token.
+
+        Returns once Nextcloud no longer accepts it (revoked now or already
+        dead). Raises ``UpstreamError(rejected=False)`` when that is not
+        certain, so the caller does not report a revocation that did not
+        happen.
+        """
         ...
 
 
@@ -228,9 +237,7 @@ class LoginFlowV2Upstream:
             public_host=self.public_host,
         )
 
-    async def begin(
-        self, request: Request, sealed_state: str, client: ClientInfo
-    ) -> Response:
+    async def begin(self, sealed_state: str, client: ClientInfo) -> Response:
         """Start a flow and serve the "connect Nextcloud" page.
 
         The page names the MCP client and where it sends the result: Nextcloud's
@@ -344,12 +351,7 @@ class LoginFlowV2Upstream:
                     "Stateless login flow: Nextcloud unavailable right after "
                     "the grant; discarding the app password"
                 )
-                await revoke_credential(
-                    self.nextcloud_host,
-                    "basic",
-                    result.login_name,
-                    result.app_password,
-                )
+                await self._discard(result.login_name, result.app_password)
             raise UpstreamError(
                 "granted app password not usable", rejected=True
             ) from exc
@@ -361,6 +363,20 @@ class LoginFlowV2Upstream:
             cred_expires_in=None,
             nc_refresh_token=None,
         )
+
+    async def _discard(self, login: str, app_password: str) -> None:
+        """Delete an app password nobody will receive, if Nextcloud lets us."""
+        try:
+            await revoke_credential(self.nextcloud_host, "basic", login, app_password)
+        except UpstreamError as exc:
+            # Nothing else can delete it: the user has to, under Settings →
+            # Security → Devices & sessions.
+            logger.error(
+                "Stateless login flow: could not delete the unused app "
+                "password of %s; it stays in their device list: %s",
+                login,
+                exc,
+            )
 
     async def refresh(self, rt_payload: dict[str, Any]) -> UpstreamGrant:
         """Same app password, after Nextcloud confirmed it still works."""
@@ -406,8 +422,8 @@ class NcOAuth2Upstream:
         self.client_id = settings.nc_oauth2_client_id or ""
         self.client_secret = settings.nc_oauth2_client_secret or ""
 
-    async def begin(
-        self, request: Request, sealed_state: str, client: ClientInfo
+    async def begin(  # NOSONAR async by interface (StatelessUpstream)
+        self, sealed_state: str, client: ClientInfo
     ) -> Response:
         del client  # Nextcloud's own pages follow; nothing of ours to show
         params = {
@@ -509,7 +525,11 @@ class NcOAuth2Upstream:
         # which also kills the refresh chain.
         try:
             grant = await self.refresh(payload)
-        except UpstreamError:
+        except UpstreamError as exc:
+            if not exc.rejected:
+                raise
+            # Nextcloud no longer honours the refresh token: nothing to revoke.
+            logger.info("Stateless revoke: refresh token already dead: %s", exc)
             return
         await revoke_credential(
             self.nextcloud_host, grant.scheme, grant.login, grant.cred
@@ -520,7 +540,8 @@ class NcOAuth2Upstream:
 UPSTREAMS: dict[str, type[LoginFlowV2Upstream] | type[NcOAuth2Upstream]] = {
     cls.name: cls for cls in (LoginFlowV2Upstream, NcOAuth2Upstream)
 }
-DEFAULT_UPSTREAM = LoginFlowV2Upstream.name
+# Login Flow v2 can be phished (ADR-045, *Security*): it is opt-in only.
+DEFAULT_UPSTREAM = NcOAuth2Upstream.name
 
 
 def get_upstream(

@@ -80,7 +80,11 @@ class TokenSealer:
         try:
             # No ttl: expiry is the exp claim below, the only age check.
             raw = self._fernet.decrypt(token.encode("ascii"))
-        except (InvalidToken, UnicodeEncodeError, ValueError, TypeError):
+        except (
+            InvalidToken,
+            ValueError,
+            TypeError,
+        ):  # ValueError covers UnicodeEncodeError
             raise SealError("invalid token") from None
         try:
             payload = json.loads(raw)

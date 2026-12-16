@@ -21,21 +21,24 @@ Design and security rationale: [ADR-045](ADR-045-stateless-oauth-facade.md).
 
 | `MCP_STATELESS_UPSTREAM` | What the user sees | Credential | Needs |
 |---|---|---|---|
-| `login_flow_v2` (default) | A "Connect Nextcloud" page; Nextcloud's login and "Grant access" open in a new window | App password, never expires | Nothing in Nextcloud |
-| `nc_oauth2` | A redirect to Nextcloud's login and "Grant access", then back | OAuth2 access token (1 h) + rotating refresh token | An OAuth 2.0 client registered in Nextcloud |
+| `nc_oauth2` (default) | A redirect to Nextcloud's login and "Grant access", then back | OAuth2 access token (1 h) + rotating refresh token | An OAuth 2.0 client registered in Nextcloud |
+| `login_flow_v2` (opt-in) | A "Connect Nextcloud" page; Nextcloud's login and "Grant access" open in a new window | App password, never expires | Nothing in Nextcloud |
 
 Both work with stock Nextcloud: no `oidc` app, no `user_oidc`, no AppAPI.
 
-**Reachable from the internet? Use `nc_oauth2`.** `login_flow_v2` can be
-phished like an OAuth device flow: anyone allowed to start an authorization
-(any user of an allowed MCP host) can send a victim the Nextcloud login link
-from the connect page, and if the victim clicks "Grant access", the attacker's
-session receives the victim's credential. PKCE and the redirect-URI allowlist
-do not prevent this, because the result never passes through the victim's
-browser; Nextcloud's grant page is the only barrier. `nc_oauth2` returns the
-result by redirect in the user's own browser and is not affected.
-`login_flow_v2` is fine where users are not exposed to strangers' links, for
-example an intranet or a personal deployment. Details:
+**`login_flow_v2` is opt-in, and phishable.** It works like an OAuth device
+flow: anyone who can reach the server and knows an allowed client id and one
+of its redirect URIs can start an authorization. No account and no client
+secret are needed, and both values are public for most hosts. The attacker
+sends a victim the Nextcloud login link from the connect page; if the victim
+clicks "Grant access", the attacker's session receives the victim's
+credential. PKCE and the redirect-URI allowlist do not prevent this, because
+the result never passes through the victim's browser; Nextcloud's grant page
+is the only barrier. `nc_oauth2` returns the result by redirect in the user's
+own browser and is not affected. Choose `login_flow_v2` only where users are
+not exposed to strangers' links, for example a personal deployment that is
+not reachable from the internet. Each connect also leaves an app password
+that never expires (see [Revocation](#revocation)). Details:
 [ADR-045, *Security*](ADR-045-stateless-oauth-facade.md#security).
 
 **Only list MCP clients you trust**, with either upstream. Nextcloud's grant
@@ -59,14 +62,14 @@ Optional:
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `MCP_STATELESS_UPSTREAM` | `login_flow_v2` | `login_flow_v2` or `nc_oauth2` |
+| `MCP_STATELESS_UPSTREAM` | `nc_oauth2` | `nc_oauth2` or `login_flow_v2` (opt-in, see above) |
 | `STATELESS_ACCESS_TOKEN_TTL` | `3600` | Access token lifetime in seconds (≥ 60). With `nc_oauth2` it never outlives the Nextcloud token |
 | `STATELESS_REFRESH_TOKEN_TTL` | `2592000` (30 days) | Refresh token lifetime in seconds (≥ 60) |
 | `STATELESS_AUTHORIZE_RATE_LIMIT` | `30` | `/oauth/authorize` requests per minute and client IP |
 | `STATELESS_POLL_RATE_LIMIT` | `120` | `/oauth/lf2/poll` requests per minute and client IP; one login polls 30 times a minute |
 | `STATELESS_TOKEN_RATE_LIMIT` | `30` | `/oauth/token` requests per minute and client IP |
 | `NEXTCLOUD_PUBLIC_URL` | `NEXTCLOUD_HOST` | Nextcloud as the user's browser reaches it, if different |
-| `NC_OAUTH2_CLIENT_ID`, `NC_OAUTH2_CLIENT_SECRET` | – | Required for `nc_oauth2` |
+| `NC_OAUTH2_CLIENT_ID`, `NC_OAUTH2_CLIENT_SECRET` | – | Required for `nc_oauth2`, the default |
 
 Rejected in this mode (the server refuses to start): `TOKEN_STORAGE_DB`, `DATABASE_URL`,
 `ENABLE_SEMANTIC_SEARCH` / vector sync, background operations, webhooks,
@@ -74,19 +77,6 @@ Rejected in this mode (the server refuses to start): `TOKEN_STORAGE_DB`, `DATABA
 `_SECRET`, `OIDC_DISCOVERY_URL` and `ENABLE_DCR=true`.
 
 A starting point is [`env.sample.stateless`](../env.sample.stateless).
-
-### Login Flow v2 (default)
-
-```bash
-MCP_DEPLOYMENT_MODE=login_flow_stateless
-NEXTCLOUD_HOST=https://cloud.example.com
-NEXTCLOUD_MCP_SERVER_URL=https://mcp.example.com
-TOKEN_ENCRYPTION_KEY=<fernet key>
-ALLOWED_MCP_CLIENTS=librechat|https://chat.example.com/api/mcp/nextcloud/oauth/callback
-```
-
-The app password appears in the user's **Settings → Security → Devices &
-sessions** as "Nextcloud MCP Server".
 
 ### Nextcloud OAuth 2.0 clients (`nc_oauth2`)
 
@@ -101,7 +91,6 @@ sessions** as "Nextcloud MCP Server".
 
 ```bash
 MCP_DEPLOYMENT_MODE=login_flow_stateless
-MCP_STATELESS_UPSTREAM=nc_oauth2
 NEXTCLOUD_HOST=https://cloud.example.com
 NEXTCLOUD_MCP_SERVER_URL=https://mcp.example.com
 TOKEN_ENCRYPTION_KEY=<fernet key>
@@ -118,6 +107,22 @@ host holds works **once**. A host that refreshes twice in parallel, or loses
 the response to a refresh, is left with a dead refresh token, and the user has
 to connect again. Hosts that serialize refreshes per user (the MCP SDKs do)
 are not affected.
+
+### Login Flow v2 (opt-in)
+
+Read the warning under [Choose an upstream](#choose-an-upstream) first.
+
+```bash
+MCP_DEPLOYMENT_MODE=login_flow_stateless
+MCP_STATELESS_UPSTREAM=login_flow_v2
+NEXTCLOUD_HOST=https://cloud.example.com
+NEXTCLOUD_MCP_SERVER_URL=https://mcp.example.com
+TOKEN_ENCRYPTION_KEY=<fernet key>
+ALLOWED_MCP_CLIENTS=librechat|https://chat.example.com/api/mcp/nextcloud/oauth/callback
+```
+
+The app password appears in the user's **Settings → Security → Devices &
+sessions** as "Nextcloud MCP Server".
 
 ## Endpoints
 
@@ -150,6 +155,17 @@ If you cannot do that, rate-limit per client at the proxy and raise
 defaults, about four users can be connecting at the same moment (each connect
 page polls 30 times a minute).
 
+### Web hosts share one token budget
+
+A web host such as LibreChat calls `/oauth/token` from its own backend, not
+from the user's browser. Every code exchange and refresh of all its users
+then comes from one IP, and they share the one `STATELESS_TOKEN_RATE_LIMIT`
+budget (30 a minute by default). `FORWARDED_ALLOW_IPS` does not help, because
+there is no proxy between the host and the server. Raise the limit to fit:
+with 1-hour access tokens, each active user refreshes about once an hour, so
+the default covers roughly 1,800 active users if their refreshes are spread
+evenly, and far fewer at a burst such as a morning login wave.
+
 ## Revocation
 
 - A user deletes the app password (or, for `nc_oauth2`, the "MCP server"
@@ -160,7 +176,15 @@ page polls 30 times a minute).
   `invalid_grant`, and the host must connect the user again.
 - `POST /oauth/revoke` with the access or refresh token deletes the
   credential in Nextcloud and takes effect at once on the replica that
-  served it.
+  served it (other replicas: within 60 seconds). It answers 200 only once
+  Nextcloud has confirmed it; if Nextcloud is unreachable or overloaded it
+  answers **503**, the credential may still work, and the host should retry.
+- **`login_flow_v2` leaves app passwords behind.** Every connect creates a
+  new app password that never expires. Reconnecting does not remove the old
+  one, and neither does rotating `TOKEN_ENCRYPTION_KEY`: only
+  `/oauth/revoke` or the user (Settings → Security → Devices & sessions)
+  does. If a Login Flow v2 connect fails right after "Grant access" while
+  Nextcloud is down, its app password stays too (logged as an error).
 - A revoked credential is remembered for 30 seconds, so a host retrying with
   it does not cause a failed login at Nextcloud on every request (Nextcloud
   throttles failed logins per IP, and every request comes from the MCP
@@ -181,20 +205,26 @@ page polls 30 times a minute).
 - **Rotating the key invalidates every token.** All users have to connect
   again; the old app passwords stay in Nextcloud until they are deleted.
 - All replicas must share the key. Nothing else needs to be shared: there is
-  no session affinity and no database.
+  no session affinity (MCP sessions are not kept in memory either; every
+  request stands alone) and no database.
 
 ## Scopes
 
-Every access token carries all scopes the server supports, so every tool is
-available. The credential is a full-account credential either way, and
-Nextcloud enforces the user's own permissions on every call. If you need the
-host to request per-app scopes, use `login_flow`.
+The host may request scopes (`scope=notes.read files.read`); the tokens then
+carry those scopes and only the matching tools are listed and callable.
+Without a `scope` parameter the tokens carry every scope the server supports.
+A refresh keeps the scopes of the original grant.
+
+This narrows what the host can do through the MCP server, not the credential
+inside: that is a full-account credential either way, and Nextcloud enforces
+the user's own permissions on every call. There is no per-user consent page;
+if you need one, use `login_flow`.
 
 ## Running read-only
 
 The mode writes nothing. In a container, run with a read-only root filesystem
-and a `tmpfs` at `/tmp`, without a volume; the `mcp-stateless` (Login Flow v2)
-and `mcp-stateless-oauth2` (`nc_oauth2`) services in `docker-compose.yml` do
+and a `tmpfs` at `/tmp`, without a volume; the `mcp-stateless-oauth2`
+(`nc_oauth2`) and `mcp-stateless` (Login Flow v2) services in `docker-compose.yml` do
 exactly that:
 
 ```bash

@@ -49,6 +49,7 @@ payload:
 | `jti` | random id; single use of codes |
 | `aud` | `at`, `rt` and `code`, the types that carry a credential: `<NEXTCLOUD_MCP_SERVER_URL>/mcp` |
 | `cid` | the MCP client the token was issued to |
+| `scope` | `state`, `code`, `at`, `rt`: the granted scopes, space-separated |
 | `sub`, `login` | Nextcloud UID and login name |
 | `up`, `scheme` | upstream (`login_flow_v2`, `nc_oauth2`); `basic` or `bearer` |
 | `cred` | the Nextcloud credential (app password or OAuth2 access token) |
@@ -82,8 +83,8 @@ Each route serves only its own upstream and answers 404 otherwise.
 
 | Upstream | Nextcloud mechanism | Credential | Scheme to Nextcloud |
 |---|---|---|---|
-| `login_flow_v2` (default) | Login Flow v2 (`/index.php/login/v2`) | app password, never expires | `Basic loginName:appPassword` |
-| `nc_oauth2` | core `oauth2` app ("OAuth 2.0 clients") | access token (1 h) + rotating refresh token | `Bearer` |
+| `nc_oauth2` (default) | core `oauth2` app ("OAuth 2.0 clients") | access token (1 h) + rotating refresh token | `Bearer` |
+| `login_flow_v2` (opt-in) | Login Flow v2 (`/index.php/login/v2`) | app password, never expires | `Basic loginName:appPassword` |
 
 `login_flow_v2` has no return URL. `/oauth/authorize` serves a small page that
 opens Nextcloud's login page and polls `POST /oauth/lf2/poll` with the sealed
@@ -93,9 +94,11 @@ transient (the page keeps polling); only an expired or refused flow ends it.
 `nc_oauth2` is an ordinary redirect to `/index.php/apps/oauth2/authorize` and
 back to `/oauth/callback`.
 
-`login_flow_v2` stays the default: it needs nothing configured in Nextcloud.
-For deployments reachable from the internet, `nc_oauth2` is the recommended
-upstream, because Login Flow v2 can be phished (see *Security*).
+`nc_oauth2` is the default and lands first. `login_flow_v2` needs nothing
+configured in Nextcloud, but it can be phished (see *Security*) and leaves an
+app password per connect behind, so it is an explicit opt-in
+(`MCP_STATELESS_UPSTREAM=login_flow_v2`) that is decided and merged on its
+own.
 
 ### Request path
 
@@ -124,11 +127,35 @@ OIDC client settings and `ENABLE_DCR=true` in this mode.
 
 ### Scopes
 
-The access token carries every scope the server supports
-(`discover_all_scopes`), and `@require_scopes` is satisfied for all tools.
-The app password or OAuth2 token is a full-account credential anyway, and
-Nextcloud enforces its own ACLs on every call, so per-app scopes on our side
-would be advisory. Deployments that need per-app consent stay on `login_flow`.
+The requested scopes are sealed into the tokens. `/oauth/authorize` grants
+the intersection of the `scope` parameter with the scopes the server
+supports (`discover_all_scopes`); no `scope` parameter means all of them, and
+a request with no supported scope at all is answered with `invalid_scope`.
+The grant travels in the sealed `state`, `code`, `at` and `rt` (`scope`
+claim), so a refresh keeps it and cannot widen it. `tools/list` and
+`@require_scopes` then filter as in `login_flow`. Neither state nor a consent
+page is needed for that.
+
+The scopes narrow what the MCP client can do through this server, not the
+credential: the app password or OAuth2 token inside is still a full-account
+credential, and Nextcloud enforces its own ACLs on every call. There is no
+per-user consent step; deployments that need one stay on `login_flow`.
+
+### MCP sessions
+
+The mode runs the streamable HTTP transport with `stateless_http=True`: no
+MCP session is held in memory, every request is authenticated and served on
+its own, and any replica can serve any request without session affinity.
+Nothing in the mode needs a session (elicitation is used only by
+`login_flow`'s provisioning).
+
+### Mode name
+
+`login_flow_stateless` was chosen when Login Flow v2 was the default
+upstream. With `nc_oauth2` first it describes the mode badly, and a rename
+gets more expensive with every release that ships it (env files, Helm
+values, `/api/v1/status`, Astrolabe's display). To be settled before the mode
+is enabled; candidates: `oauth_stateless`, `stateless_oauth`.
 
 ## Phase 0: verification against Nextcloud
 
@@ -154,7 +181,7 @@ user `alice` who logs in by uid and by email (`alice@example.org`).
 A full run of the server in this mode against the same instance, from a
 read-only working directory, confirmed the flow end to end for both upstreams
 (authorize → grant → token → Notes, Calendar, Files, Contacts tools → refresh
-→ revoke), and surfaced two issues fixed in this change:
+→ revoke) in the draft reference #2187, and surfaced two issues:
 
 - Nextcloud's consent page sets `form-action 'self' <redirect_uri>`, and
   browsers apply `form-action` to every hop of a form's redirect chain. A 302
@@ -163,8 +190,9 @@ read-only working directory, confirmed the flow end to end for both upstreams
   (`meta refresh`, no script, `form-action 'none'`, no referrer).
 - Capability gating asked Nextcloud for capabilities once per gated tool and
   did not cache failures, so a revoked credential cost a burst of failed logins
-  per `tools/list`, which feeds Nextcloud's brute-force throttle. It now stops
-  after the first failure (this affects `multi_user_basic` too).
+  per `tools/list`, which feeds Nextcloud's brute-force throttle. It now asks
+  once per `tools/list` (`fix(capabilities)`, separate PR; this affects
+  `multi_user_basic` too).
 
 ## Security
 
@@ -173,9 +201,9 @@ read-only working directory, confirmed the flow end to end for both upstreams
   every token, and every user connects again.
 - Tokens, credentials and payloads never appear in logs, error messages,
   spans or metrics; logs name the UID and the client id only. That includes
-  the `nextcloud_client` DEBUG request log, which now redacts
-  `Authorization` (keeping the scheme) and `Cookie`; it used to print the
-  header in full, in every mode.
+  the `nextcloud_client` DEBUG request log, which redacts `Authorization`
+  (keeping the scheme) and `Cookie` (`fix(client)`, separate PR; it used to
+  print the header in full, in every mode).
 - `typ` is checked on every unseal, `aud` on every credential-bearing one
   (`at`, `rt`, `code`), so two deployments that share a key cannot accept
   each other's tokens.
@@ -192,16 +220,21 @@ read-only working directory, confirmed the flow end to end for both upstreams
   the victim the Nextcloud login URL from the connect page ("please connect
   your account"), and redeem the code once the victim clicks "Grant access".
   The redirect-URI allowlist and PKCE do not help, because the code never
-  passes through the victim's browser. The only barrier is Nextcloud's grant
+  passes through the victim's browser. The attacker needs no account and no
+  secret: anyone who can reach the server and knows an allowed client id and
+  one of its redirect URIs (both public for most hosts) can start the flow.
+  The only barrier is Nextcloud's grant
   page, which names the requesting app ("Nextcloud MCP Server") but not the
   party that will receive the credential. This cannot be fixed in the facade:
   Login Flow v2 has no way to bind the grant to the initiating browser.
   `nc_oauth2` is not affected by *this* attack, because its code returns by
   redirect to the registered callback in the victim's own browser, and from
-  there only to the redirect URI sealed in the `state`. Hence:
-  `login_flow_v2` remains the default for intranet and single-tenant use, and
-  `docs/stateless-oauth.md` recommends `nc_oauth2` for deployments reachable
-  from the internet.
+  there only to the redirect URI sealed in the `state`. This is the attack
+  the stored `login_flow` mode blocks with `grant_belongs_to_caller`
+  (GHSA-84qv-22q6-x82r), which needs a signed-in caller the stateless facade
+  does not have. Hence `nc_oauth2` is the default, and `login_flow_v2` is an
+  explicit opt-in for deployments whose users are not exposed to strangers'
+  links.
 - **Both upstreams trust the MCP client list.** The facade has no consent
   page of its own, and Nextcloud's grant page names this server, not the MCP
   client. Whoever may act as an MCP client (its redirect URI is accepted) can
@@ -216,6 +249,11 @@ read-only working directory, confirmed the flow end to end for both upstreams
   `grant_belongs_to_caller` can compare identities because the caller is
   already authenticated; the stateless facade has no prior identity to
   compare against.
+- **The token rate limit is per calling server for web hosts.** A host like
+  LibreChat calls `/oauth/token` from its own backend, so all its users share
+  one 30/min budget, and `FORWARDED_ALLOW_IPS` does not help (there is no
+  proxy in between). Raise `STATELESS_TOKEN_RATE_LIMIT` to fit the host's
+  users; `docs/stateless-oauth.md` says so.
 - Rate limits per client IP on `/oauth/authorize` (30/min, each call can open
   a Login Flow v2 in Nextcloud), `/oauth/lf2/poll` (120/min) and
   `/oauth/token` (30/min), configurable with
@@ -234,8 +272,13 @@ read-only working directory, confirmed the flow end to end for both upstreams
   each call needs a valid token, and only its owner's grant is affected.
 - **A Login Flow v2 grant is handed out once.** If Nextcloud cannot confirm
   the new app password right after the grant (an outage at that moment), the
-  poll ends the login with an error and deletes the app password rather than
-  leave it in the user's device list; the user starts again.
+  poll ends the login with an error and tries to delete the app password. If
+  Nextcloud is still down, that fails too: the app password stays in the
+  user's device list, and the server logs it as an error.
+- **Login Flow v2 leaves app passwords behind.** Every connect creates an
+  app password that never expires; reconnecting does not delete the previous
+  one, and neither does a key rotation. Only `/oauth/revoke` or the user
+  (Settings → Security → Devices & sessions) removes them.
 - **Authorization codes** live 60 s and are single use through an in-memory
   `jti` set. With several replicas a code could in theory be redeemed once per
   replica; PKCE (the attacker also needs the verifier) and the 60 s window
@@ -244,7 +287,19 @@ read-only working directory, confirmed the flow end to end for both upstreams
   the OAuth2 token in Nextcloud ends access after at most 60 s (verifier cache)
   plus 10 s (Nextcloud's token cache). `POST /oauth/revoke` (RFC 7009)
   deletes the credential in Nextcloud and takes effect at once on the replica
-  that served it.
+  that served it; other replicas follow within the cache window. Revoking an
+  `nc_oauth2` refresh token kills the chain in Nextcloud, but the refresh
+  token does not name the access token in use, so the serving replica drops
+  its whole success cache (each user's next request re-checks once).
+- **`/oauth/revoke` answers 200 only when the credential is gone.** If
+  Nextcloud is unreachable or answers 429/5xx, the endpoint answers 503
+  `temporarily_unavailable` (RFC 7009 §2.2.1) and the client retries. A 401
+  from Nextcloud means the credential was already dead, which counts as
+  success. An app password never expires, so a false 200 during an outage
+  would leave a working credential behind.
+- **The verifier checks the user, not only the credential.** OCS
+  `cloud/user` must report the `sub` sealed into the token, as refresh
+  already required; a mismatch is a rejection.
 - A refresh token is only as revocable as the credential inside it: refreshing
   re-validates the app password (`login_flow_v2`) or uses Nextcloud's rotating
   refresh token (`nc_oauth2`), so a revoked credential fails the refresh with
@@ -279,10 +334,33 @@ read-only working directory, confirmed the flow end to end for both upstreams
 3. **Signed JWTs instead of Fernet.** Signing protects integrity only; the
    credential inside would be readable by anyone who sees the token, including
    the MCP host's logs.
-4. **Two pull requests** (Login Flow v2 first, `nc_oauth2` second). Merged
-   into one: the upstream abstraction is only proven by a second
-   implementation, and the phase-0 results for `nc_oauth2` (Bearer only,
-   `redirect_uri` ignored) shaped the interface.
+4. **One pull request with both upstreams.** Proposed first (#2187), because
+   the upstream abstraction is only proven by a second implementation and the
+   phase-0 results for `nc_oauth2` (Bearer only, `redirect_uri` ignored)
+   shaped the interface. Too large to review safely: #2187 stays open as a
+   draft reference showing both, and the change lands in steps, `nc_oauth2`
+   first, with the server accepting the mode only from the step that enables
+   it, so `master` stays releasable after every merge.
+
+## Rollout
+
+The change lands in steps, each releasable on its own; the server accepts
+the mode only from step 4 on.
+
+1. This ADR and `auth/sealed_tokens.py` (no wiring).
+2. The authorization server with the `nc_oauth2` upstream: authorize,
+   callback, code exchange, metadata, rate limits.
+3. Token lifecycle: verifier, rejection cache, refresh, revoke (503 when
+   Nextcloud does not confirm).
+4. Enable the mode: config validation, `app.py` wiring with
+   `stateless_http`, `get_client`, scopes, compose service, CI lane, E2E,
+   docs. The mode name is settled before this step (see *Mode name*).
+5. `login_flow_v2` as an explicit opt-in upstream, decided on its own.
+
+Shared refactors (`ValidatedCredentialCache`, `validate_authorization_request`,
+`auth=` on credential validation) and two fixes found on the way (one
+capabilities lookup per `tools/list`, redacted DEBUG request log) land
+independently beforehand.
 
 ## Consequences
 
@@ -292,11 +370,12 @@ read-only working directory, confirmed the flow end to end for both upstreams
   `POST /oauth/lf2/poll`, `GET /oauth/callback`, `POST /oauth/token`,
   `POST /oauth/revoke`, `GET /oauth/static/stateless_connect.js`, and the RFC
   8414 / RFC 9728 metadata.
-- An integration lane, `stateless`, runs two compose services with
-  `read_only: true` and no volume: `mcp-stateless` (`login_flow_v2`) and
-  `mcp-stateless-oauth2` (`nc_oauth2`), whose Nextcloud OAuth2 client
-  `app-hooks/before-starting/28-create-stateless-oauth2-client.sh` creates
-  with per-run credentials.
+- An integration lane, `stateless`, runs compose services with
+  `read_only: true` and no volume: `mcp-stateless-oauth2` (`nc_oauth2`) and,
+  with step 5, `mcp-stateless` (`login_flow_v2`). The Nextcloud OAuth2 client
+  of the former is created by
+  `app-hooks/before-starting/28-create-stateless-oauth2-client.sh` with
+  per-run credentials.
 - `/api/v1/status` reports `auth_mode: login_flow_stateless`. Astrolabe only
   displays the value (`src/components/admin/AdminSettings.vue`, checked on
   its master); `/health/live` reports the coarse `mode: oauth`, as for

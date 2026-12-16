@@ -69,7 +69,7 @@ async def get_client(ctx: Context) -> NextcloudClient:
     # getattr + `is True` for the same test doubles as
     # scope_authorization._oauth_mode.
     if getattr(settings, "enable_login_flow_stateless", False) is True:
-        return _get_client_from_sealed_token(ctx)
+        return _get_client_from_sealed_token()
 
     lifespan_ctx: Any = ctx.request_context.lifespan_context
 
@@ -231,7 +231,7 @@ async def _get_client_from_login_flow(
     )
 
 
-def _get_client_from_sealed_token(ctx: Context) -> NextcloudClient:
+def _get_client_from_sealed_token() -> NextcloudClient:
     """Create NextcloudClient from the credential sealed in the access token.
 
     ``SealedTokenVerifier`` has already unsealed the token and confirmed with
