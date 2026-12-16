@@ -5,6 +5,12 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.268.4 (2026-12-16)
+
+### Fix
+
+- **client**: send a streamed request body once instead of retrying it
+
 ## v0.268.3 (2026-12-16)
 
 ### Fix
