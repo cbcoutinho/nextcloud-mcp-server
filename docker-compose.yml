@@ -19,11 +19,11 @@ services:
   # Note: Redis is an external service. You can find more information about the configuration here:
   # https://hub.docker.com/_/redis
   redis:
-    image: docker.io/library/redis:8.12.2-alpine@sha256:1393c3a0ca1888254b6129002eec13320610ba7ca96932c8681d2ecf0cfd4740
+    image: docker.io/library/redis:8.12.2-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
     restart: always
 
   app:
-    image: &nextcloud-image ${NEXTCLOUD_IMAGE:-docker.io/library/nextcloud:33.0.11@sha256:c62ca81aa5ba8db04e137f296031312cbfeb166a34311a94a730cedd7ee48906}
+    image: &nextcloud-image ${NEXTCLOUD_IMAGE:-docker.io/library/nextcloud:33.0.12@sha256:f4a0fdd931e4200a8c02b24e6840d7d3c90ea74e7072e9c9ee920b76be368484}
     restart: always
     ports:
       - 127.0.0.1:8080:80
@@ -96,7 +96,7 @@ services:
         done
 
   recipes:
-    image: docker.io/library/nginx:1.31.10-alpine@sha256:7fc0fb4af7bf006aeb31aea88069976060f8f0a0a86b667126742cc17f4e31ae
+    image: docker.io/library/nginx:1.31.11-alpine@sha256:25a0ee122bb000ec1286aa01f6dd34c8e01fb1a2c730e723398c513093cdc2c8
     restart: always
     volumes:
       - ./tests/fixtures/test_recipe.html:/usr/share/nginx/html/test_recipe.html:ro
@@ -120,7 +120,7 @@ services:
   # runs on plain GitHub-hosted runners. CPU OCR is slow; give it a generous
   # DOCLING_TIMEOUT.
   docling:
-    image: ghcr.io/docling-project/docling-serve-cpu:v1.41.0@sha256:01150ae379e663bfd8667a499d056f0ec6464fc2952c5ca01f7af58216239453
+    image: ghcr.io/docling-project/docling-serve-cpu:v1.43.0@sha256:1e16b2a58b0c54aece1b2fbed1f6fa6c9934d6b35222fd4678dd4f92aaecb731
     restart: always
     ports:
       - 127.0.0.1:5001:5001
@@ -212,7 +212,7 @@ services:
   # tests exercise SAR export redaction (ADR-040) without a model. It detects
   # only the synthetic names hard-coded in tests/fixtures/ner_stub.py.
   ner-stub:
-    image: docker.io/library/python:3.14-alpine@sha256:612257d84643cd0004760235eac1b33ca0b4b7d45910a9644033020e9a316487
+    image: docker.io/library/python:3.14-alpine@sha256:967de268fc98cf3c97f0d03fb250063a5edb539ccf259b7d651464dba0288a3c
     restart: always
     command: ["python", "/stub/ner_stub.py"]
     volumes:
@@ -405,7 +405,7 @@ services:
       - multi-user-basic
 
   keycloak:
-    image: quay.io/keycloak/keycloak:26.8.2@sha256:b12c63c23040beff917078db3d32acfefae21383dc96362cd4b47dd7a9e3ec43
+    image: quay.io/keycloak/keycloak:26.8.3@sha256:d4b6ba7b426d96b94d4b47d631d6eaa435c86a4857785491522aec92c51bc222
     command:
       - "start-dev"
       - "--import-realm"
@@ -510,6 +510,8 @@ services:
       # Login Flow v2 (ADR-022) — the deployment mode is the single switch;
       # the browser-based app-password layer is derived automatically.
       - MCP_DEPLOYMENT_MODE=login_flow
+      # Proxy DCR is opt-in; the test_dcr_proxy_public_client lane registers this way.
+      - ENABLE_DCR=true
 
       # The MCP server's own OIDC client. With LOGIN_FLOW_OIDC_CLIENT_ID/_SECRET
       # set (CI generates them) it is a STATIC client, created by
@@ -561,7 +563,7 @@ services:
       - login-flow
 
   qdrant:
-    image: docker.io/qdrant/qdrant:v1.20.3@sha256:688a2aad51c5d5321b475f797ba54d706c712988b80a20d4a56bc70b321f3649
+    image: docker.io/qdrant/qdrant:v1.20.4@sha256:82ffd84c4e2fff9634e7d2ef1e48c17f397585e0f96e6d90362b95c89d8e6439
     restart: always
     ports:
       - 127.0.0.1:6333:6333  # REST API
@@ -585,7 +587,7 @@ services:
   # Bring up with:  docker compose --profile postgres up -d postgres-test
   # See ADR-026 for the pluggable-database-backend design.
   postgres-test:
-    image: docker.io/library/postgres:19-alpine@sha256:5486f5ec5895b1865a92723024e364ed90d09f3def5380251a0523df50608baa
+    image: docker.io/library/postgres:19-alpine@sha256:2733e4d56b195916b8776e21c56d5505ad8a7c855cd8fba6ee0ec7a65a54e884
     restart: unless-stopped
     environment:
       POSTGRES_USER: mcp
@@ -607,7 +609,7 @@ services:
   # provisioned by the post-installation hook can connect without seeding users.
   # SMTP 3025 / IMAP 3143 are the plaintext ports (ssl-mode "none").
   greenmail:
-    image: docker.io/greenmail/standalone:2.1.17@sha256:5ea864820ea8f3ab478c816690ca5c7aded46f57d063100daf28a74ec785f103
+    image: docker.io/greenmail/standalone:2.1.18@sha256:11ba29c211422f2fcceeec22b963fa7cec888a6737a754bfefaf45ea5098a73a
     restart: always
     environment:
       - GREENMAIL_OPTS=-Dgreenmail.setup.test.all -Dgreenmail.hostname=0.0.0.0 -Dgreenmail.auth.disabled -Dgreenmail.verbose
@@ -634,7 +636,7 @@ services:
   # backends can't produce. Bootstrapped fresh on every `up` (no data volume),
   # so the custom LDIF is always applied.
   openldap:
-    image: docker.io/vegardit/openldap:2.6.10@sha256:4684d38e6ee1aae4a6b56031f9de7a641cef54046b910abe76b60e9f73605025
+    image: docker.io/vegardit/openldap:2.6.10@sha256:d69fcff3cd3347bf4c758bcd2775e41039b1ef733acb0dbdae435e486b025bc7
     environment:
       - LDAP_INIT_ORG_DN=dc=example,dc=org
       - LDAP_INIT_ORG_NAME=Example Org
@@ -670,6 +672,33 @@ services:
       retries: 30
     profiles:
       - ldap
+
+  # Search platform for Nextcloud Full Text Search (`fulltextsearch` profile).
+  # app-hooks/post-installation/15-setup-fulltextsearch.sh installs
+  # fulltextsearch + files_fulltextsearch + fulltextsearch_elasticsearch and
+  # points them here, for tests/integration/test_unified_search_fulltextsearch.py.
+  # fulltextsearch_elasticsearch bundles clients for both Elasticsearch 8 and 9,
+  # so either major works. No data volume: tests index what they create. Adapted from the compose lane in PR #2152.
+  elasticsearch:
+    image: docker.io/library/elasticsearch:9.5.7@sha256:6a49bc82dbe14b1619032578b0769e0ae56f0ddec5e4fe9e3eea1bf468e22500
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - xpack.ml.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+    ports:
+      - 127.0.0.1:9200:9200
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "curl -fsS 'http://127.0.0.1:9200/_cluster/health?wait_for_status=yellow&timeout=5s' >/dev/null",
+        ]
+      interval: 10s
+      timeout: 10s
+      retries: 30
+    profiles:
+      - fulltextsearch
 
 volumes:
   nextcloud:

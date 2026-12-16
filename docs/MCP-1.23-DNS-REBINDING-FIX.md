@@ -66,12 +66,12 @@ DNS rebinding protection defends against attacks where:
 3. After victim's browser caches the origin, DNS changes to victim's localhost
 4. Attacker's page can now make requests to victim's localhost services
 
-**Why it's safe to disable for this deployment:**
+**Why Host checking stays off by default:**
 
-1. **OAuth authentication required** in production deployments (ADR-002, ADR-004)
-2. **Network-level isolation** in containerized environments (k8s network policies, Docker networks)
-3. **MCP is server-to-server**, not exposed to browsers (no CORS concerns)
-4. **Host header validation inappropriate** for multi-tenant k8s environments
+1. **Host header validation is inappropriate** for multi-tenant k8s environments: service DNS names, ingress hosts and port-forwards all differ.
+2. **The browser path is closed by Origin checking instead.** A browser sends `Origin` on every POST, including one sent to a DNS-rebound name. `/mcp` always refuses a request whose `Origin` is not in `MCP_ALLOWED_ORIGINS` or `CORS_ALLOW_ORIGINS` (both empty by default) with 403. This matters most in single-user BasicAuth mode, where `/mcp` has no client authentication, and a page the user merely visits could otherwise call every tool. Network isolation does not help there, since the browser runs on a trusted machine.
+
+Clients that send no `Origin` (CLI and server-side MCP clients, Astrolabe's PHP backend) are unaffected. See `docs/configuration.md` → *Transport security*.
 
 If DNS rebinding protection is needed for specific deployments, it can be re-enabled with a custom allowed hosts list:
 

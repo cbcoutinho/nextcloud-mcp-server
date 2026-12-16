@@ -3,12 +3,14 @@ import logging
 from email.utils import parsedate_to_datetime
 from pathlib import PurePosixPath
 from typing import Annotated, Literal
+from urllib.parse import urlsplit
 
 from httpx2 import HTTPStatusError, RequestError
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.shared.exceptions import MCPError
 from mcp.types import ToolAnnotations
 from nextcloud_client import NextcloudClient
+from nextcloud_client.unified_search import UnifiedSearchError
 from nextcloud_client.webdav import OversizeDownload
 from pydantic import Field
 
@@ -29,6 +31,7 @@ from nextcloud_mcp_server.models.notes import (
 )
 from nextcloud_mcp_server.observability.metrics import instrument_tool
 from nextcloud_mcp_server.request_context import current_context
+from nextcloud_mcp_server.server.unified_search import note_id_from_url
 from nextcloud_mcp_server.server.webdav import RAW_CONTENT_MAX_BYTES
 
 logger = logging.getLogger(__name__)
@@ -251,26 +254,40 @@ async def nc_notes_append_content(
 @require_scopes("notes.read")
 @with_links
 @instrument_tool
-async def nc_notes_search_notes(query: str, ctx: Context) -> SearchNotesResponse:
-    """Search notes by title or content, returning only id, title, and category (requires notes.read scope)."""
+async def nc_notes_search_notes(
+    query: str,
+    ctx: Context,
+    limit: Annotated[int | None, Field(ge=0)] = None,
+) -> SearchNotesResponse:
+    """Search notes by title, category or content (requires notes.read scope).
+
+    Runs the Notes app's own search provider (Nextcloud Unified Search) as the
+    calling user. ``query`` is split on whitespace and a note matches only if
+    every term appears in its title, category or content, as a case-insensitive
+    substring. Results are ordered by last modified, newest first.
+
+    Results carry ``id`` and ``title`` only: ``category`` is always empty and
+    ``score`` always null, as the provider reports neither. ``total_found`` counts
+    every match. With ``limit`` set, ``results`` holds at most ``limit`` of them,
+    so it may be shorter than ``total_found``.
+
+    An empty or whitespace-only ``query`` is rejected with an error. Use
+    ``nc_notes_list_notes`` to list every note.
+    """
+    term = query.strip()
+    if not term:
+        raise MCPError(
+            code=-1,
+            message=(
+                "The search query must contain at least one non-whitespace "
+                "character. Use nc_notes_list_notes to list every note."
+            ),
+        )
     client = await get_client(ctx)
     try:
-        search_results_raw = await client.notes_search_notes(query=query)
-
-        # Convert to NoteSearchResult models, including the _score field
-        results = [
-            NoteSearchResult(
-                id=result["id"],
-                title=result["title"],
-                category=result["category"],
-                score=result.get("_score"),  # Include search score if available
-            )
-            for result in search_results_raw
-        ]
-
-        return SearchNotesResponse(
-            results=results, query=query, total_found=len(results)
-        )
+        payload = await client.unified_search.search("notes", term)
+    except UnifiedSearchError as e:
+        raise MCPError(code=-1, message=f"Search notes rejected: {e.message}")
     except RequestError as e:
         raise MCPError(code=-1, message=f"Network error searching notes: {str(e)}")
     except HTTPStatusError as e:
@@ -279,13 +296,50 @@ async def nc_notes_search_notes(query: str, ctx: Context) -> SearchNotesResponse
                 code=-1,
                 message="Access denied: insufficient permissions to search notes",
             )
-        elif e.response.status_code == 400:
-            raise MCPError(code=-1, message="Invalid search query format")
+        elif e.response.status_code == 404:
+            raise MCPError(
+                code=-1,
+                message=(
+                    "The Notes search provider is not available on this server "
+                    "(the Notes app is disabled or too old)"
+                ),
+            )
         else:
             raise MCPError(
                 code=-1,
                 message=f"Search failed: server error ({e.response.status_code})",
             )
+
+    entries = payload.get("entries")
+    found: list[NoteSearchResult] = []
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            logger.warning("Dropping a Notes search entry that is not an object")
+            continue
+        url = entry.get("resourceUrl")
+        note_id = note_id_from_url(url)
+        if note_id is None:
+            logger.warning(
+                "Dropping a Notes search entry without a note id in its URL: %s",
+                _url_path(url),
+            )
+            continue
+        title = entry.get("title")
+        found.append(
+            NoteSearchResult(id=note_id, title=title if isinstance(title, str) else "")
+        )
+    results = found if limit is None else found[:limit]
+    return SearchNotesResponse(results=results, query=query, total_found=len(found))
+
+
+def _url_path(url: object) -> str:
+    """The path of *url* only (no host, query or fragment), for logging."""
+    if not isinstance(url, str):
+        return "<no URL>"
+    try:
+        return urlsplit(url).path
+    except ValueError:
+        return "<unparseable>"
 
 
 @require_scopes("notes.read")

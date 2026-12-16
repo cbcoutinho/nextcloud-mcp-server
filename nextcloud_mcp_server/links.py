@@ -344,7 +344,7 @@ def with_links(fn):
         @require_scopes("notes.read")
         @with_links
         @instrument_tool
-        async def nc_notes_search_notes(...) -> SearchNotesResponse: ...
+        async def nc_notes_list_notes(...) -> ListNotesResponse: ...
 
     The wrapped tool returns the same model it built, so its declared return
     annotation stays truthful and the advertised ``outputSchema`` is unchanged.

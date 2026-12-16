@@ -43,15 +43,50 @@ class _TalkMessageBase(BaseModel):
     # thread's root message; isThread is True on that root message itself.
     threadId: int | None = None
     isThread: bool | None = None
+    reactions: dict[str, int] = Field(
+        default_factory=dict,
+        description="Number of reactions per emoji",
+    )
+    # spreed sets this only when the current user reacted, and never on a
+    # conversation's lastMessage (it skips the lookup there for performance),
+    # so None means "not reported" rather than "no reactions of mine".
+    reactionsSelf: list[str] | None = Field(
+        default=None,
+        description="Emoji the current user reacted with, when spreed reports it",
+    )
 
-    @field_validator("messageParameters", mode="before")
+    @field_validator("messageParameters", "reactions", mode="before")
     @classmethod
-    def _coerce_empty_list_params(cls, v: Any) -> Any:
+    def _coerce_empty_list_map(cls, v: Any) -> Any:
         # spreed serializes an empty parameter map as `[]` (PHP array) rather
-        # than `{}`; normalize so pydantic accepts it as a dict.
+        # than `{}`. Current spreed forces an empty reaction map to `{}`, but
+        # `[]` is accepted there too rather than failing a whole page of
+        # history on it. Normalize so pydantic accepts either as a dict.
         if isinstance(v, list) and not v:
             return {}
         return v
+
+
+class TalkParentMessage(_TalkMessageBase):
+    """The message a reply answers, as spreed embeds it in ``parent``.
+
+    Same shape as :class:`TalkMessage` minus its own ``parent``: spreed never
+    nests parents, so the model stops at one level.
+    """
+
+    id: int
+    token: str
+
+
+class TalkDeletedParent(BaseModel):
+    """The ``parent`` of a reply whose parent the user can no longer see.
+
+    spreed sends only the id and ``deleted: true`` when the parent message was
+    deleted or is not visible to the user (spreed docs/chat.md, "Parent data").
+    """
+
+    id: int
+    deleted: Literal[True]
 
 
 class TalkMessage(_TalkMessageBase):
@@ -59,6 +94,20 @@ class TalkMessage(_TalkMessageBase):
 
     id: int
     token: str
+    # left_to_right: a parent its author deleted is still sent in full, with
+    # messageType "comment_deleted" and deleted: true, so it satisfies both
+    # shapes. Try the full shape first so its content is kept, and fall back
+    # to the stub only when the full shape does not validate -- explicitly,
+    # rather than through smart mode's count of fields set.
+    parent: TalkParentMessage | TalkDeletedParent | None = Field(
+        default=None,
+        union_mode="left_to_right",
+        description=(
+            "The message this one replies to, or a stub with deleted=true "
+            "when that message was deleted or is hidden from the user; None "
+            "when this message is not a reply"
+        ),
+    )
 
 
 class TalkLastMessage(_TalkMessageBase):

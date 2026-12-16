@@ -1,18 +1,18 @@
 [project]
 name = "nextcloud-mcp-server"
-version = "0.259.0"
+version = "0.268.4"
 description = "Model Context Protocol (MCP) server for Nextcloud integration - enables AI assistants to interact with Nextcloud data"
 authors = [
     {name = "Chris Coutinho", email = "chris@coutinho.io"}
 ]
 readme = "README.md"
 license = {text = "AGPL-3.0-only"}
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.15"  # onnxruntime has no cp315 wheels yet
 keywords = ["nextcloud", "mcp", "model-context-protocol", "llm", "ai", "claude", "webdav", "caldav", "carddav"]
 dependencies = [
     # The Nextcloud API clients (packages/nextcloud-client, a workspace member).
     # Released in lockstep: commitizen bumps this pin with the version.
-    "nextcloud-client==0.259.0",
+    "nextcloud-client==0.268.4",
     "mcp[cli] (>=2.3,<2.4)",
     "httpx2>=2.5.0",
     # Imported directly at runtime. Each was previously reachable only because
@@ -150,6 +150,13 @@ DEP001 = ["pytesseract"]
 requires = ["uv_build>=0.13.3,<0.14.0"]
 build-backend = "uv_build"
 
+[tool.uv]
+# orjson 3.13.0 has unpatched critical CVEs. Only langsmith (via
+# langchain-text-splitters), niquests and python-json-logger use it, and all
+# three fall back to stdlib json. shortcut: covers uv.lock + the Docker image,
+# not `pip install` from PyPI; drop once orjson ships a fixed release.
+exclude-dependencies = ["orjson"]
+
 [tool.uv.build-backend]
 module-name = "nextcloud_mcp_server"
 module-root = ""
@@ -195,7 +202,7 @@ dev = [
     # suppressing on the bump; each still-needed one now carries a matching
     # `# ty: ignore[<ty-code>]` alongside, and the newly-surfaced diagnostics were
     # fixed. Upper bound is renovate-managed (one minor at a time).
-    "ty>=1.2.0,<1.2.1",
+    "ty>=1.4.0,<1.4.1",
     "pytest-otel>=2.0.1",
     # Capped: we only create procrastinate's schema when it's missing and never run
     # its upgrade migrations, so a bump must also migrate existing DBs (3.11 adds
@@ -213,7 +220,7 @@ dev = [
     "pyroscope-io>=0.8.0",
     # Upper bound is renovate-managed (one minor at a time), so a bump arrives
     # as a PR whose CI run shows whether new strategies/shrinking surface failures.
-    "hypothesis>=6.170.15,<6.171",
+    "hypothesis>=6.176,<6.177",
 ]
 # Local-only lint tools, kept out of the default `dev` group on purpose.
 # actionlint-py ships only an sdist, which downloads the actionlint binary when
@@ -234,7 +241,7 @@ nextcloud-mcp-server = "nextcloud_mcp_server.cli:cli"
 semantic = [
     "nextcloud-mcp-server[documents]", # ingest parses every indexed document
     "qdrant-client>=1.18.0",
-    "fastembed>=0.9.0,<0.10", # BM25 sparse vectors; capped: providers/bm25.py reads Bm25.stopwords
+    "fastembed>=0.10,<0.11", # BM25 sparse vectors; capped: providers/bm25.py reads Bm25.stopwords
     "py-rust-stemmers>=0.1.0", # providers/bm25.py per-script stemmer (BM25_LANGUAGES)
     "numpy>=1.26", # vector/pca.py, vector/visualization.py
     "openai>=2.8.1",

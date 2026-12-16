@@ -31,6 +31,7 @@ import anyio
 import httpx2
 
 from nextcloud_mcp_server.config import cfg
+from nextcloud_mcp_server.user_agent import service_httpx_client
 from nextcloud_mcp_server.utils.parsing import split_csv
 
 logger = logging.getLogger(__name__)
@@ -113,7 +114,7 @@ def _is_globally_routable(address: str) -> bool:
     return ip.is_global
 
 
-async def _resolve_public_address(host: str, port: int) -> str:
+async def _resolve_public_addresses(host: str, port: int) -> list[str]:
     """Resolve *host* and refuse it unless every address is publicly routable.
 
     Checking all addresses, not just the first, closes the trick of publishing
@@ -124,46 +125,63 @@ async def _resolve_public_address(host: str, port: int) -> str:
     except OSError as e:
         raise CIMDError(f"cannot resolve client_id host {host!r}") from e
 
-    addresses = sorted({str(info[4][0]) for info in infos})
+    addresses = list(dict.fromkeys(str(info[4][0]) for info in infos))
     if not addresses:
         raise CIMDError(f"cannot resolve client_id host {host!r}")
     for address in addresses:
         if not _is_globally_routable(address):
             raise CIMDError(f"client_id host {host!r} is not publicly routable")
-    return addresses[0]
+    return addresses
 
 
 async def _fetch(parts: SplitResult) -> bytes:
     port = parts.port or 443
     hostname = parts.hostname or ""
-    address = await _resolve_public_address(hostname, port)
-    literal = f"[{address}]" if ":" in address else address
-    pinned_url = parts._replace(netloc=f"{literal}:{port}").geturl()
-
+    addresses = await _resolve_public_addresses(hostname, port)
+    # Allow at least a second for TCP and TLS even with many DNS answers.
+    # The outer deadline still bounds DNS, all attempts and the response body.
+    timeout = httpx2.Timeout(
+        _FETCH_TIMEOUT_SECONDS,
+        connect=max(1.0, _FETCH_TIMEOUT_SECONDS / len(addresses)),
+    )
     try:
-        async with httpx2.AsyncClient(
-            timeout=_FETCH_TIMEOUT_SECONDS, follow_redirects=False
+        async with service_httpx_client(
+            timeout=timeout, follow_redirects=False
         ) as client:
-            async with client.stream(
-                "GET",
-                pinned_url,
-                headers={"Host": parts.netloc, "Accept": "application/json"},
-                # TLS SNI + certificate verification against the real hostname,
-                # while the TCP connection goes to the address checked above.
-                extensions={"sni_hostname": hostname},
-            ) as response:
-                if response.status_code != 200:
-                    raise CIMDError(
-                        f"client metadata document returned HTTP {response.status_code}"
-                    )
-                body = b""
-                async for chunk in response.aiter_bytes():
-                    body += chunk
-                    if len(body) > _MAX_DOCUMENT_BYTES:
-                        raise CIMDError("client metadata document is too large")
-                return body
-    except httpx2.HTTPError as e:
-        raise CIMDError("failed to fetch client metadata document") from e
+            last_error = None
+            for address in addresses:
+                try:
+                    return await _fetch_pinned(client, parts, address)
+                except (httpx2.ConnectError, httpx2.ConnectTimeout) as exc:
+                    last_error = exc
+    except httpx2.HTTPError as exc:
+        last_error = exc
+    raise CIMDError("failed to fetch client metadata document") from last_error
+
+
+async def _fetch_pinned(
+    client: httpx2.AsyncClient, parts: SplitResult, address: str
+) -> bytes:
+    literal = f"[{address}]" if ":" in address else address
+    pinned_url = parts._replace(netloc=f"{literal}:{parts.port or 443}").geturl()
+    async with client.stream(
+        "GET",
+        pinned_url,
+        headers={"Host": parts.netloc, "Accept": "application/json"},
+        # TLS SNI + certificate verification against the real hostname,
+        # while the TCP connection goes to the address checked above.
+        extensions={"sni_hostname": parts.hostname},
+    ) as response:
+        if response.status_code != 200:
+            raise CIMDError(
+                f"client metadata document returned HTTP {response.status_code}"
+            )
+        body = b""
+        async for chunk in response.aiter_bytes():
+            body += chunk
+            if len(body) > _MAX_DOCUMENT_BYTES:
+                raise CIMDError("client metadata document is too large")
+        return body
 
 
 def _validate_document(client_id: str, body: bytes) -> dict[str, Any]:

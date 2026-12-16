@@ -764,7 +764,8 @@ async def nc_semantic_search(  # NOSONAR(S107)
     and no excerpt. fusion="dbsf" searches text only.
 
     Requires VECTOR_SYNC_ENABLED=true. Supports indexing of notes, files,
-    news items, deck cards, and mail messages.
+    news items, deck cards, and mail messages. Without vector sync, use
+    nc_search, which queries Nextcloud's own Unified Search providers.
 
     Args:
         query: Natural language or keyword search query

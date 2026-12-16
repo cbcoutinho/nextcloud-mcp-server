@@ -5,6 +5,172 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.268.4 (2026-12-16)
+
+### Fix
+
+- **client**: send a streamed request body once instead of retrying it
+
+## v0.268.3 (2026-12-16)
+
+### Fix
+
+- **gateway**: measure the embedding dimension with one probe embed when /v1/models cannot answer
+
+## v0.268.2 (2026-12-15)
+
+### Fix
+
+- **deps**: update dependency fastembed to >=0.10,<0.11
+
+## v0.268.1 (2026-12-14)
+
+### Fix
+
+- **search**: log tracebacks for tag lookup failures in file verification
+- **search**: apply Collectives tags to file results in EXCLUDED_TAGS-only verification
+
+## v0.268.0 (2026-12-14)
+
+### Feat
+
+- **client**: send a nextcloud-client/<version> User-Agent by default
+
+## v0.267.1 (2026-12-14)
+
+### Fix
+
+- **auth**: preserve CIMD resolver order and set a one-second connect timeout floor
+- **auth**: support IPv4/IPv6 connection fallback for CIMD metadata fetching
+
+## v0.267.0 (2026-12-14)
+
+### Feat
+
+- identify outbound HTTP as "Nextcloud MCP Server/<version>"
+
+## v0.266.2 (2026-12-14)
+
+### Fix
+
+- **tags**: apply Collectives tags to the file path policy
+
+## v0.266.1 (2026-12-13)
+
+### Fix
+
+- **calendar**: only refuse clearing dtstart when the todo still recurs
+- **calendar**: allow clearing todo due/dtstart with an empty string
+
+## v0.266.0 (2026-12-13)
+
+### BREAKING CHANGE
+
+- nc_notes_search_notes changes behaviour:
+- matching is AND (every term must match) instead of OR (any term);
+- terms match as case-insensitive substrings instead of whole tokens, over
+  title, category and content;
+- results are ordered by last modified (newest first) instead of by score;
+- `score` is always null and `category` always empty in search results;
+- an empty or whitespace-only query is rejected with an error pointing to
+  nc_notes_list_notes instead of listing every note.
+
+### Feat
+
+- **notes**: back nc_notes_search_notes with the Notes Unified Search provider
+
+## v0.265.0 (2026-12-12)
+
+### Feat
+
+- **search**: add nc_search and nc_search_list_providers over Nextcloud Unified Search
+- **client**: add UnifiedSearchClient for Nextcloud's Unified Search OCS routes
+
+### Fix
+
+- **search**: keep an unexpected provider failure on its own nc_search group
+
+## v0.264.0 (2026-12-12)
+
+### BREAKING CHANGE
+
+- browser-based MCP clients (for example MCP Inspector) are
+refused by default. List their origin in CORS_ALLOW_ORIGINS, e.g.
+CORS_ALLOW_ORIGINS=http://localhost:6274. CORS_ALLOW_ORIGINS no longer
+defaults to "*", and an empty value now means no origin rather than "*".
+
+### Fix
+
+- **security**: refuse to start with a '*' origin and Host checking both on
+- **security**: refuse browser origins on /mcp and stop wildcard CORS by default
+
+## v0.263.0 (2026-12-11)
+
+### BREAKING CHANGE
+
+- in login_flow mode, MCP clients that register themselves
+on first connect (RFC 7591 through /oauth/register) are refused unless
+ENABLE_DCR=true. Set it to keep accepting them, or list the clients in
+ALLOWED_MCP_CLIENTS.
+
+### Fix
+
+- **auth**: make ENABLE_DCR govern client registration through the AS proxy
+
+## v0.262.3 (2026-12-11)
+
+### Fix
+
+- **auth**: reject unsupported RFC 8707 resource indicators on the AS proxy
+
+## v0.262.2 (2026-12-11)
+
+### Fix
+
+- **webdav**: refuse a copy or move that would overwrite excluded files
+- **webdav**: refuse copy, move and delete of a folder holding excluded files
+
+## v0.262.1 (2026-12-11)
+
+### Fix
+
+- **auth**: reject unregistered clients at /oauth/authorize when DCR is on
+
+## v0.262.0 (2026-12-11)
+
+### Feat
+
+- **pantry**: add Nextcloud Pantry app support
+
+## v0.261.0 (2026-12-11)
+
+### Feat
+
+- **talk**: show reply parents and reactions on Talk messages
+
+## v0.260.1 (2026-12-11)
+
+### Fix
+
+- **webdav**: reject '..' in the SEARCH scope
+
+## v0.260.0 (2026-12-11)
+
+### Feat
+
+- **photos**: use photos.read and photos.write scopes
+- **photos**: add tools for Nextcloud Photos albums
+
+### Refactor
+
+- **photos**: reduce complexity of tool registration
+
+## v0.259.1 (2026-12-11)
+
+### Fix
+
+- **deps**: exclude orjson from resolution
+
 ## v0.259.0 (2026-12-10)
 
 ### BREAKING CHANGE

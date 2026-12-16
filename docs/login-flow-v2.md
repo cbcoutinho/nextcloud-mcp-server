@@ -366,7 +366,7 @@ For MCP clients, the same flow is exposed as tools (`nc_auth_provision_access`, 
 
 ## Scope Enforcement
 
-Nextcloud's app passwords have **no native scope support** — they grant the user's full API access. The MCP server enforces scopes at the application layer.
+Nextcloud app passwords *can* carry a scope list upstream (for example `core:search:read` for Unified Search), but the app passwords this server provisions through Login Flow v2 carry none, so they grant the user's full API access. The MCP server enforces scopes at the application layer.
 
 ### Scope Reference
 
@@ -385,13 +385,16 @@ Scopes are **per-app** and follow an `<app>.<read|write>` pattern. There is no `
 | `todo.read` / `todo.write` | Tasks (VTODO outside Calendar) |
 | `collectives.read` / `collectives.write` | Collectives |
 | `shopping_list.read` / `shopping_list.write` | Shopping List |
+| `pantry.read` / `pantry.write` | Pantry |
 | `whiteboard.read` / `whiteboard.write` | Whiteboard. Reads and changes board files without `files.read` / `files.write` |
+| `photos.read` / `photos.write` | Photos albums (see [photos.md](photos.md)). Reveals file paths without `files.read`; tag lists still apply |
 | `lucarne.read` / `lucarne.write` | Lucarne |
 | `activity.read` | Activity stream (read-only). Reveals file paths and who changed them; `EXCLUDED_TAGS` still applies |
 | `news.read` | News (read-only) |
 | `mail.read` / `mail.write` / `mail.send` / `mail.draft` | Mail (see [mail.md](mail.md#scopes)) |
 | `sharing.write` | Share-link / share-permission management |
 | `semantic.read` | Semantic search + RAG (when enabled) |
+| `search.read` | Nextcloud Unified Search (`nc_search`, `nc_search_list_providers`). Each provider also needs its app's read scope, see [unified-search.md](unified-search.md#scopes) |
 
 The authoritative list is enumerated at runtime by [`scope_authorization.discover_all_scopes()`](../nextcloud_mcp_server/auth/scope_authorization.py) from each tool's `@require_scopes(...)` decorator and exposed via the PRM endpoint (`/.well-known/oauth-protected-resource/mcp`).
 

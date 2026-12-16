@@ -27,7 +27,10 @@ Things to know:
   or invalid id) and restarted the stream from the beginning. Nextcloud answers
   that with a normal 200, so it is detected from the `X-Activity-First-Known`
   header, which the server sends only when it ignored the cursor. Changes since
-  the old cursor may be missing: fall back to a full scan.
+  the old cursor may be missing: fall back to a full scan. This happens only up
+  to Nextcloud 35.0.3. From 35.0.4 the server reads `since` as a plain id bound,
+  so an unknown cursor gives the activities after that id (often an empty page)
+  and `cursor_reset` stays false.
 - An empty page (HTTP 304) is a normal "nothing new" and keeps `next_since`
   unchanged.
 

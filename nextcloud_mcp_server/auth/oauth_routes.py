@@ -28,7 +28,7 @@ import time
 from base64 import b64decode, urlsafe_b64encode
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import unquote, urlencode
+from urllib.parse import unquote, urlencode, urlsplit
 from urllib.parse import urlparse as parse_url
 
 import httpx2
@@ -382,6 +382,51 @@ def _issuer() -> str:
     return cfg("NEXTCLOUD_MCP_SERVER_URL", "http://localhost:8000")
 
 
+_DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+def _canonical_uri(uri: str) -> tuple[str, ...] | None:
+    """Scheme/host case and default ports don't change which resource a URI names."""
+    try:
+        parts = urlsplit(uri)
+        port = parts.port
+    except ValueError:
+        return None
+    scheme = parts.scheme.lower()
+    if port == _DEFAULT_PORTS.get(scheme):
+        port = None
+    host = (parts.hostname or "").lower()
+    netloc = f"{host}:{port}" if port else host
+    return (scheme, netloc, parts.path.rstrip("/"), parts.query, parts.fragment)
+
+
+def _invalid_target(request: Request, resources: list[str]) -> str | None:
+    """RFC 8707 section 2: this AS issues tokens only for its own MCP server.
+
+    Returns an ``error_description`` when a requested resource is not this
+    server, else None. Accepts the ``/mcp`` resource advertised in the PRM and
+    the server's origin, compared against the same base URL sent to the IdP.
+    """
+    if not resources:
+        return None
+    oauth_ctx = request.app.state.oauth_context or {}
+    base = (oauth_ctx.get("config", {}).get("mcp_server_url") or _issuer()).rstrip("/")
+    expected = f"{base}/mcp"
+    accepted = {_canonical_uri(expected), _canonical_uri(base)}
+    bad = [r for r in resources if _canonical_uri(r) not in accepted]
+    if not bad:
+        return None
+    logger.warning("Rejected unsupported resource indicator(s): %s", bad)
+    return f"This server only issues tokens for {expected}"
+
+
+def _invalid_target_response(description: str) -> JSONResponse:
+    return JSONResponse(
+        {"error": "invalid_target", "error_description": description},
+        status_code=400,
+    )
+
+
 def _redirect_to_client(
     session: ASProxySession, params: dict[str, str]
 ) -> RedirectResponse:
@@ -569,6 +614,19 @@ async def oauth_authorize(request: Request) -> RedirectResponse | JSONResponse:
         )
 
     oauth_config = oauth_ctx["config"]
+
+    if error := _invalid_target(request, request.query_params.getlist("resource")):
+        # client_id and redirect_uri are validated, so the error goes back to
+        # the client (RFC 6749 section 4.1.2.1), not to the user's browser.
+        query = urlencode(
+            {
+                "error": "invalid_target",
+                "error_description": error,
+                "state": state,
+                "iss": _issuer(),
+            }
+        )
+        return RedirectResponse(f"{redirect_uri}?{query}", status_code=302)
 
     # AS Proxy: Store client's params and redirect to Nextcloud with MCP server's credentials
     # PKCE is validated locally when the client exchanges the proxy_code at /oauth/token.
@@ -1443,6 +1501,9 @@ async def _token_authorization_code(request: Request, form) -> JSONResponse:
             status_code=400,
         )
 
+    if error := _invalid_target(request, form.getlist("resource")):
+        return _invalid_target_response(error)
+
     # Look up and consume proxy code (one-time use)
     entry = _proxy_codes.pop(code, None)
     if not entry:
@@ -1578,6 +1639,9 @@ async def _token_refresh(request: Request, form) -> JSONResponse:
             },
             status_code=400,
         )
+
+    if error := _invalid_target(request, form.getlist("resource")):
+        return _invalid_target_response(error)
 
     # Get OAuth context
     oauth_ctx = request.app.state.oauth_context
@@ -1805,6 +1869,19 @@ async def oauth_register_proxy(request: Request) -> JSONResponse:
             status_code=201,
         )
 
+    # Enrolling a new client is ENABLE_DCR's to allow, whatever the IdP offers.
+    if not get_client_registry().allow_dynamic_registration:
+        logger.warning("DCR proxy: refused, ENABLE_DCR is off")
+        return JSONResponse(
+            {
+                "error": "registration_not_supported",
+                "error_description": "Dynamic client registration is disabled on "
+                "this server. Configure the client statically using "
+                "ALLOWED_MCP_CLIENTS.",
+            },
+            status_code=400,
+        )
+
     # Discover registration endpoint from OIDC discovery
     discovery_url = oauth_config.get("discovery_url")
     registration_endpoint = None
@@ -1893,8 +1970,11 @@ async def _registration_supported(request: Request) -> bool:
     the safer side: suppressing the endpoint would break the clients the
     static entry was configured for.
     """
-    if any(client.is_static for client in get_client_registry().list_clients()):
+    registry = get_client_registry()
+    if any(client.is_static for client in registry.list_clients()):
         return True
+    if not registry.allow_dynamic_registration:
+        return False
     oauth_ctx = getattr(request.app.state, "oauth_context", None)
     discovery_url = oauth_ctx["config"].get("discovery_url") if oauth_ctx else None
     if not discovery_url:

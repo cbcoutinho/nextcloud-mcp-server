@@ -8,8 +8,10 @@ log the session out and re-authenticate, which 404s Tables v1 on Nextcloud 33
 So the header lives in exactly one place -- ``nextcloud_client.http.NEXTCLOUD_DEFAULT_HEADERS``,
 applied by ``nextcloud_httpx_client`` -- and this module pins both halves of
 that: no module spells the header itself, and no module builds a raw
-``httpx2.AsyncClient`` (which would skip the default) unless it talks to
-something other than Nextcloud.
+``httpx2.AsyncClient`` (which would skip the default). Clients for services
+other than Nextcloud go through ``nextcloud_mcp_server.user_agent.service_httpx_client``,
+which sends the server's ``User-Agent`` (Deck card #2097), and only the
+allowlisted modules may call it.
 
 The scans are over the AST rather than over lines, so a dict or call split
 across lines by the formatter still counts.
@@ -32,10 +34,14 @@ import nextcloud_mcp_server
 
 pytestmark = pytest.mark.unit
 
-#: The one module allowed to spell the header and to build a raw client.
+#: The one module allowed to spell the header.
 DEFINING_MODULE = "nextcloud_client/http.py"
 
-#: Modules whose raw ``httpx2.AsyncClient`` talks to a non-Nextcloud service, so
+#: The modules allowed to build a raw ``httpx2.AsyncClient``: the two factories.
+SERVICE_FACTORY_MODULE = "nextcloud_mcp_server/user_agent.py"
+RAW_CLIENT_MODULES = {DEFINING_MODULE, SERVICE_FACTORY_MODULE}
+
+#: Modules whose ``service_httpx_client`` talks to a non-Nextcloud service, so
 #: the Nextcloud default headers do not belong on it. Adding a module here is a
 #: claim that it never calls Nextcloud -- if it does, use the factory instead.
 NON_NEXTCLOUD_CLIENTS = {
@@ -86,16 +92,24 @@ def _header_spellings(tree: ast.Module) -> list[int]:
     ]
 
 
-def _raw_client_calls(tree: ast.Module) -> list[int]:
+def _calls_to(tree: ast.Module, callee: str) -> list[int]:
     lines = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             func = node.func
             name = func.attr if isinstance(func, ast.Attribute) else None
             name = name or (func.id if isinstance(func, ast.Name) else None)
-            if name == "AsyncClient":
+            if name == callee:
                 lines.append(node.lineno)
     return lines
+
+
+def _raw_client_calls(tree: ast.Module) -> list[int]:
+    return _calls_to(tree, "AsyncClient")
+
+
+def _service_client_calls(tree: ast.Module) -> list[int]:
+    return _calls_to(tree, "service_httpx_client")
 
 
 def test_scan_covers_the_whole_package():
@@ -108,7 +122,8 @@ def test_scan_covers_the_whole_package():
         "nextcloud_mcp_server/auth/storage.py",
     } <= found
     assert _header_spellings(_sources()[DEFINING_MODULE])
-    assert _raw_client_calls(_sources()[DEFINING_MODULE])
+    for rel in RAW_CLIENT_MODULES:
+        assert _raw_client_calls(_sources()[rel]), rel
 
 
 def test_no_module_spells_the_header():
@@ -124,12 +139,27 @@ def test_no_module_spells_the_header():
     )
 
 
-def test_raw_httpx_clients_are_not_nextcloud_bound():
+def test_no_raw_httpx_clients_outside_the_factories():
+    """A raw client skips both the Nextcloud headers and the server's UA."""
     offenders = [
         f"{rel}:{line}"
         for rel, tree in _sources().items()
-        if rel != DEFINING_MODULE and rel not in NON_NEXTCLOUD_CLIENTS
+        if rel not in RAW_CLIENT_MODULES
         for line in _raw_client_calls(tree)
+    ]
+    assert not offenders, (
+        "build Nextcloud-bound clients with http.nextcloud_httpx_client and "
+        "clients for other services with user_agent.service_httpx_client: "
+        f"{offenders}"
+    )
+
+
+def test_service_clients_are_not_nextcloud_bound():
+    offenders = [
+        f"{rel}:{line}"
+        for rel, tree in _sources().items()
+        if rel not in RAW_CLIENT_MODULES and rel not in NON_NEXTCLOUD_CLIENTS
+        for line in _service_client_calls(tree)
     ]
     assert not offenders, (
         "build Nextcloud-bound clients with http.nextcloud_httpx_client so they "
@@ -138,12 +168,12 @@ def test_raw_httpx_clients_are_not_nextcloud_bound():
 
 
 def test_allowlist_has_no_stale_entries():
-    """A module that stopped building raw clients must leave the allowlist."""
+    """A module that stopped building service clients must leave the allowlist."""
     sources = _sources()
     stale = {
-        rel for rel in NON_NEXTCLOUD_CLIENTS if not _raw_client_calls(sources[rel])
+        rel for rel in NON_NEXTCLOUD_CLIENTS if not _service_client_calls(sources[rel])
     }
-    assert not stale, f"no raw AsyncClient left in: {sorted(stale)}"
+    assert not stale, f"no service_httpx_client left in: {sorted(stale)}"
 
 
 def test_factory_sends_default_headers_and_merges_caller_headers():

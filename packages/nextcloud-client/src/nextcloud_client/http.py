@@ -7,6 +7,7 @@ fills them from its configuration (``NEXTCLOUD_VERIFY_SSL``,
 """
 
 from collections.abc import Mapping
+from importlib.metadata import version
 from types import MappingProxyType
 from typing import Any
 
@@ -24,25 +25,40 @@ NEXTCLOUD_DEFAULT_HEADERS: Mapping[str, str] = MappingProxyType(
     {"OCS-APIRequest": "true"}
 )
 
+#: The package's default ``User-Agent``, so a Nextcloud admin can tell this
+#: client apart from any other Python script in the access logs. Every client
+#: here takes a ``user_agent=`` override; the MCP server passes its own.
+USER_AGENT = f"nextcloud-client/{version('nextcloud-client')}"
 
-def nextcloud_httpx_client(**kwargs: Any) -> httpx2.AsyncClient:
+
+def nextcloud_httpx_client(
+    *, user_agent: str = USER_AGENT, **kwargs: Any
+) -> httpx2.AsyncClient:
     """Create an httpx2.AsyncClient that sends ``NEXTCLOUD_DEFAULT_HEADERS``.
 
     The default headers are client defaults, and caller-supplied ``headers``
     are merged over them.
 
+    ``user_agent`` (``USER_AGENT`` unless given) is added to the defaults as
+    ``User-Agent``, so a ``User-Agent`` in ``headers`` (or on a single request)
+    still wins. The MCP server passes its own identifier here.
+
     This factory is Nextcloud-specific. Build clients for other services
     (Qdrant, the embedding gateway, document processors, ...) with
-    ``httpx2.AsyncClient`` directly. The configured OIDC provider is the one
+    ``httpx2.AsyncClient`` directly (the MCP server uses
+    ``nextcloud_mcp_server.user_agent.service_httpx_client``, which adds its
+    ``User-Agent``). The configured OIDC provider is the one
     sanctioned exception: it shares Nextcloud's TLS settings and ignores the
     extra header.
 
     Args:
+        user_agent: ``User-Agent`` to send by default.
         **kwargs: Forwarded to ``httpx2.AsyncClient()``.
     """
     # httpx2.Headers: case-insensitive override, and accepts every header shape
     # httpx2 does (mapping, Headers, list of tuples).
     headers = httpx2.Headers(NEXTCLOUD_DEFAULT_HEADERS)
+    headers["User-Agent"] = user_agent
     headers.update(kwargs.get("headers") or {})
     kwargs["headers"] = headers
     return httpx2.AsyncClient(**kwargs)

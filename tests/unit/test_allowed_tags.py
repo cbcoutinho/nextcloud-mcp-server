@@ -42,6 +42,14 @@ from nextcloud_mcp_server.vector.scanner import (
     AllowlistUnavailable,
     _filter_by_file_access,
 )
+from tests.unit._collectives_policy_fakes import (
+    HOLIDAY_PLAN,
+    NO_AI_TAG,
+    ONBOARDING,
+    holiday_plan,
+    install_collectives,
+    onboarding,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -95,6 +103,19 @@ def settings(mocker):
 
     _set()
     return _set
+
+
+@pytest.fixture(autouse=True)
+def no_collectives(mocker):
+    """The user sees no collectives, so no Collectives tag adds a path.
+
+    Without this, the policy's Collectives lookup would go to the fake WebDAV
+    client's HTTP client and fail, which in allowlist mode denies everything.
+    """
+    collectives = AsyncMock()
+    collectives.get_collectives.return_value = []
+    mocker.patch(f"{TE}._collectives_client", return_value=collectives)
+    return collectives
 
 
 @pytest.fixture(autouse=True)
@@ -837,3 +858,26 @@ async def test_scanner_unchanged_without_allowlist(settings, client):
     files = [{"id": 2, "path": f"/{DENIED}"}]
     assert await _filter_by_file_access(client, files, scan_id=1) == files
     client.webdav.get_tag_by_name.assert_not_called()
+
+
+async def test_scanner_skips_a_page_with_an_excluded_collectives_tag(
+    settings, client, mocker
+):
+    """The policy carries Collectives tags: a page tagged ``no-ai`` in its
+    collective is not indexed, its untagged sibling is."""
+    settings(allowed="", excluded="no-ai")
+    install_collectives(mocker, [onboarding([NO_AI_TAG]), holiday_plan([])])
+    files = [{"id": 1, "path": f"/{ONBOARDING}"}, {"id": 2, "path": f"/{HOLIDAY_PLAN}"}]
+    kept = await _filter_by_file_access(client, files, scan_id=1)
+    assert [f["id"] for f in kept] == [2]
+
+
+async def test_scanner_stops_when_the_collectives_lookup_fails(
+    settings, client, mocker
+):
+    """With ALLOWED_TAGS set, a failed Collectives lookup denies all: the scan
+    indexes and evicts nothing."""
+    collectives = install_collectives(mocker, [onboarding([NO_AI_TAG])])
+    collectives.get_collectives.side_effect = RuntimeError("HTTP 503")
+    with pytest.raises(AllowlistUnavailable):
+        await _filter_by_file_access(client, [{"id": 1, "path": INSIDE}], scan_id=1)

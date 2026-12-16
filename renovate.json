@@ -34,7 +34,7 @@
       "allowedVersions": "/^33\\./"
     },
     {
-      "description": "Cap Python at 3.14 until psycopg-binary ships cp315 wheels — 3.15 broke bump-version",
+      "description": "Cap Python at 3.14 (Docker, CI, .python-version, requires-python) until psycopg-binary and onnxruntime ship cp315 wheels — 3.15 broke bump-version and uv sync",
       "matchPackageNames": ["python", "actions/python-versions", "docker.io/library/python"],
       "allowedVersions": "<3.15"
     },

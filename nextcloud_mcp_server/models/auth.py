@@ -100,10 +100,17 @@ CORE_SCOPES: frozenset[str] = frozenset(
         "collectives.write",
         "shopping_list.read",
         "shopping_list.write",
+        "pantry.read",
+        "pantry.write",
         "whiteboard.read",
         "whiteboard.write",
+        "photos.read",
+        "photos.write",
         "lucarne.read",
         "lucarne.write",
+        # Nextcloud Unified Search (nc_search*). Per-provider app scopes narrow
+        # it further: see PROVIDER_SCOPES in server/unified_search.py.
+        "search.read",
         "activity.read",
         # MCP-server-level rather than a Nextcloud app, but it gates tools the
         # same way, so it lives in the same vocabulary. Advertised in DCR only

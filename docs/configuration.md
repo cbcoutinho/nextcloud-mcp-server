@@ -120,6 +120,7 @@ NEXTCLOUD_PUBLIC_ISSUER_URL=https://your.nextcloud.instance.com
 | `NEXTCLOUD_PUBLIC_URL` | Optional (required for external IdPs) | Browser-reachable public URL of **Nextcloud** for Login Flow v2 login pages, elicitation links, and the `url` deep link that notes/files/deck tool responses carry (ADR-035) — when none of the three fallbacks resolves to something a browser can open, those responses simply omit the link. Only needed when the OAuth issuer is a *separate* IdP (e.g. Keycloak/Cognito): there `NEXTCLOUD_PUBLIC_ISSUER_URL` points at the IdP, so set this to Nextcloud's own URL or the Login Flow v2 login page is built on the IdP origin and 404s. Falls back to `NEXTCLOUD_PUBLIC_ISSUER_URL` then `NEXTCLOUD_HOST` when unset. |
 | `NEXTCLOUD_OIDC_CLIENT_ID` | ✅ Strongly recommended | OIDC client ID for the MCP server's relying-party registration with the IdP (Nextcloud's built-in OIDC by default; Keycloak / Cognito / etc. via `OIDC_DISCOVERY_URL`). If unset and the IdP advertises a `registration_endpoint`, the server falls back to RFC 7591 Dynamic Client Registration (DCR) — **but with Nextcloud's built-in `oidc` app this fallback breaks after ~1 hour** (see warning below). Create a static client and set this instead. |
 | `NEXTCLOUD_OIDC_CLIENT_SECRET` | ✅ Strongly recommended | OIDC client secret paired with `NEXTCLOUD_OIDC_CLIENT_ID`. |
+| `ENABLE_DCR` | Optional (default `false`) | Lets MCP clients register themselves through the server's `/oauth/register` (RFC 7591), which forwards to the IdP's registration endpoint. Off, only `ALLOWED_MCP_CLIENTS` entries and CIMD clients can sign in, and the AS metadata advertises no `registration_endpoint` unless a static client exists. Turn it on for clients such as Claude Code that register on first connect. Unrelated to the server's own relying-party DCR fallback above. |
 | `OIDC_DISCOVERY_URL` | Optional | Override the IdP discovery URL. Defaults to `${NEXTCLOUD_HOST}/.well-known/openid-configuration` (Nextcloud's built-in OIDC). Set to a Keycloak realm or AWS Cognito user-pool discovery URL to use an external IdP. |
 | `OIDC_DISCOVERY_MAX_ATTEMPTS` | Optional (default `10`) | Number of attempts for the OIDC discovery fetch performed at startup. Discovery is retried on transport errors (e.g. connect timeouts) and 5xx responses with capped exponential backoff + jitter, so a cold-start network race (e.g. Cilium egress programming) doesn't crashloop the server. `4xx` responses (real misconfiguration) fail immediately. Set to `1` to restore fail-fast-on-first-error behavior. |
 | `OIDC_DISCOVERY_BACKOFF_BASE` | Optional (default `1.0`) | Base delay in seconds for the first discovery retry; subsequent retries grow exponentially (`base * 2**n`) with full jitter. |
@@ -1572,6 +1573,13 @@ aware of:
   REPORT) *per excluded tag*, concurrently, while holding a single verification
   slot. A deployment with a long `EXCLUDED_TAGS` list may want to **lower
   `VERIFICATION_CONCURRENCY`** so that fan-out does not overwhelm the backend.
+  While `EXCLUDED_TAGS` or `ALLOWED_TAGS` is set, verifying a search with a
+  surviving `file` result also applies
+  [Collectives tags](#collectives-pages): it lists the user's collectives,
+  then each collective's pages, plus one tag-list request per collective with
+  tagged pages, all inside the same verification slot. This happens whether or
+  not any result is a Collectives page, once per search in either mode, and
+  nothing is cached across searches.
 - **Shared files**: a file an owner tagged and shared with the searcher only
   survives verification if the owner's tag is user-visible (access level
   `public` or `restricted`) and so surfaces in the *searcher's* tag REPORT.
@@ -1817,7 +1825,7 @@ account with Talk disabled sees no Talk tools while their colleague does.
   payload, unparseable version), the tool stays listed. Availability beats
   precision — an instance we can't interrogate behaves exactly as before.
 - Only apps that actually publish a capability block are gated: **Notes, Tables,
-  Deck, Cookbook, Talk** (`spreed`) **and Activity**. Calendar and Contacts tools speak
+  Deck, Cookbook, Talk** (`spreed`), **Activity and Pantry**. Calendar and Contacts tools speak
   CalDAV/CardDAV and keep working with those web apps uninstalled, so they are
   never gated; Collectives, News, Mail, Shopping List, Whiteboard and Lucarne (an
   AppAPI external app, which publishes no capability block) have nothing to gate on.
@@ -1999,6 +2007,11 @@ of those paths is excluded.
 Tagging a **folder** hides the folder itself **and** every descendant
 recursively, via path-prefix match.
 
+A Collectives page whose Collectives tag has an excluded name behaves in every
+row above like a file with an excluded system tag, and a page that has
+subpages hides its folder and the subpages in it (see *Collectives pages*
+below).
+
 #### Collectives pages
 
 `EXCLUDED_TAGS` also covers Collectives pages. A page's tags come from two
@@ -2027,6 +2040,52 @@ denied), and kept out of semantic search: the scanner
 does not index it, and an already indexed page is removed from the index for
 every reader. `collectives_get_pages` and `collectives_get_trashed_pages`
 return page metadata only and are unchanged.
+
+**The page's file, through the file tools.** Every member of a collective can
+also reach a page as a file under `.Collectives/<collective>/` in their own
+files. So while `EXCLUDED_TAGS` or `ALLOWED_TAGS` is set, the WebDAV file tools,
+`nc_search` and every other path- or id-based file tool in the *Behaviour*
+table above apply Collectives tags too. Each call lists the user's collectives
+and their pages, resolves the Collectives tags of every tagged page, and
+treats each matching page like a file with that system tag:
+
+- A leaf page, stored as `<Page>.md`, covers its file.
+- A page with subpages, stored as `<Page>/Readme.md`, covers the folder
+  `<Page>`, and with it every subpage, the same way a system tag on that folder
+  does.
+- The collective's landing page (`Readme.md` at the collective's root) covers
+  only its own file, not the collective.
+
+An excluded name hides the page; with `ALLOWED_TAGS`, an allowed name admits
+it, and exclusion still wins. A `files` or `fulltextsearch` hit on a hidden
+page's file is withheld by `nc_search` and counted in `withheld_count`.
+
+If a lookup fails (listing the collectives, a collective's pages or its tag
+list), the server logs a warning and:
+
+- with `EXCLUDED_TAGS` only, fails open for that collective: its
+  Collectives-tagged pages stay visible to the file tools, as with a system tag
+  that cannot be resolved;
+- with `ALLOWED_TAGS` set, denies every file for that call, as a failed
+  `ALLOWED_TAGS` lookup does.
+
+A server without the Collectives app (its API answers 404) is not a failure:
+nothing changes.
+
+Semantic search of indexed `file` documents applies Collectives tags too:
+
+- The scanner does not index the `.md` file of a page a Collectives tag hides
+  (or a file under the folder of such a page with subpages), and its sweep
+  removes one indexed before the tag was added.
+- The search verifier withholds such a file in both modes. With
+  `EXCLUDED_TAGS` only, it drops the result and evicts it from the index, as
+  for a system-tagged file. With `ALLOWED_TAGS` set, it withholds the result
+  without eviction, and the scanner's sweep removes it later.
+- The indexing tags `VECTOR_SYNC_TAG` / `VECTOR_SYNC_KEYWORD_TAG` still match
+  system tags only (see below).
+
+The Collectives tools and semantic search of `collective_page` documents check
+each page's Collectives tags themselves.
 
 While `EXCLUDED_TAGS` or `ALLOWED_TAGS` is set, the Collectives tools fail
 closed: a page whose file path Nextcloud does not report, a tag lookup that
@@ -2063,19 +2122,37 @@ tool surface**, not hiding files from a determined operator. Specifically:
 - The exclusion is enforced at the MCP tool layer only. Direct WebDAV /
   Nextcloud client access still sees the files; this feature does not
   alter Nextcloud's underlying access control.
+- **A tag on a shared item applies to everyone who can see it.** A tag on a
+  collective page, a group folder or a shared file is one tag on one item:
+  there is no per-user copy, so it hides or admits the item for every user the
+  server acts for.
+- **Collectives tags are a convenience control.** They have no access level:
+  any member of the collective with edit rights can assign, remove, rename or
+  delete them in the Collectives app, outside the MCP tools. For a guarantee
+  that the server's account cannot undo, put a `restricted` system tag on the
+  page's file or on the collective's folder instead.
 
 ### Performance note
 
 The excluded path set is resolved per WebDAV tool call (1 PROPFIND for
 each tag name + 1 REPORT per tag). For typical setups (a handful of
 tagged files under one or two tag names) the overhead is negligible.
-Caching may be added in a future release.
+
+While `EXCLUDED_TAGS` or `ALLOWED_TAGS` is set, each file tool call also lists
+the user's collectives (one request) and each collective's pages (one request
+per collective), plus one tag-list request per collective that has pages with
+Collectives tags. With neither setting set, no Collectives request is made.
+The Collectives tools skip this listing, as they check each page's tags
+themselves.
+
+Nothing is cached between calls yet; caching may be added in a future release.
 
 ### Scope
 
 `EXCLUDED_TAGS` covers the WebDAV file tools, download and the
 `nc://Files` resource, image and whiteboard tools, activity, the document
-viewer, Collectives pages (see *Collectives pages* above) and semantic search.
+viewer, Collectives pages (see *Collectives pages* above), Photos albums and
+semantic search.
 `ALLOWED_TAGS` covers the same surface plus the sharing tools. Neither covers Notes (including a shared note read
 through WebDAV), Deck, Mail or Collectives attachments, Talk, Calendar,
 Contacts or other ID-based app tools: they do not go through file paths.
@@ -2433,6 +2510,7 @@ Use Docker secrets for sensitive values in production (`TOKEN_ENCRYPTION_KEY`, `
 - [Configuration Migration Guide v2](configuration-migration-v2.md) - **New in v0.58.0:** Migrate from old variable names
 - [Authentication](authentication.md) - Authentication modes comparison
 - [Login Flow v2](login-flow-v2.md) - Recommended multi-user setup
+- [Unified Search](unified-search.md) - `nc_search` over Nextcloud's own search providers (no vector sync needed)
 - [Running the Server](running.md) - Starting the server with different configurations
 - [Troubleshooting](troubleshooting.md) - Common configuration issues
 - [ADR-021](ADR-021-configuration-consolidation.md) - Configuration consolidation architecture decision
@@ -2440,42 +2518,56 @@ Use Docker secrets for sensitive values in production (`TOKEN_ENCRYPTION_KEY`, `
 
 ## Transport security
 
-The MCP SDK's DNS-rebinding protection validates the `Host` and `Origin` headers.
-It is **off by default**, which is what this server hardcoded before these
-settings existed: MCP SDK 1.23+ auto-enables localhost-only host checking, and
-that breaks Kubernetes/Docker service DNS names (see
+### Origin check (always on)
+
+`/mcp` refuses with 403 any request whose `Origin` header is not on the
+allowlist, as the MCP Streamable HTTP transport requires. The allowlist is
+`MCP_ALLOWED_ORIGINS` plus `CORS_ALLOW_ORIGINS`, and **both are empty by
+default**, so no web page can call `/mcp` from a browser. Clients that send no
+`Origin` (Claude Code, Python and CLI clients, Astrolabe's server-side calls)
+are unaffected. This closes cross-site and DNS-rebinding requests, which matter
+most in single-user BasicAuth mode, where `/mcp` has no client authentication.
+
+To use a browser-based client such as MCP Inspector, list its origin:
+
+```bash
+CORS_ALLOW_ORIGINS=http://localhost:6274
+```
+
+A `:*` suffix allows any port (`http://localhost:*`). `*` allows every origin,
+logs a warning, and is never combined with CORS credentials. It cannot be
+combined with `MCP_DNS_REBINDING_PROTECTION` (startup fails), because the SDK
+has no origin wildcard.
+
+### Host check (opt-in)
+
+The MCP SDK's DNS-rebinding protection also validates the `Host` header.
+It is **off by default**: MCP SDK 1.23+ auto-enables localhost-only host
+checking, and that breaks Kubernetes/Docker service DNS names (see
 `docs/MCP-1.23-DNS-REBINDING-FIX.md`).
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `MCP_DNS_REBINDING_PROTECTION` | `false` | Enable `Host`/`Origin` validation |
+| `MCP_DNS_REBINDING_PROTECTION` | `false` | Enable `Host` validation |
 | `MCP_ALLOWED_HOSTS` | *(empty)* | Comma-separated `Host` allowlist. **Required** when the protection is on |
-| `MCP_ALLOWED_ORIGINS` | *(empty)* | Comma-separated `Origin` allowlist. Optional |
-| `CORS_ALLOW_ORIGINS` | `*` | Comma-separated CORS origin allowlist |
+| `MCP_ALLOWED_ORIGINS` | *(empty)* | Comma-separated `Origin` allowlist for `/mcp`, always enforced |
+| `CORS_ALLOW_ORIGINS` | *(empty)* | Comma-separated CORS origin allowlist; also allowed by the `Origin` check |
 
 ```bash
 MCP_DNS_REBINDING_PROTECTION=true
 MCP_ALLOWED_HOSTS=mcp.example.com,mcp.svc.cluster.local,localhost:*
 ```
 
-A `:*` suffix allows any port (`localhost:*`).
-
 **Enabling the protection without `MCP_ALLOWED_HOSTS` fails at startup**, on
 purpose. The SDK rejects any `Host` not in the allowlist, and the default list is
 empty — so the flag alone would produce a server that rejects every request,
-which presents as a total outage rather than a misconfiguration. `MCP_ALLOWED_ORIGINS`
-has no such requirement: `Origin` is absent on same-origin requests and the SDK
-allows that case.
+which presents as a total outage rather than a misconfiguration.
 
-Setting either allowlist while the protection is off logs a warning, since the
-values have no effect.
+Setting `MCP_ALLOWED_HOSTS` while the protection is off logs a warning, since
+the value has no effect.
 
 ### CORS
 
-`CORS_ALLOW_ORIGINS` defaults to `*`, unchanged from before. Note that `*`
-combined with credentials is not the inert wildcard it appears to be: Starlette
-echoes the request's `Origin` back rather than `*` (a bare `*` is invalid with
-credentials per the CORS spec), so **any** origin may send credentialed requests.
-That is fine on a private network or for local MCP Inspector use; set an explicit
-list if the server is reachable from a browser. A warning is logged at startup
-while the wildcard is in effect.
+`CORS_ALLOW_ORIGINS` is empty by default: no origin gets CORS headers. Listed
+origins get credentialed CORS. Only `mcp-session-id`, `mcp-protocol-version`
+and `www-authenticate` are exposed to the page.

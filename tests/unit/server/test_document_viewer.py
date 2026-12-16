@@ -27,6 +27,13 @@ from nextcloud_mcp_server.apps import (
 )
 from nextcloud_mcp_server.apps.document_viewer import tools as dv
 from tests.support.fake_qdrant import FakeQdrant
+from tests.unit._collectives_policy_fakes import (
+    NO_AI_TAG,
+    ONBOARDING,
+    install_collectives,
+    onboarding,
+    set_tag_settings,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -791,3 +798,19 @@ def test_the_view_destroys_pdfjs_documents_through_their_loading_task():
     calls = re.findall(r"([\w?.]+)\.destroy\(\)", html)
     assert calls, "the view no longer frees pdf.js documents"
     assert all(c.endswith("loadingTask") for c in calls), calls
+
+
+async def test_open_document_refuses_a_collectives_tagged_page(stub, mocker):
+    """GHSA-595j-6r48-4344: a page's file is refused by its Collectives tag."""
+    set_tag_settings(mocker, excluded="no-ai")
+    install_collectives(mocker, [onboarding([NO_AI_TAG])])
+    stub.webdav.get_tag_by_name = mocker.AsyncMock(return_value=None)
+    stub.webdav.find_files_by_ids.return_value = [
+        {"path": f"/{ONBOARDING}", "content_type": "text/markdown"}
+    ]
+    ctx = mocker.MagicMock()
+
+    with pytest.raises(ValueError, match="^File 7 not found or not accessible$"):
+        await dv.open_document(ctx=ctx, file_id=7)
+    stub.webdav.get_file_info.assert_not_called()
+    stub.webdav.read_file.assert_not_called()

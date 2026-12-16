@@ -6,11 +6,13 @@ properties of that API decide how a page is read, and they hold on every
 supported release (the activity app bundled with Nextcloud 33 to 35, and its
 9.x development line):
 
-* **A cursor can be silently reset.** Nextcloud 33-35 restart the stream at its
-  first activity when ``since`` names an activity that does not exist (expired,
-  or never valid), and answer 200. The only trace is ``X-Activity-First-Known``,
-  which the server sets exactly when it ignored ``since``. So a request that sent
-  a cursor and got that header back was not a continuation.
+* **A cursor can be silently reset.** Nextcloud 33 to 35.0.3 restart the stream
+  at its first activity when ``since`` names an activity that does not exist
+  (expired, or never valid), and answer 200. The only trace is
+  ``X-Activity-First-Known``, which the server sets exactly when it ignored
+  ``since``. So a request that sent a cursor and got that header back was not a
+  continuation. From 35.0.4 ``since`` is a plain id bound with no lookup: an
+  unknown cursor is never reset, and the header comes only without a cursor.
 * **The end of the stream is the missing ``Link: rel="next"`` header.** Several
   rows are grouped into one activity, so a page shorter than ``limit`` says
   nothing about whether more follow.
@@ -89,7 +91,7 @@ class ActivityClient(BaseNextcloudClient):
         Raises:
             ValueError: ``filter`` is not a valid filter id
             HTTPStatusError: 404 for an unknown filter, 403 for a cursor that
-                belongs to another user (Nextcloud 33-35)
+                belongs to another user (Nextcloud 33 to 35.0.3)
         """
         if not FILTER_ID.fullmatch(filter):
             raise ValueError(f"Invalid activity filter id: {filter!r}")

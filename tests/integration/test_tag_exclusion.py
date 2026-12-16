@@ -29,8 +29,10 @@ import logging
 import uuid
 from types import SimpleNamespace
 
+import httpx2
 import pytest
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from nextcloud_client import NextcloudClient
 
 from nextcloud_mcp_server.server.tag_exclusion import (
@@ -313,3 +315,71 @@ async def test_missing_excluded_tag_warns_and_fails_open(
         repr(env.tag_name) in m and "was not found" in m and "not hidden" in m
         for m in warnings
     ), warnings
+
+
+async def test_subtree_ops_refuse_folder_holding_excluded_entries(
+    excluded_tag_environment, nc_client: NextcloudClient, mocker
+):
+    """Copying, moving or deleting an untagged folder that holds a tagged one
+    is refused, because a copy drops the tags.
+
+    First checks that premise on the real server: a raw WebDAV COPY of the
+    parent gives the tagged folder's copy no tag, so it falls outside the
+    excluded set. Then the tools refuse the parent, while an untagged sibling
+    file still copies.
+    """
+    env = excluded_tag_environment
+    parent = env["test_dir"]
+    raw_copy = f"{parent}-rawcopy"
+    mocker.patch(
+        f"{TE}.get_settings",
+        return_value=SimpleNamespace(excluded_tags=env["tag_name"], allowed_tags=""),
+    )
+    mocker.patch(
+        "nextcloud_mcp_server.auth.scope_authorization.get_settings",
+        return_value=SimpleNamespace(enable_login_flow=False),
+    )
+    mocker.patch(
+        "nextcloud_mcp_server.server.webdav.get_client",
+        mocker.AsyncMock(return_value=nc_client),
+    )
+    mcp = MCPServer(name="test-subtree-exclusion-integration")
+    configure_webdav_tools(mcp)
+    tools = {t.name: t.fn for t in mcp._tool_manager.list_tools()}
+    ctx = SimpleNamespace(request_context=SimpleNamespace())
+
+    try:
+        await nc_client.webdav.copy_resource(parent, raw_copy)
+        excluded = await get_excluded_file_paths(nc_client.webdav)
+        assert not is_path_excluded(f"{raw_copy}/private/inside.txt", excluded)
+    finally:
+        await nc_client.webdav.delete_resource(raw_copy)
+
+    with pytest.raises(ToolError, match="contains a path tagged"):
+        await tools["nc_webdav_copy_resource"](
+            source_path=parent, destination_path=f"{parent}-copy", ctx=ctx
+        )
+    with pytest.raises(ToolError, match="contains a path tagged"):
+        await tools["nc_webdav_move_resource"](
+            source_path=parent, destination_path=f"{parent}-moved", ctx=ctx
+        )
+    with pytest.raises(ToolError, match="contains a path tagged"):
+        await tools["nc_webdav_delete_resource"](path=parent, ctx=ctx)
+    # Overwriting the parent would delete the tagged folder inside it.
+    with pytest.raises(ToolError, match="contains a path tagged"):
+        await tools["nc_webdav_copy_resource"](
+            source_path=env["untagged_file"],
+            destination_path=parent,
+            overwrite=True,
+            ctx=ctx,
+        )
+    assert await nc_client.webdav.get_file_info(env["tagged_dir_child"]) is not None
+    with pytest.raises(httpx2.HTTPStatusError) as missing:
+        await nc_client.webdav.get_file_info(f"{parent}-copy")
+    assert missing.value.response.status_code == 404
+
+    sibling_copy = f"{parent}/visible-copy.txt"
+    result = await tools["nc_webdav_copy_resource"](
+        source_path=env["untagged_file"], destination_path=sibling_copy, ctx=ctx
+    )
+    assert result.success

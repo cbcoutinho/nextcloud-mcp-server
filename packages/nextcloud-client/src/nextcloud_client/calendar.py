@@ -34,6 +34,7 @@ from .availability import (
 )
 from .dav_errors import DavPreconditionFailed, dav_error_from_response
 from .dav_urls import encode_dav_url
+from .http import USER_AGENT
 
 logger = logging.getLogger(__name__)
 
@@ -118,6 +119,10 @@ _TODO_DONE_STATUSES = frozenset({"COMPLETED", "CANCELLED"})
 _EVENT_REMINDER_DESCRIPTION = "Event reminder"
 _TODO_REMINDER_DESCRIPTION = "Todo reminder"
 
+_TODO_CLEAR_DTSTART_OF_RECURRING = (
+    'cannot remove dtstart from a recurring todo; pass recurrence_rule="" '
+    "as well to remove the series"
+)
 _TODO_RRULE_NEEDS_DTSTART = (
     "a recurring todo needs dtstart: RFC 5545 anchors the recurrence rule to "
     "DTSTART, so pass dtstart (e.g. the same value as due) with recurrence_rule"
@@ -505,6 +510,7 @@ class CalendarClient:
         password: str | None = None,
         token: str | None = None,
         verify: bool | ssl.SSLContext = True,
+        user_agent: str = USER_AGENT,
     ):
         """Initialize CalendarClient with AsyncDAVClient.
 
@@ -524,6 +530,8 @@ class CalendarClient:
             token: OAuth bearer token — selects ``auth_type="bearer"``
             verify: TLS verification: False disables it, an SSLContext carries
                 a custom CA
+            user_agent: ``User-Agent`` for CalDAV requests
+                (``http.USER_AGENT`` unless given)
 
         Pass exactly one of ``password`` or ``token``. Passing neither leaves
         the underlying client unauthenticated.
@@ -554,11 +562,12 @@ class CalendarClient:
         # the same mechanism desktop clients (Evolution/KDE) rely on (issue #830).
         # list_calendars() overrides this header to "Off" on its own PROPFIND so
         # it can still detect subscriptions and flag them read-only.
+        dav_headers = {"X-NC-CalDAV-Webcal-Caching": "On", "User-Agent": user_agent}
         self._dav_client = AsyncDAVClient(
             url=f"{base_url}/remote.php/dav/",
             username=auth_username,
             ssl_verify_cert=verify,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]  # caldav types say bool|str but passes through to niquests which accepts SSLContext
-            headers={"X-NC-CalDAV-Webcal-Caching": "On"},
+            headers=dav_headers,
             **auth_kwargs,
         )
         self._calendar_home_url = f"{base_url}/remote.php/dav/calendars/{username}/"
@@ -3349,6 +3358,14 @@ class CalendarClient:
                 # Due / start dates, paired the same way as
                 # _create_ical_todo — except a side that isn't being
                 # updated votes with the value type already stored.
+                # An explicit empty string clears the property. Without
+                # this, "" was dropped by the truthiness filter below and
+                # a stored DUE/DTSTART could never be removed.
+                for prop in ("due", "dtstart"):
+                    if todo_data.get(prop) == "":
+                        component.pop(prop.upper(), None)
+                        logger.debug("Removed %s", prop.upper())
+
                 supplied = {
                     prop: todo_data[prop]
                     for prop in ("due", "dtstart")
@@ -3393,6 +3410,8 @@ class CalendarClient:
                 _apply_recurrence_update(
                     component, todo_data, todo_data.get("dtstart"), "todo"
                 )
+                if todo_data.get("dtstart") == "" and "RRULE" in component:
+                    raise ValueError(_TODO_CLEAR_DTSTART_OF_RECURRING)
                 if (
                     todo_data.get("recurrence_rule")
                     and "RRULE" in component

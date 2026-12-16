@@ -621,6 +621,17 @@ def test_webdav_path_rejects_any_parent_segment(segments, position, separator):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("scope", ["../bob", "Documents/../../bob", "..\\bob", ".."])
+async def test_search_files_rejects_parent_segment_in_scope(scope):
+    """The SEARCH scope is spliced into <d:href>, bypassing _webdav_path, so it
+    must be refused before any request is sent (GHSA-hm6h-w267-3m7j)."""
+    http = AsyncMock()
+    with pytest.raises(ValueError, match=r"\.\."):
+        await WebDAVClient(http, "testuser").search_files(scope=scope)
+    http.request.assert_not_called()
+
+
+@pytest.mark.unit
 async def test_read_file_encodes_special_chars(mocker):
     """read_file must percent-encode '#', commas, and spaces in the path (card 309).
 

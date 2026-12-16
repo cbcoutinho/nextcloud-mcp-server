@@ -91,11 +91,11 @@ async def test_detect_dimension_reads_the_model_catalogue(gateway_consumer_pact)
 
 
 # NOTE — deliberately ONE interaction. The obvious second case ("the configured model
-# is absent → _dimension stays unset") is CLIENT BRANCHING, not wire shape: the
+# is absent → one probe embed measures it") is CLIENT BRANCHING, not wire shape: the
 # request is byte-identical and the gateway's response under this provider state is
 # the same either way, so expressing it as a pact would mean two interactions sharing
 # one state while declaring different `data` array lengths — which fails verification,
 # since pact compares array length strictly. That behaviour is already covered a tier
-# down by tests/unit/providers/test_gateway_provider.py::test_detect_dimension_model_absent
+# down by tests/unit/providers/test_gateway_provider.py::test_detect_dimension_model_absent_falls_back_to_embed
 # (alongside the http-error and already-known paths). Contracts pin what crosses the
 # wire; how this client reacts to it is its own business.
