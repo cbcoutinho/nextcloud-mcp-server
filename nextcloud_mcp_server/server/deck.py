@@ -23,6 +23,7 @@ from nextcloud_client.deck import (
 from nextcloud_client.models.deck import (
     DeckAssignedUser,
     DeckBoard,
+    DeckBoardSummary,
     DeckCard,
     DeckCardSummary,
     DeckComment,
@@ -473,6 +474,18 @@ def _filter_cards(
     return cards
 
 
+def _summarize_board(board: DeckBoard) -> DeckBoardSummary:
+    """Project a full DeckBoard down to its compact DeckBoardSummary."""
+    return DeckBoardSummary(
+        id=board.id,
+        title=board.title,
+        color=board.color,
+        archived=board.archived,
+        deletedAt=board.deletedAt,
+        url=board.url,
+    )
+
+
 def _summarize_card(card: DeckCard, description_preview_length: int) -> DeckCardSummary:
     """Project a full DeckCard down to its compact DeckCardSummary."""
     description = card.description or ""
@@ -678,11 +691,34 @@ async def _resolve_note_attach_path(client, note_id: int) -> str:
 @require_scopes("deck.read")
 @with_links
 @instrument_tool
-async def deck_get_boards(ctx: Context) -> ListBoardsResponse:
-    """Get all Nextcloud Deck boards"""
+async def deck_get_boards(
+    ctx: Context, detail: DetailLevel = "summary"
+) -> ListBoardsResponse:
+    """Get all Nextcloud Deck boards.
+
+    Boards are returned as compact summaries by default to keep the response
+    small: each row carries the board's id, title, color, archived flag,
+    deletedAt and deep link. The list includes archived boards
+    (``archived: true``) and boards that were deleted but not yet purged
+    (a non-zero ``deletedAt``, where 0 means not deleted), so check both
+    before picking a board to work on. A deleted board can be restored with
+    deck_undo_delete_board.
+
+    For more about one board: deck_get_board returns its ACL, users and
+    permissions, deck_get_labels returns its labels, and
+    deck_get_board_overview shows the board's state (stacks and cards).
+
+    Args:
+        detail: "summary" (default) returns compact board rows. "full"
+            returns the complete board objects (the old behavior), with
+            owner, ACL, permissions, users and settings.
+    """
     client = await get_client(ctx)
     boards = await client.deck.get_boards()
-    return ListBoardsResponse(boards=boards, total=len(boards))
+    if detail == "full":
+        return ListBoardsResponse(boards=list(boards), total=len(boards))
+    summaries = [_summarize_board(b) for b in boards]
+    return ListBoardsResponse(boards=list(summaries), total=len(summaries))
 
 
 @require_scopes("deck.read")
