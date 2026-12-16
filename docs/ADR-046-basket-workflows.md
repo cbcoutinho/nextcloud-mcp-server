@@ -7,11 +7,12 @@ Proposed — 2026-12-10. Supersedes [ADR-041](ADR-041-document-basket.md)
 [ADR-040](ADR-040-sar-redacted-export.md) are unchanged: they become the SAR
 plugin's `sar_redact` processor.
 
+Amends [ADR-044](ADR-044-plugin-platform.md) §1 and §2: a plugin's UI may be
+native to a host as well as an MCP App view (§4b).
+
 Tracked on Deck board 12, card #1379. Reference key, as in ADR-043: `#N` is a
 Deck card, `PR #N` a GitHub pull request in this repo. A proof of concept ran
-on the dev stack (branch `poc/basket-workflow`); its measurements are quoted
-below. A second one, a file renaming plugin (#2371, branch `poc/rename-plugin`),
-tested whether the design holds for a workflow unlike SAR: see §1a.
+on the dev stack; its measurements are quoted below.
 
 ## Context
 
@@ -27,9 +28,9 @@ Three things have changed since:
    lifecycle (collecting, review, redaction, audit, disclosure), not only a
    processor. A fixed four-state machine cannot express "in review" or
    "disclosed", so each workflow would need its own case type again.
-2. **Astrolabe hosts views from its navigation** (Deck #2260, astrolabe PR
-   #735). A core basket view can be the whole UI, in Astrolabe and in any MCP
-   client, so Astrolabe needs no basket or SAR code of its own.
+2. **Workflows need UI in more than one place.** The same basket is opened from
+   Astrolabe's pages and from an MCP client. Some screens work well embedded in
+   either, others belong in the host's own pages (§4b).
 3. **Cases hold hundreds to thousands of documents.** The POC measured the
    JSON-file store against that:
 
@@ -50,14 +51,16 @@ Three things have changed since:
 ### 1. A workflow is declarative: states, transitions, processors
 
 ```
-Workflow   id, version, title, description
+Workflow   id, version, title, description, page?
            states:      [State(id, label, editable, final)]
            initial:     state id
-           transitions: [Transition(id, label, sources, target,
-                                    processor?, running?, confirm?)]
+           transitions: [Transition(id, label, sources, target, processor?,
+                                    running?, confirm?, in_place?, needs_clean_run?)]
            fields:      [DataField(name, label, kind, required, help)]
-Processor  id, title, item_types, options: [DataField],
+Processor  id, title, item_types, options: [DataField], and one of
            run(nc, basket, options, report) -> summary
+           run_item(nc, item, shared) -> ItemResult(outcome, detail, data)
+                                         with prepare(nc, basket, options) -> shared
 ```
 
 - **`editable`** states allow changes to items and basket data; every other
@@ -66,10 +69,25 @@ Processor  id, title, item_types, options: [DataField],
   (which must not be editable) and starts the run in the background. When the
   run ends, the basket moves to `target`, or back to the state it came from if
   the run failed. A transition without a processor is immediate.
+- **Two kinds of processor.** `run` gets the whole set, for work where one item
+  affects another (a name found in one document is redacted in all). `run_item`
+  handles one item. The engine then owns concurrency, progress and turning an
+  error into that item's outcome.
+- **Items carry `data`**: what a workflow keeps per item, such as a proposal, the
+  user's decision and the result.
+- **`in_place`** transitions change existing files. They are refused unless the
+  caller checked the user's approval (§1a).
+- **Failed items.** A run in which every item failed is a failed run: the basket
+  goes back to the state it came from. A run with some failures moves on, but a
+  transition marked **`needs_clean_run`** (SAR's "Mark as disclosed") is refused
+  until the user acknowledges the failures of the last run. The acknowledgement
+  is recorded in the history, with who gave it.
 - **Final** states have no outgoing transitions.
-- **`fields`** are the basket data a workflow needs at creation (the SAR
+- **`fields`** are the basket data a workflow needs at creation (for SAR, the
   subject's identifiers). They are editable while the state is editable, and
   frozen otherwise. They are applied when a processor runs, as in ADR-041.
+- **`page`** names the plugin's own page, when creating and reviewing its baskets
+  needs more than the generic one. The generic page still lists them.
 - **Validation happens at registration**, so a malformed workflow (an unknown
   state, a processor without a running state, an exit from a final state, an
   unregistered processor) stops the server rather than failing at runtime.
@@ -94,71 +112,23 @@ new version may add states and transitions. It may only remove or rename a
 state with a `renamed: {old: new}` map. A basket whose state no longer exists
 loads read-only and can only be closed, rather than failing.
 
-### 1a. What a second workflow changed: renaming files
+### 1a. Approving changes to existing files
 
-The design above came from one workflow. To test it, a second plugin was built
-that shares as little with SAR as possible: pick files, propose a name for each
-from what the document says, review, rename, undo.
+ADR-043 §4 refuses an in-place tool unless the client can elicit, which not every
+host can. For a workflow's own page there is a second route. A read-only call
+returns the exact changes with a token bound to the user, the operation and a
+digest of those changes. The token works once and expires after ten minutes. The
+call that makes the changes computes the digest again and refuses if it differs.
 
-| | SAR | Renaming |
-|---|---|---|
-| Files come from | searches, so the index | a folder; **no index needed** |
-| A run works on | the whole set (a name found in one document is redacted in all) | each file on its own |
-| A person decides | once per basket | once per file |
-| Result | a new archive | **existing files change** |
-| Page | the core Baskets page | its own |
-
-**What carried over unchanged:** the states, transitions and registration
-checks, locking a basket while a run works, background runs with the starter's
-credentials, per-item outcomes, history, and opening from Astrolabe's
-navigation. Astrolabe needed no change.
-
-**What the engine was missing.** These become part of §1:
-
-1. **Items carry `data`**: a workflow's proposal, the user's decision and the
-   result, per item. `basket_items` gains a `data` (JSON) column.
-2. **Two kinds of processor.** `run` gets the whole set, as before. `run_item`
-   handles one item, and the engine then owns concurrency, progress and turning
-   an error into that item's outcome. Renaming uses it for all three of its
-   processors. SAR keeps `run`, because its second pass needs the names found
-   by the first (§5a).
-3. **`in_place` transitions.** A transition that changes existing files is
-   refused unless the calling tool checked the user's approval. The generic
-   `basket_transition` cannot take one, so a model cannot either.
-4. **A workflow may name its own `page`.** The Baskets page still lists those
-   baskets, but leaves creating and processing them to that page. A template
-   designer or a table of editable names does not belong in a generic view.
-
-**Approving in-place changes without elicitation.** ADR-043 §4 refuses an
-in-place tool unless the client can elicit, which Astrolabe cannot. For a
-plugin's own page there is now a second route: a read-only tool returns the
-exact changes with a token bound to the user, the tool and a digest of those
-changes. It works once and expires after ten minutes. The tool that makes the
-changes computes the digest again under the basket's lock and refuses if it
-differs. Such tools are visible to the page only, and refused for a client that
-cannot show one.
+- Tokens are rows in the database (`basket_approvals`, stored as a hash), so they
+  work once across replicas too.
+- As tools, these calls are visible to the page only, and refused for a client
+  that cannot show one. The generic `basket_transition` never takes an approval,
+  so a model cannot either. A native page uses the same two steps over HTTP.
 
 This proves that the caller was given exactly these changes moments ago. It does
-**not** prove that a person clicked: that rests on the host, which asks the user
-to confirm every write and keeps these tools from the model. All other in-place
+**not** prove that a person clicked: that rests on the host. All other in-place
 tools keep the elicitation rule.
-
-**What stays in the plugin:** the template model, reading fields with a chat
-model, the naming rules, duplicates, undo, and the designer. That is about 1,800
-lines, against about 400 added to core, of which only the engine changes above
-and two helpers (a file's text without the index, approvals) are general.
-
-**Measured on the dev stack**, with a small chat model through the embedding
-gateway: 8 one-page files read and named in 11 s, one of them a scan that went
-through OCR (6 s of that). Renaming and undoing 7 files took under 5 s each, and
-file ids did not change. Larger batches have not been measured.
-
-**What this says about plugins (ADR-044).** It supports them: renaming reuses
-the engine, ships its own page and settings, is off unless enabled, and leaves
-no code in core or Astrolabe. It also shows the cost: the plugin needed
-fourteen more names in `plugin_api`, each a promise to keep, and none of the
-four engine gaps showed while SAR was the only workflow. `plugin_api`
-should therefore not be declared stable on the strength of SAR alone.
 
 ### 2. Baskets live in the server's database, outputs in Nextcloud
 
@@ -180,6 +150,7 @@ basket_runs      basket_id, n, transition, processor, from_state, state,
                  options (JSON), started_by, started_at, heartbeat_at,
                  cancel_requested_at, finished_at, summary (JSON), message
 basket_outcomes  basket_id, run_n, doc_type, doc_id, outcome, detail
+basket_approvals token_hash, user_id, operation, subject, expires_at
 ```
 
 What this replaces from ADR-041:
@@ -206,6 +177,11 @@ The audit record therefore lives with the documents, under the organisation's
 backup and retention, as ADR-040 intended. Deleting the output folder never
 deletes the basket, and deleting the basket never deletes the folder.
 
+Outputs and snapshots are written with the credentials of whoever takes the
+transition (§3), never the owner's on their behalf. A member therefore needs
+write access to the output folder. This is checked before the basket is locked,
+and the transition is refused if it is missing.
+
 **Requirements this places on deployments:**
 
 - Baskets need a **persistent** database. Where there is none (the
@@ -220,8 +196,9 @@ deletes the basket, and deleting the basket never deletes the folder.
 - Rows are keyed by the user's **canonical Nextcloud UID** (the principal id
   from `_ensure_principal_id`, GH #980), never the login name.
 - **Deprovisioning** (revoking access, deleting a user, purging a tenant)
-  deletes the user's baskets and memberships along with their other rows.
-  Their output folders stay in Nextcloud.
+  deletes the baskets the user owns, including shared ones, and their own
+  memberships in other baskets. Output folders, and the audit snapshots in them,
+  stay in Nextcloud. To keep a shared basket, transfer its ownership first.
 
 ### 3. Sharing: owner plus members
 
@@ -250,9 +227,10 @@ A file store got sharing for free from folder shares. Here it is explicit:
 
 ### 4. Tools, views and capability
 
-One set of tools serves the view and any MCP client. Each is bound to the
-core view `ui://nextcloud-mcp/baskets.html`, whose launch tool publishes
-`placement: navigation`.
+One set of operations serves every caller. Each is a function that takes a user's
+client and returns a model. The tools below and the HTTP routes (§4b) are thin
+adapters over it: they check scopes, call it and map its errors. The tools are
+bound to the core view `ui://nextcloud-mcp/baskets.html`.
 
 | Tool | Effect | Purpose |
 |---|---|---|
@@ -276,10 +254,9 @@ core view `ui://nextcloud-mcp/baskets.html`, whose launch tool publishes
   dialog, because each add rewrote a file.
 - **Capability.** `GET /api/v1/status` advertises `basket_workflows` (a list of
   ids) instead of ADR-041's `basket_processors`. Astrolabe uses it to decide
-  whether to show its native SAR UI (§7).
-- **HTTP routes.** ADR-041's `/api/v1/baskets/*` routes are dropped. The view
-  and MCP clients use the tools. A route can be added later if a non-MCP
-  client needs one.
+  whether to show its basket pages (§4b, §7).
+- **HTTP routes.** The same operations are served under `/api/v1/baskets`, for
+  native pages (§4b).
 
 ### 4a. Cancelling runs, archiving baskets
 
@@ -296,6 +273,45 @@ core view `ui://nextcloud-mcp/baskets.html`, whose launch tool publishes
   baskets are read-only. Unarchiving restores them unchanged. Archiving
   touches no Nextcloud files and deletes nothing. Retention (deleting old
   baskets) is a separate decision.
+
+### 4b. Native pages and embedded views
+
+ADR-044 made MCP App views the only UI a plugin can have. That is too narrow. An
+embedded view runs in a sandboxed frame: it cannot use the host's navigation,
+file picker, sharing dialog or components, and every action is a relayed tool
+call that the host may ask the user to confirm. For a small, self-contained step
+that is a good trade, because the same view then works in any MCP client. For a
+page a user works in all day, it is not.
+
+**A plugin may offer both, over the same operations:**
+
+| | Embedded (MCP App view) | Native (host page) |
+|---|---|---|
+| Good for | One step with a clear result: open a document, mark redactions, review one proposal, pick from a short list | Lists and tables over many items, several screens, anything that needs navigation, deep links, the file picker or sharing |
+| Reached from | A chat, or inside a native page | The host's menu |
+| Calls | MCP tools | HTTP routes |
+| Ships with | The plugin | The host |
+| Works in other MCP clients | Yes | No |
+
+Rules that keep the two from drifting apart:
+
+1. **Logic lives in the operation**, never in a tool, a route or a page. Scope
+   checks, approvals (§1a) and refusals are the same on both paths.
+2. **Every operation is available as a tool**, except the approved in-place calls
+   (§1a). A native page is never the only way to do something.
+3. **Native pages are generic.** A host renders baskets from the workflow's
+   declaration: its states, transitions, fields, items and runs. It holds no
+   code for a particular plugin, so a plugin can add a workflow without a host
+   release.
+4. **What a plugin alone understands is an embedded view**, opened by the native
+   page with the basket and item it concerns. Views therefore stay small enough
+   to be composed.
+5. **Routes are a contract.** Those a host calls are versioned under `/api/v1`,
+   advertised in `/api/v1/status`, and covered by Pact on both sides. A host
+   falls back to the embedded view when a server does not advertise them.
+
+Where exactly the line falls for each screen is still being explored (*Open
+questions*).
 
 ### 5. Bulk add, for cases with thousands of documents
 
@@ -338,7 +354,7 @@ Cancel (§4a) must be checked in both passes. Tracked as Deck #2282.
 
 ### 6. What a host must provide (Astrolabe)
 
-The POCs found five host-side problems that the basket view makes visible.
+The POC found five host-side problems that an embedded view makes visible.
 They are Astrolabe's to fix (its ADR-0002), and they apply to every view:
 
 1. **Reuse MCP sessions and tokens across requests.** Each relayed call opens
@@ -366,15 +382,16 @@ They are Astrolabe's to fix (its ADR-0002), and they apply to every view:
 - `sar_case_*` tools and `/api/v1/sar/*` routes stay for one minor version
   after baskets ship, logging a deprecation warning on use, then are removed
   under a `BREAKING CHANGE:` footer.
-- Astrolabe hides its native SAR UI when `basket_workflows` contains `sar`.
-  This replaces astrolabe PR #735's interim rule (hide it when the SAR plugin
-  advertises a `ui://sar/…` navigation page), which no SAR view will satisfy
-  once SAR is a basket workflow.
+- Astrolabe's SAR-specific UI gives way to the generic basket pages (§4b) when
+  `basket_workflows` contains `sar`. This replaces the interim rule of hiding it
+  when the SAR plugin advertises a navigation page.
 
 ## Alternatives considered
 
 | Option | Why not |
 |---|---|
+| **MCP App views as the only plugin UI** (ADR-044 §1) | Everything a host already does well (navigation, file picking, sharing, large tables) has to be rebuilt inside a sandboxed frame, and each action is a relayed call (§4b) |
+| **A native page per plugin in Astrolabe** | Ties every plugin to an Astrolabe release, and puts private plugins' code in a public app |
 | **Keep `basket.json` in Nextcloud** (ADR-041) | The measurements above. Paging, concurrent edits, multi-replica locking and run recovery all fight the store. Its one real advantage, sharing through folder shares, is kept for outputs and replaced for baskets by §3 |
 | **A fixed lifecycle plus pluggable processors** (ADR-041) | Can't express SAR's review, audit and disclosure states. Every new process would need its own case type |
 | **Baskets in Astrolabe's tables in Nextcloud's database** | Native Nextcloud sharing and data residency, but MCP clients would need Astrolabe installed to use baskets, and core would depend on an app. That inverts ADR-044 |
@@ -382,8 +399,11 @@ They are Astrolabe's to fix (its ADR-0002), and they apply to every view:
 
 ## Consequences
 
-- Astrolabe carries no basket or SAR code: the core view opens from its
-  navigation, and the same tools serve Claude and other MCP clients.
+- Astrolabe carries no code for a particular plugin. It may carry generic basket
+  pages, driven by the workflow's declaration, and it embeds views for the rest.
+  The same operations serve Claude and other MCP clients as tools.
+- Two ways to reach an operation means two adapters to keep in step. Keeping all
+  logic below them (§4b) is what makes that affordable.
 - A new kind of collect-then-act process is a workflow declaration and
   possibly a processor, in core or a plugin. It is not a new case type, API
   or UI.
@@ -405,8 +425,9 @@ They are Astrolabe's to fix (its ADR-0002), and they apply to every view:
   transition with `tag` → outcomes; sharing with a second user and a group;
   run-as-starter refusing an item the starter cannot read; the audit snapshot
   written to the output folder.
-- **Contract:** the view's calls go through Astrolabe's generic relay, which
-  is already pacted (ADR-043 §9A). The `nextcloud-mcp-server-mcp` provider
+- **Contract:** Astrolabe's consumer pact covers every `/api/v1/baskets` route it
+  calls, verified by this server. A view's calls go through Astrolabe's generic
+  relay, which is already pacted (ADR-043 §9A). The `nextcloud-mcp-server-mcp` provider
   verification gains states for the basket tools Astrolabe's pact uses. The
   Astrolabe navigation e2e is tracked on board 11, card #2281.
 
@@ -416,6 +437,9 @@ They are Astrolabe's to fix (its ADR-0002), and they apply to every view:
    the document viewer, with their own access (§3).
 2. **Group-membership cache:** five minutes (§3).
 3. **Cancel:** yes, cooperative, plus archiving finished baskets (§4a).
+4. **Where a run with failed items lands:** a run in which everything failed is a
+   failed run. Individual failures must be acknowledged before a transition
+   marked `needs_clean_run`, such as disclosure (§1).
 
 ## Open questions
 
@@ -423,13 +447,9 @@ They are Astrolabe's to fix (its ADR-0002), and they apply to every view:
    redaction become one review UX (§3).
 2. When the parallel-run work (§5a) is needed, and whether it stays on one
    replica or goes to the worker queue.
-3. Where a run with failed items should land. Today's export counts as done
-   even if every item failed, so the basket would move to "Ready for audit".
-   Options: treat an all-failed run as failed, or require the failures to be
-   acknowledged before disclosure.
-4. Whether renaming may also move files into folders named by a template, and
-   whether a template may run by itself on new files. Both were left out of the
-   POC: every batch is started and approved by hand.
-5. How a page picks a model. The renaming plugin takes it from a setting, since
-   the gateway's model list does not say which models support structured output
-   (#2372).
+3. Which screens are native and which are embedded (§4b). The starting point is a
+   native basket list and item table, with the document viewer and a plugin's own
+   review steps embedded. This is to be settled together with the contract
+   between Astrolabe and the server.
+4. Whether a workflow may start by itself, for example on new files. For now
+   every run is started by a person.

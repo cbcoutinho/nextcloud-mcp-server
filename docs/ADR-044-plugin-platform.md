@@ -4,6 +4,9 @@
 
 Proposed — 2026-12-09.
 
+[ADR-046](ADR-046-basket-workflows.md) §4b proposes to amend §1 and §2: a plugin's
+UI may also be native to a host, over the same operations.
+
 Tracked on Deck board 149, *Plugin Platform & Add-ons*, card #2258. Reference
 key, as in ADR-043: `#N` is a Deck card (never a GitHub issue), `PR #N` is a
 GitHub pull request in this repo.
