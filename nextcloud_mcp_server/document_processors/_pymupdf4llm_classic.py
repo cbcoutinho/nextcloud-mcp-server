@@ -14,9 +14,9 @@ Every caller of ``pymupdf4llm.to_markdown`` in this codebase must go through
   Two baselines get quoted for that saving; they measure different processes, so
   to be explicit about which is which. Importing *only* pymupdf4llm: VmSize 1191
   MiB with layout, 499 MiB without. The ingest worker, which also carries the
-  whole app: 1476 MiB with, 891 MiB without (its ``to_process`` parse child
-  tracks ~55 MiB below each, so 1419 MiB was the figure that actually blew the
-  1536 MiB cap).
+  whole app: 1476 MiB with, 891 MiB without. Its ``to_process`` parse child
+  carried the app too until Deck #1474, so 1419 MiB was the figure that actually
+  blew the 1536 MiB cap.
 * **Consistency.** The classic and layout extractors emit different markdown
   (and name the page key ``page`` vs ``page_number``). ``search/pdf_highlighter``
   recomputes offsets that must match what indexing produced, so the two must
@@ -33,10 +33,11 @@ cost, and the explicit ``use_layout(False)`` still disables inference if that
 block ever stops working (upstream renaming the module, say). The block cannot
 undo an import that already happened, so **this must run before anything else
 imports pymupdf4llm** -- which is why every caller imports it lazily rather than
-at module scope. A module-level ``import pymupdf4llm`` anywhere in the app's
-import graph re-breaks the memory guarantee for the whole process tree, because
-``anyio.to_process`` re-imports the parent's ``__main__`` inside every parse
-worker before the worker function runs.
+at module scope. ``anyio.to_process`` re-imports the parent's ``__main__`` inside
+every parse worker before the worker function runs, so a module-level
+``import pymupdf4llm`` reachable from there re-breaks the memory guarantee. The
+console script (``_entry``) imports nothing up front for that reason; other ways
+of starting the server still hand the worker their whole import graph.
 
 Both effects are process-wide and sticky for the life of the process; nothing in
 this codebase needs real layout mode. Anything that later does must not share a

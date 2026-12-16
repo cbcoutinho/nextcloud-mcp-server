@@ -1302,9 +1302,9 @@ async def scan_user_documents(
             )
 
             # Escalation-tier fingerprint for the dead-letter skip below, computed
-            # once per scan. Lazy import: document_processors.__init__ pulls the
-            # heavy parse stack (pymupdf/_isolation, Unix-only ``resource``; #877),
-            # which the scanner (API role) must not load at module import.
+            # once per scan. Lazy import: the document_processors stack
+            # (pymupdf/_isolation, Unix-only ``resource``; #877) must not load
+            # with the scanner module (API role).
             from nextcloud_mcp_server.document_processors.escalation import (  # noqa: PLC0415
                 escalation_tiers_signature,
                 image_tiers_suffix,

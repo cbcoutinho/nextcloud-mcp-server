@@ -231,7 +231,7 @@ lint = [
 ]
 
 [project.scripts]
-nextcloud-mcp-server = "nextcloud_mcp_server.cli:cli"
+nextcloud-mcp-server = "nextcloud_mcp_server._entry:main"
 
 [project.optional-dependencies]
 # Semantic search and background vector sync (includes `documents`).

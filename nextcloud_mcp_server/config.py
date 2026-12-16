@@ -19,7 +19,7 @@ from nextcloud_mcp_server.utils.parsing import parse_bool, split_csv
 
 logger = logging.getLogger(__name__)
 
-# Below this, the PDF parse worker's imports barely fit under RLIMIT_AS (#1635).
+# Below this, the PDF parse worker has little room for the parse itself (#1635).
 _PARSE_MEM_LIMIT_WARN_MB = 1024
 
 # Sentinel for "key not in dynaconf at all" vs "explicitly set to None".
@@ -927,17 +927,17 @@ _dynaconf = Dynaconf(
 def _warn_low_parse_mem_limit(mem_limit_mb: int) -> None:
     """Warn when the parse cap leaves the worker too little room (#1635).
 
-    The parse worker spends ~600 MiB of address space on imports alone (its
-    share of the app plus pymupdf4llm, which loads onnxruntime even in classic
-    mode), before any page is read. At 640 the markdown promotion failed
-    intermittently with "failed to map segment". The validator's floor of 128
-    only rejects nonsense, so this warns instead of refusing to start.
+    The parse worker spends ~250 MiB of address space on imports alone
+    (pymupdf4llm loads onnxruntime even in classic mode), before any page is
+    read. When it also imported the app (~600 MiB), markdown promotion failed
+    intermittently at 640 with "failed to map segment". The validator's floor of
+    128 only rejects nonsense, so this warns instead of refusing to start.
     """
     if mem_limit_mb < _PARSE_MEM_LIMIT_WARN_MB:
         logger.warning(
             "DOCUMENT_PARSE_MEM_LIMIT_MB=%d is below %d. The PDF parse worker "
-            "needs ~600 MiB of address space for its imports alone, so markdown "
-            "promotion is likely to fail (ImportError: failed to map segment). "
+            "needs ~250 MiB of address space for its imports alone, so markdown "
+            "promotion may fail on larger documents. "
             "The default is %d.",
             mem_limit_mb,
             _PARSE_MEM_LIMIT_WARN_MB,

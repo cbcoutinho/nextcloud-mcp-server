@@ -654,7 +654,7 @@ class OcrProcessor(DocumentProcessor):
         self,
         # The defaults describe the ``ocr`` tier; the keyword args exist for
         # test/bare-construction convenience. Application wiring
-        # (document_processors/__init__.py) passes them explicitly.
+        # (document_processors/_builtin.py) passes them explicitly.
         *,
         name: str = "ocr",
         tier: str = "ocr",
