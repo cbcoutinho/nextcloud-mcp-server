@@ -3,7 +3,8 @@
 ## Status
 
 Proposed — 2026-09-24; partially superseded by
-[ADR-041](ADR-041-document-basket.md) (proposed). Replaces an earlier,
+[ADR-041](ADR-041-document-basket.md), itself superseded by
+[ADR-046](ADR-046-basket-workflows.md) (both proposed). Replaces an earlier,
 unmerged design that redacted every search and read surface at read time.
 
 ADR-041 supersedes the case model and surfaces: a case becomes a basket of

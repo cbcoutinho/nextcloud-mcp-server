@@ -3,12 +3,11 @@
 ## Status
 
 Proposed — 2026-12-10. Supersedes [ADR-041](ADR-041-document-basket.md)
-(Proposed, never implemented). The redaction rules and archive format of
-[ADR-040](ADR-040-sar-redacted-export.md) are unchanged: they become the SAR
-plugin's `sar_redact` processor.
+(Proposed, never implemented, so its `basket_processors` capability never
+existed either).
 
-Amends [ADR-044](ADR-044-plugin-platform.md) §1 and §2: a plugin's UI may be
-native to a host as well as an MCP App view (§4b).
+Builds on [ADR-044](ADR-044-plugin-platform.md), the plugin platform: §4b here
+says when a plugin's UI is an embedded view and when it is a host's native page.
 
 Tracked on Deck board 12, card #1379. Reference key, as in ADR-043: `#N` is a
 Deck card, `PR #N` a GitHub pull request in this repo. A proof of concept ran
@@ -16,22 +15,29 @@ on the dev stack; its measurements are quoted below.
 
 ## Context
 
-ADR-040 built SAR cases: a user collects documents from searches into a case,
-then exports one redacted archive. ADR-041 generalised the case into a
+Many jobs on documents have the same shape: collect documents from searches and
+folders, check them, do something with all of them, and keep a record of what was
+done. Tagging a set, copying it to a folder, reviewing it, or preparing it for
+someone outside the organisation differ only in the steps between and in what is
+done at the end.
+
+A plugin (ADR-044) can add tools and views. Without more, each plugin for such a
+job would build its own storage, progress, history, sharing and screens, and
+every host would meet a different UI each time. ADR-041 proposed a shared
 **basket** (collect) plus a **processor** (act once on everything collected),
 with one fixed lifecycle (`open → processing → done → closed`), stored as
 `basket.json` in a Nextcloud folder.
 
-Three things have changed since:
+This ADR turns that into a building block for plugins: **a plugin declares a
+workflow, and core runs it**. Three things changed since ADR-041:
 
-1. **SAR leaves core** (ADR-044 §7). The SAR plugin needs to bring its own
-   lifecycle (collecting, review, redaction, audit, disclosure), not only a
-   processor. A fixed four-state machine cannot express "in review" or
-   "disclosed", so each workflow would need its own case type again.
+1. **Workflows differ in their steps.** One needs a review before it runs,
+   another an audit afterwards, a third can be undone. A fixed four-state
+   lifecycle cannot express that, so each would need its own type again.
 2. **Workflows need UI in more than one place.** The same basket is opened from
    Astrolabe's pages and from an MCP client. Some screens work well embedded in
    either, others belong in the host's own pages (§4b).
-3. **Cases hold hundreds to thousands of documents.** The POC measured the
+3. **Baskets hold hundreds to thousands of documents.** The POC measured the
    JSON-file store against that:
 
    | Measured on the dev stack (2,000-item basket) | Time |
@@ -70,7 +76,7 @@ Processor  id, title, item_types, options: [DataField], and one of
   run ends, the basket moves to `target`, or back to the state it came from if
   the run failed. A transition without a processor is immediate.
 - **Two kinds of processor.** `run` gets the whole set, for work where one item
-  affects another (a name found in one document is redacted in all). `run_item`
+  affects another (numbering them, or one combined output). `run_item`
   handles one item. The engine then owns concurrency, progress and turning an
   error into that item's outcome.
 - **Items carry `data`**: what a workflow keeps per item, such as a proposal, the
@@ -79,12 +85,14 @@ Processor  id, title, item_types, options: [DataField], and one of
   caller checked the user's approval (§1a).
 - **Failed items.** A run in which every item failed is a failed run: the basket
   goes back to the state it came from. A run with some failures moves on, but a
-  transition marked **`needs_clean_run`** (SAR's "Mark as disclosed") is refused
-  until the user acknowledges the failures of the last run. The acknowledgement
-  is recorded in the history, with who gave it.
+  transition marked **`needs_clean_run`** (one that releases the result, say) is
+  refused until the user acknowledges the failures of the last run. The
+  acknowledgement is recorded in the history, with who gave it. A cancelled run
+  returns the basket to the state it came from (§4a), so it is never the run that
+  such a transition follows.
 - **Final** states have no outgoing transitions.
-- **`fields`** are the basket data a workflow needs at creation (for SAR, the
-  subject's identifiers). They are editable while the state is editable, and
+- **`fields`** are the basket data a workflow needs at creation (a reference
+  number, a person's name, a target folder). They are editable while the state is editable, and
   frozen otherwise. They are applied when a processor runs, as in ADR-041.
 - **`page`** names the plugin's own page, when creating and reviewing its baskets
   needs more than the generic one. The generic page still lists them.
@@ -96,12 +104,12 @@ Processor  id, title, item_types, options: [DataField], and one of
   `register_processor`, from their `register_tools` hook, so the plugin's
   availability gates them.
 
-The POC's workflows, as they would ship:
+Core's own workflow, and one a plugin could declare:
 
 | Workflow | States (→ transitions) | Processor |
 |---|---|---|
 | `basket` (core) | Collecting → Tagging → Done → Closed; Done → Collecting (reopen) | `tag` |
-| `sar` (SAR plugin) | Collecting ⇄ In review → Redacting → Ready for audit → Disclosed; Ready for audit → In review (rework); Collecting/In review → Withdrawn | `sar_redact` |
+| a plugin's, with review and audit | Collecting ⇄ In review → Processing → Ready for audit → Released; Ready for audit → In review (rework); Collecting/In review → Withdrawn | the plugin's own |
 
 ADR-041's `copy`, `move` and `nc_task` processors keep their design (resolve
 paths by file id at run time, `move` is destructive and needs an approval (§1a) or elicitation).
@@ -116,9 +124,12 @@ loads read-only and can only be closed, rather than failing.
 
 ADR-043 §4 refuses an in-place tool unless the client can elicit, which not every
 host can. For a workflow's own page there is a second route. A read-only call
-returns the exact changes with a token bound to the user, the operation and a
-digest of those changes. The token works once and expires after ten minutes. The
-call that makes the changes computes the digest again and refuses if it differs.
+returns the exact changes with a token bound to the user, the operation, the
+basket and a digest of those changes. The token works once and expires after ten
+minutes. The call that makes the changes computes the digest again from the
+basket as it is then, inside the transaction that takes the transition, and
+refuses if anything differs. So a token never applies to another basket, or to
+one that has since changed or moved on.
 
 - Tokens are rows in the database (`basket_approvals`, stored as a hash), so they
   work once across replicas too.
@@ -141,7 +152,8 @@ migration adding the tables.
 baskets          id, owner_uid, name, workflow, workflow_version, state,
                  data (JSON), output_folder, archived_at,
                  created_*, updated_*, row_version
-basket_members   basket_id, principal_type (user|group), principal_id, role (viewer|editor)
+basket_members   basket_id, principal_type (user|group), principal_id, role (viewer|editor),
+                 share_id
 basket_items     basket_id, doc_type, doc_id, title, path, added_by, added_at,
                  data (JSON)                                  PK (basket_id, doc_type, doc_id)
 basket_queries   basket_id, n, text, filters (JSON), hits, by, at
@@ -150,7 +162,7 @@ basket_runs      basket_id, n, transition, processor, from_state, state,
                  options (JSON), started_by, started_at, heartbeat_at,
                  cancel_requested_at, finished_at, summary (JSON), message
 basket_outcomes  basket_id, run_n, doc_type, doc_id, outcome, detail
-basket_approvals token_hash, user_id, operation, subject, expires_at
+basket_approvals token_hash, user_id, operation, subject (basket id + digest), expires_at
 ```
 
 What this replaces from ADR-041:
@@ -168,19 +180,20 @@ What this replaces from ADR-041:
 organisation's data.** Each basket has an `output_folder` in the owner's files
 (default `/Baskets/<name>`). Into it go:
 
-- every run's output (the SAR archive, its status file);
+- every run's output (an archive, a report);
 - an **audit snapshot** (`basket-<n>.json`: data, items, search log, events,
   outcomes) written at each processor run and when the basket reaches a final
   state.
 
 The audit record therefore lives with the documents, under the organisation's
-backup and retention, as ADR-040 intended. Deleting the output folder never
+backup and retention. Deleting the output folder never
 deletes the basket, and deleting the basket never deletes the folder.
 
 Outputs and snapshots are written with the credentials of whoever takes the
 transition (§3), never the owner's on their behalf. A member therefore needs
-write access to the output folder. This is checked before the basket is locked,
-and the transition is refused if it is missing.
+access to the output folder, which adding them to the basket gives (§3). It is
+checked before the basket is locked, and the transition is refused if it is
+missing.
 
 **Requirements this places on deployments:**
 
@@ -195,10 +208,14 @@ and the transition is refused if it is missing.
   as every other piece of shared state already does.
 - Rows are keyed by the user's **canonical Nextcloud UID** (the principal id
   from `_ensure_principal_id`, GH #980), never the login name.
-- **Deprovisioning** (revoking access, deleting a user, purging a tenant)
-  deletes the baskets the user owns, including shared ones, and their own
-  memberships in other baskets. Output folders, and the audit snapshots in them,
-  stay in Nextcloud. To keep a shared basket, transfer its ownership first.
+- **Losing access is not deletion.** Revoking the server's access, which a user
+  can undo at any time, leaves baskets as they are. Runs that need the user's
+  credentials stop, and members keep working. Giving access again restores
+  everything.
+- **Deleting a user, or purging a tenant, deletes** their baskets and their
+  memberships in other baskets. A shared basket is kept instead: it passes to the
+  editor who has been a member longest. Output folders and the audit snapshots in
+  them stay in Nextcloud, under its own rules for a deleted user's files.
 
 ### 3. Sharing: owner plus members
 
@@ -208,19 +225,23 @@ A file store got sharing for free from folder shares. Here it is explicit:
   basket.
 - **Members** are Nextcloud users or groups, as `viewer` (read) or `editor`
   (change items and data, take transitions).
+- **The output folder is shared with the members.** Adding a member creates a
+  Nextcloud share of it with the owner's credentials, read-only for a viewer and
+  writable for an editor, and records its id. Removing the member or changing the
+  role removes or changes that share. If Nextcloud refuses the share, the member
+  is not added. Shares the owner makes by hand are left alone.
 - Group membership is read from Nextcloud for the calling user (OCS
   `cloud/users/{uid}`) and cached for five minutes, so removing someone from
-  a group takes effect within that window.
+  a group takes effect within that window. Until then they can still act on the
+  basket, though only on documents they can read themselves. Removing a member
+  from the basket takes effect at once.
 - **A run always uses the credentials of the user who started it** (a
-  background client, as SAR export does today). An item that user cannot read
+  background client). An item that user cannot read
   is reported `failed: no access`, never silently dropped. So sharing a
   basket never lets a member reach documents through another person's access.
 - **Members open items in the document viewer** (`open_document`), with their
   own access: a member who cannot read a document sees its title and an error,
   not its content. Per-item run outcomes are visible to every member.
-- **Interactive redaction stays in the document viewer** for now. A basket's
-  batch redaction and the viewer's per-document redaction remain separate
-  tools. Combining them into one review UX is later work.
 - **Titles and paths are visible to every member.** Adding a document to a
   shared basket shares its title and path with the members, exactly as adding
   it to a shared case folder did. The view says so when a basket has members.
@@ -252,9 +273,13 @@ bound to the core view `ui://nextcloud-mcp/baskets.html`.
   unlike `copy` and `in_place`. This is what moving baskets out of Nextcloud
   files buys: the POC's view had to batch every add behind one confirmation
   dialog, because each add rewrote a file.
+- **`basket_transition` is `copy`**, because an effect is fixed per tool and some
+  transitions write files. An embedded view therefore confirms every transition.
+  A native page knows which one it takes, and confirms only those that declare
+  `confirm`.
 - **Capability.** `GET /api/v1/status` advertises `basket_workflows` (a list of
-  ids) instead of ADR-041's `basket_processors`. Astrolabe uses it to decide
-  whether to show its basket pages (§4b, §7).
+  ids). Astrolabe uses it to decide
+  whether to show its basket pages (§4b).
 - **HTTP routes.** The same operations are served under `/api/v1/baskets`, for
   native pages (§4b).
 
@@ -263,9 +288,9 @@ bound to the core view `ui://nextcloud-mcp/baskets.html`.
 - **Cancel is cooperative.** `basket_cancel` sets `cancel_requested_at`, and the
   processor checks it between items (`report.cancelled()`). The run ends as
   `cancelled`, the basket returns to the state it came from, and the items not
-  reached get no outcome. A cancelled SAR export writes no archive and marks
-  its status file `cancelled`, so a partial archive is never mistaken for a
-  disclosure. A processor that ignores the flag is stopped by the stale-run
+  reached get no outcome. A processor that builds one output from the whole set
+  writes none, so a partial result is never mistaken for a complete one. A
+  processor that ignores the flag is stopped by the stale-run
   rule, as if it had crashed.
 - **Archiving hides a finished basket.** It is allowed only in a final state.
   `basket_home` leaves archived baskets out unless asked
@@ -276,8 +301,8 @@ bound to the core view `ui://nextcloud-mcp/baskets.html`.
 
 ### 4b. Native pages and embedded views
 
-ADR-044 made MCP App views the only UI a plugin can have. That is too narrow. An
-embedded view runs in a sandboxed frame: it cannot use the host's navigation,
+A plugin ships its own UI as MCP App views (ADR-044 §1). Views alone are too
+narrow. An embedded view runs in a sandboxed frame: it cannot use the host's navigation,
 file picker, sharing dialog or components, and every action is a relayed tool
 call that the host may ask the user to confirm. For a small, self-contained step
 that is a good trade, because the same view then works in any MCP client. For a
@@ -287,7 +312,7 @@ page a user works in all day, it is not.
 
 | | Embedded (MCP App view) | Native (host page) |
 |---|---|---|
-| Good for | One step with a clear result: open a document, mark redactions, review one proposal, pick from a short list | Lists and tables over many items, several screens, anything that needs navigation, deep links, the file picker or sharing |
+| Good for | One step with a clear result: open a document, review one proposal, pick from a short list | Lists and tables over many items, several screens, anything that needs navigation, deep links, the file picker or sharing |
 | Reached from | A chat, or inside a native page | The host's menu |
 | Calls | MCP tools | HTTP routes |
 | Ships with | The plugin | The host |
@@ -313,7 +338,7 @@ Rules that keep the two from drifting apart:
 Where exactly the line falls for each screen is still being explored (*Open
 questions*).
 
-### 5. Bulk add, for cases with thousands of documents
+### 5. Bulk add, for baskets with thousands of documents
 
 The view must never be the pipe that thousands of item ids go through.
 
@@ -321,7 +346,7 @@ The view must never be the pipe that thousands of item ids go through.
   on the server and adds every hit, logging the query, its filters and its hit
   count. With `algorithm="exact"`, search returns every matching document
   (up to `MAX_EXACT_DOCUMENTS`, 20,000, and says when it was cut), so
-  "everything mentioning the subject's name" is one call.
+  "everything mentioning this name" is one call.
 - **`basket_add_folder(basket_id, path, recursive, mime_types)`** adds the
   files under a folder (WebDAV SEARCH by path prefix), logged as a query
   (`folder: <path>`).
@@ -331,26 +356,28 @@ The view must never be the pipe that thousands of item ids go through.
 
 ### 5a. Large runs (follow-up, not in this ADR's first cut)
 
-A processor runs its items one at a time. On the dev stack, a SAR export of
-items whose files did not exist got through 1,855 of 2,000 in ~10.5 minutes
-(~0.34 s per item), before any real work: each item is a failed read plus a
-rewrite of the status file. Real documents add fetching, text extraction, NER
-and rendering on top, which has not been measured at this size.
+On the dev stack, a processor that worked through its items one at a time got
+through 1,855 of 2,000 items whose files did not exist in ~10.5 minutes (~0.34 s
+per item), before any real work: each item was a failed read plus a rewrite of a
+status file. Real documents add fetching, text extraction and the work itself.
+At the 10,000-item limit that is about an hour of overhead alone, so the start
+of a large run says how many items it covers, and that it can be left.
 
-The export has two passes, and they need different fixes:
+What helps depends on what an item waits for:
 
-- **Pass 1, read and detect names**, waits on Nextcloud and NER, so bounded
-  concurrency helps (an `anyio` task group with a limiter sized against both).
-- **Pass 2, redact and render**, is CPU-bound PyMuPDF work. PyMuPDF is not
-  safe to call from several threads, so it already takes turns within a
-  process. Only separate processes make it faster. It also needs the complete
-  set of names from pass 1, so it cannot start early.
-- **Status and outcome writes** should be batched (every N items or seconds),
-  not made per item.
-- **The largest cases** can fan items out to the existing worker queue
+- **Work that waits** on Nextcloud or another service gains from bounded
+  concurrency (an `anyio` task group with a limiter sized against both).
+  `run_item` processors get this from the engine.
+- **CPU-bound work**, such as rendering PDFs, gains only from separate processes.
+  PyMuPDF is not safe to call from several threads, so it takes turns within one.
+- **Work in two passes**, where the second needs a result from all items of the
+  first, can speed up each pass but not overlap them.
+- **Progress and outcomes** are written in batches (every few seconds), not per
+  item.
+- **The largest runs** can fan items out to the existing worker queue
   (procrastinate on Postgres), so several replicas share one run.
 
-Cancel (§4a) must be checked in both passes. Tracked as Deck #2282.
+Cancel (§4a) must be checked in every pass. Tracked as Deck #2282.
 
 ### 6. What a host must provide (Astrolabe)
 
@@ -372,19 +399,19 @@ They are Astrolabe's to fix (its ADR-0002), and they apply to every view:
    server an app password sees "You no longer have access to this document" on
    every plugin page, instead of being sent to the Astrolabe settings.
 
-### 7. Migration from SAR cases
+### 7. Moving an existing feature onto baskets
 
-- The SAR plugin adds `sar_case_migrate(case_id)`. It turns an ADR-040 case
-  file into a `sar` basket: name, subject, items, query log, and exports as
-  runs. The basket's `output_folder` is the case folder, so existing archives
-  stay where they are. The case file is renamed `sar-case.migrated.json`,
-  never deleted.
-- `sar_case_*` tools and `/api/v1/sar/*` routes stay for one minor version
-  after baskets ship, logging a deprecation warning on use, then are removed
-  under a `BREAKING CHANGE:` footer.
-- Astrolabe's SAR-specific UI gives way to the generic basket pages (§4b) when
-  `basket_workflows` contains `sar`. This replaces the interim rule of hiding it
-  when the SAR plugin advertises a navigation page.
+A feature that already has its own collect-then-act storage can become a
+workflow. The plugin that owns it does the move. Core knows nothing about it:
+
+- The plugin offers a tool that turns one old record into a basket, with its
+  items, searches and past runs. Its `output_folder` is the old folder, so
+  existing outputs stay where they are. The old record is renamed, never deleted.
+- The feature's old tools and routes stay for one minor version after that,
+  logging a deprecation warning on use, then go under a `BREAKING CHANGE:`
+  footer (ADR-044 §7).
+- A host's UI for the old feature gives way to the generic pages (§4b) when
+  `basket_workflows` lists the workflow.
 
 ## Alternatives considered
 
@@ -393,7 +420,7 @@ They are Astrolabe's to fix (its ADR-0002), and they apply to every view:
 | **MCP App views as the only plugin UI** (ADR-044 §1) | Everything a host already does well (navigation, file picking, sharing, large tables) has to be rebuilt inside a sandboxed frame, and each action is a relayed call (§4b) |
 | **A native page per plugin in Astrolabe** | Ties every plugin to an Astrolabe release, and puts private plugins' code in a public app |
 | **Keep `basket.json` in Nextcloud** (ADR-041) | The measurements above. Paging, concurrent edits, multi-replica locking and run recovery all fight the store. Its one real advantage, sharing through folder shares, is kept for outputs and replaced for baskets by §3 |
-| **A fixed lifecycle plus pluggable processors** (ADR-041) | Can't express SAR's review, audit and disclosure states. Every new process would need its own case type |
+| **A fixed lifecycle plus pluggable processors** (ADR-041) | Can't express review, audit or undo steps. Every new process would need its own type |
 | **Baskets in Astrolabe's tables in Nextcloud's database** | Native Nextcloud sharing and data residency, but MCP clients would need Astrolabe installed to use baskets, and core would depend on an app. That inverts ADR-044 |
 | **A general workflow engine** (BPMN, Temporal, Nextcloud Flow) | Far more than "a basket moves through states and runs one processor per transition". Flow may still trigger transitions later, as ADR-041 §Nextcloud Flow sketched |
 
@@ -405,7 +432,7 @@ They are Astrolabe's to fix (its ADR-0002), and they apply to every view:
 - Two ways to reach an operation means two adapters to keep in step. Keeping all
   logic below them (§4b) is what makes that affordable.
 - A new kind of collect-then-act process is a workflow declaration and
-  possibly a processor, in core or a plugin. It is not a new case type, API
+  possibly a processor, in core or a plugin. It is not a new storage format, API
   or UI.
 - Baskets require a persistent database, and Postgres when replicated. That
   is a new requirement for single-user deployments that want baskets.
@@ -430,6 +457,8 @@ They are Astrolabe's to fix (its ADR-0002), and they apply to every view:
   relay, which is already pacted (ADR-043 §9A). The `nextcloud-mcp-server-mcp` provider
   verification gains states for the basket tools Astrolabe's pact uses. The
   Astrolabe navigation e2e is tracked on board 11, card #2281.
+- The routes and tools ship with these tests in the pull requests that add them
+  (#1379). This ADR adds none.
 
 ## Resolved questions
 
@@ -439,17 +468,15 @@ They are Astrolabe's to fix (its ADR-0002), and they apply to every view:
 3. **Cancel:** yes, cooperative, plus archiving finished baskets (§4a).
 4. **Where a run with failed items lands:** a run in which everything failed is a
    failed run. Individual failures must be acknowledged before a transition
-   marked `needs_clean_run`, such as disclosure (§1).
+   marked `needs_clean_run` (§1).
 
 ## Open questions
 
-1. How the basket's batch redaction and the document viewer's interactive
-   redaction become one review UX (§3).
-2. When the parallel-run work (§5a) is needed, and whether it stays on one
+1. When the parallel-run work (§5a) is needed, and whether it stays on one
    replica or goes to the worker queue.
-3. Which screens are native and which are embedded (§4b). The starting point is a
+2. Which screens are native and which are embedded (§4b). The starting point is a
    native basket list and item table, with the document viewer and a plugin's own
    review steps embedded. This is to be settled together with the contract
    between Astrolabe and the server.
-4. Whether a workflow may start by itself, for example on new files. For now
+3. Whether a workflow may start by itself, for example on new files. For now
    every run is started by a person.
