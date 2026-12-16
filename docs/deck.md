@@ -4,7 +4,7 @@
 
 | Tool | Description |
 |------|-------------|
-| `deck_get_boards` | List all Deck boards |
+| `deck_get_boards` | List all Deck boards (compact rows by default; `detail="full"` returns the complete board objects) |
 | `deck_get_board` | Get a board (toggle `include_acl` / `include_users` / `include_labels`) |
 | `deck_get_board_overview` | **Compact whole-board snapshot** — board → stacks → summary card rows in one call |
 | `deck_get_stacks` | List stacks in a board (cards as compact summaries by default) |

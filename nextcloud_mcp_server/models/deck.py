@@ -4,6 +4,7 @@ from nextcloud_client.models.deck import (
     CARD_URL_DESCRIPTION,
     DeckAttachment,
     DeckBoard,
+    DeckBoardSummary,
     DeckCard,
     DeckCardSummary,
     DeckComment,
@@ -19,7 +20,9 @@ from .base import BaseResponse, StatusResponse
 class ListBoardsResponse(BaseResponse):
     """Response model for listing deck boards."""
 
-    boards: List[DeckBoard] = Field(description="List of deck boards")
+    boards: list[DeckBoard | DeckBoardSummary] = Field(
+        description="List of deck boards (summaries unless detail='full')"
+    )
     total: int = Field(description="Total number of boards")
 
 

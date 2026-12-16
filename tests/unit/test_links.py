@@ -14,6 +14,7 @@ from mcp.server.mcpserver import Context
 from nextcloud_client.models.deck import (
     DeckAttachment,
     DeckBoard,
+    DeckBoardSummary,
     DeckCard,
     DeckCardSummary,
     DeckStack,
@@ -43,6 +44,7 @@ from nextcloud_mcp_server.models.deck import (
     BoardOverviewResponse,
     CardOperationResponse,
     CreateCardResponse,
+    ListBoardsResponse,
     ListCardsResponse,
     StackOverview,
 )
@@ -137,6 +139,22 @@ def test_stack_links_to_its_board():
     """Deck has no route that opens a single stack."""
     stack = DeckStack(id=3, title="S", boardId=7, order=0, deletedAt=0)
     assert _attach(stack).url == f"{BASE}/index.php/apps/deck/board/7"
+
+
+def test_every_board_summary_in_a_board_list_is_linked():
+    """deck_get_boards returns summaries by default; each row keeps its link."""
+    response = ListBoardsResponse(
+        boards=[
+            DeckBoardSummary(id=7, title="A"),
+            DeckBoardSummary(id=8, title="B", archived=True, deletedAt=1),
+        ],
+        total=2,
+    )
+    _attach(response)
+    assert [b.url for b in response.boards] == [
+        f"{BASE}/index.php/apps/deck/board/7",
+        f"{BASE}/index.php/apps/deck/board/8",
+    ]
 
 
 def _attachment(attachment_id: int = 5, **extended) -> DeckAttachment:

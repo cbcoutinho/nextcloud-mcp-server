@@ -23,6 +23,7 @@ from mcp.server.mcpserver import Context
 from nextcloud_client.models.deck import (
     DeckAttachment,
     DeckBoard,
+    DeckBoardSummary,
     DeckCard,
     DeckCardSummary,
     DeckStack,
@@ -241,6 +242,7 @@ _URL_BUILDERS: dict[type[BaseModel], Callable[[_Bases, Any], str | None]] = {
     AppendContentResponse: _note_url,
     FileInfo: _file_url,
     DeckBoard: _board_url,
+    DeckBoardSummary: _board_url,
     DeckStack: _stack_url,
     DeckCard: _card_url,
     DeckAttachment: _attachment_url,
