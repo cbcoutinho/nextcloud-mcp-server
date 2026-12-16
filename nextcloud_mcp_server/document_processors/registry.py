@@ -1274,6 +1274,9 @@ _registry = ProcessorRegistry()
 def get_registry() -> ProcessorRegistry:
     """Get the global processor registry.
 
+    Import this from the ``document_processors`` package, not from this module:
+    only the package's public names register the built-in processors first.
+
     Returns:
         Singleton ProcessorRegistry instance
     """
