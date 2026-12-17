@@ -14,7 +14,7 @@ On top of Nextcloud's own ACLs, three local rules apply:
 
 * **Excluded providers** (:data:`EXCLUDED_PROVIDERS`) are never listed or called.
 * **Per-provider scopes** (:data:`PROVIDER_SCOPES`) hide a provider whose app
-  scopes the caller's token lacks.
+  scopes the caller lacks.
 * **Tag policy** (``EXCLUDED_TAGS``/``ALLOWED_TAGS``): see
   :data:`POLICED_PROVIDERS` and :data:`EXEMPT_PROVIDERS`.
 """
@@ -310,13 +310,13 @@ def parse_provider(raw: dict[str, Any]) -> SearchProviderInfo | None:
     )
 
 
-def _caller_may_use(ctx: Context, provider_id: str) -> bool:
+async def _caller_may_use(ctx: Context, provider_id: str) -> bool:
     """Whether the caller holds the scopes :data:`PROVIDER_SCOPES` maps it to.
 
     ``check_scopes`` grants everything where scopes are not enforced (BasicAuth).
     """
     scopes = PROVIDER_SCOPES.get(provider_id)
-    return not scopes or check_scopes(ctx, *scopes)[0]
+    return not scopes or (await check_scopes(ctx, *scopes))[0]
 
 
 async def _visible_providers(ctx: Context, client: Any) -> list[SearchProviderInfo]:
@@ -326,7 +326,7 @@ async def _visible_providers(ctx: Context, client: Any) -> list[SearchProviderIn
         provider = parse_provider(raw)
         if provider is None or provider.id in EXCLUDED_PROVIDERS:
             continue
-        if _caller_may_use(ctx, provider.id):
+        if await _caller_may_use(ctx, provider.id):
             providers.append(provider)
     return providers
 

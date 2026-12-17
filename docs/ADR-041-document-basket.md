@@ -284,7 +284,7 @@ Scopes: `baskets.read` (list, get, processors) and `baskets.write`
 `sar.write` and `semantic.read`, as today; `tag`/`copy`/`move`: `files.write`).
 `@require_scopes` is static per tool, so on `basket_run` it carries only
 `baskets.write`. The per-processor scopes are checked in the body once the
-processor is resolved: `check_scopes(ctx, *processor.scopes)` for the MCP
+processor is resolved: `await check_scopes(ctx, *processor.scopes)` for the MCP
 tools, and `_authorize(request, "baskets.write", *processor.scopes)` for the
 HTTP route. As in ADR-040, a basket scope never widens what can be read: every
 item is access-checked as the calling user.

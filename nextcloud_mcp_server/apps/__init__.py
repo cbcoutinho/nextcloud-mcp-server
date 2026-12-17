@@ -227,7 +227,10 @@ def _require_any_scope(
     @wraps(fn)
     async def wrapper(*args: Any, **kwargs: Any) -> Any:
         ctx = signature.bind_partial(*args, **kwargs).arguments.get(ctx_param)
-        if not any(check_scopes(ctx, s)[0] for s in scopes):  # ty: ignore[invalid-argument-type]
+        for s in scopes:
+            if (await check_scopes(ctx, s))[0]:  # ty: ignore[invalid-argument-type]
+                break
+        else:
             raise InsufficientScopeError(
                 list(scopes), f"Needs one of these scopes: {', '.join(scopes)}"
             )

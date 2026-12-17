@@ -137,7 +137,11 @@ def tools() -> SimpleNamespace:
 def _token(*scopes: str):
     """Authenticate the call with an OAuth token carrying *scopes*."""
     token = AccessToken(
-        token="opaque", client_id="c", scopes=list(scopes), expires_at=None
+        token="opaque",
+        client_id="c",
+        scopes=list(scopes),
+        expires_at=None,
+        resource="alice",
     )
     reset = auth_context_var.set(AuthenticatedUser(token))
     try:
@@ -416,6 +420,28 @@ async def test_token_without_deck_read_hides_both_deck_providers(client, tools):
         )
     assert [p.id for p in listed.providers] == ["files", "mail", "example_app"]
     assert all(g.error for g in result.results)
+    client.unified_search.search.assert_not_awaited()
+
+
+async def test_stored_scopes_hide_a_provider_the_token_covers(client, tools, mocker):
+    """Login Flow v2: the scopes stored with the app password narrow the token."""
+    scope_auth = "nextcloud_mcp_server.auth.scope_authorization"
+    mocker.patch(
+        f"{scope_auth}.get_settings",
+        return_value=SimpleNamespace(
+            enable_login_flow=True, enable_offline_access=False
+        ),
+    )
+    mocker.patch(
+        f"{scope_auth}._get_stored_scopes",
+        AsyncMock(return_value=["search.read", "files.read"]),
+    )
+    _serve(client, DISCOVERY, {})
+    with _token("search.read", "files.read", "mail.read", "deck.read"):
+        listed = await tools.nc_search_list_providers(CTX)
+        result = await tools.nc_search(CTX, term="a", providers=["mail"])
+    assert [p.id for p in listed.providers] == ["files", "example_app"]
+    assert result.results[0].error is not None
     client.unified_search.search.assert_not_awaited()
 
 

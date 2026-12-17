@@ -90,7 +90,7 @@ async def open_record(
     Read-only.
     """
     scope = READ_SCOPES[doc_type]
-    allowed, missing = check_scopes(ctx, scope)
+    allowed, missing = await check_scopes(ctx, scope)
     if not allowed:
         raise InsufficientScopeError(
             sorted(missing), f"Opening a {doc_type} needs the {scope} scope"
