@@ -304,3 +304,30 @@ async def test_rate_limit_retry_budget_survives_the_migration(sharing_client, mo
 
     assert sharing_client._client.request.call_count == 5
     assert sleep.call_count == 5
+
+
+async def test_search_sharees_lists_exact_matches_first(sharing_client, mocker):
+    def row(uid: str, label: str, share_type: int = 0) -> dict:
+        return {"label": label, "value": {"shareType": share_type, "shareWith": uid}}
+
+    response = mocker.Mock()
+    response.json.return_value = {
+        "ocs": {
+            "meta": {"statuscode": 200, "message": "OK"},
+            "data": {
+                "exact": {"users": [row("0f3a", "Ann")], "groups": []},
+                "users": [row("ann2", "Ann Two")],
+                "groups": [row("annals", "Annals", 1)],
+                "lookupEnabled": False,
+            },
+        }
+    }
+    sharing_client._client.request.return_value = response
+    found = await sharing_client.search_sharees("ann", [0, 1])
+    assert found == [
+        {"id": "0f3a", "label": "Ann", "share_type": 0},
+        {"id": "ann2", "label": "Ann Two", "share_type": 0},
+        {"id": "annals", "label": "Annals", "share_type": 1},
+    ]
+    params = sharing_client._client.request.call_args.kwargs["params"]
+    assert (params["itemType"], params["shareType[]"]) == ("folder", [0, 1])

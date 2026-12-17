@@ -11,6 +11,7 @@ from nextcloud_mcp_server.search.algorithms import SearchResult
 from nextcloud_mcp_server.search.bm25_hybrid import BM25HybridSearchAlgorithm
 from nextcloud_mcp_server.search.exact import ExactMatchAlgorithm
 from nextcloud_mcp_server.search.semantic import SemanticSearchAlgorithm
+from nextcloud_mcp_server.server.semantic import _to_semantic_results
 
 pytestmark = pytest.mark.unit
 
@@ -177,3 +178,19 @@ def test_an_invalid_fusion_is_rejected_for_every_algorithm(algorithm):
     assert isinstance(err, MCPError)
     assert "Invalid fusion" in str(err)
     search.assert_not_awaited()
+
+
+@pytest.mark.parametrize("metadata", [{"path": "/Reports/a.pdf"}, {}])
+def test_a_result_says_where_the_file_is(metadata):
+    row = SearchResult(
+        id="1",
+        doc_type="file",
+        title="a.pdf",
+        excerpt="x",
+        score=1.0,
+        metadata=metadata,
+    )
+    (result,) = _to_semantic_results(
+        [row], browser_base=None, fusion="rrf", algorithm="exact", rerank_model=None
+    )
+    assert result.path == metadata.get("path")

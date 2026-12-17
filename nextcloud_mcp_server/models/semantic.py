@@ -28,6 +28,9 @@ class SemanticSearchResult(BaseModel):
     category: str = Field(
         default="", description="Document category (notes) or location (calendar)"
     )
+    path: str | None = Field(
+        default=None, description="Where the file is, for `doc_type` `file`"
+    )
     excerpt: str = Field(description="Excerpt from matching chunk")
     match: Literal["text", "image"] = Field(
         default="text",

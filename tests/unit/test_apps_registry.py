@@ -21,6 +21,7 @@ from nextcloud_mcp_server.apps import (
     VERSION_META_KEY,
     app_tool,
     build_apps,
+    inline_shared,
     register_view,
 )
 from nextcloud_mcp_server.auth.scope_authorization import InsufficientScopeError
@@ -92,6 +93,27 @@ def test_effect_sets_the_read_only_hint_and_is_published():
     assert tools["copy"].kwargs["annotations"].read_only_hint is False
     assert tools["look"].meta[EFFECT_META_KEY] == "read"
     assert tools["copy"].meta[EFFECT_META_KEY] == "copy"
+
+
+def test_a_record_tool_is_a_write_the_host_need_not_confirm():
+    @app_tool(URI, "files.write", effect="record", title="Rename")
+    async def rename_basket(ctx: Context) -> str:
+        return "ok"
+
+    (binding,) = build_apps(SETTINGS).tools()  # ty: ignore[invalid-argument-type]
+    assert binding.kwargs["annotations"].read_only_hint is False
+    assert binding.kwargs["annotations"].destructive_hint is not True
+    assert binding.meta[EFFECT_META_KEY] == "record"
+
+
+def test_shared_styles_and_scripts_are_inlined():
+    html = inline_shared(
+        '<link rel="stylesheet" href="../_shared/ui.css">'
+        '<script src="../_shared/ui.js"></script>'
+    )
+    assert "../_shared/" not in html
+    assert html.startswith("<style>") and "--accent" in html
+    assert "const mcpUi" in html
 
 
 def test_an_in_place_tool_is_marked_destructive():

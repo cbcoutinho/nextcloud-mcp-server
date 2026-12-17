@@ -56,7 +56,7 @@ def _extract_window(
 
 
 def _extract(
-    content: bytes | str, page_window: int = 100
+    content: bytes | str, page_window: int = 100, max_pages: int | None = None
 ) -> tuple[str, dict[str, Any]]:
     """Extract concatenated text + metadata from a PDF (runs in a worker thread).
 
@@ -77,6 +77,9 @@ def _extract(
     caps that at one window's worth; the freed arena is reused by the next
     window, so peak stays flat (100 pages -> 63 MB, unchanged output). Pass 0 to
     disable and extract in a single open.
+
+    ``max_pages`` stops after that many pages; ``page_count`` in the metadata is
+    then the number of pages read.
     """
     import pypdfium2 as pdfium  # noqa: PLC0415 -- keep the native import lazy
 
@@ -97,6 +100,8 @@ def _extract(
             doc_meta = pdf.get_metadata_dict() or {}
         finally:
             pdf.close()
+    if max_pages is not None:
+        page_count = min(page_count, max_pages)
 
     page_texts: list[str] = []
     window = page_window if page_window > 0 else page_count

@@ -397,7 +397,7 @@ def _validate_query_string(query: str, max_length: int = 10000) -> None:
 
 def _plugin_availability(settings: Settings, served: bool) -> dict[str, bool]:
     """``<name>_available`` for every installed plugin, e.g. ``sar_available``
-    for /api/v1/sar/cases (ADR-040). Present even when false, like
+    for subject access requests (ADR-040). Present even when false, like
     ``rerank_available``, so Astrolabe can hide a plugin's UI.
 
     Unlike the startup callers (DCR scopes, tool registration), which let a

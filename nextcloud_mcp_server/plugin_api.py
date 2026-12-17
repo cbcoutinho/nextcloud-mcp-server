@@ -40,6 +40,9 @@ if TYPE_CHECKING:
     from nextcloud_mcp_server.apps import app_tool as app_tool
     from nextcloud_mcp_server.apps import inline_shared as inline_shared
     from nextcloud_mcp_server.apps import register_view as register_view
+    from nextcloud_mcp_server.apps.approvals import (
+        mint as mint_approval,  # noqa: F401
+    )
     from nextcloud_mcp_server.apps.document_viewer.tools import (
         _resolve as resolve_file,  # noqa: F401
     )
@@ -60,6 +63,48 @@ if TYPE_CHECKING:
     )
     from nextcloud_mcp_server.auth import check_scopes as check_scopes
     from nextcloud_mcp_server.auth import require_scopes as require_scopes
+    from nextcloud_mcp_server.baskets.access import find_people as find_people
+    from nextcloud_mcp_server.baskets.access import share_basket as share_basket
+    from nextcloud_mcp_server.baskets.access import unshare_basket as unshare_basket
+    from nextcloud_mcp_server.baskets.bulk import add_folder as add_folder
+    from nextcloud_mcp_server.baskets.bulk import add_from_search as add_from_search
+    from nextcloud_mcp_server.baskets.bulk import files_in as files_in
+    from nextcloud_mcp_server.baskets.models import Basket as Basket
+    from nextcloud_mcp_server.baskets.models import BasketItem as BasketItem
+    from nextcloud_mcp_server.baskets.models import (
+        BasketListResponse as BasketListResponse,
+    )
+    from nextcloud_mcp_server.baskets.models import BasketResponse as BasketResponse
+    from nextcloud_mcp_server.baskets.models import BulkAddResponse as BulkAddResponse
+    from nextcloud_mcp_server.baskets.models import ItemRef as ItemRef
+    from nextcloud_mcp_server.baskets.models import PeopleResponse as PeopleResponse
+    from nextcloud_mcp_server.baskets.store import archive_basket as archive_basket
+    from nextcloud_mcp_server.baskets.store import cancel_run as cancel_run
+    from nextcloud_mcp_server.baskets.store import change_basket as change_basket
+    from nextcloud_mcp_server.baskets.store import (
+        change_items as change_basket_items,  # noqa: F401
+    )
+    from nextcloud_mcp_server.baskets.store import create_basket as create_basket
+    from nextcloud_mcp_server.baskets.store import get_basket as get_basket
+    from nextcloud_mcp_server.baskets.store import list_baskets as list_baskets
+    from nextcloud_mcp_server.baskets.store import read_basket as read_basket
+    from nextcloud_mcp_server.baskets.store import (
+        transition as run_transition,  # noqa: F401
+    )
+    from nextcloud_mcp_server.baskets.workflow import DataField as DataField
+    from nextcloud_mcp_server.baskets.workflow import ItemResult as ItemResult
+    from nextcloud_mcp_server.baskets.workflow import Processor as Processor
+    from nextcloud_mcp_server.baskets.workflow import RunReport as RunReport
+    from nextcloud_mcp_server.baskets.workflow import State as State
+    from nextcloud_mcp_server.baskets.workflow import Transition as Transition
+    from nextcloud_mcp_server.baskets.workflow import Workflow as Workflow
+    from nextcloud_mcp_server.baskets.workflow import WorkflowError as WorkflowError
+    from nextcloud_mcp_server.baskets.workflow import (
+        register_processor as register_processor,
+    )
+    from nextcloud_mcp_server.baskets.workflow import (
+        register_workflow as register_workflow,
+    )
     from nextcloud_mcp_server.context import get_client as get_client
     from nextcloud_mcp_server.document_processors._native_locks import (
         pymupdf_serialized as pymupdf_serialized,
@@ -90,6 +135,14 @@ if TYPE_CHECKING:
     from nextcloud_mcp_server.server.semantic import (
         nc_semantic_search as semantic_search,  # noqa: F401
     )
+    from nextcloud_mcp_server.server.tag_exclusion import (
+        get_file_access_policy as get_file_access_policy,
+    )
+    from nextcloud_mcp_server.user_agent import (
+        service_httpx_client as service_httpx_client,
+    )
+    from nextcloud_mcp_server.utils.file_text import FileText as FileText
+    from nextcloud_mcp_server.utils.file_text import read_file_text as read_file_text
     from nextcloud_mcp_server.vector.oauth_sync import (
         NotProvisionedError as NotProvisionedError,
     )
@@ -126,6 +179,48 @@ _LAZY: dict[str, tuple[str, str]] = {
     "read_document_text": (_VIEWER, "read_document_text"),
     "resolve_file": (_VIEWER, "_resolve"),
     "check_scopes": ("auth", "check_scopes"),
+    # Basket workflows (ADR-046): a plugin declares a workflow and core runs it.
+    # Core has no tools or routes for baskets; the plugin adds its own.
+    "DataField": ("baskets.workflow", "DataField"),
+    "Processor": ("baskets.workflow", "Processor"),
+    "RunReport": ("baskets.workflow", "RunReport"),
+    "State": ("baskets.workflow", "State"),
+    "Transition": ("baskets.workflow", "Transition"),
+    "Workflow": ("baskets.workflow", "Workflow"),
+    "register_processor": ("baskets.workflow", "register_processor"),
+    "register_workflow": ("baskets.workflow", "register_workflow"),
+    "Basket": ("baskets.models", "Basket"),
+    "BasketItem": ("baskets.models", "BasketItem"),
+    "ItemResult": ("baskets.workflow", "ItemResult"),
+    "WorkflowError": ("baskets.workflow", "WorkflowError"),
+    # Operations on the plugin's own baskets. A transition that changes existing
+    # files needs approved=True, from a tool declared with approval=True.
+    "create_basket": ("baskets.store", "create_basket"),
+    "list_baskets": ("baskets.store", "list_baskets"),
+    "read_basket": ("baskets.store", "read_basket"),
+    "change_basket": ("baskets.store", "change_basket"),
+    "change_basket_items": ("baskets.store", "change_items"),
+    "run_transition": ("baskets.store", "transition"),
+    "cancel_run": ("baskets.store", "cancel_run"),
+    "files_in": ("baskets.bulk", "files_in"),
+    "add_folder": ("baskets.bulk", "add_folder"),
+    "add_from_search": ("baskets.bulk", "add_from_search"),
+    "get_basket": ("baskets.store", "get_basket"),
+    "archive_basket": ("baskets.store", "archive_basket"),
+    "share_basket": ("baskets.access", "share_basket"),
+    "unshare_basket": ("baskets.access", "unshare_basket"),
+    "find_people": ("baskets.access", "find_people"),
+    "PeopleResponse": ("baskets.models", "PeopleResponse"),
+    "BasketListResponse": ("baskets.models", "BasketListResponse"),
+    "BasketResponse": ("baskets.models", "BasketResponse"),
+    "BulkAddResponse": ("baskets.models", "BulkAddResponse"),
+    "ItemRef": ("baskets.models", "ItemRef"),
+    "mint_approval": ("apps.approvals", "mint"),
+    # A file's text read from Nextcloud directly, indexed or not; check the
+    # access policy first
+    "FileText": ("utils.file_text", "FileText"),
+    "read_file_text": ("utils.file_text", "read_file_text"),
+    "get_file_access_policy": ("server.tag_exclusion", "get_file_access_policy"),
     # HTTP routes
     "authenticate": ("api.management", "authenticate"),
     "sanitize_error_for_client": ("api.management", "_sanitize_error_for_client"),
@@ -134,6 +229,7 @@ _LAZY: dict[str, tuple[str, str]] = {
     "resolve_background_client": ("vector.oauth_sync", "resolve_background_client"),
     "NotProvisionedError": ("vector.oauth_sync", "NotProvisionedError"),
     # Embedding gateway
+    "service_httpx_client": ("user_agent", "service_httpx_client"),
     "TokenProvider": (_GATEWAY, "TokenProvider"),
     "build_gateway_token_provider": (_GATEWAY, "build_gateway_token_provider"),
     # PDFs: pymupdf is not thread-safe, so every caller shares the core's lock

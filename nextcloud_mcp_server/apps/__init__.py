@@ -17,7 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import wraps
 from pathlib import Path
-from typing import Any, Literal, TypeVar
+from typing import Any, Literal, TypeVar, get_args
 
 from mcp.server.apps import APP_MIME_TYPE, Apps, ResourceCsp, TextResource
 from mcp.server.elicitation import AcceptedElicitation
@@ -26,6 +26,7 @@ from mcp.server.mcpserver.utilities.context_injection import find_context_parame
 from mcp.types import CallToolResult, TextContent, ToolAnnotations
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from nextcloud_mcp_server.apps.approvals import require_approval
 from nextcloud_mcp_server.auth import require_scopes
 from nextcloud_mcp_server.auth.scope_authorization import (
     InsufficientScopeError,
@@ -43,8 +44,10 @@ LAUNCH_META_KEY = "nextcloud-mcp/launch"
 
 # read: changes nothing. copy: creates new data and never modifies or deletes
 # existing data (the author's promise; pin both collision paths in tests).
+# record: changes only records this server keeps for the user (a basket's rows),
+# never Nextcloud data, so a host may run it without asking (ADR-046 §4).
 # in_place: changes or deletes existing data; refused without elicitation.
-Effect = Literal["read", "copy", "in_place"]
+Effect = Literal["read", "copy", "record", "in_place"]
 
 _F = TypeVar("_F", bound=Callable[..., Any])
 
@@ -156,6 +159,7 @@ def app_tool(
     effect: Effect,
     any_scope: bool = False,
     launch: Launch | dict[str, Any] | None = None,
+    approval: bool = False,
     **tool_kwargs: Any,
 ) -> Callable[[_F], _F]:
     """Bind a tool to ``view``, enforcing and publishing ``scopes`` and ``effect``.
@@ -174,13 +178,21 @@ def app_tool(
     ``launch`` marks the view's launch tool and where a host may offer it,
     published as ``nextcloud-mcp/launch`` (ADR-044 §3). It is validated here,
     at import, including that the tool requires no argument a host can't pass.
+
+    ``approval=True`` (ADR-046) lets an ``in_place`` tool run in a host
+    that cannot elicit. The tool takes an ``approval`` argument: a single-use
+    token from ``approvals.mint``, which the view got along with the exact
+    changes it shows. The tool receives what the token approved in its place,
+    and must refuse when that no longer matches.
     """
     if view not in _VIEWS:
         raise ValueError(f"register_view({view!r}) before binding tools to it")
     if any_scope and not scopes:
         raise ValueError("any_scope needs the scopes a call may need")
-    if effect not in ("read", "copy", "in_place"):
+    if effect not in get_args(Effect):
         raise ValueError(f"unknown effect {effect!r}")
+    if approval and (effect != "in_place" or tool_kwargs.get("visibility") != ["app"]):
+        raise ValueError('approval=True is for in_place tools with visibility=["app"]')
     if "meta" in tool_kwargs:
         raise ValueError("app_tool owns the tool's _meta (scopes, effect, version)")
     annotations = tool_kwargs.pop("annotations", None) or ToolAnnotations(
@@ -201,7 +213,11 @@ def app_tool(
             _check_launch_args(fn, launch)
         # Scopes outermost: a caller without them gets the scope error, not the
         # elicitation refusal.
-        inner = _require_elicitation(fn) if effect == "in_place" else fn
+        inner: Callable[..., Any] = fn
+        if approval:
+            inner = require_approval(fn)
+        elif effect == "in_place":
+            inner = _require_elicitation(fn)
         gated: Any = (
             _require_any_scope(inner, scopes)
             if any_scope
@@ -297,11 +313,15 @@ def _require_elicitation(fn: Callable[..., Any]) -> Callable[..., Any]:
 
 
 _SHARED_DIR = Path(__file__).with_name("_shared")
-_SHARED_TAG = re.compile(r'<script src="\.\./_shared/([\w.-]+\.js)"></script>')
+_SHARED_TAG = re.compile(
+    r'<script src="\.\./_shared/([\w.-]+\.js)"></script>'
+    r'|<link rel="stylesheet" href="\.\./_shared/([\w.-]+\.css)">'
+)
 
 
 def inline_shared(html: str) -> str:
-    """Inline each ``<script src="../_shared/X.js">`` tag (ADR-043 §8).
+    """Inline each ``<script src="../_shared/X.js">`` tag (ADR-043 §8), and each
+    ``<link rel="stylesheet" href="../_shared/X.css">``.
 
     Views stay self-contained as served, and the relative tag still loads the
     file when a view is opened on its own from the source tree. A missing file
@@ -309,10 +329,12 @@ def inline_shared(html: str) -> str:
     """
 
     def inline(m: re.Match[str]) -> str:
-        code = (_SHARED_DIR / m.group(1)).read_text()
-        if "</script" in code.lower():
-            raise ValueError(f"_shared/{m.group(1)} must not contain '</script'")
-        return f"<script>\n{code}</script>"
+        name = m.group(1) or m.group(2)
+        tag = "script" if m.group(1) else "style"
+        code = (_SHARED_DIR / name).read_text()
+        if f"</{tag}" in code.lower():
+            raise ValueError(f"_shared/{name} must not contain '</{tag}'")
+        return f"<{tag}>\n{code}</{tag}>"
 
     return _SHARED_TAG.sub(inline, html)
 

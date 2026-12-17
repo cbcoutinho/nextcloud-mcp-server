@@ -94,6 +94,17 @@ async def _run_elicit(
         record_elicitation(prompt, "message_only", "no_elicit_attr")
         return "message_only", None
 
+    # A client that did not declare elicitation may never answer: the request
+    # then hangs until the client's own timeout instead of falling back.
+    caps = getattr(ctx, "client_capabilities", None)
+    # Without a back channel elicit() raises at once, and is counted as that below.
+    if caps is not None and caps.elicitation is None and ctx.session.can_send_request:
+        logger.debug(
+            "Client did not declare elicitation — message_only fallback (%s)", prompt
+        )
+        record_elicitation(prompt, "message_only", "not_declared")
+        return "message_only", None
+
     try:
         result = await ctx.elicit(message=message, schema=schema)
     except NoBackChannelError:
