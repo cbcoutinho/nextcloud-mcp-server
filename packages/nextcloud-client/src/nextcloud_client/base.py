@@ -27,6 +27,7 @@ from httpx2 import (
 
 from . import instrumentation
 from .dav_errors import enrich_dav_error
+from .dav_urls import is_valid_principal_id
 
 #: Marks a request whose body the caller intends to consume incrementally.
 #:
@@ -501,10 +502,11 @@ class BaseNextcloudClient(ABC):
                 return
 
             principal_id = unquote(href.rstrip("/").split("/")[-1])
-            if not principal_id:
+            if not is_valid_principal_id(principal_id):
+                # The refused id is deliberately left out of the message.
                 logger.warning(
-                    "DAV principal discovery returned an empty principal id; "
-                    "using username path"
+                    "DAV principal discovery returned an empty or invalid "
+                    "principal id; using username path"
                 )
                 return
 
