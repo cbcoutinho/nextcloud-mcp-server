@@ -183,9 +183,12 @@ async def test_failed_allowlist_lookup_neither_indexes_nor_deletes(tag_policy, m
     index = mocker.patch.object(processor, "_index_document", AsyncMock())
     release = mocker.patch.object(processor, "release_document_for_user", AsyncMock())
     dropped = mocker.patch.object(processor, "record_ingest_dropped")
+    unplace = mocker.patch.object(processor, "delete_placeholder_point", AsyncMock())
 
     await processor.process_document(_tag_task(), _tagged_client("/ai/plan.pdf"))
 
     index.assert_not_awaited()
     release.assert_not_awaited()
     dropped.assert_called_once_with("tag_policy_unavailable")
+    # A fresh placeholder left behind would make the next scans skip the file.
+    unplace.assert_awaited_once_with("478087", "file", "alice")

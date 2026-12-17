@@ -98,6 +98,9 @@ logger = logging.getLogger(__name__)
 
 _NEXTCLOUD_HOST_NOT_CONFIGURED = "Nextcloud host not configured"
 
+# The doc types EXCLUDED_TAGS / ALLOWED_TAGS cover.
+_TAG_POLICY_DOC_TYPES = ("file", "collective_page")
+
 
 @functools.cache
 def _warn_vector_viz_deprecated() -> None:
@@ -310,6 +313,11 @@ async def _search_with_acl(
     Raises:
         ValueError: If the Nextcloud host is not configured.
     """
+    # Lazy import: same import cycle as in search.verification.
+    from nextcloud_mcp_server.server.tag_exclusion import (  # noqa: PLC0415
+        tag_policy_configured,
+    )
+
     oauth_ctx = request.app.state.oauth_context
     nextcloud_host = oauth_ctx.get("config", {}).get("nextcloud_host", "")
     if not nextcloud_host:
@@ -333,6 +341,10 @@ async def _search_with_acl(
             )
         results = await execute(None, None)
         record_search_stage("http", "retrieve", anyio.current_time() - retrieve_start)
+        # No client to resolve EXCLUDED_TAGS / ALLOWED_TAGS with, so fail closed
+        # for the types they cover.
+        if tag_policy_configured():
+            results = [r for r in results if r.doc_type not in _TAG_POLICY_DOC_TYPES]
     else:
         async with nc_client:
             # Expand to owners who shared content with the caller (same as the
@@ -1321,7 +1333,7 @@ async def _tag_policy_withholds(
         tag_policy_configured,
     )
 
-    if doc_type not in ("file", "collective_page") or not tag_policy_configured():
+    if doc_type not in _TAG_POLICY_DOC_TYPES or not tag_policy_configured():
         return False
     metadata = None
     if doc_type == "collective_page":

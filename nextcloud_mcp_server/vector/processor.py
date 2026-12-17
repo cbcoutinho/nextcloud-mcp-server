@@ -1106,6 +1106,11 @@ async def process_document(
                         doc_task.user_id,
                         e,
                     )
+                    # The scanner's own job may have been deduplicated against this
+                    # one, and its fresh placeholder would make scans skip the file.
+                    await delete_placeholder_point(
+                        doc_task.doc_id, doc_task.doc_type, doc_task.user_id
+                    )
                     record_ingest_dropped("tag_policy_unavailable")
                     record_vector_sync_processing(time.time() - start_time, "skipped")
                     return

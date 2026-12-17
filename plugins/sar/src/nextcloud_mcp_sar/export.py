@@ -54,6 +54,7 @@ from nextcloud_mcp_server.plugin_api import (
     indexed_chunks,
     list_accessible_owners,
     resolve_background_client,
+    tag_policy_withholds,
 )
 
 logger = logging.getLogger(__name__)
@@ -191,6 +192,8 @@ async def document_text(
             requested pages hold no text.
     """
     owners = await _index_owners(nc, user_id, item)
+    if await tag_policy_withholds(nc, user_id, item.doc_type, item.doc_id):
+        raise _ItemError("not accessible to the requesting user")
     chunks = _in_requested_pages(await _indexed_chunks(user_id, owners, item), item)
     title = str(chunks[0].get("title") or f"{item.doc_type} {item.doc_id}")
     text = stitch(

@@ -131,3 +131,18 @@ def test_collective_id_is_flattened_for_astrolabe():
 
     [result] = resp.json()["results"]
     assert result["collective_id"] == 9
+
+
+@pytest.mark.parametrize(
+    ("configured", "expected"), [(True, {"note"}), (False, {"file", "note"})]
+)
+def test_unprovisioned_search_withholds_tag_policy_types(configured, expected):
+    """Without a client the tag policy cannot be checked, so files are withheld."""
+    search = AsyncMock(side_effect=lambda **kw: _docs(2, kw["doc_type"]))
+    with patch(
+        "nextcloud_mcp_server.server.tag_exclusion.tag_policy_configured",
+        return_value=configured,
+    ):
+        body = _post({"query": "Jane", "doc_types": ["file", "note"]}, search).json()
+
+    assert {r["doc_type"] for r in body["results"]} == expected

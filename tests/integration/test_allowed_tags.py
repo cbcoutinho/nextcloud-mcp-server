@@ -12,12 +12,10 @@ the tag names are unique per run, so the setting is patched instead.
 """
 
 import logging
-import os
 import uuid
 from types import SimpleNamespace
 
 import pytest
-from httpx2 import BasicAuth
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from nextcloud_client import NextcloudClient
@@ -115,21 +113,6 @@ async def test_allowed_folder_is_listed_and_read_untagged_file_denied(
 
     with pytest.raises(ToolError, match="File not found"):
         await tools["nc_webdav_read_file"](path=env.untagged, ctx=ctx)
-
-
-@pytest.fixture
-async def bob_client(test_users_setup):
-    password = test_users_setup["bob"]["password"]
-    client = NextcloudClient(
-        base_url=os.environ["NEXTCLOUD_HOST"],
-        username="bob",
-        auth=BasicAuth("bob", password),
-        password=password,
-    )
-    try:
-        yield client
-    finally:
-        await client._client.aclose()
 
 
 async def test_owner_tag_on_shared_folder_shows_in_recipient_lookup(
