@@ -38,7 +38,7 @@ always the plugin's, in the plugin's terms. Three things changed since ADR-041:
    lifecycle cannot express that, so each would need its own type again.
 2. **Workflows need UI in more than one place.** The same basket is opened from
    Astrolabe's pages and from an MCP client. Some screens work well embedded in
-   either, others belong in the host's own pages (§4b).
+   either, others are better as the host's own pages (§4b).
 3. **Baskets hold hundreds to thousands of documents.** The POC measured the
    JSON-file store against that:
 
@@ -132,8 +132,8 @@ one that has since changed or moved on.
   work once across replicas too.
 - As tools, these calls are visible to the plugin's view only, and refused for a
   client that cannot show one. Taking an `in_place` transition without a checked
-  approval is refused by the library, whichever tool asks. A native page uses the
-  same two steps over the plugin's routes.
+  approval is refused by the library, whichever tool asks. A native page takes the
+  same two steps through the same tools.
 
 This proves that the caller was given exactly these changes moments ago. It does
 **not** prove that a person clicked: that rests on the host. All other in-place
@@ -148,7 +148,7 @@ migration adding the tables.
 
 ```
 baskets          id, owner_uid, name, workflow, workflow_version, state,
-                 data (JSON), output_folder, archived_at,
+                 data (JSON), folder_id, archived_at,
                  created_*, updated_*, row_version
 basket_members   basket_id, principal_type (user|group), principal_id, role (viewer|editor),
                  share_id
@@ -175,8 +175,9 @@ What this replaces from ADR-041:
 | Id = file id of `basket.json` | Database id |
 
 **Nextcloud keeps what must outlive the server and travel with the
-organisation's data.** Each basket has an `output_folder` in the owner's files
-(default `/Baskets/<name>`). Into it go:
+organisation's data.** Each basket has an output folder in the owner's files,
+`<the workflow's folder>/<name>`. The basket keeps its Nextcloud file id, because
+its path differs per member and changes when somebody moves it. Into it go:
 
 - every run's output (an archive, a report);
 - an **audit snapshot** (`basket-<n>.json`: data, items, search log, events,
@@ -209,7 +210,12 @@ missing.
 - **Losing access is not deletion.** Revoking the server's access, which a user
   can undo at any time, leaves baskets as they are. Runs that need the user's
   credentials stop, and members keep working. Giving access again restores
-  everything.
+  everything. Members cannot be changed meanwhile: only the owner does that, in
+  a call made with their own access. They can still end the folder's share in
+  Files.
+- **A run ends once.** If its server stopped, the next reader ends it as failed.
+  A result that arrives after that is discarded and logged, and never moves the
+  basket.
 - **Deleting a user, or purging a tenant, deletes** their baskets and their
   memberships in other baskets. A shared basket is kept instead: it passes to the
   editor who has been a member longest. Output folders and the audit snapshots in
@@ -223,16 +229,20 @@ A file store got sharing for free from folder shares. Here it is explicit:
   basket.
 - **Members** are Nextcloud users or groups, as `viewer` (read) or `editor`
   (change items and data, take transitions).
+- **Only the owner shares.** A basket the caller has no access to is answered like
+  one that does not exist. A basket has at most 100 members.
 - **The output folder is shared with the members.** Adding a member creates a
   Nextcloud share of it with the owner's credentials, read-only for a viewer and
   writable for an editor, and records its id. Removing the member or changing the
   role removes or changes that share. If Nextcloud refuses the share, the member
   is not added. Shares the owner makes by hand are left alone.
 - Group membership is read from Nextcloud for the calling user (OCS
-  `cloud/users/{uid}`) and cached for five minutes, so removing someone from
+  `cloud/user`) and cached for five minutes, so removing someone from
   a group takes effect within that window. Until then they can still act on the
-  basket, though only on documents they can read themselves. Removing a member
-  from the basket takes effect at once.
+  basket, though only on documents they can read themselves. This is about the
+  basket only: Nextcloud ends their access to the output folder at once. Removing a member
+  from the basket takes effect at once. If the groups cannot be read, only what
+  is shared with the user directly is found.
 - **A run always uses the credentials of the user who started it** (a
   background client). An item that user cannot read
   is reported `failed: no access`, never silently dropped. So sharing a
@@ -256,12 +266,13 @@ client and the workflow's id, and returns a model:
 | `add_from_search`, `add_folder` | Add many documents, server-side (§5) |
 | `run_transition`, `cancel_run` | Take a transition, with a processor in the background; stop it (§4a) |
 | `archive_basket` | Hide or show a finished basket (§4a) |
+| `find_people`, `share_basket`, `unshare_basket` | Find users and groups; add a member or change their role; remove one (§3) |
 | `mint_approval` | Approve changes to existing files (§1a) |
 
 - **Scoped to the plugin's workflow.** An operation finds only baskets of the
   workflow it is given. One plugin's tools therefore never reach another's
   baskets, even with a valid id.
-- **The plugin owns everything above it**: its MCP tools, its routes, its view,
+- **The plugin owns everything above it**: its MCP tools, its view,
   its scopes, and the words for them. A user works with a case, a batch or a
   request, not with a basket. A model sees a few tools that fit the job instead
   of a generic set whose meaning depends on an id.
@@ -274,7 +285,8 @@ client and the workflow's id, and returns a model:
   `copy` and `in_place`. This is what moving baskets out of Nextcloud files buys:
   the POC's view had to batch every add behind one confirmation dialog, because
   each add rewrote a file. An effect is fixed per tool, so a plugin whose
-  transitions differ splits them over tools.
+  transitions differ splits them over tools. Sharing is `copy`, so that a host
+  asks: it gives others access.
 - **Capability.** No new status field. `<name>_available` in `/api/v1/status` and
   the tool listing already say whether a plugin is there.
 
@@ -293,43 +305,49 @@ client and the workflow's id, and returns a model:
   touches no Nextcloud files and deletes nothing. Retention (deleting old
   baskets) is a separate decision.
 
-### 4b. Native pages and embedded views
+### 4b. The plugin's own view is the standard, a native page the exception
 
-A plugin ships its own UI as MCP App views (ADR-044 §1). Views alone are too
-narrow. An embedded view runs in a sandboxed frame: it cannot use the host's navigation,
-file picker, sharing dialog or components, and every action is a relayed tool
-call that the host may ask the user to confirm. For a small, self-contained step
-that is a good trade, because the same view then works in any MCP client. For a
-page a user works in all day, it is not.
+A plugin ships its UI as MCP App views (ADR-044 §1). An embedded view runs in a
+sandboxed frame, so on its own it looks foreign and cannot use the host's file
+picker or dialogs. Three ways to close that gap were built side by side for the
+same job: the view in the host's style, the same view with the host's own
+dialogs, and a page drawn by the host.
 
-**A plugin may offer both, over the same operations:**
+**Decision: the second is the standard.** A plugin's own view, in the host's
+style, which opens the host's dialogs when it offers them.
 
-| | Embedded (MCP App view) | Native (host page) |
+- **Style.** The server gives every plugin view the same stylesheet, built on the
+  style variables that MCP Apps hosts pass to a view. In Nextcloud these are the
+  user's theme. A host that passes none gets a neutral look.
+- **Dialogs.** A view asks the host to pick files or folders, or to confirm. A host
+  that offers no such dialog leaves the view to its own fallback, such as a path
+  field, so the view works in every MCP client.
+
+**A host may draw a page itself** for a plugin whose UI needs more than a view
+gives: large tables with the host's own components, several screens, or rows
+shared with the host's search. This is a follow-up for such plugins, not where a
+plugin starts.
+
+| | Plugin's view (standard) | Native page (exception) |
 |---|---|---|
-| Good for | One step with a clear result: open a document, review one proposal, pick from a short list | Lists and tables over many items, several screens, anything that needs navigation, deep links, the file picker or sharing |
-| Reached from | A chat, or inside a native page | The host's menu |
-| Calls | The plugin's MCP tools | The plugin's HTTP routes |
 | Ships with | The plugin | The host |
 | Works in other MCP clients | Yes | No |
+| Calls | The plugin's MCP tools | The same tools, through the host's relay |
+| Cost of a change | One release | Two, kept in step |
 
 Rules that keep the two from drifting apart:
 
-1. **Logic lives in the operation**, never in a tool, a route or a page. Scope
-   checks, approvals (§1a) and refusals are the same on both paths.
-2. **Everything a native page can do is also possible through the plugin's tools
-   or view**, so no host is required.
-3. **A native page is a host's choice, for one plugin.** The plugin works in every
-   host through its view. A host that wants a deeper integration may build pages
-   for it, over the plugin's routes, and shows them only when the server says the
-   plugin is available. Otherwise it offers the view.
-4. **Routes are a contract.** A plugin's routes live under `/api/v1/<plugin>/`.
-   Those a host calls are covered by Pact on both sides, and follow the plugin's
-   deprecation rules (ADR-044 §7).
-5. **Views stay composable.** A step that only the plugin understands is a small
+1. **One contract: the plugin's tools.** A native page calls the tools the view
+   calls. A plugin needs no HTTP routes for its UI, so scope checks, approvals
+   (§1a) and refusals exist once.
+2. **The view is always there.** Everything a native page can do is also possible
+   through the view, so no host is required.
+3. **A native page falls back to the view.** It declares the tools and arguments
+   it needs. The host compares them with what the server lists, and shows the
+   plugin's view if any is missing. An older or newer plugin therefore gets a
+   working page, not a broken one.
+4. **Views stay composable.** A step that only the plugin understands is a small
    view of its own, so a native page can open it with the item it concerns.
-
-Where exactly the line falls for each screen is still being explored (*Open
-questions*).
 
 ### 5. Bulk add, for baskets with thousands of documents
 
@@ -344,8 +362,8 @@ The view must never be the pipe that thousands of item ids go through.
   files under a folder (WebDAV SEARCH by path prefix), logged as a query
   (`folder: <path>`).
 - **Limits:** `BASKET_MAX_ITEMS` defaults to 10,000 (ADR-041 had 2,000; the
-  file store was the reason). Both report how many they added,
-  skipped as duplicates, and left out at the cap.
+  file store was the reason), fewer than an exact search can return. Both report
+  how many they added, skipped as duplicates, and left out at the cap.
 
 ### 5a. Large runs (follow-up, not in this ADR's first cut)
 
@@ -395,23 +413,22 @@ They are Astrolabe's to fix (its ADR-0002), and they apply to every view:
 ### 7. Moving an existing feature onto baskets
 
 A feature that already has its own collect-then-act storage can become a
-workflow. The plugin that owns it does the move. Core knows nothing about it:
+workflow. The plugin that owns it does the move. Core knows nothing about it.
 
-- The plugin offers a tool that turns one old record into a basket, with its
-  items, searches and past runs. Its `output_folder` is the old folder, so
-  existing outputs stay where they are. The old record is renamed, never deleted.
-- The feature's old tools and routes stay for one minor version after that,
-  logging a deprecation warning on use, then go under a `BREAKING CHANGE:`
-  footer (ADR-044 §7).
-- Better still, the old tools and routes keep their names and shapes and work on
-  the basket instead. A host's existing pages then need no change (§4b).
+- **Not yet released to users:** replace it. The old tools, routes and records go
+  in one change under a `BREAKING CHANGE:` footer, without an import.
+- **Released:** the plugin offers a tool that turns one old record into a basket,
+  with its items, searches and past runs. The old folder stays the output folder,
+  and the old record is renamed, never deleted. The old tools stay for one minor
+  version, logging a deprecation warning on use, then go (ADR-044 §7).
 
 ## Alternatives considered
 
 | Option | Why not |
 |---|---|
-| **MCP App views as the only plugin UI** (ADR-044 §1) | Everything a host already does well (navigation, file picking, sharing, large tables) has to be rebuilt inside a sandboxed frame, and each action is a relayed call (§4b) |
-| **Native pages as the only UI** | Ties every plugin to a host's release, and it works in no other MCP client |
+| **MCP App views with no help from the host** (ADR-044 §1) | They look foreign in the host, and file picking and confirming have to be rebuilt inside a sandboxed frame. Shared style and host dialogs fix both (§4b) |
+| **Native pages as the standard** | Ties every plugin to a host's release, and they work in no other MCP client |
+| **Plugin HTTP routes for native pages** (an earlier draft) | A second contract for the same operations, with its own scopes, proxies and pacts. The tools already exist (§4b) |
 | **Generic basket tools, routes and pages in core** (this ADR's first draft) | Bypasses the plugin that knows the rules, speaks of baskets where users speak of cases or batches, and adds tools to every client that no job needs (§4) |
 | **Keep `basket.json` in Nextcloud** (ADR-041) | The measurements above. Paging, concurrent edits, multi-replica locking and run recovery all fight the store. Its one real advantage, sharing through folder shares, is kept for outputs and replaced for baskets by §3 |
 | **A fixed lifecycle plus pluggable processors** (ADR-041) | Can't express review, audit or undo steps. Every new process would need its own type |
@@ -420,10 +437,10 @@ workflow. The plugin that owns it does the move. Core knows nothing about it:
 
 ## Consequences
 
-- Core gains a library and tables, and no new surface. Every tool, route and page
-  over a basket is a plugin's.
-- Two ways to reach an operation means two adapters to keep in step. Keeping all
-  logic below them (§4b) is what makes that affordable.
+- Core gains a library and tables, and no new surface. Every tool and view over a
+  basket is a plugin's.
+- A native page is a second UI to keep in step with the view. Sharing the tools,
+  and falling back when they differ (§4b), is what makes that affordable.
 - A new kind of collect-then-act process is a workflow declaration and
   possibly a processor, plus the plugin's tools. It is not a new storage format or
   run engine.
@@ -445,10 +462,11 @@ workflow. The plugin that owns it does the move. Core knows nothing about it:
   transition with a test processor → outcomes; sharing with a second user and a group;
   run-as-starter refusing an item the starter cannot read; the audit snapshot
   written to the output folder.
-- **Contract:** belongs to each plugin: the routes a host calls have a consumer
-  pact there and are verified here. A view's calls go through Astrolabe's generic
-  relay, which is already pacted (ADR-043 §9A). Core adds no surface to pact.
-- **Each plugin** ships its tools and routes with their tests in the pull request
+- **Contract:** a view's calls, and a native page's, go through Astrolabe's generic
+  relay, which is already pacted (ADR-043 §9A). Core adds no surface to pact. The
+  shapes of the tools a native page reads are not pacted yet. The fallback (§4b)
+  covers missing tools and arguments, not a changed result.
+- **Each plugin** ships its tools and views with their tests in the pull request
   that adds them. This ADR adds none. The Astrolabe navigation e2e is tracked on
   board 11, card #2281.
 
@@ -461,12 +479,14 @@ workflow. The plugin that owns it does the move. Core knows nothing about it:
 4. **Where a run with failed items lands:** a run in which everything failed is a
    failed run. Individual failures must be acknowledged before a transition
    marked `needs_clean_run` (§1).
+5. **Native or embedded?** The plugin's own view, with the host's style and dialogs.
+   A native page only where a UI needs more (§4b).
 
 ## Open questions
 
 1. When the parallel-run work (§5a) is needed, and whether it stays on one
    replica or goes to the worker queue.
-2. For each plugin, which screens are native and which are embedded (§4b). This is
-   settled per plugin, with the contract for its routes.
+2. How to pin the results a native page reads from a plugin's tools, beyond the
+   names and arguments it checks today (§4b).
 3. Whether a workflow may start by itself, for example on new files. For now
    every run is started by a person.

@@ -20,7 +20,7 @@ Builds on:
 - the plugin entry points of Deck #1381 (`nextcloud_mcp_server/plugins.py`).
 
 [ADR-046](ADR-046-basket-workflows.md) builds on this one: workflows that a
-plugin declares and core runs, and the line between embedded and native UI.
+plugin declares and core runs, and when a host draws a plugin's page itself.
 
 ## Context
 
@@ -88,10 +88,10 @@ following every rule of ADR-043 (the portable contract §3, the namespaced keys
 plugin-specific panels, and no plugin-specific REST to proxy.
 
 The view is what makes a plugin usable in every host. It does not have to be the
-only UI. A plugin may also offer its own HTTP routes (§2), and a host may build
-native pages on them where an embedded view falls short. That is the host's
-choice and the host's code. ADR-046 §4b says when each kind fits, and keeps the
-two in step.
+only UI: where an embedded view falls short, a host may draw a page itself over
+the same tools, and fall back to the view. That is the host's choice and the
+host's code. ADR-046 §4b makes the view, in the host's style and with the host's
+dialogs, the standard, and keeps the two in step.
 
 ### 2. The Plugin protocol
 
@@ -126,8 +126,8 @@ two in step.
   settings that don't hold together. Installing a plugin therefore never breaks
   a deployment that doesn't use it.
 - **Routes are optional.** A plugin whose UI is views needs none. `routes()` is
-  for callers that are not MCP clients: a host's native pages, or another
-  integration. They live under `/api/v1/<name>/`.
+  for callers that are not MCP clients. A host's native pages are not among them
+  (ADR-046 §4b). They live under `/api/v1/<name>/`.
 
 ### 3. Hosts discover entry points from the listing: `nextcloud-mcp/launch`
 
