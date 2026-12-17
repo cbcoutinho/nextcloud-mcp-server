@@ -153,6 +153,7 @@ class CookbookClient(BaseNextcloudClient):
             "GET",
             f"/apps/cookbook/api/v1/recipes/{recipe_id}/image",
             params={"size": size},
+            max_response_bytes=None,  # Image content, not a listing.
         )
         return response.content
 

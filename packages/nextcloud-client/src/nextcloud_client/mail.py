@@ -533,6 +533,7 @@ class MailClient(BaseNextcloudClient):
         response = await self._make_request(
             "GET",
             f"{self.API_BASE}/messages/{message_id}/attachment/{safe_id}",
+            max_response_bytes=None,  # Attachment content, not a listing.
         )
         # ``_make_request`` (base) already raised on any non-2xx status.
         ctype = (response.headers.get("content-type", "") or "").split(";")[0].strip()

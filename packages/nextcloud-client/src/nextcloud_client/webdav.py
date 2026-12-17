@@ -15,7 +15,7 @@ import anyio
 from httpx2 import HTTPStatusError, RemoteProtocolError, Response
 
 from . import instrumentation
-from .base import BaseNextcloudClient, _expected_content_length
+from .base import BaseNextcloudClient, ResponseTooLarge, _expected_content_length
 from .dav_urls import encode_dav_path
 
 logger = logging.getLogger(__name__)
@@ -724,7 +724,11 @@ class WebDAVClient(BaseNextcloudClient):
                 )
                 return content, mime_type
 
-            response = await self._make_request("GET", attachment_path)
+            # File content: no buffered-response limit (callers that need one
+            # pass ``max_bytes``, which streams with a cap above).
+            response = await self._make_request(
+                "GET", attachment_path, max_response_bytes=None
+            )
             response.raise_for_status()
 
             content = _read_complete_body(response, filename)
@@ -1049,7 +1053,10 @@ class WebDAVClient(BaseNextcloudClient):
         logger.debug("Reading file: %s", path)
 
         try:
-            response = await self._make_request("GET", webdav_path)
+            # File content: no buffered-response limit (see read_file_capped).
+            response = await self._make_request(
+                "GET", webdav_path, max_response_bytes=None
+            )
             response.raise_for_status()
 
             content = _read_complete_body(response, path)
@@ -1102,6 +1109,8 @@ class WebDAVClient(BaseNextcloudClient):
                 "GET",
                 self._webdav_path(path),
                 headers={"Range": f"bytes={offset}-{offset + length - 1}"},
+                # File content, and a server that ignores Range sends it all.
+                max_response_bytes=None,
             )
         except HTTPStatusError as e:
             if e.response.status_code != 416:
@@ -1148,6 +1157,7 @@ class WebDAVClient(BaseNextcloudClient):
         response = await self._make_request(
             "GET",
             "/core/preview.png",
+            max_response_bytes=None,  # Image content, not a listing.
             params={
                 "file": "/" + path.lstrip("/"),
                 "x": size,
@@ -1682,6 +1692,12 @@ class WebDAVClient(BaseNextcloudClient):
                     limit=page_size,
                     offset=offset,
                 )
+            except ResponseTooLarge:
+                # A page too large to buffer says nothing about offset support,
+                # and the single fetch would be larger still. Never fall back
+                # or return the rows so far: a partial listing would read as
+                # deleted files.
+                raise
             except Exception:
                 # A failure on the very first page is a real error, not a
                 # paging quirk -- surface it. A later page failing means offset

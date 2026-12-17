@@ -220,8 +220,13 @@ class NewsClient(BaseNextcloudClient):
             "getRead": str(get_read).lower(),
             "oldestFirst": str(oldest_first).lower(),
         }
+        # All items with their bodies, on purpose: a partial list would mark
+        # items as deleted. Unbounded until this call is paged.
+        no_limit: dict[str, Any] = (
+            {"max_response_bytes": None} if batch_size == -1 else {}
+        )
         response = await self._make_request(
-            "GET", f"{self.API_BASE}/items", params=params
+            "GET", f"{self.API_BASE}/items", params=params, **no_limit
         )
         return response.json().get("items", [])
 
