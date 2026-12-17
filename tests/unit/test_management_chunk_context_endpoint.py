@@ -383,7 +383,7 @@ class TestChunkContextTagPolicy:
         api = "nextcloud_mcp_server.api.visualization"
         mocker.patch(
             f"{api}.validate_token_and_get_user",
-            AsyncMock(return_value=("testuser", True)),
+            AsyncMock(return_value=("testuser", {})),
         )
         mocker.patch(
             f"{api}.get_user_client_basic_auth",
