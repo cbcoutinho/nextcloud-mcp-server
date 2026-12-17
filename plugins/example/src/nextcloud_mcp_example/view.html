@@ -1,0 +1,55 @@
+<!doctype html>
+<!-- The example plugin's view (ADR-044): opened from a host's navigation by
+     example_open_echo, it calls one app-only tool, example_echo. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Example</title>
+<style>
+  body { font: 14px/1.5 system-ui, sans-serif; margin: 1.5rem; color: var(--color-text-primary, #222); background: var(--color-background-primary, #fff); }
+  .row { display: flex; gap: .5rem; margin: 1rem 0; }
+  input { flex: 1; padding: .4rem; }
+  #status.error { color: #b00020; }
+</style>
+</head>
+<body>
+<h1 id="greeting">Example</h1>
+<!-- No <form>: the host's sandbox has no allow-forms, so a submit is blocked. -->
+<div class="row">
+  <label for="text" hidden>Text to echo</label>
+  <input id="text" maxlength="200" placeholder="Type something">
+  <button id="echo-button" type="button">Echo</button>
+</div>
+<p id="echo" aria-live="polite"></p>
+<p id="status" role="status"></p>
+<script src="../_shared/bridge.js"></script>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const setStatus = (text, error = false) => { $("status").textContent = text; $("status").className = error ? "error" : ""; };
+
+async function echo() {
+  setStatus("");
+  try {
+    const r = await mcpBridge.callTool("example_echo", { text: $("text").value });
+    $("echo").textContent = r.structuredContent?.echo ?? "";
+  } catch (err) {
+    setStatus(err.message, true);
+  }
+}
+$("echo-button").addEventListener("click", echo);
+$("text").addEventListener("keydown", (e) => { if (e.key === "Enter") echo(); });
+
+mcpBridge.connect(
+  { name: "nextcloud-example", version: "0.1.0" },
+  { availableDisplayModes: ["inline", "fullscreen"] },
+  {
+    "ui/notifications/tool-result": (p) => {
+      const greeting = p.structuredContent?.greeting;
+      if (greeting) $("greeting").textContent = greeting;
+    },
+  },
+);
+</script>
+</body>
+</html>
