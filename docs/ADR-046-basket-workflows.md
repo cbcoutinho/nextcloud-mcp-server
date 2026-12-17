@@ -6,6 +6,10 @@ Proposed — 2026-12-10. Supersedes [ADR-041](ADR-041-document-basket.md)
 (Proposed, never implemented, so its `basket_processors` capability never
 existed either).
 
+Implemented by #2214 (the library, the shared look of plugin pages and approvals)
+and #2215 (subject access requests on it). How to build a plugin's page:
+`docs/plugin-views.md`.
+
 Builds on [ADR-044](ADR-044-plugin-platform.md), the plugin platform: §4b here
 says when a plugin's UI is an embedded view and when it is a host's native page.
 
