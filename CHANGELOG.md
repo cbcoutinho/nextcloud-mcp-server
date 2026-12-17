@@ -5,6 +5,21 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.270.0 (2026-12-17)
+
+### BREAKING CHANGE
+
+- check_scopes, also exported by
+nextcloud_mcp_server.plugin_api, is now a coroutine. Plugins must await it.
+
+### Fix
+
+- **auth**: apply stored app-password scopes to the HTTP search routes
+- **auth**: apply stored app-password scopes to plugin HTTP routes
+- **auth**: apply stored app-password scopes in check_scopes
+- **vector**: apply the tag policy to every read of indexed text
+- **vector**: apply EXCLUDED_TAGS and ALLOWED_TAGS to webhook indexing
+
 ## v0.269.0 (2026-12-16)
 
 ### Feat

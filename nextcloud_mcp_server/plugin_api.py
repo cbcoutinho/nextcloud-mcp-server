@@ -31,6 +31,9 @@ if TYPE_CHECKING:
         _sanitize_error_for_client as sanitize_error_for_client,  # noqa: F401
     )
     from nextcloud_mcp_server.api.management import authenticate as authenticate
+    from nextcloud_mcp_server.api.visualization import (
+        _tag_policy_withholds as tag_policy_withholds,  # noqa: F401
+    )
     from nextcloud_mcp_server.api.visualization import unified_search as unified_search
     from nextcloud_mcp_server.app import background_task_group as background_task_group
     from nextcloud_mcp_server.apps import Launch as Launch
@@ -142,7 +145,10 @@ _LAZY: dict[str, tuple[str, str]] = {
     # Semantic search and the index (need the semantic extra)
     "semantic_search": ("server.semantic", "nc_semantic_search"),
     "unified_search": ("api.visualization", "unified_search"),
+    # indexed_chunks applies no EXCLUDED_TAGS / ALLOWED_TAGS check: call
+    # tag_policy_withholds before handing its text to anyone.
     "indexed_chunks": ("search.context", "indexed_chunks"),
+    "tag_policy_withholds": ("api.visualization", "_tag_policy_withholds"),
     "list_accessible_owners": (_ACCESS_FILTER, "list_accessible_owners"),
     "normalize_path_prefixes": (_ACCESS_FILTER, "normalize_path_prefixes"),
     "MAX_PATH_PREFIXES": (_ACCESS_FILTER, "MAX_PATH_PREFIXES"),

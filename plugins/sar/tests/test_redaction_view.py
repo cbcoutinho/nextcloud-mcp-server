@@ -541,6 +541,26 @@ async def test_open_document_says_whether_the_user_can_save(
     assert res.structured_content["can"] == {"save": can_save}
 
 
+async def test_stored_scopes_also_decide_can_save(stub, mocker):
+    auth = "nextcloud_mcp_server.auth.scope_authorization"
+    token = SimpleNamespace(
+        scopes={"files.read", "files.write"}, resource="alice", token="x"
+    )
+    mocker.patch(
+        f"{auth}.get_settings",
+        return_value=mocker.MagicMock(
+            enable_login_flow=True, oidc_resource_server_id=None
+        ),
+    )
+    mocker.patch(f"{auth}.get_access_token", return_value=token)
+    mocker.patch(
+        "nextcloud_mcp_server.auth.token_utils.get_access_token", return_value=token
+    )
+    mocker.patch(f"{auth}._get_stored_scopes", return_value=["files.read"])
+    res = await rv.sar_open_redaction(ctx=mocker.MagicMock(), file_id=7)
+    assert res.structured_content["can"] == {"save": False}
+
+
 def test_can_save_uses_apply_changes_own_scopes():
     from nextcloud_mcp_server.auth import get_required_scopes
 

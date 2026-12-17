@@ -561,7 +561,7 @@ async def sar_open_redaction(
     if etag is not None:
         # The regions were found in these bytes; saving checks against them.
         structured["etag"] = etag
-    can_save, _missing = check_scopes(ctx, *SAVE_SCOPES)
+    can_save, _missing = await check_scopes(ctx, *SAVE_SCOPES)
     structured |= {
         "staged_regions": staging.regions if staging else [],
         "review": review.model_dump(exclude_none=True) if review else None,

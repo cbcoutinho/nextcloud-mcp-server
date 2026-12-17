@@ -105,7 +105,12 @@ from nextcloud_mcp_server.vector.qdrant_client import (
     get_qdrant_client,
     image_vector_ready,
 )
-from nextcloud_mcp_server.vector.scanner import DocumentTask, _discover_tagged_files
+from nextcloud_mcp_server.vector.scanner import (
+    AllowlistUnavailable,
+    DocumentTask,
+    _discover_tagged_files,
+    _filter_by_file_access,
+)
 from nextcloud_mcp_server.vector.sharing_state import (
     SHARED_TEXT_DOC_TYPES,
     VERSION_CLAIMED,
@@ -951,26 +956,33 @@ async def _reconcile_tag_event(
       whichever tag matched (``vector-index`` → hybrid wins over ``keyword-index``).
     - fileid absent  -> it carries neither tag (anymore); flip ``operation`` to
       ``delete`` so any existing points are released for this user.
+    - fileid present, but ``EXCLUDED_TAGS`` / ``ALLOWED_TAGS`` deny the file ->
+      ``delete`` too, as the scanner would drop and then release it.
 
     A tagged *folder*'s own fileid won't appear in the file-level listing, so it
     resolves to a harmless no-op delete here; the hourly scanner still expands
     tagged folders into their descendants.
+
+    Raises:
+        AllowlistUnavailable: If the ``ALLOWED_TAGS`` lookup failed. The task is
+            left unchanged: the caller must neither index nor delete.
     """
     tagged = await _discover_tagged_files(nc_client, get_settings())
-    match = next(
-        (f for f in tagged if str(f.get("id")) == str(doc_task.doc_id)),
-        None,
-    )
+    matches = [f for f in tagged if str(f.get("id")) == str(doc_task.doc_id)]
+    if matches:
+        matches = await _filter_by_file_access(nc_client, matches, "webhook")
 
-    if match is None:
+    if not matches:
         doc_task.operation = "delete"
         logger.info(
-            "Tag reconcile: file %s carries no index tag; releasing for %s",
+            "Tag reconcile: file %s carries no index tag or is denied by "
+            "EXCLUDED_TAGS / ALLOWED_TAGS; releasing for %s",
             doc_task.doc_id,
             doc_task.user_id,
         )
         return
 
+    match = matches[0]
     doc_task.index_mode = match.get("_index_mode", payload_keys.INDEX_MODE_HYBRID)
     doc_task.file_path = match["path"]
     # Mirror the scanner's assignment (vector/scanner.py): the SEARCH rows carry
@@ -1082,7 +1094,26 @@ async def process_document(
                 and doc_task.operation == "index"
                 and doc_task.file_path is None
             ):
-                await _reconcile_tag_event(doc_task, nc_client)
+                try:
+                    await _reconcile_tag_event(doc_task, nc_client)
+                except AllowlistUnavailable as e:
+                    # Fail closed without eviction, as for a Collectives page
+                    # below. The next scan picks the file up.
+                    logger.warning(
+                        "Skipping index of %s_%s for %s: %s",
+                        doc_task.doc_type,
+                        doc_task.doc_id,
+                        doc_task.user_id,
+                        e,
+                    )
+                    # The scanner's own job may have been deduplicated against this
+                    # one, and its fresh placeholder would make scans skip the file.
+                    await delete_placeholder_point(
+                        doc_task.doc_id, doc_task.doc_type, doc_task.user_id
+                    )
+                    record_ingest_dropped("tag_policy_unavailable")
+                    record_vector_sync_processing(time.time() - start_time, "skipped")
+                    return
 
             # Admin consent gate (Astrolabe): never index a source the admin has
             # disabled for semantic search — this catches near-real-time webhook

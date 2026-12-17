@@ -1033,7 +1033,7 @@ class AllowlistUnavailable(RuntimeError):
 
 
 async def _filter_by_file_access(
-    nc_client: NextcloudClient, tagged_files: list[dict[str, Any]], scan_id: int
+    nc_client: NextcloudClient, tagged_files: list[dict[str, Any]], scan_id: int | str
 ) -> list[dict[str, Any]]:
     """Drop the tagged files the MCP file tools would hide.
 
@@ -1042,6 +1042,9 @@ async def _filter_by_file_access(
     fails open, as before. ``ALLOWED_TAGS`` fails closed: if it cannot be
     resolved this raises :class:`AllowlistUnavailable`, so the caller indexes
     nothing and, because the deletion reconcile is skipped too, evicts nothing.
+
+    The webhook reconcile (``processor._reconcile_tag_event``) applies it too,
+    with ``scan_id="webhook"`` for the log lines.
 
     The policy from ``file_access_policy`` includes Collectives tags: the
     ``.md`` file of a page whose Collectives tags carry an ``EXCLUDED_TAGS``

@@ -3,6 +3,7 @@
 import inspect
 import logging
 import time
+from collections.abc import Iterable
 from functools import wraps
 from typing import Any, Callable
 
@@ -186,104 +187,93 @@ def require_scopes(*required_scopes: str):
             # permission is:
             #
             #     token(consent ∩ client allowed_scopes) ∩ stored (NULL = no restriction)
-            if get_settings().enable_login_flow and not set(required_scopes).issubset(
-                IDENTITY_ONLY_SCOPES
-            ):
-                from nextcloud_mcp_server.auth.token_utils import (  # noqa: PLC0415
-                    extract_user_id_from_token,
+            stored_scopes = await _stored_scope_layer(ctx, required_scopes)
+
+            if stored_scopes is None:
+                # No stored app password → require provisioning. Try to
+                # elicit a clickable Astrolabe / Login-Flow-v2 link so
+                # the user has somewhere to click; the elicit helper
+                # silently falls back when the client lacks support.
+                from nextcloud_mcp_server.auth.elicitation import (  # noqa: PLC0415
+                    present_provisioning_required,
                 )
 
-                user_id = await extract_user_id_from_token(ctx)
-                if user_id and user_id != "default_user":
-                    stored_scopes = await _get_stored_scopes(user_id)
+                elicit_result = await present_provisioning_required(ctx)
 
-                    if stored_scopes is None:
-                        # No stored app password → require provisioning. Try to
-                        # elicit a clickable Astrolabe / Login-Flow-v2 link so
-                        # the user has somewhere to click; the elicit helper
-                        # silently falls back when the client lacks support.
-                        from nextcloud_mcp_server.auth.elicitation import (  # noqa: PLC0415
-                            present_provisioning_required,
-                        )
+                # Always raise — the decorator can't safely re-check
+                # stored scopes mid-call (TTL cache, plus the LFv2
+                # poller may still be running). Only the message
+                # changes so an LLM that just acknowledged the
+                # elicitation isn't told to call the auth tool
+                # again (which would loop).
+                if elicit_result == "accepted":
+                    # Note: stored-scope lookups are cached for
+                    # _SCOPE_CACHE_TTL (5 min). All three provisioning
+                    # paths invalidate the cache on completion: the
+                    # in-tool poller in nc_auth_check_status
+                    # (auth_tools.py), the Astrolabe web route
+                    # (provision_routes.py), and the BasicAuth REST
+                    # endpoint (api/passwords.py). However, if the
+                    # LFv2 poller is still in-flight at acknowledge-
+                    # time the next retry can still hit a not-yet-
+                    # populated entry — hence the "wait a moment"
+                    # qualifier below.
+                    logger.warning(
+                        "Access denied to %s: app password missing "
+                        "after user accepted elicitation; advising retry",
+                        func_name,
+                    )
+                    error_msg = (
+                        f"Access denied to {func_name}: Nextcloud "
+                        f"access was not provisioned at the time of "
+                        f"this call. If you just completed "
+                        f"provisioning, please retry the request — "
+                        f"if it still fails, provisioning may still be "
+                        f"completing; wait a moment and try again."
+                    )
+                else:
+                    logger.warning(
+                        "Access denied to %s: app password missing; "
+                        "advising nc_auth_provision_access "
+                        "(elicit_result=%s)",
+                        func_name,
+                        elicit_result,
+                    )
+                    error_msg = (
+                        f"Access denied to {func_name}: "
+                        f"Nextcloud access not provisioned. "
+                        f"Please call 'nc_auth_provision_access' first."
+                    )
+                raise ProvisioningRequiredError(error_msg)
 
-                        elicit_result = await present_provisioning_required(ctx)
+            if stored_scopes == "all":
+                # NULL scopes in DB = no *additional* restriction. This
+                # deliberately does not grant everything: it falls
+                # through to the token check below, so the OAuth token
+                # remains the ceiling. Returning here instead was how a
+                # NULL-scoped user could call tools their token never
+                # carried — and it made list_tools (which filters on
+                # token scopes) disagree with tools/call.
+                logger.debug(
+                    "No stored scope restriction for %s - deferring to token scopes",
+                    func_name,
+                )
+            else:
+                # Check stored scopes against required. This layer can
+                # only narrow: passing it still requires the token to
+                # carry the scope as well.
+                stored_set = set(stored_scopes)
+                missing = set(required_scopes) - stored_set
+                if missing:
+                    error_msg = (
+                        f"Access denied to {func_name}: "
+                        f"Missing scopes: {', '.join(sorted(missing))}. "
+                        f"Call 'nc_auth_update_scopes' to add permissions."
+                    )
+                    logger.warning(error_msg)
+                    raise InsufficientScopeError(list(missing), error_msg)
 
-                        # Always raise — the decorator can't safely re-check
-                        # stored scopes mid-call (TTL cache, plus the LFv2
-                        # poller may still be running). Only the message
-                        # changes so an LLM that just acknowledged the
-                        # elicitation isn't told to call the auth tool
-                        # again (which would loop).
-                        if elicit_result == "accepted":
-                            # Note: stored-scope lookups are cached for
-                            # _SCOPE_CACHE_TTL (5 min). All three provisioning
-                            # paths invalidate the cache on completion: the
-                            # in-tool poller in nc_auth_check_status
-                            # (auth_tools.py), the Astrolabe web route
-                            # (provision_routes.py), and the BasicAuth REST
-                            # endpoint (api/passwords.py). However, if the
-                            # LFv2 poller is still in-flight at acknowledge-
-                            # time the next retry can still hit a not-yet-
-                            # populated entry — hence the "wait a moment"
-                            # qualifier below.
-                            logger.warning(
-                                "Access denied to %s: app password missing "
-                                "after user accepted elicitation; advising retry",
-                                func_name,
-                            )
-                            error_msg = (
-                                f"Access denied to {func_name}: Nextcloud "
-                                f"access was not provisioned at the time of "
-                                f"this call. If you just completed "
-                                f"provisioning, please retry the request — "
-                                f"if it still fails, provisioning may still be "
-                                f"completing; wait a moment and try again."
-                            )
-                        else:
-                            logger.warning(
-                                "Access denied to %s: app password missing; "
-                                "advising nc_auth_provision_access "
-                                "(elicit_result=%s)",
-                                func_name,
-                                elicit_result,
-                            )
-                            error_msg = (
-                                f"Access denied to {func_name}: "
-                                f"Nextcloud access not provisioned. "
-                                f"Please call 'nc_auth_provision_access' first."
-                            )
-                        raise ProvisioningRequiredError(error_msg)
-
-                    if stored_scopes == "all":
-                        # NULL scopes in DB = no *additional* restriction. This
-                        # deliberately does not grant everything: it falls
-                        # through to the token check below, so the OAuth token
-                        # remains the ceiling. Returning here instead was how a
-                        # NULL-scoped user could call tools their token never
-                        # carried — and it made list_tools (which filters on
-                        # token scopes) disagree with tools/call.
-                        logger.debug(
-                            "No stored scope restriction for %s - deferring to token scopes",
-                            func_name,
-                        )
-                    else:
-                        # Check stored scopes against required. This layer can
-                        # only narrow: passing it still requires the token to
-                        # carry the scope as well.
-                        stored_set = set(stored_scopes)
-                        missing = set(required_scopes) - stored_set
-                        if missing:
-                            error_msg = (
-                                f"Access denied to {func_name}: "
-                                f"Missing scopes: {', '.join(sorted(missing))}. "
-                                f"Call 'nc_auth_update_scopes' to add permissions."
-                            )
-                            logger.warning(error_msg)
-                            raise InsufficientScopeError(list(missing), error_msg)
-
-                        logger.debug(
-                            "Stored app password scope check passed for %s", func_name
-                        )
+                logger.debug("Stored app password scope check passed for %s", func_name)
 
             # Extract scopes from access token (strip resource prefix if configured)
             token_scopes = _strip_resource_prefix(set(access_token.scopes or []))
@@ -448,11 +438,13 @@ def get_access_token_scopes(ctx: Context | None = None) -> set[str]:
     return scopes
 
 
-def check_scopes(ctx: Context, *required_scopes: str) -> tuple[bool, set[str]]:
+async def check_scopes(ctx: Context, *required_scopes: str) -> tuple[bool, set[str]]:
     """
     Check if the request context has all required scopes.
 
-    Utility function for manual scope checking without decorator.
+    For manual checks without the decorator. Applies both layers that
+    :func:`require_scopes` does: the OAuth token's scopes and, under Login Flow
+    v2, the scopes stored with the user's app password.
 
     Args:
         ctx: MCPServer context object
@@ -461,10 +453,14 @@ def check_scopes(ctx: Context, *required_scopes: str) -> tuple[bool, set[str]]:
     Returns:
         Tuple of (has_all_scopes: bool, missing_scopes: set[str])
 
+    Raises:
+        ProvisioningRequiredError: Under Login Flow v2, if the user has no
+            stored app password.
+
     Example:
         ```python
         async def my_tool(ctx: Context):
-            has_scopes, missing = check_scopes(ctx, "notes.read", "notes.write")
+            has_scopes, missing = await check_scopes(ctx, "notes.read", "notes.write")
             if not has_scopes:
                 # Handle missing scopes
                 ...
@@ -486,6 +482,15 @@ def check_scopes(ctx: Context, *required_scopes: str) -> tuple[bool, set[str]]:
         return True, set()
 
     missing_scopes = required_scopes_set - token_scopes
+
+    stored_scopes = await _stored_scope_layer(ctx, required_scopes)
+    if stored_scopes is None:
+        raise ProvisioningRequiredError(
+            "Nextcloud access not provisioned. "
+            "Please call 'nc_auth_provision_access' first."
+        )
+    if stored_scopes != "all":
+        missing_scopes |= required_scopes_set - set(stored_scopes)
 
     return len(missing_scopes) == 0, missing_scopes
 
@@ -671,6 +676,28 @@ _SCOPE_CACHE_TTL = 300  # 5 minutes
 def invalidate_scope_cache(user_id: str) -> None:
     """Remove cached scopes for a user (call when scopes are updated)."""
     _scope_cache.pop(user_id, None)
+
+
+async def _stored_scope_layer(
+    ctx: Context, required_scopes: Iterable[str]
+) -> list[str] | str | None:
+    """The caller's stored scopes, as :func:`_get_stored_scopes` returns them.
+
+    ``"all"`` (no additional restriction) where this layer does not apply:
+    outside Login Flow v2, and for identity-only scopes.
+    """
+    if not get_settings().enable_login_flow or IDENTITY_ONLY_SCOPES.issuperset(
+        required_scopes
+    ):
+        return "all"
+    from nextcloud_mcp_server.auth.token_utils import (  # noqa: PLC0415
+        extract_user_id_from_token,
+    )
+
+    user_id = await extract_user_id_from_token(ctx)
+    if not user_id or user_id == "default_user":
+        return "all"
+    return await _get_stored_scopes(user_id)
 
 
 async def _get_stored_scopes(user_id: str) -> list[str] | str | None:
