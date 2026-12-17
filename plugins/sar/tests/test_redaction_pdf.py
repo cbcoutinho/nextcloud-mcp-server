@@ -320,3 +320,10 @@ def test_whole_words_leaves_longer_words_alone():
     terms = [RedactTerm(text="Ann")]
     assert len(stage(src, terms).regions) == 4
     assert len(stage(src, terms, whole_words=True).regions) == 2
+
+
+def test_a_term_found_only_inside_longer_words_is_missing():
+    """The export then falls back to its text-only copy rather than keep a hit
+    it left out."""
+    staged = stage(_pdf(["Annual report"]), [RedactTerm(text="Ann")], whole_words=True)
+    assert staged.missing == ["Ann"]

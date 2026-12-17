@@ -153,6 +153,7 @@ _NOT_NAMES = _HONORIFICS | _ROLE_WORDS
 _PRONOUNS = frozenset(
     {"he", "him", "his", "she", "her", "hers", "they", "them", "their", "theirs"}
 )
+_NOT_NAME_TOKENS = _NOT_NAMES | _PRONOUNS
 # Characters with no width, which PDFs printed from a browser hold between the
 # parts of a name or phone number. No pattern here matches across one, so text is
 # searched without them: joiners go, break and direction marks become a space.
@@ -267,7 +268,7 @@ def _tokens(key: str) -> list[str]:
     return [
         t
         for t in key.split()
-        if len(t) >= _MIN_TOKEN_CHARS and t not in _NOT_NAMES | _PRONOUNS
+        if len(t) >= _MIN_TOKEN_CHARS and t not in _NOT_NAME_TOKENS
     ]
 
 

@@ -10,6 +10,7 @@ pymupdf is imported here at module level, so this submodule stays off the core
 import path: ``nextcloud_mcp_sar.redaction`` never imports it eagerly.
 """
 
+import logging
 import re
 from collections import Counter
 from collections.abc import Sequence
@@ -35,6 +36,8 @@ REDACT_IMAGE_PIXELS = 2
 REDACT_IMAGE_REMOVE = 1
 REDACT_LINE_ART_IF_TOUCHED = 2
 REDACT_TEXT_REMOVE = 0
+
+logger = logging.getLogger(__name__)
 
 
 class RedactTerm(BaseModel):
@@ -109,6 +112,7 @@ def _rewrite(doc: pymupdf.Document, pattern: re.Pattern[bytes], to: bytes) -> No
     for xref in {x for page in doc for x in page.get_contents()}.union(forms):
         content, n = pattern.subn(to, doc.xref_stream(xref) or b"")
         if n:
+            logger.debug("Rewrote %d piece(s) of content stream %d", n, xref)
             doc.update_stream(xref, content)
 
 
@@ -141,10 +145,10 @@ def find_text(pdf: bytes, needles: list[str]) -> list[dict[str, Any]]:
 
 def _whole_words(pdf: bytes, regions: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """``regions`` without those that start or end inside a word."""
-    by_page: dict[int, list[dict[str, Any]]] = {}
-    for r in regions:
-        by_page.setdefault(r["page"], []).append(r)
-    inside: set[int] = set()
+    by_page: dict[int, list[tuple[int, dict[str, Any]]]] = {}
+    for i, r in enumerate(regions):
+        by_page.setdefault(r["page"], []).append((i, r))
+    inside: set[int] = set()  # indexes into ``regions``
     with pymupdf_serialized(), open_pdf(pdf) as doc:
         for number, hits in by_page.items():
             page = doc[number - 1]
@@ -154,13 +158,13 @@ def _whole_words(pdf: bytes, regions: list[dict[str, Any]]) -> list[dict[str, An
                 for line in block.get("lines", ())
             ]
             w, h = page.rect.width, page.rect.height
-            for hit in hits:
+            for i, hit in hits:
                 x0, y0, x1, y1 = hit["bbox"]
                 shown = pymupdf.Rect(x0 * w, y0 * h, x1 * w, y1 * h)
                 rect = shown * page.derotation_matrix
                 if any(_cuts_a_word(line, rect) for line in lines):
-                    inside.add(id(hit))
-    return [r for r in regions if id(r) not in inside]
+                    inside.add(i)
+    return [r for i, r in enumerate(regions) if i not in inside]
 
 
 def _cuts_a_word(line: list[dict[str, Any]], rect: pymupdf.Rect) -> bool:
@@ -287,6 +291,8 @@ def stage(
     return Staging(texts, terms, regions, hits, too_broad, short)
 
 
+# "0 0 Td" as a whole operation: the first number starts a token, so it follows
+# whitespace, the start of the stream, or the end of an array, dict or string.
 _NO_STEP = re.compile(rb"(?<![^\s\]>)])[-+]?0*\.?0+\s+[-+]?0*\.?0+\s+Td\b")
 
 
