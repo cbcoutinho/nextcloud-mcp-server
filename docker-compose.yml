@@ -23,7 +23,7 @@ services:
     restart: always
 
   app:
-    image: &nextcloud-image ${NEXTCLOUD_IMAGE:-docker.io/library/nextcloud:33.0.12@sha256:f4a0fdd931e4200a8c02b24e6840d7d3c90ea74e7072e9c9ee920b76be368484}
+    image: &nextcloud-image ${NEXTCLOUD_IMAGE:-docker.io/library/nextcloud:33.0.12@sha256:1438206659a6390734e22dcc4479d40799fae705624657446d431cb4d4e20100}
     restart: always
     ports:
       - 127.0.0.1:8080:80
