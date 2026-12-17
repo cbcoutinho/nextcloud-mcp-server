@@ -13,13 +13,15 @@ import pytest
 from httpx2 import AsyncClient, HTTPStatusError, Request
 from nextcloud_client.sharing import SharingClient
 
+from tests._request_mock import route_send_to_request
+
 pytestmark = pytest.mark.unit
 
 
 @pytest.fixture
 def sharing_client(mocker):
     """SharingClient with a mocked underlying httpx2 client."""
-    mock_http = mocker.AsyncMock(spec=AsyncClient)
+    mock_http = route_send_to_request(mocker.AsyncMock(spec=AsyncClient))
     return SharingClient(mock_http, "testuser")
 
 

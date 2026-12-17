@@ -965,6 +965,9 @@ class ContactsClient(BaseNextcloudClient):
             f"{carddav_path}/{addressbook}",
             content=report_body,
             headers=headers,
+            # Full vCards (photos included) for the whole address book, on
+            # purpose; a partial list would be wrong. Unbounded until paged.
+            max_response_bytes=None,
         )
 
         ns = {"d": "DAV:", "card": "urn:ietf:params:xml:ns:carddav"}

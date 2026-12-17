@@ -22,6 +22,8 @@ from nextcloud_client.webdav import (
     xml_text_problem,
 )
 
+from tests._request_mock import route_send_to_request
+
 pytestmark = pytest.mark.unit
 
 
@@ -86,7 +88,7 @@ _EMPTY_MULTISTATUS = (
 def _client_with_response(mocker, content: bytes = _EMPTY_MULTISTATUS):
     """A WebDAVClient whose principal is already known and whose transport
     returns a canned response for whatever it is asked."""
-    http = mocker.AsyncMock(spec=AsyncClient)
+    http = route_send_to_request(mocker.AsyncMock(spec=AsyncClient))
     response = mocker.Mock()
     response.content = content
     response.status_code = 200

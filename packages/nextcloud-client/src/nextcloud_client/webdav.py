@@ -15,7 +15,7 @@ import anyio
 from httpx2 import HTTPStatusError, RemoteProtocolError, Response
 
 from . import instrumentation
-from .base import BaseNextcloudClient
+from .base import BaseNextcloudClient, ResponseTooLarge, _expected_content_length
 from .dav_urls import encode_dav_path
 
 logger = logging.getLogger(__name__)
@@ -111,33 +111,6 @@ def _read_complete_body(response: Response, label: str) -> bytes:
     content = response.content
     _verify_content_length(response, len(content), label)
     return content
-
-
-def _expected_content_length(response: Response) -> int | None:
-    """The comparable ``Content-Length``, or ``None`` when the check can't apply.
-
-    Returns ``None`` for a compressed response (the header describes the
-    compressed size on the wire, not the decompressed bytes httpx2 hands back --
-    see #1099), a missing header (e.g. ``Transfer-Encoding: chunked``), a
-    malformed one, or a degenerate negative length.
-    """
-    content_encoding = response.headers.get("content-encoding")
-    if content_encoding is not None and content_encoding.lower() != "identity":
-        return None
-    declared = response.headers.get("content-length")
-    if declared is None:
-        return None
-    try:
-        expected = int(declared)
-    except ValueError:
-        # Malformed header — nothing reliable to compare against, so don't
-        # raise spuriously; let the (possibly fine) body through.
-        return None
-    if expected < 0:
-        # Degenerate header (negative length) — can't be a real short-read
-        # signal and would always trip the check below; ignore it.
-        return None
-    return expected
 
 
 def _verify_content_length(response: Response, received: int, label: str) -> None:
@@ -752,7 +725,11 @@ class WebDAVClient(BaseNextcloudClient):
                 )
                 return content, mime_type
 
-            response = await self._make_request("GET", attachment_path)
+            # File content: no buffered-response limit (callers that need one
+            # pass ``max_bytes``, which streams with a cap above).
+            response = await self._make_request(
+                "GET", attachment_path, max_response_bytes=None
+            )
             response.raise_for_status()
 
             content = _read_complete_body(response, filename)
@@ -1077,7 +1054,10 @@ class WebDAVClient(BaseNextcloudClient):
         logger.debug("Reading file: %s", path)
 
         try:
-            response = await self._make_request("GET", webdav_path)
+            # File content: no buffered-response limit (see read_file_capped).
+            response = await self._make_request(
+                "GET", webdav_path, max_response_bytes=None
+            )
             response.raise_for_status()
 
             content = _read_complete_body(response, path)
@@ -1130,6 +1110,8 @@ class WebDAVClient(BaseNextcloudClient):
                 "GET",
                 self._webdav_path(path),
                 headers={"Range": f"bytes={offset}-{offset + length - 1}"},
+                # File content, and a server that ignores Range sends it all.
+                max_response_bytes=None,
             )
         except HTTPStatusError as e:
             if e.response.status_code != 416:
@@ -1176,6 +1158,7 @@ class WebDAVClient(BaseNextcloudClient):
         response = await self._make_request(
             "GET",
             "/core/preview.png",
+            max_response_bytes=None,  # Image content, not a listing.
             params={
                 "file": "/" + path.lstrip("/"),
                 "x": size,
@@ -1710,6 +1693,12 @@ class WebDAVClient(BaseNextcloudClient):
                     limit=page_size,
                     offset=offset,
                 )
+            except ResponseTooLarge:
+                # A page too large to buffer says nothing about offset support,
+                # and the single fetch would be larger still. Never fall back
+                # or return the rows so far: a partial listing would read as
+                # deleted files.
+                raise
             except Exception:
                 # A failure on the very first page is a real error, not a
                 # paging quirk -- surface it. A later page failing means offset

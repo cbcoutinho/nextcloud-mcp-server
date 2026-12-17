@@ -899,6 +899,7 @@ class DeckClient(BaseNextcloudClient):
             "GET",
             f"/apps/deck/api/v1.0/boards/{board_id}/stacks/{stack_id}/cards/{card_id}/attachments/{attachment_id}",
             params={"type": file_type},
+            max_response_bytes=None,  # Raw file content, not a listing.
         )
         return response.content
 
