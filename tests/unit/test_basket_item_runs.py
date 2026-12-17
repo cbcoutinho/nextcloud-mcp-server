@@ -351,3 +351,16 @@ async def test_a_client_that_cannot_show_the_page_is_refused(nc, monkeypatch):
     with pytest.raises(ToolError, match="only from the page"):
         await tool("a model", token)
     assert await tool("page", token) == "changes"
+
+
+async def test_every_run_shows_its_own_failures(nc, monkeypatch):
+    async def run_item(_nc, item, shared):
+        return ItemResult("failed", "cannot open it")
+
+    _register(monkeypatch, run_item)
+    monkeypatch.setattr(store, "MAX_FAILURES_SHOWN", 2)
+    basket_id = await _filled(nc)
+    await _go(nc, basket_id)
+    await _go(nc, basket_id)
+    runs = (await store.get_basket(nc, "w", basket_id)).basket.runs
+    assert [len(r.failures) for r in runs] == [2, 2]

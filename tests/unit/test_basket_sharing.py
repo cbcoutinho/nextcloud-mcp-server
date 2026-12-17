@@ -317,3 +317,17 @@ async def test_a_folder_that_cannot_be_used_makes_no_basket(cloud, folder, statu
     with pytest.raises(WorkflowError, match=why):
         await store.create_basket(owner, "w", "B", {}, folder)
     assert (await store.list_baskets(owner, "w")).baskets == []
+
+
+async def test_a_role_that_is_not_saved_leaves_the_folder_as_it_was(cloud, monkeypatch):
+    basket_id = await _make(cloud)
+    owner = cloud.user("owner")
+    await access.share_basket(owner, "w", basket_id, "m", "user", "viewer")
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError("database gone")
+
+    monkeypatch.setattr(store, "change_and_show", fail)
+    with pytest.raises(RuntimeError):
+        await access.share_basket(owner, "w", basket_id, "m", "user", "editor")
+    assert [s["permissions"] for s in cloud.shares.values()] == [1]

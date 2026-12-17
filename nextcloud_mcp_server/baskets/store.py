@@ -199,9 +199,13 @@ async def _load(
         counts.setdefault(run_n, {})[outcome] = count
     failures: dict[int, list[dict[str, str]]] = {}
     for run_n, doc_type, doc_id, detail in await rows(
-        "SELECT run_n, doc_type, doc_id, detail FROM basket_outcomes "
-        "WHERE basket_id = ? AND outcome = 'failed' ORDER BY run_n DESC, doc_id"
-        + ("" if limit is None else f" LIMIT {MAX_FAILURES_SHOWN}"),
+        # Capped per run, so an older run's failures are not crowded out.
+        "SELECT run_n, doc_type, doc_id, detail FROM ("
+        "SELECT run_n, doc_type, doc_id, detail, ROW_NUMBER() OVER "
+        "(PARTITION BY run_n ORDER BY doc_id) AS k FROM basket_outcomes "
+        "WHERE basket_id = ? AND outcome = 'failed') AS f"
+        + ("" if limit is None else f" WHERE k <= {MAX_FAILURES_SHOWN}")
+        + " ORDER BY run_n DESC, doc_id",
         basket_id,
     ):
         failures.setdefault(run_n, []).append(

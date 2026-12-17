@@ -185,17 +185,17 @@ def _event(nc: NextcloudClient, b: Basket, note: str) -> BasketEvent:
 
 async def _share_id(
     basket_id: int, member_type: MemberType, member: str
-) -> tuple[bool, str | None]:
-    """Whether they are a member, and the folder share made for them."""
+) -> tuple[bool, str | None, str | None]:
+    """Whether they are a member, the folder share made for them, and their role."""
     async with (await store.open_storage()).acquire() as db:
         row = await (
             await db.execute(
-                "SELECT share_id FROM basket_members WHERE basket_id = ? "
+                "SELECT share_id, role FROM basket_members WHERE basket_id = ? "
                 "AND principal_type = ? AND principal_id = ?",
                 (basket_id, member_type, member),
             )
         ).fetchone()
-    return (False, None) if row is None else (True, row[0])
+    return (False, None, None) if row is None else (True, row[0], row[1])
 
 
 async def _unshare_folder(nc: NextcloudClient, share_id: str) -> None:
@@ -251,7 +251,7 @@ async def share_basket(
     member = member.strip()
     if not member or (member_type == "user" and member == owner[0]):
         raise WorkflowError("name someone other than the owner")
-    was_member, share_id = await _share_id(basket_id, member_type, member)
+    was_member, share_id, old_role = await _share_id(basket_id, member_type, member)
     made: str | None = None
     if path := await output_folder(nc, workflow, basket_id, "owner"):
         share = await _share_folder(
@@ -286,6 +286,10 @@ async def share_basket(
         # Never leave the folder open to someone who is not a member.
         if made is not None:
             await _unshare_folder(nc, made)
+        elif share_id is not None and old_role in _PERMISSIONS and old_role != role:
+            # The share kept its id but got the new role's permissions: give the
+            # old ones back, so folder and membership agree.
+            await nc.sharing.update_share(int(share_id), _PERMISSIONS[old_role])
         raise
 
 
@@ -299,7 +303,7 @@ async def unshare_basket(
     """Take a member off the basket and stop sharing its output folder with
     them."""
     await authorize(nc, workflow, basket_id, "owner")
-    was_member, share_id = await _share_id(basket_id, member_type, member)
+    was_member, share_id, _ = await _share_id(basket_id, member_type, member)
     if not was_member:
         raise WorkflowError(f"{member!r} is not a member")
     if share_id is not None:
