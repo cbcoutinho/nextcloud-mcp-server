@@ -28,6 +28,7 @@ from nextcloud_mcp_server.api.management import (
     _parse_int_param,
     _sanitize_error_for_client,
     _validate_query_string,
+    search_scope_refusal,
     select_search_algorithm,
     supported_search_types,
     validate_token_and_get_user,
@@ -432,7 +433,7 @@ async def unified_search(request: Request) -> JSONResponse:
 
     # Validate OAuth token and extract user
     try:
-        user_id, _validated = await validate_token_and_get_user(request)
+        user_id, validated = await validate_token_and_get_user(request)
     except Exception as e:
         logger.warning("Unauthorized access to /api/v1/search: %s", e)
         return JSONResponse(
@@ -442,6 +443,8 @@ async def unified_search(request: Request) -> JSONResponse:
             },
             status_code=401,
         )
+    if refusal := await search_scope_refusal(request, user_id, validated):
+        return refusal
 
     # Bound before the try so the error-path metric can label the request even
     # when parsing is what failed. Reading them out of locals() in the handler
@@ -972,7 +975,7 @@ async def vector_search(request: Request) -> JSONResponse:
 
     # Validate OAuth token and extract user
     try:
-        user_id, _validated = await validate_token_and_get_user(request)
+        user_id, validated = await validate_token_and_get_user(request)
     except Exception as e:
         logger.warning("Unauthorized access to /api/v1/vector-viz/search: %s", e)
         return JSONResponse(
@@ -982,6 +985,8 @@ async def vector_search(request: Request) -> JSONResponse:
             },
             status_code=401,
         )
+    if refusal := await search_scope_refusal(request, user_id, validated):
+        return refusal
 
     # Bound before the try so the error-path metric can label the request even
     # when parsing is what failed — same reason as unified_search.
@@ -1378,6 +1383,8 @@ async def get_chunk_context(request: Request) -> JSONResponse:
             },
             status_code=401,
         )
+    if refusal := await search_scope_refusal(request, user_id, validated):
+        return refusal
 
     try:
         # Get query parameters
