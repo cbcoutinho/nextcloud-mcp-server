@@ -18,6 +18,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 import anyio
+from nextcloud_client import NextcloudClient
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -51,7 +52,10 @@ from nextcloud_mcp_server.search.access_filter import (
     normalize_path_prefixes,
     resolve_prefix_folder_ids,
 )
-from nextcloud_mcp_server.search.algorithms import QueryEmbeddingUnavailable
+from nextcloud_mcp_server.search.algorithms import (
+    QueryEmbeddingUnavailable,
+    SearchResult,
+)
 from nextcloud_mcp_server.search.context import (
     get_chunk_bbox_and_page_from_qdrant,
     get_chunk_with_context,
@@ -82,6 +86,8 @@ from nextcloud_mcp_server.utils.validation import (
     is_valid_nextcloud_doc_id,
     parse_modified_timestamp,
 )
+from nextcloud_mcp_server.vector.collective_content import COLLECTIVE_ID_KEY
+from nextcloud_mcp_server.vector.collective_resolver import resolve_collective_id
 from nextcloud_mcp_server.vector.oauth_sync import (
     NotProvisionedError,
     get_user_client_basic_auth,
@@ -1301,6 +1307,38 @@ async def vector_search(request: Request) -> JSONResponse:
         )
 
 
+async def _tag_policy_withholds(
+    nc_client: NextcloudClient, user_id: str, doc_type: str, doc_id: str
+) -> bool:
+    """Whether ``EXCLUDED_TAGS`` / ``ALLOWED_TAGS`` keep this text from the caller.
+
+    Chunk text comes from the index, which can still hold a document that was
+    tagged after it was indexed. Runs the check search results get, without
+    evicting anything, and only while a tag policy is set.
+    """
+    # Lazy import: same import cycle as in search.verification.
+    from nextcloud_mcp_server.server.tag_exclusion import (  # noqa: PLC0415
+        tag_policy_configured,
+    )
+
+    if doc_type not in ("file", "collective_page") or not tag_policy_configured():
+        return False
+    metadata = None
+    if doc_type == "collective_page":
+        collective_id = await resolve_collective_id(nc_client, user_id, doc_id, None)
+        metadata = {COLLECTIVE_ID_KEY: collective_id}
+    probe = SearchResult(
+        id=doc_id,
+        doc_type=doc_type,
+        title="",
+        excerpt="",
+        score=0.0,
+        metadata=metadata,
+    )
+    kept, _ = await verify_search_results(nc_client, [probe], evict_on_missing=False)
+    return not kept
+
+
 async def get_chunk_context(request: Request) -> JSONResponse:
     """GET /api/v1/chunk-context - Fetch chunk text with context.
 
@@ -1422,22 +1460,26 @@ async def get_chunk_context(request: Request) -> JSONResponse:
             )
 
         async with nc_client:
-            # Expand to owners who shared content with the caller so the cached
-            # chunk lookup can resolve cross-user SHARED FILES (gated per-file
-            # inside get_chunk_with_context). Same expansion as the search path.
-            accessible_owners = await list_accessible_owners(nc_client.sharing, user_id)
-            chunk_context = await get_chunk_with_context(
-                nc_client=nc_client,
-                user_id=user_id,
-                doc_id=doc_id,
-                doc_type=doc_type,
-                chunk_start=start,
-                chunk_end=end,
-                chunk_index=chunk_index,
-                total_chunks=total_chunks,
-                context_chars=context_chars,
-                accessible_owners=accessible_owners,
-            )
+            chunk_context = None
+            if not await _tag_policy_withholds(nc_client, user_id, doc_type, doc_id):
+                # Expand to owners who shared content with the caller so the cached
+                # chunk lookup can resolve cross-user SHARED FILES (gated per-file
+                # inside get_chunk_with_context). Same expansion as the search path.
+                accessible_owners = await list_accessible_owners(
+                    nc_client.sharing, user_id
+                )
+                chunk_context = await get_chunk_with_context(
+                    nc_client=nc_client,
+                    user_id=user_id,
+                    doc_id=doc_id,
+                    doc_type=doc_type,
+                    chunk_start=start,
+                    chunk_end=end,
+                    chunk_index=chunk_index,
+                    total_chunks=total_chunks,
+                    context_chars=context_chars,
+                    accessible_owners=accessible_owners,
+                )
 
         if chunk_context is None:
             return JSONResponse(

@@ -2150,8 +2150,8 @@ Nothing is cached between calls yet; caching may be added in a future release.
 
 `EXCLUDED_TAGS` covers the WebDAV file tools, download and the
 `nc://Files` resource, image and whiteboard tools, activity, the document
-viewer, Collectives pages (see *Collectives pages* above), Photos albums and
-semantic search.
+viewer, Collectives pages (see *Collectives pages* above), Photos albums,
+semantic search and the chunk text served by `GET /api/v1/chunk-context`.
 `ALLOWED_TAGS` covers the same surface plus the sharing tools. Neither covers Notes (including a shared note read
 through WebDAV), Deck, Mail or Collectives attachments, Talk, Calendar,
 Contacts or other ID-based app tools: they do not go through file paths.
@@ -2238,8 +2238,9 @@ Collectives tags.
   refuse a path outside the allowlist, `nc_share_list` drops such shares, and
   `nc_share_get`, `nc_share_update` and `nc_share_delete` answer as for an
   unknown share.
-- **Semantic search.** The scanner indexes only allowed files. If the
-  allowlist lookup fails, that scan pass indexes no files and evicts nothing.
+- **Semantic search.** The scanner and webhook-triggered indexing index only
+  allowed files. If the allowlist lookup fails, that scan pass or webhook event
+  indexes no files and evicts nothing.
   Verify-on-read withholds file results outside the allowlist, and every file
   result when the lookup fails, without evicting them. Changing the list
   leaves already-indexed points in place until verify-on-read hides them and
