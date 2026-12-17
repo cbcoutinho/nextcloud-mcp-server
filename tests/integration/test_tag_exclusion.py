@@ -27,6 +27,7 @@ client instead.
 
 import logging
 import uuid
+from dataclasses import replace
 from types import SimpleNamespace
 
 import httpx2
@@ -35,6 +36,8 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from nextcloud_client import NextcloudClient
 
+from nextcloud_mcp_server.api.visualization import _tag_policy_withholds
+from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.server.tag_exclusion import (
     get_excluded_file_paths,
     is_path_excluded,
@@ -383,3 +386,54 @@ async def test_subtree_ops_refuse_folder_holding_excluded_entries(
         source_path=env["untagged_file"], destination_path=sibling_copy, ctx=ctx
     )
     assert result.success
+
+
+async def test_chunk_text_of_a_twice_mounted_excluded_file_is_withheld(
+    excluded_tag_environment, nc_client: NextcloudClient, bob_client, mocker
+):
+    """The check behind ``GET /api/v1/chunk-context``, for a recipient who got
+    one file twice: inside a shared folder and as a share of its own. Nextcloud
+    lists both paths, and an excluded folder at one of them withholds the text."""
+    env = excluded_tag_environment
+    # text/plain is indexable; the index tag sits on the file itself.
+    index_tag = await nc_client.webdav.get_or_create_tag(
+        name=f"mcp-index-{uuid.uuid4().hex[:8]}", user_visible=True
+    )
+    child = await nc_client.webdav.get_file_info(env["tagged_dir_child"])
+    assert child is not None
+    await nc_client.webdav.assign_tag_to_file(child["id"], index_tag["id"])
+    shares = [
+        await nc_client.sharing.create_share(
+            path=f"/{path}", share_with="bob", share_type=0, permissions=1
+        )
+        for path in (env["tagged_dir"], env["tagged_dir_child"])
+    ]
+    try:
+        rows = await bob_client.webdav.find_files_by_ids([int(child["id"])])
+        assert len(rows) == 2, rows
+
+        mocker.patch(
+            "nextcloud_mcp_server.search.verification.get_settings",
+            return_value=replace(
+                get_settings(),
+                vector_sync_tag=index_tag["name"],
+                vector_sync_keyword_tag="",
+            ),
+        )
+
+        async def withheld(excluded_tags: str) -> bool:
+            mocker.patch(
+                f"{TE}.get_settings",
+                return_value=SimpleNamespace(
+                    allowed_tags="", excluded_tags=excluded_tags
+                ),
+            )
+            return await _tag_policy_withholds(
+                bob_client, "bob", "file", str(child["id"])
+            )
+
+        assert await withheld(env["tag_name"]) is True
+        assert await withheld(f"unused-{uuid.uuid4().hex[:8]}") is False
+    finally:
+        for share in shares:
+            await nc_client.sharing.delete_share(int(share["id"]))

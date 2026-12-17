@@ -31,8 +31,12 @@ def stub(mocker):
     fetch = mocker.patch.object(
         rv, "fetch_document_text", mocker.AsyncMock(return_value=NOTE)
     )
-    mocker.patch.object(rv, "check_scopes", return_value=(True, set()))
-    mocker.patch.object(apps_registry, "check_scopes", return_value=(True, set()))
+    mocker.patch.object(
+        rv, "check_scopes", mocker.AsyncMock(return_value=(True, set()))
+    )
+    mocker.patch.object(
+        apps_registry, "check_scopes", mocker.AsyncMock(return_value=(True, set()))
+    )
     mocker.patch.object(rv, "browser_base", return_value="https://nc.example")
     return SimpleNamespace(client=client, fetch=fetch)
 

@@ -841,6 +841,42 @@ async def test_verify_files_excluded_path_drops(mocker):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("tagged", ["directly", "through a folder"])
+@pytest.mark.parametrize(
+    "paths", [("Docs/a.pdf", "hr/a.pdf"), ("hr/a.pdf", "Docs/a.pdf")]
+)
+async def test_verify_files_any_excluded_path_drops(mocker, tagged, paths):
+    """A file mounted at two paths is dropped when either is excluded."""
+    _patch_excluded(mocker, {"hr"})
+    item = (
+        _tagged_file(100, "/Docs/a.pdf")
+        if tagged == "directly"
+        else _tagged_folder("/Docs")
+    )
+    client = _file_client(
+        mocker, tagged=[item], in_tree=[_tree_row(100, p) for p in paths]
+    )
+
+    assert (
+        await _verify_files(client, [_make_result(100, doc_type="file")], _sem())
+        == set()
+    )
+
+
+@pytest.mark.unit
+async def test_verify_files_path_lookup_failure_keeps_the_known_exclusion(mocker):
+    _patch_excluded(mocker, {"hr"})
+    client = _file_client(
+        mocker,
+        tagged=[_tagged_file(100, "/hr/a.pdf"), _tagged_file(200, "/Docs/b.pdf")],
+    )
+    client.webdav.find_files_by_ids.side_effect = RuntimeError("down")
+
+    results = [_make_result(i, doc_type="file") for i in (100, 200)]
+    assert await _verify_files(client, results, _sem()) == {"200"}
+
+
+@pytest.mark.unit
 async def test_verify_files_tag_fetch_failure_keeps_all(mocker):
     """If the tag REPORT itself fails, keep every file result (fail-open) —
     never silently shrink results on a backend blip.

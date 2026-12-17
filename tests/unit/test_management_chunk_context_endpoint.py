@@ -62,7 +62,7 @@ class TestChunkContextParameterValidation:
         with patch(
             "nextcloud_mcp_server.api.visualization.validate_token_and_get_user",
             new_callable=AsyncMock,
-            return_value=("testuser", True),
+            return_value=("testuser", {}),
         ):
             app = create_test_app()
             client = TestClient(app)
@@ -80,7 +80,7 @@ class TestChunkContextParameterValidation:
         with patch(
             "nextcloud_mcp_server.api.visualization.validate_token_and_get_user",
             new_callable=AsyncMock,
-            return_value=("testuser", True),
+            return_value=("testuser", {}),
         ):
             app = create_test_app()
             client = TestClient(app)
@@ -97,7 +97,7 @@ class TestChunkContextParameterValidation:
         with patch(
             "nextcloud_mcp_server.api.visualization.validate_token_and_get_user",
             new_callable=AsyncMock,
-            return_value=("testuser", True),
+            return_value=("testuser", {}),
         ):
             app = create_test_app()
             client = TestClient(app)
@@ -164,7 +164,7 @@ class TestChunkContextCredentialPath:
             patch(
                 "nextcloud_mcp_server.api.visualization.validate_token_and_get_user",
                 new_callable=AsyncMock,
-                return_value=("testuser", True),
+                return_value=("testuser", {}),
             ),
             patch(
                 "nextcloud_mcp_server.api.visualization.get_user_client_basic_auth",
@@ -204,7 +204,7 @@ class TestChunkContextCredentialPath:
             patch(
                 "nextcloud_mcp_server.api.visualization.validate_token_and_get_user",
                 new_callable=AsyncMock,
-                return_value=("testuser", True),
+                return_value=("testuser", {}),
             ),
             patch(
                 "nextcloud_mcp_server.api.visualization.get_user_client_basic_auth",
@@ -234,7 +234,7 @@ class TestChunkContextCredentialPath:
             patch(
                 "nextcloud_mcp_server.api.visualization.validate_token_and_get_user",
                 new_callable=AsyncMock,
-                return_value=("testuser", True),
+                return_value=("testuser", {}),
             ),
             patch(
                 "nextcloud_mcp_server.api.visualization.get_user_client_basic_auth",
@@ -272,7 +272,7 @@ class TestChunkContextCredentialPath:
             patch(
                 "nextcloud_mcp_server.api.visualization.validate_token_and_get_user",
                 new_callable=AsyncMock,
-                return_value=("testuser", True),
+                return_value=("testuser", {}),
             ),
             patch(
                 "nextcloud_mcp_server.api.visualization.get_user_client_basic_auth",
@@ -320,7 +320,7 @@ class TestChunkContextParameterForwarding:
             patch(
                 "nextcloud_mcp_server.api.visualization.validate_token_and_get_user",
                 new_callable=AsyncMock,
-                return_value=("testuser", True),
+                return_value=("testuser", {}),
             ),
             patch(
                 "nextcloud_mcp_server.api.visualization.get_user_client_basic_auth",
@@ -361,7 +361,7 @@ class TestChunkContextConfigErrors:
         with patch(
             "nextcloud_mcp_server.api.visualization.validate_token_and_get_user",
             new_callable=AsyncMock,
-            return_value=("testuser", True),
+            return_value=("testuser", {}),
         ):
             app = create_test_app()
             app.state.oauth_context = {"config": {"nextcloud_host": ""}}
@@ -372,3 +372,75 @@ class TestChunkContextConfigErrors:
             )
             # Handler wraps ValueError via _sanitize_error_for_client → 500
             assert response.status_code == 500
+
+
+class TestChunkContextTagPolicy:
+    """EXCLUDED_TAGS / ALLOWED_TAGS also cover text already in the index."""
+
+    @pytest.fixture
+    def fetch(self, mocker):
+        """GET a chunk; ``kept`` is whether verification keeps the document."""
+        api = "nextcloud_mcp_server.api.visualization"
+        mocker.patch(
+            f"{api}.validate_token_and_get_user",
+            AsyncMock(return_value=("testuser", {})),
+        )
+        mocker.patch(
+            f"{api}.get_user_client_basic_auth",
+            AsyncMock(return_value=_make_mock_nc_client()),
+        )
+        mocker.patch(f"{api}.list_accessible_owners", AsyncMock(return_value=[]))
+        mocker.patch(
+            f"{api}.get_chunk_bbox_and_page_from_qdrant",
+            AsyncMock(return_value=(None, None)),
+        )
+        mocker.patch(f"{api}.resolve_collective_id", AsyncMock(return_value=3))
+        chunk = mocker.patch(
+            f"{api}.get_chunk_with_context",
+            AsyncMock(return_value=_make_mock_chunk_context()),
+        )
+        verify = mocker.patch(f"{api}.verify_search_results")
+        configured = mocker.patch(
+            "nextcloud_mcp_server.server.tag_exclusion.tag_policy_configured"
+        )
+
+        def _fetch(doc_type: str, *, kept: bool, policy: bool = True):
+            configured.return_value = policy
+
+            async def _verify(_client, results, **_kwargs):
+                return (results if kept else []), 0
+
+            verify.side_effect = _verify
+            response = TestClient(create_test_app()).get(
+                f"/api/v1/chunk-context?doc_type={doc_type}&doc_id=42&start=0&end=5",
+                headers={"Authorization": "Bearer test-token"},
+            )
+            return response, chunk, verify
+
+        return _fetch
+
+    @pytest.mark.parametrize("doc_type", ["file", "collective_page"])
+    def test_denied_document_is_not_served(self, fetch, doc_type):
+        response, chunk, verify = fetch(doc_type, kept=False)
+
+        assert response.status_code == 404
+        assert "chunk_text" not in response.json()
+        chunk.assert_not_awaited()
+        assert verify.call_args.kwargs == {"evict_on_missing": False}
+
+    @pytest.mark.parametrize("doc_type", ["file", "collective_page"])
+    def test_permitted_document_is_served(self, fetch, doc_type):
+        response, _, verify = fetch(doc_type, kept=True)
+
+        assert response.status_code == 200
+        (probe,) = verify.call_args.args[1]
+        assert (probe.id, probe.doc_type) == ("42", doc_type)
+        expected = {"collective_id": 3} if doc_type == "collective_page" else None
+        assert probe.metadata == expected
+
+    @pytest.mark.parametrize(("doc_type", "policy"), [("file", False), ("note", True)])
+    def test_no_lookup_when_the_policy_does_not_apply(self, fetch, doc_type, policy):
+        response, _, verify = fetch(doc_type, kept=False, policy=policy)
+
+        assert response.status_code == 200
+        verify.assert_not_called()

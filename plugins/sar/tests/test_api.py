@@ -61,6 +61,13 @@ def _client() -> TestClient:
     return TestClient(app)
 
 
+@pytest.fixture(autouse=True)
+def no_stored_restriction():
+    """An app password with no scope list, so the token alone decides."""
+    with patch(f"{_AUTH}._get_stored_scopes", AsyncMock(return_value="all")):
+        yield
+
+
 @pytest.fixture
 def nc():
     """Authenticated as "dpo", with a background client per request."""

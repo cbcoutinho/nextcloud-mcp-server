@@ -18,6 +18,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 import anyio
+from nextcloud_client import NextcloudClient
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -27,6 +28,7 @@ from nextcloud_mcp_server.api.management import (
     _parse_int_param,
     _sanitize_error_for_client,
     _validate_query_string,
+    search_scope_refusal,
     select_search_algorithm,
     supported_search_types,
     validate_token_and_get_user,
@@ -51,7 +53,10 @@ from nextcloud_mcp_server.search.access_filter import (
     normalize_path_prefixes,
     resolve_prefix_folder_ids,
 )
-from nextcloud_mcp_server.search.algorithms import QueryEmbeddingUnavailable
+from nextcloud_mcp_server.search.algorithms import (
+    QueryEmbeddingUnavailable,
+    SearchResult,
+)
 from nextcloud_mcp_server.search.context import (
     get_chunk_bbox_and_page_from_qdrant,
     get_chunk_with_context,
@@ -82,6 +87,8 @@ from nextcloud_mcp_server.utils.validation import (
     is_valid_nextcloud_doc_id,
     parse_modified_timestamp,
 )
+from nextcloud_mcp_server.vector.collective_content import COLLECTIVE_ID_KEY
+from nextcloud_mcp_server.vector.collective_resolver import resolve_collective_id
 from nextcloud_mcp_server.vector.oauth_sync import (
     NotProvisionedError,
     get_user_client_basic_auth,
@@ -91,6 +98,9 @@ from nextcloud_mcp_server.vector.visualization import compute_pca_coordinates
 logger = logging.getLogger(__name__)
 
 _NEXTCLOUD_HOST_NOT_CONFIGURED = "Nextcloud host not configured"
+
+# The doc types EXCLUDED_TAGS / ALLOWED_TAGS cover.
+_TAG_POLICY_DOC_TYPES = ("file", "collective_page")
 
 
 @functools.cache
@@ -304,6 +314,11 @@ async def _search_with_acl(
     Raises:
         ValueError: If the Nextcloud host is not configured.
     """
+    # Lazy import: same import cycle as in search.verification.
+    from nextcloud_mcp_server.server.tag_exclusion import (  # noqa: PLC0415
+        tag_policy_configured,
+    )
+
     oauth_ctx = request.app.state.oauth_context
     nextcloud_host = oauth_ctx.get("config", {}).get("nextcloud_host", "")
     if not nextcloud_host:
@@ -327,6 +342,10 @@ async def _search_with_acl(
             )
         results = await execute(None, None)
         record_search_stage("http", "retrieve", anyio.current_time() - retrieve_start)
+        # No client to resolve EXCLUDED_TAGS / ALLOWED_TAGS with, so fail closed
+        # for the types they cover.
+        if tag_policy_configured():
+            results = [r for r in results if r.doc_type not in _TAG_POLICY_DOC_TYPES]
     else:
         async with nc_client:
             # Expand to owners who shared content with the caller (same as the
@@ -414,7 +433,7 @@ async def unified_search(request: Request) -> JSONResponse:
 
     # Validate OAuth token and extract user
     try:
-        user_id, _validated = await validate_token_and_get_user(request)
+        user_id, validated = await validate_token_and_get_user(request)
     except Exception as e:
         logger.warning("Unauthorized access to /api/v1/search: %s", e)
         return JSONResponse(
@@ -424,6 +443,8 @@ async def unified_search(request: Request) -> JSONResponse:
             },
             status_code=401,
         )
+    if refusal := await search_scope_refusal(request, user_id, validated):
+        return refusal
 
     # Bound before the try so the error-path metric can label the request even
     # when parsing is what failed. Reading them out of locals() in the handler
@@ -954,7 +975,7 @@ async def vector_search(request: Request) -> JSONResponse:
 
     # Validate OAuth token and extract user
     try:
-        user_id, _validated = await validate_token_and_get_user(request)
+        user_id, validated = await validate_token_and_get_user(request)
     except Exception as e:
         logger.warning("Unauthorized access to /api/v1/vector-viz/search: %s", e)
         return JSONResponse(
@@ -964,6 +985,8 @@ async def vector_search(request: Request) -> JSONResponse:
             },
             status_code=401,
         )
+    if refusal := await search_scope_refusal(request, user_id, validated):
+        return refusal
 
     # Bound before the try so the error-path metric can label the request even
     # when parsing is what failed — same reason as unified_search.
@@ -1301,6 +1324,38 @@ async def vector_search(request: Request) -> JSONResponse:
         )
 
 
+async def _tag_policy_withholds(
+    nc_client: NextcloudClient, user_id: str, doc_type: str, doc_id: str
+) -> bool:
+    """Whether ``EXCLUDED_TAGS`` / ``ALLOWED_TAGS`` keep this text from the caller.
+
+    Chunk text comes from the index, which can still hold a document that was
+    tagged after it was indexed. Runs the check search results get, without
+    evicting anything, and only while a tag policy is set.
+    """
+    # Lazy import: same import cycle as in search.verification.
+    from nextcloud_mcp_server.server.tag_exclusion import (  # noqa: PLC0415
+        tag_policy_configured,
+    )
+
+    if doc_type not in _TAG_POLICY_DOC_TYPES or not tag_policy_configured():
+        return False
+    metadata = None
+    if doc_type == "collective_page":
+        collective_id = await resolve_collective_id(nc_client, user_id, doc_id, None)
+        metadata = {COLLECTIVE_ID_KEY: collective_id}
+    probe = SearchResult(
+        id=doc_id,
+        doc_type=doc_type,
+        title="",
+        excerpt="",
+        score=0.0,
+        metadata=metadata,
+    )
+    kept, _ = await verify_search_results(nc_client, [probe], evict_on_missing=False)
+    return not kept
+
+
 async def get_chunk_context(request: Request) -> JSONResponse:
     """GET /api/v1/chunk-context - Fetch chunk text with context.
 
@@ -1328,6 +1383,8 @@ async def get_chunk_context(request: Request) -> JSONResponse:
             },
             status_code=401,
         )
+    if refusal := await search_scope_refusal(request, user_id, validated):
+        return refusal
 
     try:
         # Get query parameters
@@ -1422,22 +1479,26 @@ async def get_chunk_context(request: Request) -> JSONResponse:
             )
 
         async with nc_client:
-            # Expand to owners who shared content with the caller so the cached
-            # chunk lookup can resolve cross-user SHARED FILES (gated per-file
-            # inside get_chunk_with_context). Same expansion as the search path.
-            accessible_owners = await list_accessible_owners(nc_client.sharing, user_id)
-            chunk_context = await get_chunk_with_context(
-                nc_client=nc_client,
-                user_id=user_id,
-                doc_id=doc_id,
-                doc_type=doc_type,
-                chunk_start=start,
-                chunk_end=end,
-                chunk_index=chunk_index,
-                total_chunks=total_chunks,
-                context_chars=context_chars,
-                accessible_owners=accessible_owners,
-            )
+            chunk_context = None
+            if not await _tag_policy_withholds(nc_client, user_id, doc_type, doc_id):
+                # Expand to owners who shared content with the caller so the cached
+                # chunk lookup can resolve cross-user SHARED FILES (gated per-file
+                # inside get_chunk_with_context). Same expansion as the search path.
+                accessible_owners = await list_accessible_owners(
+                    nc_client.sharing, user_id
+                )
+                chunk_context = await get_chunk_with_context(
+                    nc_client=nc_client,
+                    user_id=user_id,
+                    doc_id=doc_id,
+                    doc_type=doc_type,
+                    chunk_start=start,
+                    chunk_end=end,
+                    chunk_index=chunk_index,
+                    total_chunks=total_chunks,
+                    context_chars=context_chars,
+                    accessible_owners=accessible_owners,
+                )
 
         if chunk_context is None:
             return JSONResponse(

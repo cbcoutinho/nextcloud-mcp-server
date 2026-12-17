@@ -1,8 +1,11 @@
 """Unit test configuration — shared fixtures for all unit tests."""
 
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
+
+from nextcloud_mcp_server.api import management
 
 # Re-export the parametrized storage backend fixture so it's auto-discovered
 # by every unit test that names it as a parameter, without each test module
@@ -86,3 +89,10 @@ def _reload_dynaconf_after_test(_dynaconf_baseline: dict):
     # clear the settings caches too or a cached value leaks into later tests.
     _config._clear_settings_caches()
     _config._bg_ops_advisories_logged = False
+
+
+@pytest.fixture(autouse=True)
+def _no_stored_scope_restriction(monkeypatch):
+    """HTTP routes see no stored app-password scopes, so no test reads the
+    developer's token database. Scope tests patch the lookup themselves."""
+    monkeypatch.setattr(management, "_get_stored_scopes", AsyncMock(return_value="all"))

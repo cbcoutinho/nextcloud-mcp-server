@@ -429,6 +429,8 @@ Widening a client re-prompts affected users at their next authorize, but existin
 
 This distinction decides where a denial is fixed. A missing **stored** scope is fixed with `nc_auth_update_scopes`; a missing **token** scope cannot be — that needs the OIDC client's allowed scopes widened (admin) or the user's consent updated, followed by re-authorization.
 
+The HTTP search routes (`/api/v1/search`, `/api/v1/vector-viz/search`, `/api/v1/chunk-context`) apply layer 2 as well: an explicit stored list without `semantic.read` gets a 403. A token without `semantic.read` is still accepted there and only logged, because released Astrolabe versions do not request it. A later version will refuse it.
+
 When a client calls `list_tools`, the server returns only tools the user's **token** covers (dynamic tool filtering). When a client calls a tool whose scope is missing at either layer, the server returns:
 
 ```http
