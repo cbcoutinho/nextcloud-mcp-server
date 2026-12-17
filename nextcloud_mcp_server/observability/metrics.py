@@ -1926,7 +1926,8 @@ def record_ingest_dropped(reason: str) -> None:
             admin) | ``collective_unresolved`` (a Collectives page whose
             collective could not be found) | ``tag_policy_denied`` (a
             Collectives page EXCLUDED_TAGS / ALLOWED_TAGS deny) |
-            ``tag_policy_unavailable`` (that policy could not be resolved).
+            ``tag_policy_unavailable`` (that policy could not be resolved, for a
+            Collectives page or a file from a webhook).
     """
     vector_ingest_dropped_total.labels(reason=reason).inc()
 

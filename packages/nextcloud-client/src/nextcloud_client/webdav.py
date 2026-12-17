@@ -187,6 +187,7 @@ WEBDAV_SEARCH_MAX_RESULTS = 50000
 # ids OR-ed into one ``find_files_by_ids`` SEARCH. A search page verifies at most
 # a few hundred files, so this is usually a single request.
 FILE_ID_BATCH = 100
+FILE_ID_HEADROOM = 8
 
 
 def _reject_path_traversal(path: str) -> str:
@@ -2282,8 +2283,9 @@ class WebDAVClient(BaseNextcloudClient):
                 for file_id in batch
             )
             # Headroom over len(batch): a file mounted at two paths (shared to
-            # the user twice) returns one row per path.
-            limit = 2 * len(batch)
+            # the user twice) returns one row per path. The constant is for small
+            # batches: a lone id with two paths must not fill the page.
+            limit = 2 * len(batch) + FILE_ID_HEADROOM
             page = await self.search_files(
                 scope="",
                 where_conditions=matches

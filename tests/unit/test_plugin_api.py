@@ -148,6 +148,7 @@ EXPORTED = {
     "page_image_coverage",
     "plugin_setting",
     "pymupdf_serialized",
+    "tag_policy_withholds",
     "register_view",
     "require_scopes",
     "resolve_background_client",

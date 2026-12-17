@@ -4,8 +4,11 @@ This conftest.py provides hooks and fixtures specific to integration tests.
 """
 
 import logging
+import os
 
 import pytest
+from httpx2 import BasicAuth
+from nextcloud_client import NextcloudClient
 
 logger = logging.getLogger(__name__)
 
@@ -103,3 +106,18 @@ async def reset_all_singletons():
     ) = originals["vector_sync_state"]
     tracing_module._tracer = originals["tracer"]
     client_registry_module._registry = originals["registry"]
+
+
+@pytest.fixture
+async def bob_client(test_users_setup):
+    password = test_users_setup["bob"]["password"]
+    client = NextcloudClient(
+        base_url=os.environ["NEXTCLOUD_HOST"],
+        username="bob",
+        auth=BasicAuth("bob", password),
+        password=password,
+    )
+    try:
+        yield client
+    finally:
+        await client._client.aclose()

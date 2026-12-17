@@ -19,7 +19,7 @@ from unittest.mock import AsyncMock
 
 import httpx2
 import pytest
-from nextcloud_client.webdav import FILE_ID_BATCH, WebDAVClient
+from nextcloud_client.webdav import FILE_ID_BATCH, FILE_ID_HEADROOM, WebDAVClient
 
 pytestmark = pytest.mark.unit
 
@@ -209,7 +209,7 @@ async def test_find_files_by_ids_batches_and_ors_the_ids(mocker):
     first, second = (c.kwargs for c in client.search_files.await_args_list)
     assert first["where_conditions"].startswith("<d:or>")
     assert first["where_conditions"].count("<oc:fileid/>") == FILE_ID_BATCH
-    assert first["limit"] == 2 * FILE_ID_BATCH
+    assert first["limit"] == 2 * FILE_ID_BATCH + FILE_ID_HEADROOM
     assert second["where_conditions"] == (
         f"<d:eq><d:prop><oc:fileid/></d:prop><d:literal>{ids[-1]}</d:literal></d:eq>"
     )
@@ -219,7 +219,16 @@ async def test_find_files_by_ids_full_page_raises(mocker):
     """A full page may be truncated, and a missing row would read as
     inaccessible and evict a live file, so it raises (the verifier fails open)."""
     client = _make_client(mocker)
-    client.search_files = AsyncMock(return_value=_corpus(4))
+    client.search_files = AsyncMock(return_value=_corpus(4 + FILE_ID_HEADROOM))
 
     with pytest.raises(RuntimeError, match="truncated"):
         await client.find_files_by_ids([1, 2])
+
+
+async def test_find_files_by_ids_single_id_with_two_paths(mocker):
+    """One file mounted twice is two rows, not a truncated page."""
+    client = _make_client(mocker)
+    rows = [{"file_id": 1, "path": p} for p in ("/a/f.pdf", "/b/f.pdf")]
+    client.search_files = AsyncMock(return_value=rows)
+
+    assert await client.find_files_by_ids([1]) == rows
