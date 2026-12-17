@@ -133,7 +133,8 @@ as the calling user:
 | Search for the case, with the search page's filters; logged with them | `sar_case_search` | `POST /api/v1/sar/cases/{id}/search` (the `/api/v1/search` body) |
 
 Every operation needs the `sar.read` (list, get) or `sar.write` (everything
-else) scope, on the MCP token or the bearer token of the HTTP routes. Exporting
+else) scope, on the MCP token or the bearer token of the HTTP routes, and in the
+user's stored app-password scopes under Login Flow v2. Exporting
 personal data about someone is its own grant, not a side effect of file access:
 the tools also keep their underlying scopes (`files.*`, `semantic.read` for
 search and export), so a SAR scope never widens what can be read. The SAR

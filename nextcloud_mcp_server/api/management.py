@@ -22,6 +22,7 @@ from typing import Any
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from nextcloud_mcp_server.auth.scope_authorization import _get_stored_scopes
 from nextcloud_mcp_server.config import Settings, get_settings
 from nextcloud_mcp_server.config_validators import AuthMode, detect_auth_mode
 from nextcloud_mcp_server.features import rerank_available
@@ -247,8 +248,9 @@ async def require_admin_scope(request: Request) -> str:
 
 async def authenticate(request: Request, *scopes: str) -> str | JSONResponse:
     """The bearer token's user, or the response to return instead: a 401 (no
-    valid token) or a 403 (the token lacks one of ``scopes``), as
-    ``{"error", "message"}``. For plugin routes, which authenticate their own
+    valid token) or a 403 (the token, or under Login Flow v2 the user's stored
+    app-password scopes, lack one of ``scopes``), as ``{"error", "message"}``.
+    For plugin routes, which authenticate their own
     requests; authorizing access to a particular resource stays the caller's
     job (see :func:`validate_token_and_get_user`)."""
     try:
@@ -263,6 +265,20 @@ async def authenticate(request: Request, *scopes: str) -> str | JSONResponse:
             status_code=401,
         )
     granted = validated.get("scopes") or []
+    if scopes and get_settings().enable_login_flow:
+        # Second layer, as in require_scopes: the scopes stored with the user's
+        # app password narrow the token's ("all" adds no restriction).
+        stored = await _get_stored_scopes(user_id)
+        if stored is None:
+            return JSONResponse(
+                {
+                    "error": "not_provisioned",
+                    "message": "Nextcloud access is not provisioned for this user",
+                },
+                status_code=403,
+            )
+        if stored != "all":
+            granted = [s for s in granted if s in stored]
     if missing := [s for s in scopes if s not in granted]:
         return JSONResponse(
             {
