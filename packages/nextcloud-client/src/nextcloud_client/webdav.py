@@ -15,7 +15,7 @@ import anyio
 from httpx2 import HTTPStatusError, RemoteProtocolError, Response
 
 from . import instrumentation
-from .base import BaseNextcloudClient
+from .base import BaseNextcloudClient, _expected_content_length
 from .dav_urls import encode_dav_path
 
 logger = logging.getLogger(__name__)
@@ -111,33 +111,6 @@ def _read_complete_body(response: Response, label: str) -> bytes:
     content = response.content
     _verify_content_length(response, len(content), label)
     return content
-
-
-def _expected_content_length(response: Response) -> int | None:
-    """The comparable ``Content-Length``, or ``None`` when the check can't apply.
-
-    Returns ``None`` for a compressed response (the header describes the
-    compressed size on the wire, not the decompressed bytes httpx2 hands back --
-    see #1099), a missing header (e.g. ``Transfer-Encoding: chunked``), a
-    malformed one, or a degenerate negative length.
-    """
-    content_encoding = response.headers.get("content-encoding")
-    if content_encoding is not None and content_encoding.lower() != "identity":
-        return None
-    declared = response.headers.get("content-length")
-    if declared is None:
-        return None
-    try:
-        expected = int(declared)
-    except ValueError:
-        # Malformed header — nothing reliable to compare against, so don't
-        # raise spuriously; let the (possibly fine) body through.
-        return None
-    if expected < 0:
-        # Degenerate header (negative length) — can't be a real short-read
-        # signal and would always trip the check below; ignore it.
-        return None
-    return expected
 
 
 def _verify_content_length(response: Response, received: int, label: str) -> None:

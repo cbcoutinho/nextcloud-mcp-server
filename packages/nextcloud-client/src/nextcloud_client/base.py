@@ -1,11 +1,12 @@
 """Base client for Nextcloud operations with shared authentication."""
 
+import enum
 import logging
 import random
 import time
 import xml.etree.ElementTree as ET
 from abc import ABC
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from functools import wraps
 from urllib.parse import unquote
 
@@ -37,6 +38,136 @@ from .dav_errors import enrich_dav_error
 STREAMING_REQUEST_EXTENSION = "nextcloud_mcp_streaming"
 
 logger = logging.getLogger(__name__)
+
+#: Largest response body :meth:`BaseNextcloudClient._make_request` buffers, in
+#: bytes after decompression.
+#:
+#: A request through ``_make_request`` holds the whole body in memory, plus
+#: whatever the caller parses from it, in a process many users share. A
+#: ``Depth: 1`` PROPFIND or SEARCH row takes roughly 0.5-1.5 KB, so a paged
+#: SEARCH page (1000 rows) is a few MB, and an unpaged directory listing only
+#: reaches this size with tens of thousands of direct entries. Calls that
+#: return file content or deliberately complete collections opt out per call
+#: (``max_response_bytes=None``); see ``_make_request``. Read at call time, so
+#: tests can patch it.
+MAX_BUFFERED_RESPONSE_BYTES = 64 * 1024 * 1024
+
+
+class _DefaultLimit(enum.Enum):
+    """Sentinel for "use ``MAX_BUFFERED_RESPONSE_BYTES`` as it is now"."""
+
+    TOKEN = enum.auto()
+
+
+_DEFAULT_LIMIT = _DefaultLimit.TOKEN
+
+
+class ResponseTooLarge(Exception):
+    """A buffered response body exceeded its byte limit and was not read whole.
+
+    Deliberately not an ``httpx2.HTTPError``: ``retry_on_429`` must not retry
+    it (the next answer would be as large), and handlers that turn an
+    ``HTTPError`` into a quiet fallback must not swallow it. Callers never get
+    a partly read listing in its place.
+
+    ``limit`` is the byte limit, ``received`` the decoded bytes read before the
+    abort (a lower bound of the real size, ``0`` when the declared length
+    alone was over the limit) and ``declared`` the identity-encoded
+    ``Content-Length``, or ``None`` when the response had none.
+    """
+
+    def __init__(
+        self,
+        method: str,
+        path: str,
+        *,
+        limit: int,
+        received: int,
+        declared: int | None,
+    ) -> None:
+        detail = (
+            f"Content-Length {declared}"
+            if declared is not None
+            else f"aborted after {received} bytes"
+        )
+        super().__init__(
+            f"{method} {path}: response body exceeds the {limit}-byte limit "
+            f"for buffered responses ({detail})"
+        )
+        self.method = method
+        self.path = path
+        self.limit = limit
+        self.received = received
+        self.declared = declared
+
+
+def _expected_content_length(response: Response) -> int | None:
+    """The comparable ``Content-Length``, or ``None`` when the check can't apply.
+
+    Returns ``None`` for a compressed response (the header describes the
+    compressed size on the wire, not the decompressed bytes httpx2 hands back --
+    see #1099), a missing header (e.g. ``Transfer-Encoding: chunked``), a
+    malformed one, or a degenerate negative length.
+    """
+    content_encoding = response.headers.get("content-encoding")
+    if content_encoding is not None and content_encoding.lower() != "identity":
+        return None
+    declared = response.headers.get("content-length")
+    if declared is None:
+        return None
+    try:
+        expected = int(declared)
+    except ValueError:
+        # Malformed header — nothing reliable to compare against, so don't
+        # raise spuriously; let the (possibly fine) body through.
+        return None
+    if expected < 0:
+        # Degenerate header (negative length) — can't be a real short-read
+        # signal and would always trip the check below; ignore it.
+        return None
+    return expected
+
+
+async def _read_bounded(
+    response: Response, method: str, path: str, limit: int | None
+) -> None:
+    """Read a streamed ``response`` body into memory, at most ``limit`` bytes.
+
+    Counts the decoded bytes (``aiter_bytes`` yields them after
+    decompression), so a small gzip body cannot expand past the limit. A
+    declared identity ``Content-Length`` over the limit is refused before any
+    body is read; the bytes that arrive are still counted, because the header
+    can be missing, compressed or wrong. On success the body becomes
+    ``response.content``. Raises :class:`ResponseTooLarge` after closing the
+    response, and never keeps a partial body.
+    """
+    declared = _expected_content_length(response)
+    if limit is not None and declared is not None and declared > limit:
+        await response.aclose()
+        raise ResponseTooLarge(method, path, limit=limit, received=0, declared=declared)
+
+    chunks: list[bytes] = []
+    received = 0
+    try:
+        async with aclosing(response.aiter_bytes()) as body:
+            async for chunk in body:
+                received += len(chunk)
+                if limit is not None and received > limit:
+                    raise ResponseTooLarge(
+                        method, path, limit=limit, received=received, declared=declared
+                    )
+                chunks.append(chunk)
+    finally:
+        # aiter_bytes closes the response once it is exhausted; this covers
+        # the abort and any error raised mid-body.
+        await response.aclose()
+
+    # The decoded body, set where ``aread()`` keeps it, so ``.content``,
+    # ``.text`` and ``.json()`` work as for a non-streamed response. Not
+    # ``Response(content=...)``: that would run the bytes through the
+    # ``Content-Encoding`` decoder a second time. Checked against httpx2 2.18.1,
+    # whose ``aread()`` only fills ``_content`` when it is not set yet.
+    response._content = b"".join(chunks)
 
 
 #: Attempts allowed for a rate-limited (429) call, and the fixed wait between
@@ -635,20 +766,107 @@ class BaseNextcloudClient(ABC):
             f"Maximum number of retries ({max_retries}) exceeded without success"
         )
 
+    @staticmethod
+    async def _read_response_body(
+        response: Response, method: str, url: str, limit: int | None
+    ) -> None:
+        """Read ``response`` under ``limit`` and log it as ``log_response`` did.
+
+        An error body over the limit raises :class:`ResponseTooLarge` with the
+        status error as its cause, rather than a status error whose unread
+        body would raise ``ResponseNotRead`` in the caller's error handler.
+        """
+        try:
+            await _read_bounded(response, method, url, limit)
+        except ResponseTooLarge as too_large:
+            logger.debug(
+                "Response [%s] <aborted: %s bytes received, Content-Length %s, "
+                "limit %s>",
+                response.status_code,
+                too_large.received,
+                too_large.declared,
+                too_large.limit,
+            )
+            try:
+                response.raise_for_status()
+            except HTTPStatusError as status_error:
+                raise too_large from status_error
+            raise
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug("Response [%s] %s", response.status_code, response.text)
+
     @retry_on_429
-    async def _make_request(self, method: str, url: str, **kwargs) -> Response:
+    async def _make_request(
+        self,
+        method: str,
+        url: str,
+        *,
+        max_response_bytes: int | None | _DefaultLimit = _DEFAULT_LIMIT,
+        **kwargs,
+    ) -> Response:
         """Common request wrapper with logging, tracing, and error handling.
+
+        The response body is read here, in full, before the response is
+        returned or its status raised, so ``.content``, ``.text`` and
+        ``.json()`` work on it and on the response of an ``HTTPStatusError``.
+
+        **Size limit.** The body is buffered in memory, so it is read with a
+        limit: ``MAX_BUFFERED_RESPONSE_BYTES`` (64 MiB) of decoded bytes by
+        default. A declared ``Content-Length`` over the limit is refused before
+        the body is read, and the decoded bytes are counted as they arrive, so
+        a missing, compressed or wrong header cannot get past it. Over the
+        limit the response is closed and :class:`ResponseTooLarge` is raised
+        (with the status error as its cause for a non-2xx response). It is not
+        retried, and no caller returns a partial listing in its place.
+
+        **Opting out.** ``max_response_bytes=None`` removes the limit; the body
+        still goes through the same read. These calls pass it, because their
+        size is the size of the content the user asked for, not of a listing:
+
+        * file content: ``WebDAVClient.read_file``, ``read_file_range``,
+          ``get_attachment`` without ``max_bytes``, ``get_preview``,
+          ``DeckClient.get_attachment_file``, the Cookbook recipe image and the
+          Mail attachment download (callers that need a cap use
+          ``read_file_capped``, ``get_attachment(max_bytes=...)`` or
+          ``stream_to_file``);
+        * all News items (``NewsClient.get_items(batch_size=-1)``) and full
+          contact listings (``ContactsClient.list_contacts``): both return
+          every entry with its body on purpose, and a partial list would be
+          wrong, so they stay unbounded until they are paged.
 
         Args:
             method: HTTP method
             url: Request URL
+            max_response_bytes: Body limit in decoded bytes; ``None`` for no
+                limit. Defaults to ``MAX_BUFFERED_RESPONSE_BYTES`` as it is at
+                call time. Not passed to httpx2.
             **kwargs: Additional request parameters
 
         Returns:
-            Response object
+            Response object, with its body read
+
+        Raises:
+            ResponseTooLarge: The body exceeded the limit.
         """
         url = self._resolve_url(url)
         logger.debug("Making %s request to %s", method, url)
+        limit = (
+            MAX_BUFFERED_RESPONSE_BYTES
+            if max_response_bytes is _DEFAULT_LIMIT
+            else max_response_bytes
+        )
+        # ``send`` options, not ``build_request`` ones.
+        send_options = {
+            name: kwargs.pop(name)
+            for name in ("auth", "follow_redirects")
+            if name in kwargs
+        }
+        # The body is read below under the limit. Without the marker,
+        # log_response would aread() it first at DEBUG level, unbounded.
+        extensions = {
+            **(kwargs.pop("extensions", None) or {}),
+            STREAMING_REQUEST_EXTENSION: True,
+        }
 
         # Start timer for metrics
         start_time = time.time()
@@ -664,8 +882,14 @@ class BaseNextcloudClient(ABC):
                 # alike, so a hook can tag the span with the status code.
                 # status_code stays 0 for a transport error.
                 try:
-                    response = await self._client.request(method, url, **kwargs)
+                    request = self._client.build_request(
+                        method, url, extensions=extensions, **kwargs
+                    )
+                    response = await self._client.send(
+                        request, stream=True, **send_options
+                    )
                     status_code = response.status_code
+                    await self._read_response_body(response, method, url, limit)
                     response.raise_for_status()
                     return response
                 finally:

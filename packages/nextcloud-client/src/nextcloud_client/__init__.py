@@ -15,7 +15,9 @@ from httpx2 import (
 
 from .activity import ActivityClient
 from .auth import BearerAuth
+from .base import MAX_BUFFERED_RESPONSE_BYTES as MAX_BUFFERED_RESPONSE_BYTES
 from .base import STREAMING_REQUEST_EXTENSION
+from .base import ResponseTooLarge as ResponseTooLarge
 from .calendar import CalendarClient
 from .collectives import CollectivesClient
 from .contacts import ContactsClient

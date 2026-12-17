@@ -12,6 +12,8 @@ from httpx2 import AsyncClient, HTTPStatusError, Request
 from nextcloud_client.base import LOCK_MAX_RETRIES, MAX_RETRIES
 from nextcloud_client.groups import GroupsClient
 
+from tests._request_mock import route_send_to_request
+
 pytestmark = pytest.mark.unit
 
 GROUPS_PATH = "/ocs/v2.php/cloud/groups"
@@ -20,7 +22,7 @@ GROUPS_PATH = "/ocs/v2.php/cloud/groups"
 @pytest.fixture
 def groups_client(mocker):
     """GroupsClient with a mocked underlying httpx2 client."""
-    mock_http = mocker.AsyncMock(spec=AsyncClient)
+    mock_http = route_send_to_request(mocker.AsyncMock(spec=AsyncClient))
     return GroupsClient(mock_http, "testuser")
 
 
