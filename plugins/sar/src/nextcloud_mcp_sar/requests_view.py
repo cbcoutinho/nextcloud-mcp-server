@@ -176,6 +176,8 @@ async def sar_request_search(
         limit=limit,
         algorithm=algorithm,
         granularity="chunk" if algorithm == "semantic" else granularity,
+        # Recall over precision: the reviewer sees every match, in the fused order,
+        # with no score cut-off and no extra rerank call per search.
         score_threshold=0.0,
         min_relevance=0.0 if algorithm == "exact" else min_relevance,
         fusion="rrf",
