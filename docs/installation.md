@@ -173,7 +173,8 @@ docker build --build-arg PLUGINS="example" -t nextcloud-mcp-server:example .
 published image is built with `PLUGINS="sar"`, so it includes SAR (off until
 `SAR_ENABLED=true`). An image you build yourself includes it only if you pass
 `PLUGINS="sar"`. In-repo plugins are not published to PyPI, so a `pip`
-install has no SAR.
+install has no SAR. A later release removes it from the published image; see
+[subject-access-requests.md](subject-access-requests.md).
 
 An unknown name fails the build. An installed plugin stays off until its own
 setting turns it on (for the example plugin, `EXAMPLE_PLUGIN_ENABLED=true`);

@@ -120,33 +120,6 @@ def _state_vector_sync_disabled() -> None:
     # No in-process injection into the separate provider yet (phase 4).
 
 
-def _state_sar_case() -> None:
-    """Provider states for astrolabe's SAR case pacts (ADR-040):
-    ``/api/v1/sar/cases`` create, items, get and export.
-
-    All are authenticated and act as the token's user, who needs background
-    access and, for all but create, a case with id 101 in a given state.
-    Seeding that, plus the bearer token, is the ADR-029 phase-4 test hook; until
-    then these interactions ride the broker's pending flow like the purge pact.
-    Registered so the states are recognised by name.
-    """
-    # Intentionally empty: no live-stack state to set up yet (phase 4).
-
-
-def _state_sar_case_rendering() -> None:
-    """Provider state for astrolabe's SAR rendering-counts pact:
-    ``GET /api/v1/sar/cases/101`` on a ``ready_for_audit`` case whose
-    ``latest_export`` is done and carries ``rendering`` with integer
-    ``original_layout`` and ``text`` counts (ADR-040 v2).
-
-    Seeding it means writing case 101 and a done export status with both counts
-    as the token's user, which needs the same ADR-029 phase-4 bearer/seed hook
-    as the other SAR states; until then it rides the broker's pending flow.
-    Registered so the state is recognised by name.
-    """
-    # Intentionally empty: no live-stack state to set up yet (phase 4).
-
-
 def _state_reranking_configured() -> None:
     """Provider state for astrolabe's reranked-search pacts (search page and
     unified search): ``POST /api/v1/search`` with ``rerank: true``, answered
@@ -155,7 +128,7 @@ def _state_reranking_configured() -> None:
     Both are bearer-authenticated, and a 200 needs a server with a reranker
     configured, which the integration stack does not run. Seeding both is the
     ADR-029 phase-4 test hook; until then these ride the broker's pending flow
-    like the SAR and purge pacts. Registered so the state is recognised by name.
+    like the purge pact. Registered so the state is recognised by name.
     """
     # Intentionally empty: no reranker in the provider stack yet (phase 4).
 
@@ -214,12 +187,6 @@ _PROVIDER_STATES: dict[str, Callable[[], None]] = {
     "the webhook ingress is configured": _state_webhook_ingress_configured,
     "the requested search folder does not exist": _state_missing_search_folder,
     "the server has reranking configured": _state_reranking_configured,
-    "a user with background access can create a SAR case": _state_sar_case,
-    "an open SAR case 101 exists": _state_sar_case,
-    "an exported SAR case 101 exists": _state_sar_case,
-    "an exported SAR case 101 with rendering counts exists": (
-        _state_sar_case_rendering
-    ),
     "an admin can purge indexed documents": _state_admin_can_purge,
     # Search advertisement states for GET /api/v1/status (ADR-031); the astrolabe
     # UI consumer pact declares one of these to assert supported_search_types.
