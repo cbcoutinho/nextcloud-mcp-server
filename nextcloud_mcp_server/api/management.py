@@ -290,6 +290,39 @@ async def authenticate(request: Request, *scopes: str) -> str | JSONResponse:
     return user_id
 
 
+async def search_scope_refusal(
+    request: Request, user_id: str, validated: dict[str, Any]
+) -> JSONResponse | None:
+    """The 403 for a caller who may not search the index, or None.
+
+    The search routes need ``semantic.read``, as ``nc_semantic_search`` does.
+    Under Login Flow v2 a stored app-password scope list without it refuses. A
+    user with no stored app password is let through: those routes serve them a
+    search of their own documents.
+    """
+    if "semantic.read" not in (validated.get("scopes") or []):
+        # shortcut: logged, not refused, because released Astrolabe versions
+        # request no extra scopes for search. Refuse once they ask for it.
+        logger.info(
+            "%s: the token of client %s lacks semantic.read; a later version "
+            "will refuse it",
+            request.url.path,
+            validated.get("client_id"),
+        )
+    if not get_settings().enable_login_flow:
+        return None
+    stored = await _get_stored_scopes(user_id)
+    if stored is None or stored == "all" or "semantic.read" in stored:
+        return None
+    return JSONResponse(
+        {
+            "error": "insufficient_scope",
+            "message": "this needs the semantic.read scope",
+        },
+        status_code=403,
+    )
+
+
 def _sanitize_error_for_client(error: Exception, context: str = "") -> str:
     """
     Return a safe, generic error message for clients.
