@@ -176,7 +176,8 @@ What this replaces from ADR-041:
 
 **Nextcloud keeps what must outlive the server and travel with the
 organisation's data.** Each basket has an output folder in the owner's files,
-`<the workflow's folder>/<name>`. The basket keeps its Nextcloud file id, because
+`<the workflow's folder>/<name>`, or `<name>` in an existing folder the owner
+chooses when creating the basket. The basket keeps its Nextcloud file id, because
 its path differs per member and changes when somebody moves it. Into it go:
 
 - every run's output (an archive, a report);
