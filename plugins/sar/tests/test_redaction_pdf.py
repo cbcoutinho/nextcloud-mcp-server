@@ -17,6 +17,7 @@ from nextcloud_mcp_sar.redaction.pdf import (
     REDACT_TEXT_REMOVE,
     RedactTerm,
     Region,
+    detected_terms,
     find_text,
     has_images,
     hidden_content,
@@ -262,3 +263,60 @@ def test_the_redaction_package_does_not_load_its_pdf_submodule():
         [sys.executable, "-c", code], capture_output=True, text=True, timeout=120
     )
     assert proc.returncode == 0, proc.stderr[-2000:]
+
+
+def _browser_pdf() -> bytes:
+    """One line as Chrome prints it: an invisible glyph before each part, then a
+    step back to the start of the line."""
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_text((72, 72), "x", fontsize=11)
+        xref = page.get_contents()[0]
+        font = page.get_fonts()[0][4].encode()
+
+        def part(x: int, text: bytes, mark: bytes) -> bytes:
+            return (
+                b"BT\n/Span<</ActualText <FEFF%s> >> BDC\n/%s 11 Tf\n"
+                b"1 0 0 1 %d 700 Tm\n<20> Tj\nEMC\n0 0 Td (%s) Tj\nET\n"
+            ) % (mark, font, x, text)
+
+        doc.update_stream(
+            xref, part(72, b"07700", b"200B") + part(106, b"900123 home", b"202D")
+        )
+        return doc.tobytes()
+
+
+def _letters(pdf: bytes) -> list[tuple[str, int, int]]:
+    with pymupdf.open(stream=pdf, filetype="pdf") as doc:
+        return [
+            (c["c"], round(c["origin"][0]), round(c["origin"][1]))
+            for block in doc[0].get_text("rawdict")["blocks"]
+            for line in block["lines"]
+            for span in line["spans"]
+            for c in span["chars"]
+            if c["c"].isalnum()
+        ]
+
+
+def test_redacting_leaves_every_other_letter_where_it_was():
+    src = _browser_pdf()
+    out = redact(src, [Region(page=1, bbox=(0.0, 0.0, 0.01, 0.01))])
+    assert _letters(out) == _letters(src)
+
+
+def test_a_number_with_invisible_characters_in_it_is_found_and_removed():
+    src = _browser_pdf()
+    (text,) = page_texts(src)
+    assert text.strip() == "07700 900123 home"
+    (term,) = detected_terms([text], set(), set())
+    staged = stage(src, [term])
+    assert not staged.missing
+    out = redact(src, [Region(page=1, bbox=r["bbox"]) for r in staged.regions])
+    assert _text(out).strip() == "home"
+
+
+def test_whole_words_leaves_longer_words_alone():
+    src = _pdf(["Ann met Annual and Joann", "(Ann)"])
+    terms = [RedactTerm(text="Ann")]
+    assert len(stage(src, terms).regions) == 4
+    assert len(stage(src, terms, whole_words=True).regions) == 2

@@ -10,6 +10,7 @@ pymupdf is imported here at module level, so this submodule stays off the core
 import path: ``nextcloud_mcp_sar.redaction`` never imports it eagerly.
 """
 
+import re
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -82,7 +83,39 @@ def open_pdf(pdf: bytes) -> pymupdf.Document:
     if doc.needs_pass:
         doc.close()
         raise ValueError("The PDF is password-protected")
+    _drop_zero_width(doc)
     return doc
+
+
+# A glyph that stands for nothing but zero-width characters, as a browser prints
+# them: marked content whose replacement text holds only those. The step after it
+# is relative to the line's start, so leaving the glyph out moves nothing.
+_ZERO_WIDTH = re.compile(
+    rb"/Span\s*<<\s*/ActualText\s*<\s*FEFF"
+    rb"(?:200[B-F]|202[A-E]|206[0-9]|FEFF|00AD)+\s*>\s*>>\s*BDC\b"
+    rb"((?:(?!\b(?:BDC|BMC|EMC)\b).)*?)<[0-9A-F\s]*>\s*Tj(\s*)EMC"
+    rb"(?=\s*(?:ET\b|EMC\b|[-+.\d]+\s+[-+.\d]+\s+T[dD]\b))",
+    re.DOTALL | re.IGNORECASE,
+)
+
+
+def _rewrite(doc: pymupdf.Document, pattern: re.Pattern[bytes], to: bytes) -> None:
+    """Substitute in the content of every page and form XObject."""
+    forms = (
+        x
+        for x in range(1, doc.xref_length())
+        if doc.xref_get_key(x, "Subtype") == ("name", "/Form")
+    )
+    for xref in {x for page in doc for x in page.get_contents()}.union(forms):
+        content, n = pattern.subn(to, doc.xref_stream(xref) or b"")
+        if n:
+            doc.update_stream(xref, content)
+
+
+def _drop_zero_width(doc: pymupdf.Document) -> None:
+    """Without these, "07700<zero width>900123" is neither detected as a phone
+    number nor found on the page."""
+    _rewrite(doc, _ZERO_WIDTH, rb"/Span BMC\1\2EMC")
 
 
 def find_text(pdf: bytes, needles: list[str]) -> list[dict[str, Any]]:
@@ -104,6 +137,42 @@ def find_text(pdf: bytes, needles: list[str]) -> list[dict[str, Any]]:
                         }
                     )
     return found
+
+
+def _whole_words(pdf: bytes, regions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """``regions`` without those that start or end inside a word."""
+    by_page: dict[int, list[dict[str, Any]]] = {}
+    for r in regions:
+        by_page.setdefault(r["page"], []).append(r)
+    inside: set[int] = set()
+    with pymupdf_serialized(), open_pdf(pdf) as doc:
+        for number, hits in by_page.items():
+            page = doc[number - 1]
+            lines = [
+                [c for span in line["spans"] for c in span["chars"]]
+                for block in page.get_text("rawdict")["blocks"]
+                for line in block.get("lines", ())
+            ]
+            w, h = page.rect.width, page.rect.height
+            for hit in hits:
+                x0, y0, x1, y1 = hit["bbox"]
+                shown = pymupdf.Rect(x0 * w, y0 * h, x1 * w, y1 * h)
+                rect = shown * page.derotation_matrix
+                if any(_cuts_a_word(line, rect) for line in lines):
+                    inside.add(id(hit))
+    return [r for r in regions if id(r) not in inside]
+
+
+def _cuts_a_word(line: list[dict[str, Any]], rect: pymupdf.Rect) -> bool:
+    def covered(char: dict[str, Any]) -> bool:
+        x0, y0, x1, y1 = char["bbox"]
+        return pymupdf.Point((x0 + x1) / 2, (y0 + y1) / 2) in rect
+
+    # Of every two neighbours, one is under the box and the other is not.
+    return any(
+        covered(a) != covered(b) and a["c"].isalnum() and b["c"].isalnum()
+        for a, b in zip(line, line[1:], strict=False)
+    )
 
 
 def page_texts(pdf: bytes, *, whole: bool = False) -> list[str]:
@@ -184,13 +253,15 @@ def stage(
     items: list[RedactTerm],
     max_term_regions: int | None = None,
     min_term_chars: int = 1,
+    whole_words: bool = False,
 ) -> Staging:
     """Find each term's regions, reporting every term it could not stage.
 
     A term shorter than ``min_term_chars`` (after stripping) is not searched
     (``short``); one with more than ``max_term_regions`` hits is left out whole
     (``too_broad``; ``None`` means no limit); one with no hit is ``missing``.
-    A region carries its term's ``group`` when it has one.
+    A region carries its term's ``group`` when it has one. ``whole_words``
+    leaves out a hit inside a longer word ("Ann" in "Annual").
     """
     groups: dict[str, str] = {}
     for it in items:
@@ -200,6 +271,8 @@ def stage(
     terms = [t for t in texts if len(t.strip()) >= min_term_chars]
     short = [t for t in texts if len(t.strip()) < min_term_chars]
     found = find_text(pdf, terms)
+    if whole_words:
+        found = _whole_words(pdf, found)
     hits = Counter(r["term"] for r in found)
     too_broad = (
         set()
@@ -212,6 +285,9 @@ def stage(
         if r["term"] not in too_broad
     ]
     return Staging(texts, terms, regions, hits, too_broad, short)
+
+
+_NO_STEP = re.compile(rb"(?<![^\s\]>)])[-+]?0*\.?0+\s+[-+]?0*\.?0+\s+Td\b")
 
 
 def redact(
@@ -244,6 +320,10 @@ def redact(
             page.add_redact_annot(rect, fill=(0, 0, 0))
         if blank_images:
             _box_images(doc)
+        # MuPDF leaves "0 0 Td" out when it rewrites a page, though that goes
+        # back to the start of the line: every letter after it would shift. A
+        # step of a thousandth of a unit is kept, and cannot be seen.
+        _rewrite(doc, _NO_STEP, b"0 .001 Td")
         for page in doc:
             # Scans are one page-sized image, so blank only the pixels under a
             # box (removing the image would drop the whole page), unless every

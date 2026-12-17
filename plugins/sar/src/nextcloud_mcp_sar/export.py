@@ -386,7 +386,9 @@ def redact_original(
             raise _Fallback("a redaction too long to locate")
         terms.setdefault(term.casefold(), term)
     # No caps: the viewer's limits on broad terms must not drop a hit here.
-    staged = stage(pdf, [RedactTerm(text=term) for term in terms.values()])
+    staged = stage(
+        pdf, [RedactTerm(text=term) for term in terms.values()], whole_words=True
+    )
     if staged.missing or staged.too_broad or staged.short:
         raise _Fallback("a redaction could not be located on the page")
     out = redact(

@@ -447,3 +447,22 @@ async def test_get_ner_client_targets_gateway_and_is_cached(monkeypatch):
         assert await redaction.get_ner_client(settings) is client
     finally:
         redaction._reset_ner_state()
+
+
+@pytest.mark.parametrize("mark", ["\u200b", "\u200b\u200b", " \u202d", "\u200e \u200e"])
+def test_invisible_characters_hide_nothing(mark):
+    text = f"Karen{mark}Smith, 07700{mark}900123, AB{mark}12 34 56 C"
+    out = Redactor({"Karen Smith"}).redact(text)
+    assert out == "[PERSON_1], [PHONE_1], [NI_1]"
+
+
+def test_a_joiner_inside_a_name_hides_nothing():
+    assert Redactor({"Karen Smith"}).redact("Karen Smi\u00adth") == "[PERSON_1]"
+
+
+def test_a_pronoun_detected_as_a_person_is_not_a_name():
+    redactor = Redactor({"her", "She", "Mr He", "Mrs Her"})
+    text = "She saw her mother. Mr He and Mrs Her came."
+    assert redactor.redact(text) == (
+        "She saw her mother. [PERSON_1] and [PERSON_2] came."
+    )
