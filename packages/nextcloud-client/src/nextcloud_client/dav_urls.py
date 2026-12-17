@@ -28,7 +28,12 @@ the very ``#`` truncation the WebDAV one exists to prevent.
 
 from urllib.parse import quote
 
-__all__ = ["encode_dav_path", "encode_dav_url"]
+__all__ = ["encode_dav_path", "encode_dav_url", "is_valid_principal_id"]
+
+# Characters that would let a principal id leave its own path segment once it
+# is placed into a request URL: path separators, and the query/fragment
+# delimiters that end the path when the id is interpolated unencoded.
+_PRINCIPAL_ID_FORBIDDEN = frozenset("/\\?#")
 
 
 def encode_dav_path(path: str) -> str:
@@ -59,3 +64,23 @@ def encode_dav_url(url: str) -> str:
         return encode_dav_path(url)
     netloc, slash, path = rest.partition("/")
     return f"{scheme}://{netloc}{slash}{encode_dav_path(path)}"
+
+
+def is_valid_principal_id(value: str) -> bool:
+    """Return whether a *decoded* DAV principal id is safe as one path segment.
+
+    The id is the last segment of the server's ``current-user-principal`` href,
+    after ``unquote``, and is interpolated into DAV paths such as
+    ``/remote.php/dav/files/<id>/``. Encoding does not help here:
+    :func:`encode_dav_path` leaves ``.`` and ``..`` unchanged, and the URL layer
+    then normalises them as dot segments. So the id is checked once, where it is
+    parsed, and refused when it is empty, exactly ``.`` or ``..``, or contains a
+    path separator (``/``, ``\\``) or a query/fragment delimiter (``?``, ``#``).
+
+    Everything else is accepted, including spaces, ``@``, inner or leading dots
+    (``first.last``, ``.hidden``, ``a..b``) and a literal ``%``: a double-encoded
+    ``%2E%2E`` is sent as-is and is not treated as a dot segment.
+    """
+    if value in ("", ".", ".."):
+        return False
+    return not any(ch in _PRINCIPAL_ID_FORBIDDEN for ch in value)
