@@ -5,6 +5,23 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.272.0 (2026-12-18)
+
+### BREAKING CHANGE
+
+- the sar_case_* tools and /api/v1/sar/* are removed. Use the
+sar_request_* tools. Existing cases are not shown or moved; their archives stay
+in Nextcloud. GET /api/v1/status always reports sar_available: false.
+
+### Feat
+
+- **sar**: subject access requests on baskets, with their own page
+- **baskets**: a library for plugin workflows on sets of documents
+
+### Fix
+
+- **baskets**: undo a role change the database did not keep, and cap failures per run
+
 ## v0.271.1 (2026-12-18)
 
 ### Fix
