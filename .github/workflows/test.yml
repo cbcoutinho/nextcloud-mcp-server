@@ -184,6 +184,7 @@ jobs:
           - "keycloak"
           - "ldap"
           - "login-flow-ldap"
+          - "stateless"
           - "subpath"
         # The subfolder (/nextcloud) lane (GH #2100) runs on one version only.
         exclude:
@@ -214,7 +215,7 @@ jobs:
           # Mode-specific properties
           - mode: single-user
             profile: single-user
-            markers: "(smoke and not keycloak and not login_flow and not multi_user_basic and not ldap and not login_flow_ldap) or (integration and not keycloak and not login_flow and not multi_user_basic and not ldap and not login_flow_ldap)"
+            markers: "(smoke and not keycloak and not login_flow and not multi_user_basic and not ldap and not login_flow_ldap and not stateless) or (integration and not keycloak and not login_flow and not multi_user_basic and not ldap and not login_flow_ldap and not stateless)"
             wait-port: 8000
             mcp-internal-url: "http://mcp:8000"
             needs-playwright: false
@@ -288,6 +289,17 @@ jobs:
             markers: "login_flow_ldap"
             wait-port: 8004
             mcp-internal-url: "http://mcp-login-flow:8004"
+            needs-playwright: true
+            extra-args: ""
+
+          # Stateless OAuth facade (ADR-045): mcp-stateless (8006, Login Flow
+          # v2) and mcp-stateless-oauth2 (8007, nc_oauth2) run with a read-only
+          # root filesystem and no volume; both upstreams need a browser.
+          - mode: stateless
+            profile: stateless
+            markers: "stateless"
+            wait-port: 8006
+            mcp-internal-url: ""
             needs-playwright: true
             extra-args: ""
 
@@ -365,6 +377,17 @@ jobs:
           echo "::add-mask::${SECRET}"
           echo "LOGIN_FLOW_OIDC_CLIENT_SECRET=${SECRET}" >> "$GITHUB_ENV"
 
+      # Nextcloud OAuth2 client for mcp-stateless-oauth2 (ADR-045); created by
+      # app-hooks/before-starting/28-create-stateless-oauth2-client.sh with
+      # these per-run values.
+      - name: Generate ephemeral stateless nc_oauth2 client credentials
+        if: matrix.mode == 'stateless'
+        run: |
+          echo "STATELESS_NC_OAUTH2_CLIENT_ID=$(openssl rand -hex 32)" >> "$GITHUB_ENV"
+          SECRET=$(openssl rand -hex 32)
+          echo "::add-mask::${SECRET}"
+          echo "STATELESS_NC_OAUTH2_CLIENT_SECRET=${SECRET}" >> "$GITHUB_ENV"
+
       # Start services with the appropriate profile
       - name: Run docker compose
         uses: hoverkraft-tech/compose-action@a4b672ca720989a20a43ebbca654fda8a6aed0c7 # v3.2.4
@@ -379,6 +402,8 @@ jobs:
           TOKEN_ENCRYPTION_KEY: ${{ env.TOKEN_ENCRYPTION_KEY }}
           LOGIN_FLOW_OIDC_CLIENT_ID: ${{ env.LOGIN_FLOW_OIDC_CLIENT_ID }}
           LOGIN_FLOW_OIDC_CLIENT_SECRET: ${{ env.LOGIN_FLOW_OIDC_CLIENT_SECRET }}
+          STATELESS_NC_OAUTH2_CLIENT_ID: ${{ env.STATELESS_NC_OAUTH2_CLIENT_ID }}
+          STATELESS_NC_OAUTH2_CLIENT_SECRET: ${{ env.STATELESS_NC_OAUTH2_CLIENT_SECRET }}
 
       - name: Set up the uv environment
         uses: ./.github/actions/uv-env
@@ -488,6 +513,21 @@ jobs:
             sleep 5
           done
           echo "MCP service is ready on port ${{ matrix.wait-port }}."
+
+      # The stateless lane runs a second service, the nc_oauth2 upstream.
+      - name: Wait for mcp-stateless-oauth2
+        if: matrix.mode == 'stateless'
+        run: |
+          for attempt in $(seq 30); do
+            if curl -sf -o /dev/null http://localhost:8007/health/live; then
+              echo "mcp-stateless-oauth2 is ready on port 8007."
+              exit 0
+            fi
+            echo "Attempt $attempt/30: Not ready, sleeping 5s..."
+            sleep 5
+          done
+          docker compose --profile stateless logs mcp-stateless-oauth2
+          exit 1
 
       # user_ldap is configured automatically by the app-hook
       # app-hooks/post-installation/15-setup-ldap-backend.sh (gated on the

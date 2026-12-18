@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="referrer" content="no-referrer">
+    <meta http-equiv="refresh" content="0;url={{ redirect_url }}"> <!-- NOSONAR: no script allowed (CSP); see stateless_routes._return_page -->
+    <title>Returning to your application - Nextcloud MCP Server</title>
+    <style>
+        body {
+            font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+            background: #f5f5f5;
+            color: #222;
+            margin: 0;
+            display: flex;
+            min-height: 100vh;
+            align-items: center;
+            justify-content: center;
+        }
+        main {
+            background: #fff;
+            border-radius: 10px;
+            box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
+            padding: 2rem;
+            max-width: 28rem;
+            text-align: center;
+        }
+        h1 { font-size: 1.4rem; margin-top: 0; }
+    </style>
+</head>
+<body>
+<main>
+    <h1>{{ title }}</h1>
+    <p>Returning to your application. If nothing happens,
+       <a id="continue" href="{{ redirect_url }}">continue here</a>.</p>
+</main>
+</body>
+</html>

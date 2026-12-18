@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import importlib
 import json
 import logging
@@ -73,6 +72,7 @@ from nextcloud_mcp_server.auth.browser_oauth_routes import (
     oauth_logout,
 )
 from nextcloud_mcp_server.auth.client_registration import ensure_oauth_client
+from nextcloud_mcp_server.auth.credential_cache import ValidatedCredentialCache
 from nextcloud_mcp_server.auth.oauth_routes import (
     oauth_as_metadata,
     oauth_authorize,
@@ -87,6 +87,11 @@ from nextcloud_mcp_server.auth.provision_routes import (
     provision_status,
 )
 from nextcloud_mcp_server.auth.session_backend import SessionAuthBackend
+from nextcloud_mcp_server.auth.stateless_routes import (
+    StatelessFacade,
+    install_facade,
+    stateless_routes,
+)
 from nextcloud_mcp_server.auth.storage import RefreshTokenStorage, get_shared_storage
 from nextcloud_mcp_server.auth.token_broker import TokenBrokerService
 from nextcloud_mcp_server.auth.unified_verifier import UnifiedTokenVerifier
@@ -860,29 +865,26 @@ class BasicAuthMiddleware:
     fail closed.
 
     The credentials are NOT stored persistently. A successful check is
-    remembered for ``_VALID_TTL`` seconds, keyed by a hash of the header, so
-    each request doesn't cost a Nextcloud round-trip. Failures are not cached:
+    remembered for the cache TTL (``ValidatedCredentialCache``, 60 s), keyed
+    by a hash of the header, so each request doesn't cost a Nextcloud
+    round-trip. Failures are not cached:
     a negative cache only dedupes an identical bad header, not varied guesses,
     and before this check every bad tool call already reached Nextcloud, whose
     brute-force protection remains the throttle.
     """
 
-    # ponytail: a revoked password stays accepted for up to this long; lower it
-    # if revocation latency matters more than one OCS call per request.
-    _VALID_TTL = 60.0
-    _PRUNE_AT = 256
-
     def __init__(self, app: ASGIApp):
         self.app = app
-        self._validated: dict[bytes, float] = {}
+        # ponytail: a revoked password stays accepted for up to the cache TTL;
+        # lower it if revocation latency matters more than one OCS call per
+        # request.
+        self._cache = ValidatedCredentialCache()
 
     async def _verify(
         self, auth_header: bytes, username: str, password: str
     ) -> JSONResponse | None:
         """Return ``None`` if the credential is valid, else the error response."""
-        key = hashlib.sha256(auth_header).digest()
-        now = time.monotonic()
-        if self._validated.get(key, 0.0) > now:
+        if self._cache.is_fresh(auth_header):
             return None
 
         _, error = await _validate_nextcloud_credentials(
@@ -894,10 +896,7 @@ class BasicAuthMiddleware:
         if error is not None:
             return error
 
-        # Drop expired entries so the map is bounded by recently-active users.
-        if len(self._validated) >= self._PRUNE_AT:
-            self._validated = {k: t for k, t in self._validated.items() if t > now}
-        self._validated[key] = now + self._VALID_TTL
+        self._cache.remember(auth_header)
         return None
 
     async def __call__(
@@ -1113,6 +1112,50 @@ async def app_lifespan_basic(server: MCPServer) -> AsyncGenerator[AppContext]:
             await storage.close()
         except Exception as e:
             logger.warning("Error disposing storage: %s", e)
+
+
+@dataclass
+class StatelessAppContext:
+    """Lifespan context for ``login_flow_stateless`` (ADR-045).
+
+    Deliberately empty of storage: every Nextcloud credential arrives sealed
+    in the request's access token (``context._get_client_from_sealed_token``).
+    """
+
+    nextcloud_host: str
+
+
+_SERVER_NAME = "Nextcloud MCP"
+
+
+def _stateless_lifespan(nextcloud_host: str):
+    @asynccontextmanager
+    async def lifespan(server: MCPServer) -> AsyncGenerator[StatelessAppContext]:
+        logger.info("Starting MCP server in stateless OAuth facade mode")
+        initialize_document_processors()
+        yield StatelessAppContext(nextcloud_host=nextcloud_host)
+
+    return lifespan
+
+
+def _stateless_prm(settings: Settings, mcp: MCPServer) -> Callable[[Request], Response]:
+    """RFC 9728 metadata for the stateless facade: this server is the AS."""
+
+    def metadata(request: Request) -> Response:
+        del request
+        base = (settings.nextcloud_mcp_server_url or _default_mcp_server_url()).rstrip(
+            "/"
+        )
+        return JSONResponse(
+            {
+                "resource": f"{base}/mcp",
+                "scopes_supported": discover_all_scopes(mcp),
+                "authorization_servers": [base],
+                "bearer_methods_supported": ["header"],
+            }
+        )
+
+    return metadata
 
 
 def _oidc_discovery_error_is_transient(exc: BaseException) -> bool:
@@ -1787,6 +1830,11 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
     # multi-user OAuth mode — in this mode the MCP server is an OIDC relying
     # party and Login Flow v2 acquires per-user Nextcloud app passwords.
     oauth_enabled = mode == AuthMode.LOGIN_FLOW
+    # The stateless facade (ADR-045) is an OAuth mode towards MCP clients too,
+    # but shares none of LOGIN_FLOW's storage-backed machinery, so it has its
+    # own flag rather than widening `oauth_enabled`.
+    stateless = mode == AuthMode.LOGIN_FLOW_STATELESS
+    stateless_facade: StatelessFacade | None = None
     # Log hybrid authentication status for multi-user BasicAuth with offline access
     if mode == AuthMode.MULTI_USER_BASIC and settings.enable_offline_access:
         logger.info(
@@ -1947,8 +1995,8 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
                 raise
 
     # Create MCP server based on detected mode
+    logger.info("Configuring MCP server for %s mode", mode.value)
     if mode == AuthMode.LOGIN_FLOW:
-        logger.info("Configuring MCP server for %s mode", mode.value)
         # Asynchronously get the OAuth configuration
 
         (
@@ -2022,17 +2070,33 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
                 logger.info("MCP server shutdown complete")
 
         mcp = NextcloudMCPServer(
-            "Nextcloud MCP",
+            _SERVER_NAME,
             lifespan=oauth_lifespan,
             token_verifier=token_verifier,
             auth=auth_settings,
             extensions=_app_extensions(settings),
         )
+    elif stateless:
+        stateless_facade = StatelessFacade(settings)
+        install_facade(stateless_facade)
+        mcp = NextcloudMCPServer(
+            _SERVER_NAME,
+            lifespan=_stateless_lifespan(stateless_facade.nextcloud_host),
+            token_verifier=stateless_facade.verifier,
+            auth=AuthSettings(
+                issuer_url=AnyHttpUrl(stateless_facade.issuer),
+                resource_server_url=AnyHttpUrl(stateless_facade.issuer),
+                # The verifier checks the sealed audience itself, and
+                # AccessToken.resource carries the Nextcloud UID (see
+                # token_utils.extract_user_id_from_token), not a URL.
+                validate_token_resource=False,
+            ),
+            extensions=_app_extensions(settings),
+        )
     else:
         # BasicAuth modes (single-user or multi-user)
-        logger.info("Configuring MCP server for %s mode", mode.value)
         mcp = NextcloudMCPServer(
-            "Nextcloud MCP",
+            _SERVER_NAME,
             lifespan=app_lifespan_basic,
             extensions=_app_extensions(settings),
         )
@@ -2091,8 +2155,13 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
     remove_disabled_tools(mcp, settings.mcp_disabled_tools)
     log_allowlist_mode()
 
-    # Override list_tools to filter based on user's token scopes (OAuth mode only)
-    if oauth_enabled:
+    # Scopes the facade grants: every scope the registered tools declare.
+    # Nextcloud's own ACLs still apply to the user behind the credential.
+    if stateless_facade is not None:
+        stateless_facade.supported_scopes = discover_all_scopes(mcp)
+
+    # Override list_tools to filter based on user's token scopes (OAuth modes)
+    if oauth_enabled or stateless:
         original_list_tools = mcp._tool_manager.list_tools
 
         def list_tools_filtered():
@@ -2155,9 +2224,15 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
     # the app factory. Passing transport_security explicitly also suppresses the
     # SDK's host="127.0.0.1" auto-enable, which would break k8s/Docker service
     # DNS names (docs/MCP-1.23-DNS-REBINDING-FIX.md).
+    #
+    # The stateless facade (ADR-045) promises replicas without session
+    # affinity, so it must not keep MCP sessions in memory either: with
+    # stateless_http each request stands alone and any replica can serve it.
+    # Nothing in this mode needs a session (elicitation is login_flow only).
     mcp_app = mcp.streamable_http_app(
         transport_security=_build_transport_security(),
         max_request_body_size=_max_request_body_size(),
+        stateless_http=stateless,
     )
 
     async def _login_flow_cleanup_loop() -> None:
@@ -2207,10 +2282,12 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
                 None,
             )
             if browser_app is None:
-                logger.warning(
-                    "Could not find /app mount to share poll task group; "
-                    "web provisioning will return 500"
-                )
+                # Expected without /app (stateless facade, ADR-045).
+                if not stateless:
+                    logger.warning(
+                        "Could not find /app mount to share poll task group; "
+                        "web provisioning will return 500"
+                    )
             else:
                 browser_app.state.poll_task_group = tg
             yield
@@ -2319,6 +2396,14 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
                 "OAuth context initialized for login routes (client_id=%s...)",
                 client_id[:16],
             )
+        elif stateless:
+            # ADR-045: no storage, no database file, nothing written to disk.
+            # The AS routes read the process-wide facade; _invalid_target
+            # reads the MCP server URL from this context.
+            app.state.oauth_context = {
+                "config": {"mcp_server_url": settings.nextcloud_mcp_server_url}
+            }
+            logger.info("Stateless OAuth facade: no storage initialized")
         else:
             # BasicAuth mode - initialize storage for the management APIs
             basic_auth_storage = RefreshTokenStorage.from_env()
@@ -2880,7 +2965,7 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
         return JSONResponse(
             {
                 "status": "alive",
-                "mode": "oauth" if oauth_enabled else "basic",
+                "mode": "oauth" if oauth_enabled or stateless else "basic",
             }
         )
 
@@ -2908,6 +2993,9 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
         # Report the deployment mode (helps clients pick the auth flow).
         if mode == AuthMode.LOGIN_FLOW:
             checks["auth_mode"] = "oauth"
+            checks["auth_configured"] = "ok"
+        elif mode == AuthMode.LOGIN_FLOW_STATELESS:
+            checks["auth_mode"] = "login_flow_stateless"
             checks["auth_configured"] = "ok"
         elif mode == AuthMode.MULTI_USER_BASIC:
             checks["auth_mode"] = "multi_user_basic"
@@ -3216,6 +3304,25 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
             "OAuth resource provisioning routes enabled: /oauth/authorize-nextcloud, /oauth/callback-nextcloud (Flow 2)"
         )
 
+    # Stateless OAuth facade (ADR-045): its own AS routes, the same PRM. No
+    # browser login, provisioning, registration or authenticated management
+    # API — all of those need storage.
+    if stateless:
+        routes += stateless_routes()
+        prm = _stateless_prm(settings, mcp)
+        routes.append(
+            Route("/.well-known/oauth-protected-resource/mcp", prm, methods=["GET"])
+        )
+        routes.append(
+            Route("/.well-known/oauth-protected-resource", prm, methods=["GET"])
+        )
+        logger.info(
+            "Stateless OAuth facade routes enabled: /oauth/authorize, "
+            "/oauth/lf2/poll, /oauth/callback, /oauth/token, /oauth/revoke, "
+            "/.well-known/oauth-authorization-server, "
+            "/.well-known/oauth-protected-resource (ADR-045)"
+        )
+
     # Add OAuth Flow 1 routes (MCP client login) - ONLY for OAuth modes
     # Multi-user BasicAuth uses hybrid mode with only Flow 2 (resource provisioning)
     if oauth_enabled:
@@ -3303,14 +3410,17 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
         backend=SessionAuthBackend(oauth_enabled=oauth_enabled),
     )
 
-    # Add redirect from /app to /app/ (Starlette requires trailing slash for mounted apps)
-    routes.append(
-        Route("/app", lambda request: RedirectResponse("/app/", status_code=307))
-    )
+    # The /app pages read sessions and app passwords from storage, which the
+    # stateless facade does not have (ADR-045).
+    if not stateless:
+        # Add redirect from /app to /app/ (Starlette requires trailing slash for mounted apps)
+        routes.append(
+            Route("/app", lambda request: RedirectResponse("/app/", status_code=307))
+        )
 
-    # Mount browser app at /app (webapp and admin routes)
-    routes.append(Mount("/app", app=browser_app))
-    logger.info("App routes with session auth: /app, /app/revoke")
+        # Mount browser app at /app (webapp and admin routes)
+        routes.append(Mount("/app", app=browser_app))
+        logger.info("App routes with session auth: /app, /app/revoke")
 
     # Favicon for connector directory discovery (Google favicon service)
     favicon_path = os.path.join(
@@ -3348,7 +3458,7 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
             else:
                 # Only warn about missing Authorization in OAuth mode
                 # In BasicAuth mode, /mcp requests without Authorization are expected
-                if oauth_enabled:
+                if oauth_enabled or stateless:
                     logger.warning(
                         "⚠️  /mcp request WITHOUT Authorization header from %s",
                         request.client,
@@ -3450,7 +3560,7 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
         logger.info("Observability middleware enabled (metrics and/or tracing)")
 
     # Add exception handler for scope challenges (OAuth mode only)
-    if oauth_enabled:
+    if oauth_enabled or stateless:
 
         def handle_insufficient_scope(request, exc: Exception):
             """Return 403 with WWW-Authenticate header for scope challenges."""

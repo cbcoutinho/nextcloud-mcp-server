@@ -42,6 +42,28 @@ from .webdav import WebDAVClient
 
 logger = logging.getLogger(__name__)
 
+# Headers that carry a credential. The Authorization header holds the user's
+# app password (Basic) or OAuth token (Bearer): a full-account credential.
+_SECRET_HEADERS = frozenset({"authorization", "proxy-authorization", "cookie"})
+
+
+def _redacted_headers(headers) -> dict[str, str]:
+    """``headers`` for a log line, with every credential replaced.
+
+    The auth scheme stays visible ("Basic <redacted>"), which is what a
+    debugging session needs to know; the credential never reaches the log.
+    """
+    redacted: dict[str, str] = {}
+    for name, value in headers.items():
+        if name.lower() not in _SECRET_HEADERS:
+            redacted[name] = value
+        elif name.lower() == "cookie":
+            redacted[name] = "<redacted>"
+        else:
+            scheme = value.split(" ", 1)[0] if " " in value else ""
+            redacted[name] = f"{scheme} <redacted>".strip()
+    return redacted
+
 
 async def log_request(request: Request) -> None:
     """Log the outgoing request at DEBUG, without touching a streamed body.
@@ -64,7 +86,7 @@ async def log_request(request: Request) -> None:
     except RequestNotRead:
         body = "<streaming; body not read>"
     logger.debug("Request body: %s", body)
-    logger.debug("Headers: %s", request.headers)
+    logger.debug("Headers: %s", _redacted_headers(request.headers))
 
 
 async def log_response(response: Response):

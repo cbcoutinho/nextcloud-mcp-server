@@ -21,7 +21,14 @@ import httpx2
 
 __version__ = version("nextcloud-mcp-server")
 
-USER_AGENT = f"Nextcloud MCP Server/{__version__}"
+APP_NAME = "Nextcloud MCP Server"
+
+USER_AGENT = f"{APP_NAME}/{__version__}"
+
+# Name of the app passwords Login Flow v2 creates: Nextcloud names them after
+# the User-Agent of the flow's initiating request and lists them under
+# "Devices & sessions". Without a version, so every login reads the same.
+APP_PASSWORD_NAME = APP_NAME
 
 
 def service_httpx_client(**kwargs: Any) -> httpx2.AsyncClient:

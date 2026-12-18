@@ -12,7 +12,9 @@ import logging
 from dataclasses import dataclass
 from enum import Enum
 
-from nextcloud_mcp_server.config import Settings
+from cryptography.fernet import Fernet
+
+from nextcloud_mcp_server.config import Settings, cfg, cfg_bool
 from nextcloud_mcp_server.features import semantic_installed
 
 logger = logging.getLogger(__name__)
@@ -27,6 +29,7 @@ class AuthMode(Enum):
     SINGLE_USER_BASIC = "single_user_basic"
     MULTI_USER_BASIC = "multi_user_basic"
     LOGIN_FLOW = "login_flow"
+    LOGIN_FLOW_STATELESS = "login_flow_stateless"
 
 
 @dataclass
@@ -156,6 +159,44 @@ MODE_REQUIREMENTS: dict[AuthMode, ModeRequirements] = {
         "Replaces the deprecated direct OAuth bearer-token pass-through which "
         "required unmerged user_oidc patches (see ADR-022).",
     ),
+    AuthMode.LOGIN_FLOW_STATELESS: ModeRequirements(
+        required=[
+            "nextcloud_host",
+            "nextcloud_mcp_server_url",
+            "token_encryption_key",
+        ],
+        optional=[
+            "stateless_upstream",
+            "stateless_access_token_ttl",
+            "stateless_refresh_token_ttl",
+            "stateless_authorize_rate_limit",
+            "stateless_poll_rate_limit",
+            "stateless_token_rate_limit",
+            "nc_oauth2_client_id",
+            "nc_oauth2_client_secret",
+        ],
+        # Everything that needs server-side state, or a second identity
+        # provider, has no place in a stateless deployment.
+        forbidden=[
+            "nextcloud_username",
+            "nextcloud_password",
+            "token_storage_db",
+            "vector_sync_enabled",
+            "enable_offline_access",
+            "webhook_secret",
+            "oidc_client_id",
+            "oidc_client_secret",
+            "oidc_discovery_url",
+        ],
+        conditional={},
+        description="Stateless multi-user OAuth 2.1 facade (ADR-045). The MCP "
+        "server is the OAuth authorization server for MCP clients and gets a "
+        "per-user Nextcloud credential in a single browser step, via Login Flow "
+        "v2 (app password) or Nextcloud's built-in OAuth 2.0 clients. The "
+        "credential travels sealed (TOKEN_ENCRYPTION_KEY) inside the tokens "
+        "the MCP client stores; the server keeps no database and no volume. "
+        "Requires ALLOWED_MCP_CLIENTS or CIMD_ALLOWED_HOSTS.",
+    ),
 }
 
 
@@ -196,6 +237,7 @@ def detect_auth_mode(settings: Settings) -> AuthMode:
             "single_user_basic": AuthMode.SINGLE_USER_BASIC,
             "multi_user_basic": AuthMode.MULTI_USER_BASIC,
             "login_flow": AuthMode.LOGIN_FLOW,
+            "login_flow_stateless": AuthMode.LOGIN_FLOW_STATELESS,
         }
 
         if mode_str not in mode_map:
@@ -351,6 +393,9 @@ def validate_configuration(settings: Settings) -> tuple[AuthMode, list[str]]:
         # background operations in multi-user modes via smart dependency resolution
         # in config.py
 
+    if mode == AuthMode.LOGIN_FLOW_STATELESS:
+        errors.extend(_validate_stateless(settings))
+
     # Note: Embedding provider validation removed - Simple provider is always
     # available as fallback (ADR-015). Users can optionally configure Ollama or OpenAI
     # for better quality embeddings.
@@ -364,6 +409,81 @@ def validate_configuration(settings: Settings) -> tuple[AuthMode, list[str]]:
         )
 
     return mode, errors
+
+
+def _validate_stateless(settings: Settings) -> list[str]:
+    """Checks for LOGIN_FLOW_STATELESS beyond the required/forbidden lists.
+
+    These settings are read through ``cfg()`` rather than ``Settings``, so the
+    generic field checks above cannot see them.
+    """
+    prefix = f"[{AuthMode.LOGIN_FLOW_STATELESS.value}]"
+    errors: list[str] = []
+
+    if settings.token_encryption_key:
+        try:
+            Fernet(settings.token_encryption_key)
+        except (ValueError, TypeError):
+            errors.append(
+                f"{prefix} TOKEN_ENCRYPTION_KEY is not a valid Fernet key. "
+                "Generate one with: python -c 'from cryptography.fernet import "
+                "Fernet; print(Fernet.generate_key().decode())'"
+            )
+
+    # DATABASE_URL is the storage switch that wins over TOKEN_STORAGE_DB.
+    if cfg("DATABASE_URL"):
+        errors.append(
+            f"{prefix} Forbidden configuration: DATABASE_URL should not be set "
+            "in this mode (the server keeps no storage)"
+        )
+    if cfg_bool("ENABLE_DCR"):
+        errors.append(
+            f"{prefix} Forbidden configuration: ENABLE_DCR should not be set in "
+            "this mode (dynamic registrations would need storage); list clients "
+            "in ALLOWED_MCP_CLIENTS or enable CIMD_ALLOWED_HOSTS"
+        )
+    if not (cfg("ALLOWED_MCP_CLIENTS") or cfg("CIMD_ALLOWED_HOSTS")):
+        errors.append(
+            f"{prefix} Missing required configuration: ALLOWED_MCP_CLIENTS "
+            "(or CIMD_ALLOWED_HOSTS) — no MCP client could authorize otherwise"
+        )
+
+    # A wildcard makes every website a client. The facade has no consent page
+    # of its own, and Nextcloud's grant page names this server, not the MCP
+    # client, so a hostile site could get a one-click grant. Trust named
+    # hosts only.
+    cimd_hosts = [
+        h.strip() for h in str(cfg("CIMD_ALLOWED_HOSTS", "") or "").split(",")
+    ]
+    if "*" in cimd_hosts:
+        errors.append(
+            f"{prefix} CIMD_ALLOWED_HOSTS=* is not allowed in this mode: list "
+            "the MCP client hosts you trust (e.g. claude.ai,chatgpt.com)"
+        )
+
+    # Deferred: the upstream module pulls in the HTTP and template stack,
+    # which validating any other mode does not need. It is the one place the
+    # upstream names are spelled.
+    from nextcloud_mcp_server.auth.stateless_upstreams import (  # noqa: PLC0415
+        UPSTREAMS,
+        NcOAuth2Upstream,
+    )
+
+    upstream = (settings.stateless_upstream or "").strip().lower()
+    if upstream not in UPSTREAMS:
+        errors.append(
+            f"{prefix} Invalid MCP_STATELESS_UPSTREAM: "
+            f"'{settings.stateless_upstream}'. Valid values: "
+            f"{', '.join(UPSTREAMS)}"
+        )
+    if upstream == NcOAuth2Upstream.name and not (
+        settings.nc_oauth2_client_id and settings.nc_oauth2_client_secret
+    ):
+        errors.append(
+            f"{prefix} NC_OAUTH2_CLIENT_ID and NC_OAUTH2_CLIENT_SECRET are "
+            "required when MCP_STATELESS_UPSTREAM=nc_oauth2"
+        )
+    return errors
 
 
 def get_mode_summary(mode: AuthMode) -> str:
