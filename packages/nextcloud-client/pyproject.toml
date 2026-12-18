@@ -44,5 +44,5 @@ Repository = "https://github.com/cbcoutinho/nextcloud-mcp-server"
 DEP002 = ["pillow"]
 
 [build-system]
-requires = ["uv_build>=0.13.3,<0.14.0"]
+requires = ["uv_build>=0.14.0,<0.15.0"]
 build-backend = "uv_build"
