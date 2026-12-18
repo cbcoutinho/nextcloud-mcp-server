@@ -491,6 +491,10 @@ async def get_server_status(request: Request) -> JSONResponse:
     # Plugin routes mount alongside the authenticated management API, hence
     # the provisioning gate.
     response_data |= _plugin_availability(settings, oauth_provisioning_available)
+    # Always false, whatever the plugin says: Astrolabe up to 0.61 opens its own
+    # SAR page when this is true, over routes this server no longer has, and
+    # hides it when false. Newer versions read the plugin's launch tool instead.
+    response_data["sar_available"] = False
     if oauth_provisioning_available:
         # Provide IdP discovery information for NC PHP app
         oidc_config = {}

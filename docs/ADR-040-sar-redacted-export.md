@@ -9,6 +9,10 @@ unmerged design that redacted every search and read surface at read time.
 ADR-041 supersedes the case model and surfaces: a case becomes a basket of
 kind `sar_redact`. The archive and redaction rules here still apply.
 
+Since then a request is kept in the server's database, on the plugin's own tools
+(`sar_request_*`) and page. The case file, the status file, the `sar_case_*`
+tools and `/api/v1/sar/cases` described below were removed.
+
 ## Context
 
 Organisations answering a Subject Access Request (GDPR Art. 15) must find what

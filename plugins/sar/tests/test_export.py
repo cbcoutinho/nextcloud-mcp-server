@@ -1,11 +1,9 @@
 """Unit tests for SAR export archives (ADR-040). Synthetic names only."""
 
 import io
-import json
 import re
 import zipfile
 
-import anyio
 import httpx2
 import pymupdf
 import pytest
@@ -13,12 +11,10 @@ from hypothesis import event, example, given
 from hypothesis import strategies as st
 from nextcloud_mcp_sar import export as sar_export
 from nextcloud_mcp_sar.models import (
-    SarExportStatus,
+    SarExport,
     SarItem,
 )
 from nextcloud_mcp_sar.ner import NerError
-
-from nextcloud_mcp_server.vector.oauth_sync import NotProvisionedError
 
 pytestmark = pytest.mark.unit
 
@@ -124,18 +120,8 @@ def indexed(monkeypatch):
     monkeypatch.setattr(sar_export, "document_text", fake_document_text)
 
 
-def _status(tmp: str = "/Team/SAR") -> SarExportStatus:
-    archive, status = sar_export.archive_paths(tmp, "SAR-1")
-    return SarExportStatus(
-        state="running",
-        archive_path=archive,
-        status_path=status,
-        total=3,
-        processed=0,
-        failed=0,
-        started_at="t",
-        updated_at="t",
-    )
+def _status(folder: str = "/Team/SAR") -> SarExport:
+    return SarExport(archive_path=sar_export.archive_path(folder, "SAR-1"))
 
 
 def _pdf_text(data: bytes) -> str:
@@ -166,12 +152,9 @@ async def test_run_export_builds_redacted_archive(indexed):
         queries=["Jane Doe", "Karen Smith complaint"],
     )
 
-    assert status.state == "done"
     assert status.processed == 3
-    assert status.failed == 1
+    assert len(status.failed_items) == 1
     assert status.failed_items[0].doc_id == "99"
-    saved = json.loads(webdav.files["/Team/SAR/SAR-1.status.json"])
-    assert saved["state"] == "done"
 
     zf = zipfile.ZipFile(io.BytesIO(webdav.files["/Team/SAR/SAR-1.zip"]))
     names = sorted(zf.namelist())
@@ -220,94 +203,18 @@ def test_blank_reason_is_left_out(monkeypatch):
 
 async def test_ner_failure_fails_the_export_and_writes_nothing(indexed):
     webdav = FakeWebDAV()
-    nc = FakeClient(webdav)
-    status = _status()
-    await sar_export._run_and_close(
-        nc,
-        FakeNer(fail=True),
-        status,
-        "SAR-1",
-        ["Jane Doe"],
-        [SarItem(doc_type="file", doc_id="1", reason="r")],
-        [],
-    )
-    assert "/Team/SAR/SAR-1.zip" not in webdav.files
-    saved = json.loads(webdav.files["/Team/SAR/SAR-1.status.json"])
-    assert saved["state"] == "failed"
-    assert saved["message"] == "export failed (NerError)"
-    assert nc.closed
-
-
-async def _start(nc, tg, folder="/Team/SAR", on_finish=None):
-    return await sar_export.start_export(
-        nc=nc,
-        ner=FakeNer(),
-        task_group=tg,
-        output_folder=folder,
-        name="SAR-1",
-        keep=["Jane Doe"],
-        items=[SarItem(doc_type="file", doc_id="1", reason="r")],
-        queries=[],
-        on_finish=on_finish,
-    )
-
-
-async def test_start_runs_job_in_background_and_calls_on_finish(indexed):
-    nc = FakeClient(FakeWebDAV())
-    finished = []
-
-    async def on_finish(status):
-        assert not nc.closed  # runs before the job closes its client
-        finished.append(status.state)
-
-    async with anyio.create_task_group() as tg:
-        status = await _start(nc, tg, on_finish=on_finish)
-        assert status.state == "running"
-    assert "/Team/SAR/SAR-1.zip" in nc.webdav.files
-    assert nc.closed
-    assert finished == ["done"]
-    assert (await sar_export.read_status(nc, status.status_path)).state == "done"
-
-
-async def test_start_refuses_existing_name(indexed):
-    nc = FakeClient(FakeWebDAV(existing={"/Team/SAR/SAR-1.status.json"}))
-    async with anyio.create_task_group() as tg:
-        with pytest.raises(sar_export.ExportError, match="already exists") as info:
-            await _start(nc, tg, folder="Team/SAR/")
-    assert info.value.status == 409
-    assert not nc.closed  # the caller still owns it
-
-
-async def test_start_refuses_unwritable_folder(indexed):
-    webdav = FakeWebDAV()
-    webdav.fail_writes_with = 403
-    async with anyio.create_task_group() as tg:
-        with pytest.raises(sar_export.ExportError, match="writable") as info:
-            await _start(FakeClient(webdav), tg)
-    assert info.value.status == 403
-
-
-async def test_start_without_task_group_is_unavailable():
-    with pytest.raises(sar_export.ExportError) as info:
-        await _start(FakeClient(FakeWebDAV()), None)
-    assert info.value.status == 503
-
-
-async def test_background_client_needs_provisioning(monkeypatch):
-    async def resolve(user_id):
-        raise NotProvisionedError("no app password")
-
-    monkeypatch.setattr(sar_export, "resolve_background_client", resolve)
-    with pytest.raises(sar_export.ExportError, match="background access") as info:
-        await sar_export.background_client("dpo")
-    assert info.value.status == 403
-
-
-async def test_read_status_of_unknown_export_is_404():
-    nc = FakeClient(FakeWebDAV())
-    with pytest.raises(sar_export.ExportError, match="no export status") as info:
-        await sar_export.read_status(nc, "/Team/SAR-9.status.json")
-    assert info.value.status == 404
+    item = SarItem(doc_type="file", doc_id="1", reason="r")
+    with pytest.raises(NerError):
+        await sar_export.run_export(
+            FakeClient(webdav),
+            FakeNer(fail=True),
+            _status(),
+            "SAR-1",
+            ["Jane Doe"],
+            [item],
+            [],
+        )
+    assert webdav.files == {}
 
 
 _NAME_START = "ABCXYZabcxyz0189"
@@ -354,13 +261,10 @@ def archive_names(draw) -> tuple[str, bool]:
 def test_archive_name_is_one_plain_segment(case):
     name, plain = case
     if plain:
-        assert sar_export.archive_paths("/Team", name) == (
-            f"/Team/{name}.zip",
-            f"/Team/{name}.status.json",
-        )
+        assert sar_export.archive_path("/Team", name) == f"/Team/{name}.zip"
     else:
         with pytest.raises(sar_export.ExportError):
-            sar_export.archive_paths("/Team", name)
+            sar_export.archive_path("/Team", name)
 
 
 _folder_segment = st.text("ab.-_", min_size=1, max_size=4).filter(
@@ -395,17 +299,14 @@ def test_output_folder_is_normalised_and_refuses_dot_segments(case):
     folder, expected = case
     if expected is None:
         with pytest.raises(sar_export.ExportError, match="segments"):
-            sar_export.archive_paths(folder, "SAR-1")
+            sar_export.archive_path(folder, "SAR-1")
     else:
-        assert sar_export.archive_paths(folder, "SAR-1")[0] == f"{expected}/SAR-1.zip"
+        assert sar_export.archive_path(folder, "SAR-1") == f"{expected}/SAR-1.zip"
 
 
-def test_archive_paths_normalise_folder():
-    assert sar_export.archive_paths("/", "SAR") == ("/SAR.zip", "/SAR.status.json")
-    assert sar_export.archive_paths(" Team/SAR/ ", "SAR 1") == (
-        "/Team/SAR/SAR 1.zip",
-        "/Team/SAR/SAR 1.status.json",
-    )
+def test_archive_path_normalises_folder():
+    assert sar_export.archive_path("/", "SAR") == "/SAR.zip"
+    assert sar_export.archive_path(" Team/SAR/ ", "SAR 1") == "/Team/SAR/SAR 1.zip"
 
 
 def test_stitch_drops_overlap_and_marks_gaps():
@@ -611,7 +512,6 @@ def originals(monkeypatch):
 
 async def _export(webdav, items, keep=("Jane Doe",)):
     status = _status()
-    status.total = len(items)
     await sar_export.run_export(
         FakeClient(webdav), FakeNer(), status, "SAR-1", list(keep), items, []
     )
@@ -651,10 +551,8 @@ async def test_text_pdf_is_exported_as_the_redacted_original(originals):
     assert status.rendering is not None
     assert (status.rendering.original_layout, status.rendering.text) == (1, 1)
     assert status.rendering.original_layout + status.rendering.text == (
-        status.processed - status.failed
+        status.processed - len(status.failed_items)
     )
-    saved = json.loads(originals.files["/Team/SAR/SAR-1.status.json"])
-    assert saved["rendering"] == {"original_layout": 1, "text": 1}
 
 
 async def test_scans_non_pdfs_and_oversized_files_are_text_renders(
@@ -713,7 +611,6 @@ async def test_a_pymupdf_error_falls_back_for_that_document_only(
     originals.originals["1"] = (_text_pdf([LETTER_LINES]), "application/pdf")
     monkeypatch.setattr(redaction_pdf, "redact", broken)
     status, _, (exported, _) = await _export(originals, [_file("1"), _file("2")])
-    assert status.state == "done"
     assert "Karen" not in _pdf_text(exported)
     assert status.rendering is not None and status.rendering.text == 2
 
@@ -830,26 +727,23 @@ async def test_names_outside_the_page_text_are_stripped_from_the_original(
 
 
 async def test_a_failed_item_drops_its_spooled_original_at_once(originals, monkeypatch):
-    real_spool, real_write = sar_export.spool_original, sar_export._write_status
+    real_spool = sar_export.spool_original
     spooled = []
 
     async def spool_then_fail(nc, doc, dest):
+        # By the next item the last one's file is gone, not left until the
+        # export's temp dir closes.
+        assert not any(p.exists() for p in spooled)
         await real_spool(nc, doc, dest)
         assert dest.exists()
         spooled.append(dest)
         raise sar_export._ItemError("gone")
 
-    async def write_status(nc, status):
-        # Written right after each item in pass 1: the spool file is gone by
-        # then, not left until the export's temp dir closes.
-        assert not any(p.exists() for p in spooled)
-        await real_write(nc, status)
-
     monkeypatch.setattr(sar_export, "spool_original", spool_then_fail)
-    monkeypatch.setattr(sar_export, "_write_status", write_status)
-    originals.originals["1"] = (_text_pdf([LETTER_LINES]), "application/pdf")
-    status, _, exported = await _export(originals, [_file("1")])
-    assert spooled and exported == [] and status.failed == 1
+    for i in ("1", "2"):
+        originals.originals[i] = (_text_pdf([LETTER_LINES]), "application/pdf")
+    status, _, exported = await _export(originals, [_file("1"), _file("2")])
+    assert len(spooled) == 2 and exported == [] and len(status.failed_items) == 2
 
 
 async def test_a_name_in_actual_text_does_not_survive(originals):

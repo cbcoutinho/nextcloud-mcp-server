@@ -5,8 +5,7 @@ An export takes the documents an operator selected, redacts every third party
 subject's own identifiers, renders each document to PDF and writes one zip to
 an output folder in Nextcloud:
 
-    <output folder>/<name>.zip           index.pdf, documents/NNN-<title>.pdf, searches.pdf
-    <output folder>/<name>.status.json   progress; ids and counts only, never content
+    <output folder>/<name>.zip   index.pdf, documents/NNN-<title>.pdf, searches.pdf
 
 Document text comes from the search index, which stores every chunk's full text
 and character offsets. Reassembling it needs no re-parse or OCR, and it is exactly
@@ -25,20 +24,17 @@ import logging
 import re
 import tempfile
 import zipfile
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import pymupdf
 from anyio import CapacityLimiter, to_thread
-from anyio.abc import TaskGroup
-from httpx2 import HTTPStatusError
 
 from nextcloud_mcp_sar.models import (
+    SarExport,
     SarExportRendering,
-    SarExportStatus,
     SarFailedItem,
     SarItem,
 )
@@ -50,16 +46,14 @@ from nextcloud_mcp_sar.redaction import (
 )
 from nextcloud_mcp_server.plugin_api import (
     NextcloudClient,
-    NotProvisionedError,
     indexed_chunks,
     list_accessible_owners,
-    resolve_background_client,
     tag_policy_withholds,
 )
 
 logger = logging.getLogger(__name__)
 
-# An archive name becomes two file names; keep it to one plain path segment.
+# An archive name becomes a file name; keep it to one plain path segment.
 _NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._ -]{0,99}")
 _PAGE_MARGIN = 50  # points
 # An original larger than this is exported as text, as the viewer caps it.
@@ -76,14 +70,11 @@ TEXT = "Text"
 
 
 class ExportError(Exception):
-    """The export cannot start or finish. The message is safe to show.
+    """The export cannot start or finish. The message is safe to show."""
 
-    ``status`` is the HTTP status the management API answers with.
-    """
 
-    def __init__(self, message: str, status: int = 400) -> None:
-        super().__init__(message)
-        self.status = status
+class ExportCancelled(Exception):
+    """The user asked to stop the export."""
 
 
 class _ItemError(Exception):
@@ -114,16 +105,8 @@ class _Doc:
             self.original = None
 
 
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
 def validate_name(name: str) -> str:
-    """An archive or case name: one plain path segment.
-
-    Raises:
-        ExportError: not a plain name (400).
-    """
+    """An archive name: one plain path segment."""
     if not _NAME_RE.fullmatch(name) or ".." in name:
         raise ExportError(
             "name must be 1-100 letters, digits, spaces, '.', '_' or '-', "
@@ -145,11 +128,9 @@ def normalize_folder(folder: str) -> str:
     return "/" + "/".join(segments) if segments else ""
 
 
-def archive_paths(output_folder: str, name: str) -> tuple[str, str]:
-    """``(archive_path, status_path)`` for an export, validating both inputs."""
-    folder = normalize_folder(output_folder)
-    validate_name(name)
-    return f"{folder}/{name}.zip", f"{folder}/{name}.status.json"
+def archive_path(output_folder: str, name: str) -> str:
+    """Where an export goes, validating both inputs."""
+    return f"{normalize_folder(output_folder)}/{validate_name(name)}.zip"
 
 
 # --- Text from the index ---------------------------------------------------
@@ -503,176 +484,41 @@ def _pages(item: SarItem) -> str:
 # --- Job ---------------------------------------------------------------------
 
 
-async def _write_status(
-    nc: NextcloudClient, status: SarExportStatus, *, create: bool = False
-) -> None:
-    status.updated_at = _now()
-    result = await nc.webdav.write_file(
-        status.status_path,
-        status.model_dump_json(indent=2).encode(),
-        "application/json",
-        if_match=None if create else "*",
-    )
-    if result["status_code"] == 412 and create:
-        raise ExportError(
-            f"an export already exists at {status.status_path}", status=409
-        )
-    if result["status_code"] in (412, 423):
-        raise ExportError(f"could not write {status.status_path}", status=409)
-
-
-async def read_status(nc: NextcloudClient, status_path: str) -> SarExportStatus:
-    """The recorded status of an export.
-
-    Raises:
-        ExportError: no such export (404).
-    """
-    try:
-        content, _, _ = await nc.webdav.read_file(status_path)
-    except HTTPStatusError as e:
-        if e.response.status_code == 404:
-            raise ExportError(f"no export status at {status_path}", 404) from e
-        raise
-    return SarExportStatus.model_validate_json(content)
-
-
-async def background_client(user_id: str) -> NextcloudClient:
-    """A client for ``user_id`` that outlives the request, for the export job.
-
-    Raises:
-        ExportError: the user has not provisioned background access (403).
-    """
-    try:
-        return await resolve_background_client(user_id)
-    except NotProvisionedError as e:
-        raise ExportError(
-            "SAR export runs in the background and needs background access: "
-            "provision it in Astrolabe's personal settings.",
-            status=403,
-        ) from e
-
-
-OnFinish = Callable[[SarExportStatus], Awaitable[None]]
-
-
-async def start_export(
-    *,
-    nc: NextcloudClient,
-    ner: NerClient,
-    task_group: TaskGroup | None,
-    output_folder: str,
-    name: str,
-    keep: list[str],
-    items: list[SarItem],
-    queries: list[str],
-    on_finish: OnFinish | None = None,
-) -> SarExportStatus:
-    """Check the output folder, write the initial status, start the job.
-
-    ``nc`` must be a client that outlives the request (see
-    :func:`background_client`). On success the job owns it and closes it;
-    on failure the caller still owns it. ``on_finish`` runs when the job ends,
-    successful or not, before the client is closed.
-
-    Raises:
-        ExportError: no task group (503), invalid name or folder (400), the
-            folder is missing or not writable (403), or the name is taken (409).
-    """
-    if task_group is None:
-        raise ExportError(
-            "SAR export is unavailable: background tasks not running", 503
-        )
-    archive_path, status_path = archive_paths(output_folder, name)
-    started = _now()
-    status = SarExportStatus(
-        state="running",
-        archive_path=archive_path,
-        status_path=status_path,
-        total=len(items),
-        processed=0,
-        failed=0,
-        started_at=started,
-        updated_at=started,
-    )
-    # Writing the status file first is the writability check: it fails before
-    # any work if the user cannot create files in the folder or the name is
-    # taken.
-    try:
-        await _write_status(nc, status, create=True)
-    except HTTPStatusError as e:
-        raise ExportError(
-            f"Cannot write to {output_folder!r} "
-            f"(HTTP {e.response.status_code}): it must exist and be writable.",
-            status=403,
-        ) from e
-    task_group.start_soon(
-        _run_and_close, nc, ner, status, name, keep, items, queries, on_finish
-    )
-    return status
-
-
-async def _run_and_close(
-    nc: NextcloudClient,
-    ner: NerClient,
-    status: SarExportStatus,
-    name: str,
-    keep: list[str],
-    items: list[SarItem],
-    queries: list[str],
-    on_finish: OnFinish | None = None,
-) -> None:
-    try:
-        await run_export(nc, ner, status, name, keep, items, queries)
-    except Exception as e:
-        # Never log or record content: only the exception type.
-        logger.exception("SAR export to %s failed", status.archive_path)
-        status.state = "failed"
-        status.message = (
-            str(e)
-            if isinstance(e, ExportError)
-            else f"export failed ({type(e).__name__})"
-        )
-        try:
-            await _write_status(nc, status)
-        except Exception:
-            logger.exception("Could not record failure of %s", status.status_path)
-    try:
-        if on_finish is not None:
-            await on_finish(status)
-    except Exception:
-        logger.exception("SAR export finish hook failed for %s", status.archive_path)
-    finally:
-        await nc.close()
-
-
 async def run_export(
     nc: NextcloudClient,
     ner: NerClient,
-    status: SarExportStatus,
+    status: SarExport,
     name: str,
     keep: list[str],
     items: list[SarItem],
     queries: list[str],
+    cancelled: Callable[[], bool] = lambda: False,
 ) -> None:
     """Build and upload the archive, updating ``status`` as it goes.
+
+    ``cancelled`` is checked between documents. A cancelled export writes no
+    archive, so a partial one can never be taken for a disclosure.
 
     A document that cannot be read is recorded as failed and the export goes
     on. A name-detection failure fails the whole export: it is systemic, and
     nothing may be written unredacted.
     """
     with tempfile.TemporaryDirectory(prefix="sar-export-") as spool:
-        await _run_export(nc, ner, status, name, keep, items, queries, Path(spool))
+        await _run_export(
+            nc, ner, status, name, keep, items, queries, Path(spool), cancelled
+        )
 
 
 async def _run_export(
     nc: NextcloudClient,
     ner: NerClient,
-    status: SarExportStatus,
+    status: SarExport,
     name: str,
     keep: list[str],
     items: list[SarItem],
     queries: list[str],
     spool: Path,
+    cancelled: Callable[[], bool],
 ) -> None:
     """:func:`run_export`, spooling originals under ``spool``."""
     user_id = nc.username
@@ -685,6 +531,8 @@ async def _run_export(
     names: set[str] = set()
     addresses: set[str] = set()
     for n, doc in enumerate(docs, 1):
+        if cancelled():
+            raise ExportCancelled
         try:
             doc.title, doc.text = await document_text(nc, user_id, doc.item)
             # Originals are spooled to disk, not held: up to 2000 x 25 MB.
@@ -708,8 +556,6 @@ async def _run_export(
                 )
             )
         status.processed += 1
-        status.failed = len(status.failed_items)
-        await _write_status(nc, status)
     found, places = await detect_entities(ner, queries)
     names |= found
     addresses |= places
@@ -718,14 +564,18 @@ async def _run_export(
     # deflate for every document would otherwise hold the event loop.
     redactor = Redactor(names, keep=keep, addresses=addresses)
     archive, status.rendering = await to_thread.run_sync(
-        _build_archive, name, docs, queries, redactor, limiter=_render_limiter()
+        _build_archive,
+        name,
+        docs,
+        queries,
+        redactor,
+        cancelled,
+        limiter=_render_limiter(),
     )
 
     result = await nc.webdav.write_file(status.archive_path, archive, "application/zip")
     if result["status_code"] in (412, 423):
         raise ExportError(f"an archive already exists at {status.archive_path}")
-    status.state = "done"
-    await _write_status(nc, status)
 
 
 # PyMuPDF is not safe to call from several threads at once, so exports take
@@ -771,7 +621,11 @@ def _render(
 
 
 def _build_archive(
-    name: str, docs: list["_Doc"], queries: list[str], redactor: Redactor
+    name: str,
+    docs: list["_Doc"],
+    queries: list[str],
+    redactor: Redactor,
+    cancelled: Callable[[], bool] = lambda: False,
 ) -> tuple[bytes, SarExportRendering]:
     """The zip (one redacted PDF per document, the index and the search log)
     and how many documents were rendered each way."""
@@ -780,6 +634,8 @@ def _build_archive(
     rendering = SarExportRendering(original_layout=0, text=0)
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zf:
         for n, doc in enumerate(docs, 1):
+            if cancelled():
+                raise ExportCancelled
             pages = _pages(doc.item)
             if doc.error is not None:
                 doc.drop_original()

@@ -20,8 +20,6 @@ pytestmark = pytest.mark.unit
 
 SAR_MODULES = {
     "nextcloud_mcp_sar",
-    "nextcloud_mcp_sar.api",
-    "nextcloud_mcp_sar.case",
     "nextcloud_mcp_sar.export",
     "nextcloud_mcp_sar.models",
     "nextcloud_mcp_sar.ner",
@@ -29,7 +27,8 @@ SAR_MODULES = {
     "nextcloud_mcp_sar.redaction.pdf",
     "nextcloud_mcp_sar.redaction.settings",
     "nextcloud_mcp_sar.redaction_view",
-    "nextcloud_mcp_sar.tools",
+    "nextcloud_mcp_sar.requests_view",
+    "nextcloud_mcp_sar.workflow",
 }
 
 
