@@ -148,6 +148,19 @@ _ROLE_WORDS = frozenset(
     }
 )
 _NOT_NAMES = _HONORIFICS | _ROLE_WORDS
+# The model also tags pronouns as people. One on its own identifies nobody; with
+# more around it ("Mr He") it may be a surname, so that phrase is still redacted.
+_PRONOUNS = frozenset(
+    {"he", "him", "his", "she", "her", "hers", "they", "them", "their", "theirs"}
+)
+_NOT_NAME_TOKENS = _NOT_NAMES | _PRONOUNS
+# Characters with no width, which PDFs printed from a browser hold between the
+# parts of a name or phone number. No pattern here matches across one, so text is
+# searched without them: joiners go, break and direction marks become a space.
+_JOINERS = re.compile("[\u00ad\u200c\u200d\u2060-\u2064\ufeff]")
+_MARKS = re.compile(
+    "[^\\S\n]*(?:[\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069][^\\S\n]*)+"
+)
 # Between the tokens of a multi-token name: whitespace (including the line
 # breaks OCR and markdown introduce) and the separators filenames and email
 # local-parts use ("KAREN_SMITH.pdf", "karen.smith@").
@@ -219,6 +232,11 @@ async def get_ner_client(settings: Any) -> NerClient:
     return _client
 
 
+def visible(text: str) -> str:
+    """``text`` as it reads on the page, without its zero-width characters."""
+    return _MARKS.sub(" ", _JOINERS.sub("", text))
+
+
 async def detect_entities(
     client: NerClient, texts: Iterable[str]
 ) -> tuple[set[str], set[str]]:
@@ -229,7 +247,7 @@ async def detect_entities(
     """
     names: set[str] = set()
     addresses: set[str] = set()
-    slices = [w for t in texts if t for w in windows(t)]
+    slices = [w for t in texts if t for w in windows(visible(t))]
     if slices:
         for found in await client.detect(slices, (PERSON_LABEL, ADDRESS_LABEL)):
             for label, surface in found:
@@ -248,7 +266,9 @@ def _key(name: str) -> str:
 
 def _tokens(key: str) -> list[str]:
     return [
-        t for t in key.split() if len(t) >= _MIN_TOKEN_CHARS and t not in _NOT_NAMES
+        t
+        for t in key.split()
+        if len(t) >= _MIN_TOKEN_CHARS and t not in _NOT_NAME_TOKENS
     ]
 
 
@@ -354,7 +374,7 @@ def _name_forms(
         if not (key := _key(name)):
             continue
         # "student", "Mrs Mother": nothing but titles and roles.
-        if all(t in _NOT_NAMES for t in key.split()):
+        if key in _PRONOUNS or all(t in _NOT_NAMES for t in key.split()):
             continue
         forms.add(key)
         # A phrase with a role in it is a job title ("Academic Mentor") or a
@@ -388,7 +408,7 @@ class Redactor:
         *,
         addresses: Iterable[str] = (),
     ) -> None:
-        keep = [k for k in keep if k and k.strip()]
+        keep = [visible(k) for k in keep if k and k.strip()]
         self._keep_postcodes = {
             _postcode_key(m) for k in keep for m in _POSTCODE_RE.findall(k)
         }
@@ -400,7 +420,7 @@ class Redactor:
         }
         self._keep = {key for k in keep if "@" not in k and (key := _key(k))}
         # Materialised once: ``names`` may be a one-shot iterable, read twice.
-        names = [n for n in names if _key(n)]
+        names = [n for n in map(visible, names) if _key(n)]
         # Only names count as the subject's name words: an address, phone or NI
         # number in ``keep`` ("12 Jane Street") must not make a third party
         # "Jane" look like the subject. Entries with a digit are dropped, which
@@ -462,6 +482,7 @@ class Redactor:
         """
         if not text:
             return text
+        text = visible(text)
 
         def replace(label: str, key: str, m: re.Match[str]) -> str:
             if found is not None:
