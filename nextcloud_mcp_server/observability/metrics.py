@@ -1240,7 +1240,8 @@ def record_elicitation(prompt: str, outcome: str, reason: str = "none") -> None:
             are exactly the strings ``_run_elicit`` returns, so the metric and
             that function's contract cannot drift apart.
         reason: Why a message_only fallback happened — "no_elicit_attr" (the
-            context exposes no elicit()), "not_implemented" (the client declined
+            context exposes no elicit()), "not_declared" (the client does not
+            list elicitation), "not_implemented" (the client declined
             the capability), or "error" (elicit raised). "none" for the three
             real outcomes. mcp 2.x adds "no_back_channel".
     """

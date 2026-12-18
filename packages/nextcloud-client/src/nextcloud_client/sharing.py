@@ -258,6 +258,36 @@ class SharingClient(BaseNextcloudClient):
         )
         return share_data
 
+    async def search_sharees(
+        self, query: str, share_types: list[int], limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """Who a folder can be shared with, by name: ``{id, label, share_type}``,
+        exact matches first. Nextcloud's sharing settings decide who is found."""
+        response = await self._make_request(
+            "GET",
+            "/ocs/v2.php/apps/files_sharing/api/v1/sharees",
+            headers=self._OCS_HEADERS,
+            params={
+                "search": query,
+                "itemType": "folder",
+                "perPage": limit,
+                "shareType[]": share_types,
+            },
+        )
+        data = _ocs_data(response.json()) or {}
+        exact = data.pop("exact", None) or {}
+        return [
+            {
+                "id": str(row["value"]["shareWith"]),
+                "label": str(row.get("label") or row["value"]["shareWith"]),
+                "share_type": int(row["value"]["shareType"]),
+            }
+            for found in (exact, data)
+            for rows in found.values()
+            if isinstance(rows, list)
+            for row in rows
+        ]
+
     async def delete_share(self, share_id: int) -> None:
         """Delete a share by its ID.
 

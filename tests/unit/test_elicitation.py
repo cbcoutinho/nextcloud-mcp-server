@@ -283,3 +283,12 @@ def test_astrolabe_settings_path_is_the_personal_settings_section():
     route opens whether pretty URLs are on or off.
     """
     assert ASTROLABE_SETTINGS_PATH == "/index.php/settings/user/astrolabe"
+
+
+async def test_a_client_without_elicitation_is_not_asked():
+    """Such a client may never answer, and the call would hang until it times out."""
+    ctx = MagicMock()
+    ctx.client_capabilities = SimpleNamespace(elicitation=None)
+    ctx.elicit = AsyncMock()
+    assert await present_provisioning_required(ctx) == "message_only"
+    ctx.elicit.assert_not_awaited()
