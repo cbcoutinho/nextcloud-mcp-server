@@ -18,6 +18,8 @@ failure for a disclosure:
   are never names, and a detection containing one ("Academic Mentor", "Father
   Brown") is redacted as a whole phrase only. Its other words are not expanded,
   so a later bare "Brown" relies on the model detecting it there.
+  Connectives ("and", "the") are not expanded either: "Mr and Mrs Hollis" is
+  redacted as a phrase and as "Hollis", never as every "and" in the archive.
 
 Addresses are detected by NER too and propagate the same way, but as whole
 phrases only: their words are never expanded, since redacting every "Street" or
@@ -153,7 +155,12 @@ _NOT_NAMES = _HONORIFICS | _ROLE_WORDS
 _PRONOUNS = frozenset(
     {"he", "him", "his", "she", "her", "hers", "they", "them", "their", "theirs"}
 )
-_NOT_NAME_TOKENS = _NOT_NAMES | _PRONOUNS
+# Words joining the names in one detection ("Mr and Mrs Hollis", "the Hollis
+# Twins"). Closed on purpose, like the roles: no surname is "And" or "The", and
+# shorter joiners ("of", "&") already fall under _MIN_TOKEN_CHARS. Name particles
+# ("van", "de") are not in it: they stay tokens, over-redaction being the safe side.
+_CONNECTIVES = frozenset({"and", "the"})
+_NOT_NAME_TOKENS = _NOT_NAMES | _PRONOUNS | _CONNECTIVES
 # Characters with no width, which PDFs printed from a browser hold between the
 # parts of a name or phone number. No pattern here matches across one, so text is
 # searched without them: joiners go, break and direction marks become a space.
@@ -342,6 +349,9 @@ def _subject_forms(names: Iterable[str], kept: set[str]) -> set[str]:
     still redacted; "Mr Jane Doe" is not.
     """
 
+    # Connectives count as words here, unlike in _tokens: "Mr and Mrs Doe" keeps
+    # "and", so it is never a subset of a kept "Jane Doe", and a couple sharing
+    # the subject's surname is redacted rather than kept.
     def words(key: str) -> set[str]:
         return {t for t in key.split() if t not in _HONORIFICS}
 
@@ -373,8 +383,11 @@ def _name_forms(
     for name in names:
         if not (key := _key(name)):
             continue
-        # "student", "Mrs Mother": nothing but titles and roles.
-        if key in _PRONOUNS or all(t in _NOT_NAMES for t in key.split()):
+        # "student", "Mrs Mother", "Mr and Mrs": nothing but titles, roles and
+        # connectives.
+        if key in _PRONOUNS or all(
+            t in _NOT_NAMES or t in _CONNECTIVES for t in key.split()
+        ):
             continue
         forms.add(key)
         # A phrase with a role in it is a job title ("Academic Mentor") or a
