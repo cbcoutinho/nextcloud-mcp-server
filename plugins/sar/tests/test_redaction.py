@@ -466,3 +466,43 @@ def test_a_pronoun_detected_as_a_person_is_not_a_name():
     assert redactor.redact(text) == (
         "She saw her mother. [PERSON_1] and [PERSON_2] came."
     )
+
+
+def test_a_couple_is_redacted_without_redacting_and():
+    # "and" joins the couple; as a token it would redact every "and" in the
+    # archive. The phrase and the bare surname are one person.
+    r = Redactor({"Mr and Mrs Hollis"})
+    assert r.redact("Mr and Mrs Hollis came and went. Hollis left.") == (
+        "[PERSON_1] came and went. [PERSON_1] left."
+    )
+
+
+def test_a_couple_with_first_names_still_expands_each_name():
+    r = Redactor({"Anna and Peter Hollis"})
+    text = "Anna wrote; Peter called. Hollis and Anna met. Bread and jam."
+    assert r.redact(text) == (
+        "[PERSON_1] wrote; [PERSON_1] called. [PERSON_1] and [PERSON_1] met."
+        " Bread and jam."
+    )
+
+
+def test_only_connectives_and_titles_add_no_names():
+    r = Redactor({"Mr and Mrs", "and", "The Student"})
+    text = "Dear Mr and Mrs, bread and butter. The student came."
+    assert r.redact(text) == text
+
+
+def test_a_couple_sharing_the_subject_surname_is_not_the_subject():
+    # The couple's words include "and", so they are never a subset of the kept
+    # name: "Mr and Mrs Doe" is redacted, and a bare "Doe" stays ambiguous.
+    r = Redactor({"Jane Doe", "Mr and Mrs Doe"}, keep=["Jane Doe"])
+    assert r.redact("Jane Doe met Mr and Mrs Doe and Doe.") == (
+        "Jane Doe met [PERSON_1] and [PERSON_2]."
+    )
+
+
+def test_the_in_a_detection_is_not_redacted_elsewhere():
+    r = Redactor({"The Hollis Twins"})
+    assert r.redact("The Hollis Twins came. The end; the rest.") == (
+        "[PERSON_1] came. The end; the rest."
+    )
