@@ -27,6 +27,7 @@ __all__ = [
     "build_redactor",
     "BUILTIN_PATTERNS",
     "PIIConfigError",
+    "Placeholders",
     "Redactor",
     "get_redactor",
     "redact_tool_result",
@@ -124,7 +125,7 @@ class _Pattern:
 
 # Order matters: longer / more specific identifiers first, so an IBAN is never
 # half-eaten by the card or phone pattern. A masked span is replaced by a
-# ``[REDACTED:<name>]`` token, which none of the later patterns match.
+# ``<anonymised_<name>_<n>>`` placeholder, which no later built-in pattern matches.
 BUILTIN_PATTERNS: dict[str, _Pattern] = {
     "email": _Pattern(
         re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
@@ -168,31 +169,64 @@ BUILTIN_PATTERNS: dict[str, _Pattern] = {
 }
 
 
+class Placeholders:
+    """Numbers the values masked within one tool result.
+
+    The same value always gets the same placeholder (``<anonymised_email_1>``
+    twice for the same address), so the model can still tell "same person" from
+    "two people" without seeing either. Numbering restarts for every result:
+    nothing is remembered between calls, and nothing is kept that could map a
+    placeholder back to the original.
+    """
+
+    def __init__(self) -> None:
+        self._numbers: dict[tuple[str, str], int] = {}
+        self._counts: dict[str, int] = {}
+
+    def token(self, name: str, value: str) -> str:
+        # Case and separators are formatting, not identity.
+        key = (name, re.sub(r"[\s.-]", "", value).lower())
+        if key not in self._numbers:
+            self._counts[name] = self._counts.get(name, 0) + 1
+            self._numbers[key] = self._counts[name]
+        return f"<anonymised_{name}_{self._numbers[key]}>"
+
+
 class Redactor:
     """Applies a fixed, ordered list of patterns to strings."""
 
     def __init__(self, patterns: dict[str, _Pattern]) -> None:
         self._patterns = patterns
 
-    def redact_text(self, text: str) -> str:
-        for name, pat in self._patterns.items():
-            token = f"[REDACTED:{name}]"
-            validate = pat.validate
+    def new_placeholders(self) -> Placeholders:
+        return Placeholders()
 
-            def _sub(m: re.Match[str], token: str = token, validate=validate) -> str:
-                return token if validate is None or validate(m.group(0)) else m.group(0)
+    def redact_text(self, text: str, placeholders: Placeholders | None = None) -> str:
+        ph = placeholders or Placeholders()
+        for name, pat in self._patterns.items():
+
+            def _sub(
+                m: re.Match[str],
+                name: str = name,
+                validate: Callable[[str], bool] | None = pat.validate,
+            ) -> str:
+                value = m.group(0)
+                if validate is not None and not validate(value):
+                    return value
+                return ph.token(name, value)
 
             text = pat.regex.sub(_sub, text)
         return text
 
-    def redact_value(self, value: Any) -> Any:
+    def redact_value(self, value: Any, placeholders: Placeholders | None = None) -> Any:
         """Redact every string inside a JSON-like value (keys are left alone)."""
+        ph = placeholders or Placeholders()
         if isinstance(value, str):
-            return self.redact_text(value)
+            return self.redact_text(value, ph)
         if isinstance(value, list):
-            return [self.redact_value(v) for v in value]
+            return [self.redact_value(v, ph) for v in value]
         if isinstance(value, dict):
-            return {k: self.redact_value(v) for k, v in value.items()}
+            return {k: self.redact_value(v, ph) for k, v in value.items()}
         return value
 
 
@@ -272,28 +306,34 @@ def redact_tool_result(result: Any, redactor: Redactor | None = None) -> Any:
     redactor = redactor or get_redactor()
     if redactor is None:
         return result
+    return _redact(result, redactor, redactor.new_placeholders())
+
+
+def _redact(result: Any, redactor: Redactor, ph: Placeholders) -> Any:
+    # One Placeholders for the whole result: text blocks and structured_content
+    # carry the same data, so a value gets the same number in both.
     if isinstance(result, CallToolResult):
         update: dict[str, Any] = {
-            "content": [_redact_block(b, redactor) for b in result.content]
+            "content": [_redact_block(b, redactor, ph) for b in result.content]
         }
         if result.structured_content is not None:
             update["structured_content"] = redactor.redact_value(
-                result.structured_content
+                result.structured_content, ph
             )
         return result.model_copy(update=update)
     if isinstance(result, tuple) and len(result) == 2:
         unstructured, structured = result
         return (
-            redact_tool_result(unstructured, redactor),
-            redactor.redact_value(structured),
+            _redact(unstructured, redactor, ph),
+            redactor.redact_value(structured, ph),
         )
     if isinstance(result, list):
-        return [_redact_block(b, redactor) for b in result]
+        return [_redact_block(b, redactor, ph) for b in result]
     return result
 
 
-def _redact_block(block: Any, redactor: Redactor) -> Any:
+def _redact_block(block: Any, redactor: Redactor, ph: Placeholders) -> Any:
     if not isinstance(block, TextContent):
         return block
-    text = redactor.redact_text(block.text)
+    text = redactor.redact_text(block.text, ph)
     return block if text == block.text else block.model_copy(update={"text": text})

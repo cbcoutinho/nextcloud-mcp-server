@@ -46,13 +46,13 @@ R = build_redactor()
 )
 def test_detects(text, name):
     out = R.redact_text(text)
-    assert f"[REDACTED:{name}]" in out
+    assert f"<anonymised_{name}_1>" in out
     assert out != text
 
 
 def test_codice_fiscale_omocodia():
     # Omocodic form of a valid code: digits replaced by LMNPQRSTUV, check character recomputed.
-    assert "[REDACTED:codice_fiscale]" in R.redact_text("RSSMRA85T10A56NH")
+    assert "<anonymised_codice_fiscale_1>" in R.redact_text("RSSMRA85T10A56NH")
 
 
 @pytest.mark.parametrize(
@@ -79,23 +79,25 @@ def test_leaves_alone(text):
 
 def test_iban_is_not_split_by_card_or_phone():
     out = R.redact_text("pay IT60X0542811101000000123456 please")
-    assert out == "pay [REDACTED:iban] please"
+    assert out == "pay <anonymised_iban_1> please"
 
 
 def test_multiple_in_one_string():
     out = R.redact_text("a@b.it, 4111111111111111, 10.0.0.1")
-    assert out == "[REDACTED:email], [REDACTED:credit_card], [REDACTED:ipv4]"
+    assert (
+        out == "<anonymised_email_1>, <anonymised_credit_card_1>, <anonymised_ipv4_1>"
+    )
 
 
 def test_pattern_subset():
     only_email = build_redactor("email")
     out = only_email.redact_text("a@b.it 10.0.0.1")
-    assert out == "[REDACTED:email] 10.0.0.1"
+    assert out == "<anonymised_email_1> 10.0.0.1"
 
 
 def test_custom_pattern():
     r = build_redactor("email", '{"employee_id": "EMP-\\\\d{6}"}')
-    assert r.redact_text("see EMP-123456") == "see [REDACTED:employee_id]"
+    assert r.redact_text("see EMP-123456") == "see <anonymised_employee_id_1>"
 
 
 @pytest.mark.parametrize(
@@ -116,7 +118,7 @@ def test_bad_config_raises(patterns, custom, fragment):
 
 def test_redact_value_walks_nested_strings_not_keys():
     out = R.redact_value({"a@b.it": ["x a@b.it", {"n": 5, "m": "ok"}], "k": None})
-    assert out == {"a@b.it": ["x [REDACTED:email]", {"n": 5, "m": "ok"}], "k": None}
+    assert out == {"a@b.it": ["x <anonymised_email_1>", {"n": 5, "m": "ok"}], "k": None}
 
 
 def test_tool_result_call_tool_result_shape():
@@ -129,18 +131,18 @@ def test_tool_result_call_tool_result_shape():
     )
     out = redact_tool_result(result, R)
     assert "a@b.it" not in out.content[0].text
-    assert json.loads(out.content[0].text) == {"mail": "[REDACTED:email]"}
+    assert json.loads(out.content[0].text) == {"mail": "<anonymised_email_1>"}
     assert out.content[1] is result.content[1]
-    assert out.structured_content == {"mail": "[REDACTED:email]", "n": 1}
+    assert out.structured_content == {"mail": "<anonymised_email_1>", "n": 1}
     assert result.structured_content["mail"] == "a@b.it"  # input not mutated
 
 
 def test_tool_result_legacy_shapes():
     block = TextContent(type="text", text="a@b.it")
-    assert redact_tool_result([block], R)[0].text == "[REDACTED:email]"
+    assert redact_tool_result([block], R)[0].text == "<anonymised_email_1>"
     unstructured, structured = redact_tool_result(([block], {"m": "a@b.it"}), R)
-    assert unstructured[0].text == "[REDACTED:email]"
-    assert structured == {"m": "[REDACTED:email]"}
+    assert unstructured[0].text == "<anonymised_email_1>"
+    assert structured == {"m": "<anonymised_email_1>"}
     assert redact_tool_result("plain", R) == "plain"
 
 
@@ -164,7 +166,7 @@ def test_enabled_via_settings_redacts():
         "nextcloud_mcp_server.config.get_settings",
         return_value=_settings(pii_redaction=True),
     ):
-        assert redact_tool_result(result).content[0].text == "[REDACTED:email]"
+        assert redact_tool_result(result).content[0].text == "<anonymised_email_1>"
 
 
 def test_startup_validation_rejects_bad_config():
@@ -210,4 +212,48 @@ async def test_call_tool_redacts_end_to_end():
     blob = json.dumps(res.model_dump(mode="json"))
     assert "anna@example.org" not in blob
     assert "IT60X0542811101000000123456" not in blob
-    assert "[REDACTED:email]" in blob
+    assert "<anonymised_email_1>" in blob
+
+
+def test_same_value_same_number_different_value_next_number():
+    out = R.redact_text("a@b.it wrote to c@d.it, cc A@B.it; ip 10.0.0.1 and 10.0.0.2")
+    assert out == (
+        "<anonymised_email_1> wrote to <anonymised_email_2>, "
+        "cc <anonymised_email_1>; ip <anonymised_ipv4_1> and <anonymised_ipv4_2>"
+    )
+
+
+def test_formatting_variants_of_one_value_share_a_number():
+    out = R.redact_text(
+        "IT60X0542811101000000123456 / IT60 X054 2811 1010 0000 0123 456"
+    )
+    assert out == "<anonymised_iban_1> / <anonymised_iban_1>"
+
+
+def test_numbering_is_shared_across_blocks_and_structured_content():
+    result = CallToolResult(
+        content=[
+            TextContent(type="text", text="a@b.it c@d.it"),
+            TextContent(type="text", text="c@d.it"),
+        ],
+        structured_content={"x": ["c@d.it", "a@b.it"]},
+    )
+    out = redact_tool_result(result, R)
+    assert out.content[0].text == "<anonymised_email_1> <anonymised_email_2>"
+    assert out.content[1].text == "<anonymised_email_2>"
+    assert out.structured_content == {
+        "x": ["<anonymised_email_2>", "<anonymised_email_1>"]
+    }
+
+
+def test_numbering_restarts_for_each_result():
+    def make():
+        return CallToolResult(content=[TextContent(type="text", text="x@y.it")])
+
+    assert redact_tool_result(make(), R).content[0].text == "<anonymised_email_1>"
+    assert redact_tool_result(make(), R).content[0].text == "<anonymised_email_1>"
+
+
+def test_placeholders_do_not_reveal_or_collide_with_later_patterns():
+    out = R.redact_text("a@b.it 4111 1111 1111 1111 a@b.it")
+    assert out == "<anonymised_email_1> <anonymised_credit_card_1> <anonymised_email_1>"

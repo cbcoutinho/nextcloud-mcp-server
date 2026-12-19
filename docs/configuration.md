@@ -1930,13 +1930,19 @@ Wildcards, an allowlist and per-user lists are not supported.
 
 Whatever a tool returns is sent on to the model provider. Set `PII_REDACTION=true`
 to mask structured personal identifiers in every tool result before it leaves
-the server. Each match is replaced with `[REDACTED:<type>]`.
+the server. Each match is replaced with a numbered placeholder such as
+`<anonymised_email_1>`. Within one tool result the same value always gets the
+same number (and a different value the next one), so the model can still tell
+"the same person" from "two people" without seeing either. Numbering restarts
+for every result; nothing is remembered between calls and no mapping back to
+the original is kept.
 
 ```bash
 PII_REDACTION=true
-# Optional: comma-separated subset of the built-in types (default: all)
+# Which built-in types to apply, comma-separated (default: all of them)
 PII_REDACTION_PATTERNS=email,phone,iban,credit_card,codice_fiscale,partita_iva,ipv4
-# Optional: your own patterns as a JSON object of {"name": "regex"}
+# Your own arbitrary regexes, as a JSON object {"name": "regex"}. Each match
+# becomes <anonymised_<name>_<n>>; names are [a-z0-9_]+ and run after the built-ins.
 PII_REDACTION_CUSTOM='{"employee_id": "EMP-\\d{6}"}'
 ```
 
