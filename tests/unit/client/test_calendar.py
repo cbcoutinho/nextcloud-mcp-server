@@ -12,7 +12,6 @@ import string
 from datetime import timedelta
 
 import pytest
-from caldav.lib import error as caldav_error
 from hypothesis import event, example, given
 from hypothesis import strategies as st
 
@@ -1239,16 +1238,22 @@ def test_todo_parent_change_preserves_non_parent_related_to():
 
 
 @pytest.mark.anyio
-async def test_move_todo_delete_failure_keeps_source_and_reports_destination(mocker):
+async def test_move_todo_uses_atomic_conditional_move(mocker):
     from nextcloud_client.calendar import CalendarClient
 
     client = CalendarClient("https://cloud.example.org", "alice")
-    source_todo = mocker.Mock(data="BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n")
+    raw_ical = b"BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:stable-uid\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+    source_todo = mocker.Mock(data=raw_ical, etag='"source-etag"')
     source_todo.load = mocker.AsyncMock()
-    source_todo.url = "https://cloud.example.org/source/task.ics"
+    source_todo.url = "https://cloud.example.org/source/stable-uid.ics"
     source = mocker.Mock()
+    source.url = "https://cloud.example.org/remote.php/dav/calendars/alice/source/"
     target = mocker.Mock()
-    target.save_todo = mocker.AsyncMock(return_value=mocker.Mock(url="target/task.ics"))
+    target.url = "https://cloud.example.org/remote.php/dav/calendars/alice/target/"
+    response = mocker.Mock(status=201, headers={})
+    move = mocker.patch.object(
+        client._dav_client, "request", mocker.AsyncMock(return_value=response)
+    )
     mocker.patch.object(client, "_ensure_calendar_home", mocker.AsyncMock())
     mocker.patch.object(
         client, "_get_calendar", mocker.AsyncMock(side_effect=[source, target])
@@ -1256,86 +1261,86 @@ async def test_move_todo_delete_failure_keeps_source_and_reports_destination(moc
     mocker.patch.object(
         client,
         "_async_object_by_uid",
-        mocker.AsyncMock(
-            side_effect=[source_todo, caldav_error.NotFoundError("missing")]
-        ),
-    )
-    mocker.patch.object(
-        client,
-        "_delete_dav_object",
-        mocker.AsyncMock(return_value={"success": False}),
-    )
-
-    with pytest.raises(RuntimeError, match="both copies remain"):
-        await client.move_todo("source", "target", "stable-uid")
-
-    target.save_todo.assert_awaited_once_with(ical=source_todo.data)
-
-
-@pytest.mark.anyio
-async def test_move_todo_destination_write_failure_keeps_source(mocker):
-    from nextcloud_client.calendar import CalendarClient
-
-    client = CalendarClient("https://cloud.example.org", "alice")
-    source_todo = mocker.Mock(data="BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n")
-    source_todo.load = mocker.AsyncMock()
-    source = mocker.Mock()
-    target = mocker.Mock()
-    target.save_todo = mocker.AsyncMock(side_effect=RuntimeError("write failed"))
-    mocker.patch.object(client, "_ensure_calendar_home", mocker.AsyncMock())
-    mocker.patch.object(
-        client, "_get_calendar", mocker.AsyncMock(side_effect=[source, target])
-    )
-    mocker.patch.object(
-        client,
-        "_async_object_by_uid",
-        mocker.AsyncMock(
-            side_effect=[source_todo, caldav_error.NotFoundError("missing")]
-        ),
-    )
-    delete = mocker.patch.object(client, "_delete_dav_object", mocker.AsyncMock())
-
-    with pytest.raises(RuntimeError, match="write failed"):
-        await client.move_todo("source", "target", "stable-uid")
-
-    delete.assert_not_awaited()
-
-
-@pytest.mark.anyio
-async def test_move_todo_success(mocker):
-    from nextcloud_client.calendar import CalendarClient
-
-    client = CalendarClient("https://cloud.example.org", "alice")
-    source_todo = mocker.Mock(data="complete raw calendar")
-    source_todo.load = mocker.AsyncMock()
-    source = mocker.Mock()
-    target = mocker.Mock()
-    target.save_todo = mocker.AsyncMock(return_value=mocker.Mock(url="target/task.ics"))
-    mocker.patch.object(client, "_ensure_calendar_home", mocker.AsyncMock())
-    mocker.patch.object(
-        client, "_get_calendar", mocker.AsyncMock(side_effect=[source, target])
-    )
-    mocker.patch.object(
-        client,
-        "_async_object_by_uid",
-        mocker.AsyncMock(
-            side_effect=[source_todo, caldav_error.NotFoundError("missing")]
-        ),
-    )
-    delete = mocker.patch.object(
-        client,
-        "_delete_dav_object",
-        mocker.AsyncMock(return_value={"success": True}),
+        mocker.AsyncMock(return_value=source_todo),
     )
 
     result = await client.move_todo("source", "target", "stable-uid")
 
-    target.save_todo.assert_awaited_once_with(ical="complete raw calendar")
-    delete.assert_awaited_once()
+    move.assert_awaited_once_with(
+        source_todo.url,
+        "MOVE",
+        "",
+        {
+            "Destination": target.url + "stable-uid.ics",
+            "Overwrite": "F",
+            "If-Match": '"source-etag"',
+        },
+    )
     assert result == {
         "uid": "stable-uid",
-        "href": "target/task.ics",
+        "href": target.url + "stable-uid.ics",
         "calendar_name": "target",
+    }
+
+
+@pytest.mark.anyio
+async def test_move_todo_refuses_to_move_without_source_etag(mocker):
+    from nextcloud_client.calendar import CalendarClient
+
+    client = CalendarClient("https://cloud.example.org", "alice")
+    source_todo = mocker.Mock(
+        data=b"raw calendar", url="https://cloud.example.org/source/task.ics"
+    )
+    source_todo.load = mocker.AsyncMock()
+    source = mocker.Mock()
+    target = mocker.Mock()
+    mocker.patch.object(client, "_ensure_calendar_home", mocker.AsyncMock())
+    mocker.patch.object(
+        client, "_get_calendar", mocker.AsyncMock(side_effect=[source, target])
+    )
+    mocker.patch.object(
+        client, "_async_object_by_uid", mocker.AsyncMock(return_value=source_todo)
+    )
+    mocker.patch.object(client, "_object_etag", mocker.AsyncMock(return_value=""))
+    move = mocker.patch.object(client._dav_client, "request", mocker.AsyncMock())
+
+    with pytest.raises(ValueError, match="without its source ETag"):
+        await client.move_todo("source", "target", "stable-uid")
+
+    move.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_create_todo_puts_child_without_calendar_save_hook(mocker):
+    from nextcloud_client.calendar import CalendarClient
+
+    client = CalendarClient("https://cloud.example.org", "alice")
+    calendar = mocker.Mock(url="https://cloud.example.org/calendar/target/")
+    mocker.patch.object(client, "_ensure_calendar_home", mocker.AsyncMock())
+    mocker.patch.object(
+        client, "_get_calendar", mocker.AsyncMock(return_value=calendar)
+    )
+    mocker.patch("nextcloud_client.calendar.uuid.uuid4", return_value="child-uid")
+    response = mocker.Mock(status=201, headers={"etag": '"child-etag"'})
+    put = mocker.patch.object(
+        client._dav_client, "put", mocker.AsyncMock(return_value=response)
+    )
+    ical = "raw task bytes\r\n"
+    mocker.patch.object(client, "_create_ical_todo", return_value=ical)
+
+    result = await client.create_todo("target", {"summary": "Child"})
+
+    put.assert_awaited_once_with(
+        calendar.url + "child-uid.ics",
+        ical,
+        {"Content-Type": "text/calendar; charset=utf-8"},
+    )
+    calendar.save_todo.assert_not_called()
+    assert result == {
+        "uid": "child-uid",
+        "href": calendar.url + "child-uid.ics",
+        "etag": '"child-etag"',
+        "status_code": 201,
     }
 
 

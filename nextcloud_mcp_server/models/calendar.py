@@ -490,6 +490,14 @@ class UpdateTodoResponse(BaseResponse):
     )
 
 
+class MoveTodoResponse(BaseResponse):
+    """Response model for moving a todo between calendars."""
+
+    uid: str = Field(description="UID of the moved todo")
+    calendar_name: str = Field(description="Name of the destination calendar")
+    href: str = Field(description="CalDAV href of the todo in the destination calendar")
+
+
 class CompleteTodoResponse(BaseResponse):
     """Response model for marking a todo complete."""
 

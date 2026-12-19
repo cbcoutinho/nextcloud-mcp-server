@@ -1860,26 +1860,43 @@ class CalendarClient:
 
         todo_uid = str(uuid.uuid4())
         ical_content = self._create_ical_todo(todo_data, todo_uid)
-
-        # caldav v3's _async_put raises PutError on HTTP failure
-        todo = await calendar.save_todo(ical=ical_content)  # type: ignore[misc]  # ty: ignore[invalid-await]  # dual-mode
+        # save_todo also rewrites the parent with a CHILD relation. Keep the
+        # hierarchy link solely on this child, without changing the parent's ETag.
+        href = f"{str(calendar.url).rstrip('/')}/{todo_uid}.ics"
+        response = await self._dav_client.put(
+            href,
+            ical_content,
+            {"Content-Type": "text/calendar; charset=utf-8"},
+        )
+        if response.status >= 400:
+            logger.warning(
+                "Creating todo %s refused with %s", todo_uid, response.status
+            )
+            raise dav_error_from_response(
+                response.status,
+                method="PUT",
+                url=href,
+                body=getattr(response, "raw", b"") or b"",
+            )
 
         logger.debug("Created todo %s", todo_uid)
 
         return {
             "uid": todo_uid,
-            "href": str(todo.url),
-            "etag": await self._object_etag(todo),
+            "href": href,
+            "etag": response.headers.get("etag", ""),
             "status_code": 201,
         }
 
     async def move_todo(
         self, source_calendar_name: str, target_calendar_name: str, todo_uid: str
     ) -> dict[str, Any]:
-        """Move a VTODO by copying its complete resource before deleting it.
+        """Atomically move a VTODO with the server's CalDAV MOVE operation.
 
         The UID and raw iCalendar data (including RELATED-TO links and unknown
-        properties) are preserved. If source deletion fails, both copies remain.
+        properties) are preserved byte-for-byte. The source ETag prevents a
+        concurrent edit from being lost, and ``Overwrite: F`` preserves an
+        existing destination.
         """
         await self._ensure_calendar_home()
         source = await self._get_calendar(source_calendar_name)
@@ -1889,28 +1906,38 @@ class CalendarClient:
         todo = await self._async_object_by_uid(
             source, todo_uid, cdav.CompFilter("VTODO")
         )
-        try:
-            await self._async_object_by_uid(target, todo_uid, cdav.CompFilter("VTODO"))
-        except caldav_error.NotFoundError:
-            pass
-        else:
-            raise ValueError(
-                f"Todo UID {todo_uid} already exists in destination calendar {target_calendar_name}"
-            )
         await _maybe_await(todo.load(only_if_unloaded=True))
         if not todo.data:
             raise ValueError(f"Todo {todo_uid} has no iCalendar data")
-        copied = await target.save_todo(ical=todo.data)  # type: ignore[misc]  # ty: ignore[invalid-await]  # dual-mode
-        outcome = await self._delete_dav_object(
-            source_calendar_name, todo_uid, cdav.CompFilter("VTODO"), "todo"
+        source_url = str(todo.url)
+        etag = await self._object_etag(todo)
+        if not etag:
+            raise ValueError(f"Cannot move todo {todo_uid} without its source ETag")
+        source_name = urlsplit(source_url).path.rsplit("/", 1)[-1]
+        if not source_name:
+            raise ValueError(f"Todo {todo_uid} has no resource name in its source URL")
+        destination_url = f"{str(target.url).rstrip('/')}/{source_name}"
+        response = await self._dav_client.request(
+            source_url,
+            "MOVE",
+            "",
+            {
+                "Destination": destination_url,
+                "Overwrite": "F",
+                "If-Match": etag,
+            },
         )
-        if not outcome.get("success", True):
-            raise RuntimeError(
-                f"Todo {todo_uid} was copied to {target_calendar_name}, but could not be deleted from {source_calendar_name}; both copies remain"
+        if response.status >= 400:
+            logger.warning("Moving todo %s refused with %s", todo_uid, response.status)
+            raise dav_error_from_response(
+                response.status,
+                method="MOVE",
+                url=source_url,
+                body=getattr(response, "raw", b"") or b"",
             )
         return {
             "uid": todo_uid,
-            "href": str(copied.url),
+            "href": destination_url,
             "calendar_name": target_calendar_name,
         }
 
@@ -3324,13 +3351,10 @@ class CalendarClient:
                 "percent_complete": int(component.get("percent-complete", 0)),
             }
             related_values = component.get("related-to")
-            if related_values:
-                if not isinstance(related_values, list):
-                    related_values = [related_values]
-                for related in related_values:
-                    if str(related.params.get("RELTYPE", "PARENT")).upper() == "PARENT":
-                        todo_data["parent_uid"] = str(related)
-                        break
+            for related in _as_list(related_values):
+                if str(related.params.get("RELTYPE", "PARENT")).upper() == "PARENT":
+                    todo_data["parent_uid"] = str(related)
+                    break
 
             # Handle due date
             due = component.get("due")
@@ -3399,13 +3423,7 @@ class CalendarClient:
                     component["DESCRIPTION"] = todo_data["description"]
                 if "parent_uid" in todo_data:
                     existing_relations = component.get("RELATED-TO")
-                    relations = (
-                        list(existing_relations)
-                        if isinstance(existing_relations, list)
-                        else [existing_relations]
-                        if existing_relations is not None
-                        else []
-                    )
+                    relations = _as_list(existing_relations)
                     retained = [
                         relation
                         for relation in relations

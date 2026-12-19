@@ -23,6 +23,7 @@ from nextcloud_mcp_server.models.calendar import (
     ListCalendarsResponse,
     ListEventsResponse,
     ListTodosResponse,
+    MoveTodoResponse,
     Reminder,
     Todo,
     UpcomingEventsResponse,
@@ -1334,16 +1335,18 @@ def configure_calendar_tools(mcp: MCPServer):
         target_calendar_name: str,
         todo_uid: str,
         ctx: Context,
-    ) -> dict[str, Any]:
+    ) -> MoveTodoResponse:
         """Move a task between calendars while preserving its UID and data.
 
-        The destination copy is created before deleting the source. If that
-        deletion fails, both copies remain and an error identifies them.
+        Uses an atomic CalDAV MOVE, refusing to overwrite a destination task
+        or discard a concurrent source edit. Moving a parent does not move its
+        subtasks: they remain in their current calendar, pointing to its UID.
         """
         client = await get_client(ctx)
-        return await client.calendar.move_todo(
+        result = await client.calendar.move_todo(
             source_calendar_name, target_calendar_name, todo_uid
         )
+        return MoveTodoResponse(**result)
 
     @mcp.tool(
         title="Update Todo Task",
