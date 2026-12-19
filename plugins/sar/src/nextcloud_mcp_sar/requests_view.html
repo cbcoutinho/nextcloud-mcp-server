@@ -66,6 +66,10 @@ const ALGORITHMS = { hybrid: "Hybrid", semantic: "Semantic", bm25: "Keyword (BM2
 const noFilters = () => ({ algorithm: "hybrid", doc_types: [], limit: 20, granularity: "document", relevance: 0, after: "", before: "", folders: [] });
 let filters = noFilters();
 let advancedOpen = false;
+// Unsaved edits of the open request's fields, kept across redraws:
+// null, or { <field name>: <text as typed> }.
+let fieldDraft = null;
+let folderQuery = "";  // the "Add folder" path being typed
 // The owner's Sharing section, kept across redraws of the same request.
 // sharingOpen is null until the request's first draw sets its default.
 let sharingOpen = null;
@@ -153,7 +157,7 @@ $("create").addEventListener("click", async () => {
   $("new-name").value = "";
   openForm(false);
   renderNewFields();
-  resetSharing();
+  resetSharing(); fieldDraft = null; folderQuery = "";
   show(r);
   say("Created " + r.basket.name);
 });
@@ -162,6 +166,7 @@ $("create").addEventListener("click", async () => {
 
 async function openBasket(id) {
   selected.clear(); removing.clear(); lastHits = []; lastQuery = ""; filters = noFilters(); advancedOpen = false; resetSharing();
+  fieldDraft = null; folderQuery = "";
   show(await call("sar_request_get", { request_id: id }));
 }
 
@@ -219,20 +224,48 @@ function show(r) {
     renderRuns(r),
     renderHistory(r),
   ].filter(Boolean));
+  syncDirty();
 }
 
 function renderData(r, state) {
   const fields = home.workflow.fields.filter((f) => f.kind !== "json");
   if (!fields.length) return null;
   if (!state.editable) {
+    fieldDraft = null;  // it can no longer be saved
     return h("div", { class: "card" }, fields.map((f) => h("div", {}, h("strong", {}, f.label + ": "),
       [].concat(r.basket.data[f.name] || []).join(", ") || "—")));
   }
-  return h("div", { class: "card" }, fieldInputs(fields, "data-", r.basket.data),
-    h("p", {}, h("button", { onclick: async () => {
-      show(await call("sar_request_items", { request_id: r.basket_id, data: readFields(fields, "data-") }));
+  const labels = fieldInputs(fields, "data-", { ...r.basket.data, ...fieldDraft });
+  labels.forEach((label, i) => label.querySelector("input, textarea").addEventListener("input", (e) => {
+    fieldDraft = { ...fieldDraft, [fields[i].name]: e.target.value };
+    syncDirty();
+  }));
+  return h("div", { class: "card" }, labels,
+    h("p", { class: "row" }, h("button", { onclick: async () => {
+      const next = await call("sar_request_items", { request_id: r.basket_id, data: readFields(fields, "data-") });
+      fieldDraft = null;  // a failed save throws above and keeps the draft
+      show(next);
       say("Saved");
-    } }, "Save")));
+    } }, "Save"),
+      h("span", { id: "data-unsaved", class: "small warn" }, "Unsaved changes. Save or discard them before the next step."),
+      h("button", { id: "data-discard", onclick: () => { fieldDraft = null; show(current); } }, "Discard changes")));
+}
+
+// The fields' text as saving stores it: a list's non-empty lines, other text trimmed.
+const normalised = (f, value) => f.kind === "list"
+  ? lines(Array.isArray(value) ? value.join("\n") : String(value ?? "")).join("\n")
+  : String(value ?? "").trim();
+// Whether the open request has field edits that differ from what is saved.
+function fieldsDirty(r = current) {
+  if (!fieldDraft || !r) return false;
+  return home.workflow.fields.some((f) => f.name in fieldDraft
+    && normalised(f, fieldDraft[f.name]) !== normalised(f, r.basket.data[f.name]));
+}
+// Show the notice, and hold the next steps, while the fields are unsaved.
+function syncDirty() {
+  const dirty = fieldsDirty();
+  for (const id of ["data-unsaved", "data-discard"]) { const el = $(id); if (el) el.hidden = !dirty; }
+  for (const b of document.querySelectorAll("#detail button[data-transition]")) b.disabled = dirty || b.dataset.acknowledged === "false";
 }
 
 // Only the owner shares; a member sees who else is in it.
@@ -302,12 +335,15 @@ function renderActions(r, state) {
   if (!r.transitions.length) return null;
   return h("div", {}, h("h2", {}, "Next steps"), h("div", { class: "actions" }, r.transitions.map((t) => {
     const n = t.failures_to_acknowledge;
-    const button = h("button", { class: t.processor ? "primary" : "", disabled: n > 0, onclick: async () => {
+    // Disabled while failures are not acknowledged, or the fields are unsaved (see syncDirty).
+    const button = h("button", { class: t.processor ? "primary" : "", disabled: n > 0, "data-transition": t.id, "data-acknowledged": String(!n), onclick: async () => {
+      // A transition uses the saved fields: "Redact and export" keeps the saved Subject.
+      if (fieldsDirty(r)) return say("Save or discard the changes to the fields first", true);
       const next = await call("sar_request_transition", { request_id: r.basket_id, transition: t.id, acknowledge_failures: n > 0 });
       show(next);
       say(`${t.label}: now ${stateOf(next.basket.state).label}`);
     } }, t.label);
-    const accept = n ? h("label", {}, h("input", { type: "checkbox", onchange: (e) => { button.disabled = !e.target.checked; } }),
+    const accept = n ? h("label", {}, h("input", { type: "checkbox", onchange: (e) => { button.dataset.acknowledged = String(e.target.checked); syncDirty(); } }),
       ` I checked the ${n} document${n === 1 ? "" : "s"} that failed (listed under Redactions)`) : null;
     return h("div", { class: "action" }, accept, button,
       h("div", { class: "small muted" }, `→ ${stateOf(t.target).label}${t.confirm ? ". " + t.confirm : ""}`));
@@ -315,8 +351,9 @@ function renderActions(r, state) {
 }
 
 // Found and added on the server: thousands of ids never pass through here.
-async function addMany(name, args) {
+async function addMany(name, args, added = () => {}) {
   const r = await call(name, { request_id: current.basket_id, ...args });
+  added();  // before the redraw, which draws what it changed
   show(r);
   say([`Added ${r.added}`, r.duplicates && `${r.duplicates} were already here`, r.left_out && `${r.left_out} did not fit`,
     r.search_truncated && "there were more matches than one search can list"].filter(Boolean).join(", "), r.left_out > 0 || r.search_truncated);
@@ -384,7 +421,13 @@ function renderAdvanced() {
 
 function renderSearch() {
   const box = h("input", { id: "q", class: "grow", "aria-label": "Search", placeholder: "Search your indexed files, notes, mail…", value: lastQuery, oninput: (e) => { lastQuery = e.target.value; } });
-  const folder = h("input", { id: "folder", class: "grow", placeholder: "/Folder, with its subfolders", "aria-label": "Folder" });
+  const folder = h("input", { id: "folder", class: "grow", placeholder: "/Folder, with its subfolders", "aria-label": "Folder", value: folderQuery, oninput: (e) => { folderQuery = e.target.value; } });
+  const addTyped = () => {
+    const path = folder.value.trim();
+    if (!path) return say("Type a folder first", true);
+    // Cleared once added, unless the user typed another path meanwhile.
+    return addMany("sar_request_add_folder", { path }, () => { if (folderQuery.trim() === path) folderQuery = ""; });
+  };
   // The host's own picker when it offers one; a typed path otherwise.
   const pickers = mcpUi.can("pickFiles") ? [
     h("button", { onclick: async () => { for (const f of await mcpUi.pickFiles("Choose folders to add", "folders")) await addMany("sar_request_add_folder", { path: f.path }); } }, "Add folders…"),
@@ -393,7 +436,7 @@ function renderSearch() {
       if (!add.length) return;
       show(await call("sar_request_items", { request_id: current.basket_id, add })); say(`Added ${add.length}`);
     } }, "Add files…"),
-  ] : [folder, h("button", { onclick: () => folder.value.trim() ? addMany("sar_request_add_folder", { path: folder.value.trim() }) : say("Type a folder first", true) }, "Add folder")];
+  ] : [folder, h("button", { onclick: addTyped }, "Add folder")];
   const go = async () => {
     lastQuery = box.value.trim();
     if (!lastQuery || badDates()) return;
