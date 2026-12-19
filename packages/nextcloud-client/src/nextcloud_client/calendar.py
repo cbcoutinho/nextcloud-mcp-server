@@ -1860,17 +1860,85 @@ class CalendarClient:
 
         todo_uid = str(uuid.uuid4())
         ical_content = self._create_ical_todo(todo_data, todo_uid)
-
-        # caldav v3's _async_put raises PutError on HTTP failure
-        todo = await calendar.save_todo(ical=ical_content)  # type: ignore[misc]  # ty: ignore[invalid-await]  # dual-mode
+        # save_todo also rewrites the parent with a CHILD relation. Keep the
+        # hierarchy link solely on this child, without changing the parent's ETag.
+        href = f"{str(calendar.url).rstrip('/')}/{todo_uid}.ics"
+        response = await self._dav_client.put(
+            href,
+            ical_content,
+            {"Content-Type": "text/calendar; charset=utf-8"},
+        )
+        if response.status >= 400:
+            logger.warning(
+                "Creating todo %s refused with %s", todo_uid, response.status
+            )
+            raise dav_error_from_response(
+                response.status,
+                method="PUT",
+                url=href,
+                body=getattr(response, "raw", b"") or b"",
+            )
 
         logger.debug("Created todo %s", todo_uid)
 
         return {
             "uid": todo_uid,
-            "href": str(todo.url),
-            "etag": await self._object_etag(todo),
+            "href": href,
+            "etag": response.headers.get("etag", ""),
             "status_code": 201,
+        }
+
+    async def move_todo(
+        self, source_calendar_name: str, target_calendar_name: str, todo_uid: str
+    ) -> dict[str, Any]:
+        """Atomically move a VTODO with the server's CalDAV MOVE operation.
+
+        The UID and raw iCalendar data (including RELATED-TO links and unknown
+        properties) are preserved byte-for-byte. The source ETag prevents a
+        concurrent edit from being lost, and ``Overwrite: F`` preserves an
+        existing destination.
+        """
+        await self._ensure_calendar_home()
+        source = await self._get_calendar(source_calendar_name)
+        target = await self._get_calendar(target_calendar_name)
+        if source_calendar_name == target_calendar_name:
+            raise ValueError("Source and destination calendars must be different")
+        todo = await self._async_object_by_uid(
+            source, todo_uid, cdav.CompFilter("VTODO")
+        )
+        await _maybe_await(todo.load(only_if_unloaded=True))
+        if not todo.data:
+            raise ValueError(f"Todo {todo_uid} has no iCalendar data")
+        source_url = str(todo.url)
+        etag = await self._object_etag(todo)
+        if not etag:
+            raise ValueError(f"Cannot move todo {todo_uid} without its source ETag")
+        source_name = urlsplit(source_url).path.rsplit("/", 1)[-1]
+        if not source_name:
+            raise ValueError(f"Todo {todo_uid} has no resource name in its source URL")
+        destination_url = f"{str(target.url).rstrip('/')}/{source_name}"
+        response = await self._dav_client.request(
+            source_url,
+            "MOVE",
+            "",
+            {
+                "Destination": destination_url,
+                "Overwrite": "F",
+                "If-Match": etag,
+            },
+        )
+        if response.status >= 400:
+            logger.warning("Moving todo %s refused with %s", todo_uid, response.status)
+            raise dav_error_from_response(
+                response.status,
+                method="MOVE",
+                url=source_url,
+                body=getattr(response, "raw", b"") or b"",
+            )
+        return {
+            "uid": todo_uid,
+            "href": destination_url,
+            "calendar_name": target_calendar_name,
         }
 
     async def update_todo(
@@ -3097,6 +3165,10 @@ class CalendarClient:
         todo.add("uid", todo_uid)
         todo.add("summary", todo_data.get("summary", ""))
         todo.add("description", todo_data.get("description", ""))
+        if todo_data.get("parent_uid"):
+            related = vText(todo_data["parent_uid"])
+            related.params["RELTYPE"] = "PARENT"
+            todo.add("related-to", related)
 
         # Status
         status = todo_data.get("status", "NEEDS-ACTION").upper()
@@ -3278,6 +3350,11 @@ class CalendarClient:
                 "priority": int(component.get("priority", 0)),
                 "percent_complete": int(component.get("percent-complete", 0)),
             }
+            related_values = component.get("related-to")
+            for related in _as_list(related_values):
+                if str(related.params.get("RELTYPE", "PARENT")).upper() == "PARENT":
+                    todo_data["parent_uid"] = str(related)
+                    break
 
             # Handle due date
             due = component.get("due")
@@ -3344,6 +3421,23 @@ class CalendarClient:
                     component["SUMMARY"] = todo_data["summary"]
                 if "description" in todo_data:
                     component["DESCRIPTION"] = todo_data["description"]
+                if "parent_uid" in todo_data:
+                    existing_relations = component.get("RELATED-TO")
+                    relations = _as_list(existing_relations)
+                    retained = [
+                        relation
+                        for relation in relations
+                        if str(relation.params.get("RELTYPE", "PARENT")).upper()
+                        != "PARENT"
+                    ]
+                    if relations:
+                        del component["RELATED-TO"]
+                    for relation in retained:
+                        component.add("RELATED-TO", relation)
+                    if todo_data["parent_uid"]:
+                        related = vText(todo_data["parent_uid"])
+                        related.params["RELTYPE"] = "PARENT"
+                        component.add("related-to", related)
                 if "status" in todo_data:
                     status_value = todo_data["status"].upper()
                     component["STATUS"] = status_value

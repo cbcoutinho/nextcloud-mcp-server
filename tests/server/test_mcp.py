@@ -62,6 +62,7 @@ async def test_mcp_connectivity(nc_mcp_client: ClientSession):
         "nc_calendar_list_todos",
         "nc_calendar_create_todo",
         "nc_calendar_update_todo",
+        "nc_calendar_move_todo",
         "nc_calendar_delete_todo",
         "nc_calendar_complete_todo",
         "nc_calendar_search_todos",
