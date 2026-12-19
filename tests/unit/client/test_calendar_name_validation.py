@@ -241,3 +241,28 @@ async def test_filtered_search_prefers_literal_percent_name(mocker: Any) -> None
     assert [call.args[0]["name"] for call in from_calendar.await_args_list] == [
         "Ada%20Lovelace"
     ]
+
+
+async def test_filtered_search_refreshes_once_before_rejecting_unknown_calendar(
+    mocker: Any,
+) -> None:
+    """An unknown search scope raises after the initial list and one refresh."""
+    client = _client()
+    mocker.patch.object(client, "_ensure_calendar_home", mocker.AsyncMock())
+    listings = mocker.patch.object(
+        client,
+        "list_calendars",
+        mocker.AsyncMock(
+            side_effect=[
+                [_listed("personal")],
+                [_listed("personal"), _listed("shared")],
+            ]
+        ),
+    )
+
+    with pytest.raises(CalendarNotFoundError, match="missing"):
+        await client.search_events_across_calendars(
+            filters={"calendar_name": "missing"}
+        )
+
+    assert listings.await_count == 2
