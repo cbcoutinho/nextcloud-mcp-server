@@ -2321,7 +2321,7 @@ requires-dist = [
     { name = "python-pptx", marker = "extra == 'documents'", specifier = ">=1.0.2" },
     { name = "qdrant-client", marker = "extra == 'semantic'", specifier = ">=1.18.0" },
     { name = "sqlalchemy", extras = ["asyncio"], specifier = ">=2.0" },
-    { name = "starlette", specifier = "<1.11" },
+    { name = "starlette", specifier = "<1.12" },
     { name = "uvicorn", specifier = ">=0.30" },
 ]
 provides-extras = ["semantic", "documents", "postgres", "observability"]
@@ -4256,15 +4256,15 @@ wheels = [
 
 [[package]]
 name = "starlette"
-version = "1.10.0"
+version = "1.11.1"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyio" },
     { name = "typing-extensions", marker = "python_full_version < '3.13'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/48/bb/3d8757f21e9a53d9035c9eb039a777047139a16bfdbedfc7a58241c3d914/starlette-1.10.0.tar.gz", hash = "sha256:b8399098d4c1e3522734f7235dc79b1fc967f96cf139c81e0fa30479e0685f9b", size = 2734356, upload-time = "2026-10-24T15:04:12.342Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/96/0a/b60362b536207417381ff19d5efe78628d4610247609f650c5c91f6b1318/starlette-1.11.1.tar.gz", hash = "sha256:7a64dce8da5876dbb8d5d2e973c1c46e72afcdaa1ad69635a8162913e60c3649", size = 2751180, upload-time = "2026-12-18T21:18:40.223Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/88/2e/947cfe02def9371c07cd5bf5b6b61c829e9aecb9904db02a66cfafbc1eec/starlette-1.10.0-py3-none-any.whl", hash = "sha256:478c0ab3b4ced6e82719849c118fa406f0278a3499c1a898cd15cd31bdc38ce4", size = 80571, upload-time = "2026-10-24T15:04:10.371Z" },
+    { url = "https://files.pythonhosted.org/packages/35/70/1534f824662a75d52de400e00ad5e83b1b8f9e9922fa7e691cb2188abbf7/starlette-1.11.1-py3-none-any.whl", hash = "sha256:46888dc77b765c260339ff1e0a60e99af9b3b7b2c99406f82659aa38d2fa289a", size = 81433, upload-time = "2026-12-18T21:18:38.121Z" },
 ]
 
 [[package]]
