@@ -1926,6 +1926,51 @@ disabled, that scope is no longer advertised in `scopes_supported`.
 
 Wildcards, an allowlist and per-user lists are not supported.
 
+## PII Redaction of Tool Results (Optional)
+
+Whatever a tool returns is sent on to the model provider. Set `PII_REDACTION=true`
+to mask structured personal identifiers in every tool result before it leaves
+the server. Each match is replaced with `[REDACTED:<type>]`.
+
+```bash
+PII_REDACTION=true
+# Optional: comma-separated subset of the built-in types (default: all)
+PII_REDACTION_PATTERNS=email,phone,iban,credit_card,codice_fiscale,partita_iva,ipv4
+# Optional: your own patterns as a JSON object of {"name": "regex"}
+PII_REDACTION_CUSTOM='{"employee_id": "EMP-\\d{6}"}'
+```
+
+| Type | Matches | Validation |
+|------|---------|------------|
+| `email` | e-mail addresses | none |
+| `phone` | `+CC ...` (E.164, spaced or not), Italian mobile (`3xx ...`) and landline (`0x... ...`), optional `+39`/`0039` | 8-15 digits |
+| `iban` | IBANs, with or without spaces | mod-97 checksum |
+| `credit_card` | 13-19 digit card numbers, spaces or dashes allowed | Luhn |
+| `codice_fiscale` | Italian tax code, including omocodia | check character |
+| `partita_iva` | Italian VAT number, with or without `IT` | check digit |
+| `ipv4` | dotted-quad IPv4 addresses | octets <= 255 |
+
+Behaviour and limits:
+
+- **Where it applies:** the text blocks and `structured_content` of every
+  `tools/call` result, in one place (`NextcloudMCPServer.call_tool`), so new
+  tools are covered automatically. MCP *resources* (`nc://...` reads), images
+  and other binary content are not inspected.
+- **Regexes find formats, not meaning.** Names, postal addresses and free-text
+  secrets are not detected, so this lowers exposure and is not anonymisation.
+  Checksums keep false positives on ordinary numbers low, but a number that
+  happens to be valid (for example an 11-digit id that passes the partita IVA
+  check) is masked. Drop a type with `PII_REDACTION_PATTERNS` if it gets in the way.
+- **Tool arguments are not redacted.** Redaction runs on what the server returns,
+  so a model that already knows a value can still send it back, for example to
+  write a file.
+- **Fails closed:** an unknown pattern name or an invalid custom regex stops the
+  server at startup instead of silently leaving results unredacted.
+- **Cost:** a handful of precompiled regex passes per result string; nothing is
+  disabled when `PII_REDACTION` is unset.
+- It composes with `EXCLUDED_TAGS` / `ALLOWED_TAGS`: those decide which files the
+  tools may touch at all, redaction masks identifiers in what the allowed tools return.
+
 ## Tag-Based File Exclusion (Optional)
 
 Some files (contracts, medical records, credentials, private notes) should

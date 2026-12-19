@@ -606,6 +606,10 @@ _DEFAULTS: dict[str, Any] = {
     # Nextcloud system tag names. Files/folders carrying any of these tags
     # are hidden from WebDAV MCP tools. Empty = feature off.
     "excluded_tags": "",
+    # Regex PII redaction of tool results (off by default). See pii_redaction.py.
+    "pii_redaction": False,
+    "pii_redaction_patterns": "",
+    "pii_redaction_custom": "",
     # Tag-based allowlist (GH #2051): comma-separated system tag names. When
     # set, the file tools only show files carrying one of these tags (directly
     # or through an ancestor folder), failing closed. Empty = feature off.
@@ -1805,6 +1809,13 @@ class Settings:
     # Nextcloud system tag names. Files/folders carrying any of these tags
     # are hidden from WebDAV MCP tools.
     excluded_tags: str = ""
+
+    # Regex PII redaction of tool results (nextcloud_mcp_server/pii_redaction.py).
+    # ``pii_redaction_patterns``: comma-separated built-in names (empty = all);
+    # ``pii_redaction_custom``: JSON object {"name": "regex"}.
+    pii_redaction: bool = False
+    pii_redaction_patterns: str = ""
+    pii_redaction_custom: str = ""
 
     # Tag-based allowlist (GH #2051, server/tag_exclusion.py): comma-separated
     # system tag names. When set, the file tools fail closed to files carrying
