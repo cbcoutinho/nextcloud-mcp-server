@@ -14,6 +14,7 @@ from enum import Enum
 
 from nextcloud_mcp_server.config import Settings
 from nextcloud_mcp_server.features import semantic_installed
+from nextcloud_mcp_server.pii_redaction import PIIConfigError, build_redactor
 
 logger = logging.getLogger(__name__)
 
@@ -310,6 +311,16 @@ def validate_configuration(settings: Settings) -> tuple[AuthMode, list[str]]:
                         f"[{mode.value}] {var.upper()} is required when "
                         f"{condition.upper()} is enabled"
                     )
+
+    # PII redaction is a protective control: a bad pattern list or regex must
+    # stop startup, not silently leave results unredacted.
+    if settings.pii_redaction:
+        try:
+            build_redactor(
+                settings.pii_redaction_patterns, settings.pii_redaction_custom
+            )
+        except PIIConfigError as e:
+            errors.append(f"[{mode.value}] {e}")
 
     # Special validations for specific modes
     if mode == AuthMode.SINGLE_USER_BASIC:

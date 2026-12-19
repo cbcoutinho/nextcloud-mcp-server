@@ -30,6 +30,7 @@ from nextcloud_mcp_server.capabilities import (
     enforce_capability,
     filter_by_capability,
 )
+from nextcloud_mcp_server.pii_redaction import redact_tool_result
 from nextcloud_mcp_server.request_context import (
     reset_request_context,
     set_request_context,
@@ -290,8 +291,10 @@ class NextcloudMCPServer(MCPServer):
         # (``Exception`` directly), so it neither shadows nor is shadowed by the
         # other two and its position is free.
         try:
+            # Redact before compacting: the model provider must never see the
+            # raw result, and compaction only reshapes whitespace.
             return compact_tool_result(
-                await super().call_tool(name, arguments, context)
+                redact_tool_result(await super().call_tool(name, arguments, context))
             )
         except UnexpectedToolError as e:
             # mcp 2.x replaces an unanticipated exception's message with a bare
