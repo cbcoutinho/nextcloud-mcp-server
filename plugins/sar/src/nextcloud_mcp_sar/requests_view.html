@@ -66,6 +66,13 @@ const ALGORITHMS = { hybrid: "Hybrid", semantic: "Semantic", bm25: "Keyword (BM2
 const noFilters = () => ({ algorithm: "hybrid", doc_types: [], limit: 20, granularity: "document", relevance: 0, after: "", before: "", folders: [] });
 let filters = noFilters();
 let advancedOpen = false;
+// The owner's Sharing section, kept across redraws of the same request.
+// sharingOpen is null until the request's first draw sets its default.
+let sharingOpen = null;
+let shareQuery = "";
+let sharePeople = null;  // the last "Find" result; null before any
+let shareRole = "editor";
+function resetSharing() { sharingOpen = null; shareQuery = ""; sharePeople = null; shareRole = "editor"; }
 
 // Astrolabe's relay round-trips arguments through PHP arrays, which turns an
 // empty object into [], so an empty object argument is left out instead.
@@ -146,6 +153,7 @@ $("create").addEventListener("click", async () => {
   $("new-name").value = "";
   openForm(false);
   renderNewFields();
+  resetSharing();
   show(r);
   say("Created " + r.basket.name);
 });
@@ -153,7 +161,7 @@ $("create").addEventListener("click", async () => {
 // --- One basket --------------------------------------------------------------
 
 async function openBasket(id) {
-  selected.clear(); removing.clear(); lastHits = []; lastQuery = ""; filters = noFilters(); advancedOpen = false;
+  selected.clear(); removing.clear(); lastHits = []; lastQuery = ""; filters = noFilters(); advancedOpen = false; resetSharing();
   show(await call("sar_request_get", { request_id: id }));
 }
 
@@ -235,24 +243,38 @@ function renderSharing(r) {
     return h("p", { class: "muted" }, `Shared by ${b.owner}. You can ${r.role === "editor" ? "change it" : "view it, not change it"}. `
       + "You can open only the documents you have access to yourself.");
   }
-  const share = async (member, member_type, role) => { show(await call("sar_request_share", { request_id, member, member_type, role })); say(`Shared with ${member}`); };
+  // The first draw of a request opens Sharing when it has members; later
+  // redraws keep what the user chose (see resetSharing).
+  if (sharingOpen === null) sharingOpen = b.members.length > 0;
+  const share = async (member, member_type, role, added = false) => {
+    const next = await call("sar_request_share", { request_id, member, member_type, role });
+    if (added) { shareQuery = ""; sharePeople = null; }  // that person was just added
+    show(next);
+    say(`Shared with ${member}`);
+  };
   const roles = (label, value, onchange) => {
     const select = h("select", { "aria-label": label, onchange }, h("option", { value: "viewer" }, "Can view"), h("option", { value: "editor" }, "Can edit"));
     select.value = value;
     return select;
   };
-  const who = h("input", { class: "grow", "aria-label": "Share with", placeholder: "Find a user or group", maxlength: 100 });
-  const role = roles("What they may do", "editor");
+  const who = h("input", { class: "grow", "aria-label": "Share with", placeholder: "Find a user or group", maxlength: 100, value: shareQuery, oninput: (e) => { shareQuery = e.target.value; } });
+  const role = roles("What they may do", shareRole, (e) => { shareRole = e.target.value; });
   const found = h("ul", { class: "list" });
+  const add = (p) => share(p.member, p.member_type, role.value, true);
+  const drawPeople = () => found.replaceChildren(...(sharePeople === null ? [] : sharePeople.length ? sharePeople.map((p) =>
+    h("li", {}, h("button", { onclick: () => add(p) }, p.label, h("div", { class: "small muted" }, `${p.member_type}: ${p.member}`))))
+    : [h("li", { class: "muted" }, "Nobody found. Nextcloud may need the full name.")]));
   const find = async () => {
     if (!who.value.trim()) return;
     const { people } = await call("sar_request_people", { query: who.value.trim() });
-    found.replaceChildren(...(people.length ? people.map((p) =>
-      h("li", {}, h("button", { onclick: () => share(p.member, p.member_type, role.value) }, p.label, h("div", { class: "small muted" }, `${p.member_type}: ${p.member}`))))
-      : [h("li", { class: "muted" }, "Nobody found. Nextcloud may need the full name.")]));
+    if (current?.basket_id !== request_id) return;  // another request opened meanwhile
+    sharePeople = people;
+    // A redraw while the search ran replaced this list; draw into the one shown.
+    if (found.isConnected) drawPeople(); else show(current);
   };
+  drawPeople();
   who.addEventListener("keydown", (e) => { if (e.key === "Enter") find(); });
-  return h("details", { class: "card", open: b.members.length > 0 }, h("summary", {}, `Sharing (${b.members.length || "only you"})`),
+  const details = h("details", { class: "card", open: sharingOpen }, h("summary", {}, `Sharing (${b.members.length || "only you"})`),
     h("p", { class: "small muted" }, "Members see the title and path of every document here, and get the folder with its archives. They can open only the documents they have access to themselves."),
     b.members.length ? h("table", {}, b.members.map((m) => h("tr", {},
       h("td", {}, m.member, m.member_type === "group" ? h("span", { class: "small muted" }, " (group)") : null),
@@ -262,6 +284,8 @@ function renderSharing(r) {
         say(`No longer shared with ${m.member}`);
       } }, "Remove"))))) : null,
     h("div", { class: "row" }, who, role, h("button", { onclick: find }, "Find")), found);
+  details.addEventListener("toggle", () => { sharingOpen = details.open; });
+  return details;
 }
 
 function renderActions(r, state) {
