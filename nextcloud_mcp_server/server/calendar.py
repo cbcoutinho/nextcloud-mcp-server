@@ -549,6 +549,9 @@ def configure_calendar_tools(mcp: MCPServer):
         error, never a silent no-op.
 
         A missing event is reported as success (status 404) so retries are safe.
+        An unknown calendar raises ``CalendarNotFoundError`` and includes the
+        available calendar names. Use ``nc_calendar_list_calendars`` to discover
+        them.
         A server *refusal* — a scheduled/iMIP object, or a stale entry in the
         calendar trashbin holding the UID — comes back with ``success=False`` and
         a message explaining the likely cause, rather than raising.

@@ -1,6 +1,7 @@
 """Unit coverage for DAV current-user-principal path discovery."""
 
 from types import SimpleNamespace
+from typing import Any
 
 import httpx2
 import pytest
@@ -605,9 +606,17 @@ async def test_caldav_create_calendar_uses_discovered_home_url(mocker):
     )
 
 
-async def test_caldav_delete_calendar_uses_discovered_home_url(mocker):
+async def test_caldav_delete_calendar_uses_discovered_home_url(mocker: Any) -> None:
     client, dav_client = _calendar_client_with_principal(mocker, "alice_1234")
     dav_client.delete = mocker.AsyncMock()
+
+    async def list_calendars() -> list[dict[str, str]]:
+        await client._ensure_calendar_home()
+        return [{"name": "team"}]
+
+    mocker.patch.object(
+        client, "list_calendars", mocker.AsyncMock(side_effect=list_calendars)
+    )
 
     await client.delete_calendar("team")
 

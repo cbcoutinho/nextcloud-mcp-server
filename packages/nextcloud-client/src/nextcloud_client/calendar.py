@@ -67,11 +67,16 @@ class CalendarNotFoundError(LookupError):
     encoded name used to read as a calendar with no events (GH #2023).
     """
 
-    def __init__(self, calendar_name: str) -> None:
+    def __init__(
+        self,
+        calendar_name: str,
+        valid_names: set[str] | frozenset[str] = frozenset(),
+    ) -> None:
         self.calendar_name = calendar_name
+        available = ", ".join(sorted(valid_names)) or "(none)"
         super().__init__(
             f"Calendar '{calendar_name}' not found. Use nc_calendar_list_calendars "
-            "to see the available calendar names."
+            f"to see the available calendar names. Valid names: {available}."
         )
 
 
@@ -574,6 +579,7 @@ class CalendarClient:
         self._calendar_home_url = f"{base_url}/remote.php/dav/calendars/{username}/"
         self._principal_resolved = False
         self._calendar_names_cache: tuple[float, frozenset[str]] | None = None
+        self._calendar_names_lock = anyio.Lock()
 
     def _calendar_home_url_from_home_set(self, home_set: Any) -> str | None:
         """Normalize a caldav CalendarSet or URL into an absolute home URL."""
@@ -786,25 +792,48 @@ class CalendarClient:
         imported from Google are stored as e.g. ``My+Cal+%28import%29`` -- so
         the encoded reading cannot simply be assumed (GH #2023).
 
-        * A name without ``%`` reads the same both ways, so its URL is built
-          directly, with no extra request. A missing collection then surfaces
-          as the server's 404 on the operation itself.
-        * A name with ``%`` is matched against the existing calendars (one
-          PROPFIND), case-sensitively: the literal name first, then the name
-          decoded once. When both exist, the literal match wins.
-
-        Raises:
-            CalendarNotFoundError: The name contains ``%`` and matches no
-                calendar under either reading.
+        Names are matched case-sensitively, literal first and then after one
+        percent-decoding pass. A calendar-list snapshot is always consulted;
+        if it misses, the list is refreshed once before rejecting.
         """
-        if "%" not in calendar_name:
-            return self._get_calendar_url(calendar_name)
-
-        names = {cal["name"] for cal in await self.list_calendars()}
+        cached_names = self._calendar_names_cache
+        names = await self._calendar_names()
+        used_fresh_cache = (
+            cached_names is not None
+            and self._calendar_names_cache is cached_names
+            and time.monotonic() - cached_names[0] < 5
+        )
         for candidate in (calendar_name, unquote(calendar_name)):
             if candidate in names:
                 return self._get_calendar_url(candidate)
-        raise CalendarNotFoundError(calendar_name)
+        if used_fresh_cache:
+            names = await self._calendar_names(refresh_after=cached_names)
+            for candidate in (calendar_name, unquote(calendar_name)):
+                if candidate in names:
+                    return self._get_calendar_url(candidate)
+        raise CalendarNotFoundError(calendar_name, names)
+
+    async def _calendar_names(
+        self,
+        *,
+        refresh_after: tuple[float, frozenset[str]] | None = None,
+    ) -> frozenset[str]:
+        """Return recent names, coalescing expiry and same-snapshot refreshes."""
+        now = time.monotonic()
+        cached = self._calendar_names_cache
+        if cached is not None and now - cached[0] < 5 and cached is not refresh_after:
+            return cached[1]
+        async with self._calendar_names_lock:
+            now = time.monotonic()
+            cached = self._calendar_names_cache
+            if (
+                cached is not None
+                and now - cached[0] < 5
+                and cached is not refresh_after
+            ):
+                return cached[1]
+            calendars = await self.list_calendars()
+            return frozenset(calendar["name"] for calendar in calendars)
 
     async def _get_calendar(self, calendar_name: str) -> AsyncCalendar:
         """Get an AsyncCalendar for *calendar_name* (see :meth:`_resolve_calendar_url`)."""
@@ -814,31 +843,6 @@ class CalendarClient:
             url=calendar_url,
             name=calendar_name,
         )
-
-    async def _validate_calendar_name(
-        self,
-        calendar_name: str,
-        calendars: list[dict[str, Any]] | None = None,
-    ) -> None:
-        """Reject calendars absent from the current DAV calendar listing."""
-        cached = self._calendar_names_cache
-        if calendars is not None:
-            names = frozenset(calendar["name"] for calendar in calendars)
-            self._calendar_names_cache = (time.monotonic(), names)
-        else:
-            now = time.monotonic()
-            if cached is None or now - cached[0] >= 5:
-                current_calendars = await self.list_calendars()
-                names = frozenset(calendar["name"] for calendar in current_calendars)
-                self._calendar_names_cache = (time.monotonic(), names)
-            else:
-                names = cached[1]
-        normalized_name = unquote(calendar_name)
-        if normalized_name not in names:
-            valid_names = ", ".join(sorted(names)) or "(none)"
-            raise ValueError(
-                f"Unknown calendar name '{normalized_name}'. Valid calendar names: {valid_names}."
-            )
 
     async def _async_object_by_uid(
         self, calendar: AsyncCalendar, uid: str, comp_filter: Any = None
@@ -968,7 +972,7 @@ class CalendarClient:
             headers={"X-NC-CalDAV-Webcal-Caching": "Off"},
         )
 
-        result = []
+        result: list[dict[str, Any]] = []
 
         # Parse XML response
         tree = etree.fromstring(response.raw.encode("utf-8"))
@@ -1054,6 +1058,10 @@ class CalendarClient:
             )
 
         logger.debug("Found %s calendars", len(result))
+        self._calendar_names_cache = (
+            time.monotonic(),
+            frozenset(calendar["name"] for calendar in result),
+        )
         return result
 
     async def create_calendar(
@@ -1137,7 +1145,6 @@ class CalendarClient:
         events (GH #1774).
         """
         await self._ensure_calendar_home()
-        await self._validate_calendar_name(calendar_name)
         calendar = await self._get_calendar(calendar_name)
 
         if start_datetime or end_datetime:
@@ -1331,7 +1338,6 @@ class CalendarClient:
     ) -> dict[str, Any]:
         """Create a new calendar event."""
         await self._ensure_calendar_home()
-        await self._validate_calendar_name(calendar_name)
         calendar = await self._get_calendar(calendar_name)
 
         event_uid = str(uuid.uuid4())
@@ -1373,7 +1379,6 @@ class CalendarClient:
             DavPreconditionFailed: If the event changed since ``etag`` was read.
         """
         await self._ensure_calendar_home()
-        await self._validate_calendar_name(calendar_name)
         calendar = await self._get_calendar(calendar_name)
 
         # Find the event by UID using caldav library
@@ -1547,7 +1552,6 @@ class CalendarClient:
         ``DAVError`` base would have masked exactly those.
         """
         await self._ensure_calendar_home()
-        await self._validate_calendar_name(calendar_name)
         calendar = await self._get_calendar(calendar_name)
 
         try:
@@ -1693,7 +1697,6 @@ class CalendarClient:
     ) -> tuple[dict[str, Any], str]:
         """Get detailed information about a specific event."""
         await self._ensure_calendar_home()
-        await self._validate_calendar_name(calendar_name)
         calendar = await self._get_calendar(calendar_name)
 
         event = await self._async_object_by_uid(
@@ -1813,8 +1816,23 @@ class CalendarClient:
             calendars = await self.list_calendars()
             calendar_name = (filters or {}).get("calendar_name")
             if calendar_name is not None:
-                await self._validate_calendar_name(calendar_name, calendars)
-                normalized_name = unquote(calendar_name)
+                normalized_name = None
+                for listing_attempt in range(2):
+                    names = frozenset(calendar["name"] for calendar in calendars)
+                    normalized_name = next(
+                        (
+                            candidate
+                            for candidate in (calendar_name, unquote(calendar_name))
+                            if candidate in names
+                        ),
+                        None,
+                    )
+                    if normalized_name is not None:
+                        break
+                    if listing_attempt == 0:
+                        calendars = await self.list_calendars()
+                if normalized_name is None:
+                    raise CalendarNotFoundError(calendar_name, names)
                 calendars = [
                     calendar
                     for calendar in calendars
@@ -1858,7 +1876,6 @@ class CalendarClient:
     ) -> list[dict[str, Any]]:
         """List todos/tasks in a calendar."""
         await self._ensure_calendar_home()
-        await self._validate_calendar_name(calendar_name)
         calendar = await self._get_calendar(calendar_name)
 
         # Get all todos including completed ones (filtering is done client-side)
@@ -1901,7 +1918,6 @@ class CalendarClient:
     ) -> dict[str, Any]:
         """Create a new todo/task."""
         await self._ensure_calendar_home()
-        await self._validate_calendar_name(calendar_name)
         calendar = await self._get_calendar(calendar_name)
 
         todo_uid = str(uuid.uuid4())
@@ -1937,7 +1953,6 @@ class CalendarClient:
             DavPreconditionFailed: If the todo changed since ``etag`` was read.
         """
         await self._ensure_calendar_home()
-        await self._validate_calendar_name(calendar_name)
         calendar = await self._get_calendar(calendar_name)
 
         try:
