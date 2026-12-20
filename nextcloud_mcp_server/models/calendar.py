@@ -507,6 +507,11 @@ class CompleteTodoResponse(BaseResponse):
             "detect a concurrent change; empty if the server sent none."
         ),
     )
+    recurrence_id: str | None = Field(
+        default=None,
+        description="Original start of the completed occurrence, when only one "
+        "occurrence of a recurring todo was completed",
+    )
 
 
 class DeleteTodoResponse(StatusResponse):

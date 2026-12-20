@@ -1462,6 +1462,7 @@ def configure_calendar_tools(mcp: MCPServer):
         ctx: Context,
         completed: Optional[str] = None,
         etag: str = "",
+        recurrence_id: Optional[str] = None,
     ) -> CompleteTodoResponse:
         """Mark a todo/task complete.
 
@@ -1469,6 +1470,13 @@ def configure_calendar_tools(mcp: MCPServer):
         nc_calendar_update_todo requires knowing that all three are needed and
         setting each explicitly — passing status="COMPLETED" alone leaves
         PERCENT-COMPLETE stale and writes no completion timestamp.
+
+        One occurrence of a recurring todo: pass ``recurrence_id``, the
+        occurrence's original start exactly as ``nc_calendar_list_todos``
+        reports it. Only that occurrence is marked complete (an RFC 5545
+        override carrying the three properties is written on it), and every
+        other occurrence keeps the series' values. Without ``recurrence_id``
+        the completion applies to the whole todo.
 
         Args:
             calendar_name: Name of the calendar containing the todo
@@ -1481,21 +1489,33 @@ def configure_calendar_tools(mcp: MCPServer):
                 caller who *does* want a guarded completion is not pushed back
                 onto nc_calendar_update_todo and the three-property footgun
                 this tool exists to spare them.
+            recurrence_id: The occurrence's original start, to complete only
+                that occurrence of a recurring todo. Leave unset to complete
+                the whole todo.
 
         Returns:
-            CompleteTodoResponse carrying the three values actually written.
+            CompleteTodoResponse carrying the three values actually written,
+            plus ``recurrence_id`` when only one occurrence was completed.
 
         Raises:
-            ToolError: If ``etag`` was given and the todo changed since.
+            ToolError: If ``etag`` was given and the todo changed since, or if
+                ``recurrence_id`` names no occurrence of a repeating todo.
         """
         client = await get_client(ctx)
         payload = _completion_payload(completed)
         try:
-            result = await client.calendar.update_todo(
-                calendar_name, todo_uid, payload, etag
-            )
+            if recurrence_id:
+                result = await client.calendar.complete_todo_occurrence(
+                    calendar_name, todo_uid, recurrence_id, completed, etag
+                )
+            else:
+                result = await client.calendar.update_todo(
+                    calendar_name, todo_uid, payload, etag
+                )
         except DavPreconditionFailed as e:
             raise _stale_etag_error(todo_uid, e) from e
+        except ValueError as e:
+            raise ToolError(str(e)) from e
 
         return CompleteTodoResponse(
             uid=todo_uid,
@@ -1505,6 +1525,7 @@ def configure_calendar_tools(mcp: MCPServer):
             completed=payload["completed"],
             href=result.get("href", ""),
             etag=result.get("etag", ""),
+            recurrence_id=recurrence_id,
         )
 
     @mcp.tool(
