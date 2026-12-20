@@ -18,6 +18,10 @@ npm test -- --project=claude                 # one host
 
 `MCP_URL` overrides the server (default `http://localhost:8000/mcp`).
 
+The compose `mcp` service is built with the example plugin (`PLUGINS: example`)
+and enables it, for `example-plugin.test.ts`: its page calls `example_ping`, a
+tool that doesn't open the page (`opens_view=False`).
+
 The tests use files that ship with every fresh Nextcloud install
 (`Reasons to use Nextcloud.pdf`, `Nextcloud Manual.pdf`, `Readme.md`,
 `Nextcloud.png`), looked up by path through MCP, so no test data is uploaded.
