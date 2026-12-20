@@ -21,7 +21,9 @@ async def test_core_launch_tools_publish_their_placement(nc_mcp_client: ClientSe
     assert {"note", "deck_card"} <= set(record["applies_to"]["doc_types"])
 
     # Only launch tools are entry points: no other listed tool carries the key.
-    assert {n for n, t in tools.items() if LAUNCH in (t.meta or {})} == {
-        "open_document",
-        "open_record",
-    }
+    # The compose stack also enables the example plugin, whose page has its own
+    # launch tool; its view-callable ``example_ping`` must not carry the key.
+    launch = {n for n, t in tools.items() if LAUNCH in (t.meta or {})}
+    assert launch - {"example_home"} == {"open_document", "open_record"}
+    if "example_home" in tools:
+        assert (tools["example_home"].meta or {})[LAUNCH]["placement"] == "navigation"
