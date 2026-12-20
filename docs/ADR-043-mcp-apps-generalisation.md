@@ -15,6 +15,12 @@ Tracked on Deck board 12, card #1612. Reference key: `#N` is a Deck card
 the POC (#1525) and the document-first layout (#1604). Contract-test work goes
 on board 11, next to the viewer test-gap cards #564 and #565.
 
+**Amended 2026-12-20 (#2422): view-callable tools.** A model-visible tool a
+view calls no longer has to open that view: `app_tool(..., opens_view=False)`
+publishes it without `_meta.ui.resourceUri` and with
+`nextcloud-mcp/views`. The amendment touches §1 (vocabulary), §3 (Tier 1), §4
+(the key) and §9 (the Pact).
+
 ## Context
 
 ### What exists
@@ -116,6 +122,12 @@ claim cites code, a PR or public documentation.
   `_meta.ui.resourceUri`. Calling it opens the view.
 - **App tool**: `visibility=["app"]`, bound to the same view, callable only by
   that view through the host.
+- **View-callable tool** (amendment, #2422): model-visible, *not* bound to a
+  view (no `_meta.ui.resourceUri`), and marked with `nextcloud-mcp/views` for
+  the views that may call it. A model call opens no view; those views call it
+  as they call their bound tools. A host offers it to the model as a plain
+  tool. Declared with `app_tool(..., opens_view=False)`; a launch tool or an
+  `approval=True` tool can't be one.
 - **Host**: the client that renders the view and proxies its requests:
   Astrolabe, claude.ai, Le Chat, ….
 
@@ -171,7 +183,11 @@ claim cites code, a PR or public documentation.
 - `ui/initialize` and `ui/notifications/initialized`;
 - `ui/notifications/tool-input` and `ui/notifications/tool-result` for its
   launch tool;
-- `tools/call` for the tools bound to its own URI;
+- `tools/call` for the tools bound to its URI or marked for it
+  (`nextcloud-mcp/views`, §4). The MCP Apps spec lets a view call any
+  `"app"`-visible tool of its server, but a host may narrow that: an
+  Astrolabe release that predates the marker refuses a marked tool. A view
+  treats that refusal like any other rejected call;
 - `ui/notifications/size-changed`.
 
 `tools/call` from a view is itself gated: the spec requires the host to
@@ -220,10 +236,11 @@ still work.
 
 | Key | On | Meaning |
 |---|---|---|
-| `nextcloud-mcp/scopes` | each app/launch tool; the view (union) | Scopes a proxy should request for that call (exists today) |
+| `nextcloud-mcp/scopes` | each app/launch/view-callable tool; the view (union, including the tools marked for it) | Scopes a proxy should request for that call (exists today) |
 | `nextcloud-mcp/version` | the view **and** every tool bound to it | Hash of the HTML **as served**, after inlining, so a vendored-asset bump changes it. On a tool it is the version of the **bound view**, not of the tool's own schema or description. *New* |
 | `nextcloud-mcp/effect` | each app/launch tool | `read`, `copy` or `in_place` (§2). Informational for hosts. *New* |
 | `nextcloud-mcp/launch` | launch tools | Where a host may offer the tool: `{"placement", "label", "icon", "applies_to"}`. Placements `navigation`, `file_action` (`applies_to.mime_types`), `record_action` (`applies_to.doc_types`). `label` is plain text (≤ 40 characters), `icon` a Material Design Icons name. Core's `open_document` and `open_record` publish it. Added by ADR-044 §3 |
+| `nextcloud-mcp/views` | view-callable tools | The views that may call the tool without the tool opening them: a JSON array of 1 to 16 distinct view URIs, each starting with `ui://`, at most 512 bytes, without whitespace, control characters, `"`, `<` or `>`. Such a tool has no `_meta.ui.resourceUri`, no `nextcloud-mcp/version` and no `nextcloud-mcp/launch`; its `_meta.ui` is absent. It carries `scopes`, `effect` and the derived annotations as a bound tool does. A host ignores a malformed marker as a whole, and reads `launch` only from a bound tool. Amendment, #2422 |
 
 **How a host checks freshness without the payload.**
 - Copying the version onto the bound tools puts it in `tools/list`, which a
@@ -475,6 +492,7 @@ provider (`test_mcp_provider_verification.py`). Interactions, all JSON-RPC over
 |---|---|
 | `initialize` advertising `io.modelcontextprotocol/ui` | Extension negotiation |
 | `tools/list` | For each app-bound tool: `_meta.ui.resourceUri`, `_meta.ui.visibility`, `_meta["nextcloud-mcp/scopes"]`, `_meta["nextcloud-mcp/version"]`, `_meta["nextcloud-mcp/effect"]`, `annotations.readOnlyHint`, `inputSchema` shape (type matchers, not literal descriptions) |
+| `tools/list`, state "the example plugin's view tools are listed" (#2422) | The view-callable `example_ping`: `_meta["nextcloud-mcp/views"]` containing `ui://example/home.html`, `nextcloud-mcp/scopes` `["example.read"]`, `nextcloud-mcp/effect` `"read"`, and no `_meta.ui.resourceUri`. The provider serves the example plugin enabled |
 | `resources/read` `ui://…` | `mimeType`, `_meta.ui.csp`, `_meta["nextcloud-mcp/scopes"]`, `_meta["nextcloud-mcp/version"]`, non-empty `text` |
 | `tools/call open_document` | `structuredContent` keys the host reads (`file_id`, `etag`, staged changes) |
 | `tools/call apply_changes` with a stale etag | Error shape (`isError`, conflict text) |
