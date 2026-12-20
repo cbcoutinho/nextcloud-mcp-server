@@ -69,7 +69,6 @@ async def test_refused_call_never_reaches_the_tool(mocker):
 async def test_known_arguments_reach_the_tool(mocker):
     super_call = mocker.patch.object(MCPServer, "call_tool", return_value="ok")
     mocker.patch.object(errors, "enforce_capability")
-    mocker.patch.object(errors, "compact_tool_result", side_effect=lambda r: r)
 
     args = {"board_id": 11, "stack_id": 43, "card_id": 1455}
     assert await _server().call_tool("deck_update_card", args) == "ok"
