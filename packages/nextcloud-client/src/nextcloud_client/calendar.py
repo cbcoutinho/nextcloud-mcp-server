@@ -1576,19 +1576,21 @@ class CalendarClient:
         event_uid: str,
         etag: str,
         rewrite: Any,
+        component_type: str = "VEVENT",
     ) -> dict[str, Any]:
         """Read the event resource, apply ``rewrite(raw_ical)``, PUT it back guarded by ETag."""
         await self._ensure_calendar_home()
         calendar = await self._get_calendar(calendar_name)
         event = await self._async_object_by_uid(
-            calendar, event_uid, cdav.CompFilter("VEVENT")
+            calendar, event_uid, cdav.CompFilter(component_type)
         )
         await _maybe_await(event.load(only_if_unloaded=True))
         if not etag:
             etag = await self._object_etag(event)
         updated_ical = await _maybe_await(rewrite(str(event.data or "")))
+        kind = "todo" if component_type == "VTODO" else "event"
         new_etag = await self._conditional_put(
-            event, updated_ical, etag, kind="event", uid=event_uid
+            event, updated_ical, etag, kind=kind, uid=event_uid
         )
         return {"uid": event_uid, "href": str(event.url), "etag": new_etag}
 
@@ -2900,9 +2902,11 @@ class CalendarClient:
     # ============= Helper Methods - Single occurrences =============
 
     @staticmethod
-    def _find_override(cal: Any, key: tuple[str, Any]) -> Any | None:
+    def _find_override(
+        cal: Any, key: tuple[str, Any], component_type: str = "VEVENT"
+    ) -> Any | None:
         """Return the override VEVENT whose RECURRENCE-ID matches ``key``."""
-        for component in cal.walk("VEVENT"):
+        for component in cal.walk(component_type):
             rid = component.get("recurrence-id")
             if rid is not None and _occurrence_key(rid.dt) == key:
                 return component
@@ -2938,7 +2942,7 @@ class CalendarClient:
         return any(_occurrence_key(occ["DTSTART"].dt) == key for occ in occurrences)
 
     def _occurrence_target(
-        self, cal: Any, recurrence_id: str
+        self, cal: Any, recurrence_id: str, component_type: str = "VEVENT"
     ) -> tuple[Any, Any, Any | None]:
         """Resolve ``recurrence_id`` to (master, parsed id, existing override).
 
@@ -2946,7 +2950,11 @@ class CalendarClient:
             ValueError: If the event does not repeat, or no occurrence of the
                 series starts at ``recurrence_id``.
         """
-        master = _select_master_vevent(cal)
+        master = (
+            self._select_master_vtodo(cal)
+            if component_type == "VTODO"
+            else _select_master_vevent(cal)
+        )
         if master is None or "recurrence-id" in master:
             raise ValueError(
                 "The stored object holds no series to take an occurrence from"
@@ -2956,7 +2964,9 @@ class CalendarClient:
                 "This event does not repeat; update or delete it without recurrence_id"
             )
         rid = _parse_recurrence_id(recurrence_id, master["DTSTART"].dt)
-        override = self._find_override(cal, _occurrence_key(rid))
+        override = self._find_override(
+            cal, _occurrence_key(rid), component_type=component_type
+        )
         if override is None and not self._series_has_occurrence(cal, master, rid):
             raise ValueError(
                 f"No occurrence of this series starts at {recurrence_id}. Pass the "
