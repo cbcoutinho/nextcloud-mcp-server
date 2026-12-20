@@ -5,6 +5,13 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.274.0 (2026-12-20)
+
+### Feat
+
+- **example-plugin**: a page whose button calls a view-callable tool
+- **apps**: app_tool(opens_view=False) marks a tool a view may call
+
 ## v0.273.1 (2026-12-20)
 
 ### Fix
