@@ -22,7 +22,6 @@ async def sar(monkeypatch, tmp_path):
     shared = RefreshTokenStorage(db_path=str(tmp_path / "server.db"))
     await shared.initialize()
     monkeypatch.setattr(storage, "_shared_instance", shared)
-    monkeypatch.setattr(store, "_uids", {})
     monkeypatch.setattr(store, "_BEAT_SECONDS", 0.01)
     workflow.register()
     folders: list[str] = []
