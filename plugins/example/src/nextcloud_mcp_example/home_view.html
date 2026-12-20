@@ -1,0 +1,50 @@
+<!doctype html>
+<!-- The example plugin's page. example_home opens it; its button calls
+     example_ping, a tool the page may call without the tool opening the page. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Example</title>
+<link rel="stylesheet" href="../_shared/ui.css">
+</head>
+<body>
+<div class="page">
+  <p id="message" class="muted">Loading…</p>
+  <p class="row">
+    <button class="primary" id="ping">Ping</button>
+    <output id="reply" aria-live="polite"></output>
+  </p>
+</div>
+<script src="../_shared/bridge.js"></script>
+<script src="../_shared/ui.js"></script>
+<script>
+"use strict";
+const reply = document.getElementById("reply");
+
+document.getElementById("ping").addEventListener("click", async () => {
+  reply.textContent = "";
+  try {
+    const r = await mcpBridge.callTool("example_ping", {});
+    reply.textContent = "Reply: " + r.structuredContent.reply;
+  } catch (e) {
+    // An older host may refuse a tool that doesn't open this page.
+    mcpUi.say(mcpUi.reason(e.message), true);
+  }
+});
+
+mcpBridge.connect(
+  { name: "example-home", version: "0.1.0" },
+  { availableDisplayModes: ["inline", "fullscreen"] },
+  {
+    "ui/notifications/tool-result": (p) => {
+      if (p.structuredContent?.message) {
+        document.getElementById("message").textContent = p.structuredContent.message;
+      }
+    },
+    "ui/notifications/host-context-changed": mcpUi.applyContext,
+  },
+  mcpUi.applyInit,
+);
+</script>
+</body>
+</html>
