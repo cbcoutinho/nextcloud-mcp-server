@@ -3,7 +3,10 @@
 Astrolabe's PHP drives this server's MCP JSON-RPC surface for the MCP App
 viewer (ADR-043 §9A, Deck card #1769): the handshake, ``tools/list`` (it reads
 the viewer tools' argument names, scopes and view URI) and ``tools/call
-open_document`` (it reads ``structuredContent.focus_chunk``). Astrolabe
+open_document`` (it reads ``structuredContent.focus_chunk``), and the record
+viewer (ADR-043 §10, Deck card #2418): ``open_record`` in ``tools/list`` and
+``tools/call open_record`` on a note (it reads ``structuredContent.focus``,
+the marked passage or null). Astrolabe
 publishes that as a pact against the provider pacticipant
 ``nextcloud-mcp-server-mcp``, separate from the ``/api/v1`` pact, because this
 surface is verified here against an in-process server whose provider states
@@ -12,7 +15,9 @@ are fakes, not against the live docker stack.
 The server is the real ``NextcloudMCPServer`` with the real app extensions,
 served stateless with JSON responses, as astrolabe's client expects. Only
 what lies behind the tools is faked: the Nextcloud client and the Qdrant
-index, with one indexed file (4242). The in-repo example plugin is served
+index, with one indexed file (4242), and note 77, whose text each record
+viewer state picks (``open_record`` marks a passage when its offsets fit the
+text; it does not read the index). The in-repo example plugin is served
 enabled, for its view-callable ``example_ping`` (``nextcloud-mcp/views``,
 Deck card #2422).
 
@@ -26,6 +31,15 @@ Environment-gated like the ``/api/v1`` verifier; one pact source is needed:
 
 ``PACT_PROVIDER_VERSION``, ``PACT_PROVIDER_BRANCH`` and
 ``PACT_PUBLISH_RESULTS`` work as in ``test_mcp_provider_verification.py``.
+
+A provider state with no key in ``_PROVIDER_STATES``:
+- local pacts: the test reads the pact files first and fails before
+  ``verify()``, naming every unhandled state;
+- broker: nothing is fetched for a pre-check (pending pacts stay tolerated).
+  The state callback raises ``KeyError``, pact-python answers the pact core
+  with HTTP 500, and the core retries that state change for about two minutes
+  per interaction before it reports the failure. pact-python 4.2.0's
+  ``Verifier`` has no option to stop that retry.
 """
 
 import importlib
@@ -43,6 +57,7 @@ import uvicorn
 from pact import Verifier
 
 from tests.support.fake_qdrant import FakeQdrant
+from tests.support.pact_states import unhandled_states
 
 PROVIDER_NAME = "nextcloud-mcp-server-mcp"
 FILE_ID = 4242
@@ -92,6 +107,26 @@ def _no_setup(**_: object) -> None:
     """The fixed index above already satisfies the state."""
 
 
+# Note 77 for the record viewer (ADR-043 §10). ``open_record`` does not read the
+# index: it marks a passage when the offsets fit the note's text, which the
+# indexer builds as ``title + "\n\n" + content``. So each state serves its own
+# note: 43 code points (0..43 fits) and 42 (1..43 does not).
+NOTE_ID = 77
+_NOTE_43 = {"title": "Garden plan", "content": "Plant tomatoes along the wall."}
+_NOTE_42 = {"title": "Garden plan", "content": "Plant tomatoes along the wall"}
+_current_note: dict[str, str] = dict(_NOTE_43)
+
+
+def _serve_note(note: dict[str, str]):
+    """A state handler that makes note 77 read as ``note``."""
+
+    def setup(**_: object) -> None:
+        _current_note.clear()
+        _current_note.update(note)
+
+    return setup
+
+
 # Keys match astrolabe's given(...) strings exactly. A mapping (not a
 # catch-all dispatcher) makes the verifier fail on a state nobody handles.
 _PROVIDER_STATES = {
@@ -101,6 +136,9 @@ _PROVIDER_STATES = {
     "file 4242 is indexed but no chunk has offsets 121..480": _no_setup,
     # The provider always serves the example plugin enabled (provider_url).
     "the example plugin's view tools are listed": _no_setup,
+    "the record viewer tools are listed": _no_setup,
+    "note 77 is indexed with a passage at offsets 0..43": _serve_note(_NOTE_43),
+    "note 77 is indexed but no passage has offsets 1..43": _serve_note(_NOTE_42),
 }
 
 
@@ -130,6 +168,14 @@ def _fake_client() -> MagicMock:
         ]
     )
     client.webdav.get_file_info = AsyncMock(return_value={"etag": '"e1"'})
+    client.username = "pact"
+
+    async def get_note(note_id: int) -> dict:
+        if note_id != NOTE_ID:
+            raise LookupError(f"note {note_id} is not in the provider states")
+        return {"id": note_id, **_current_note}
+
+    client.notes.get_note = AsyncMock(side_effect=get_note)
     return client
 
 
@@ -139,19 +185,26 @@ def provider_url() -> Iterator[str]:
     from nextcloud_mcp_server import plugins  # noqa: PLC0415
     from nextcloud_mcp_server.app import _app_extensions  # noqa: PLC0415
     from nextcloud_mcp_server.apps.document_viewer import tools as dv  # noqa: PLC0415
+    from nextcloud_mcp_server.apps.record_viewer import tools as rv  # noqa: PLC0415
     from nextcloud_mcp_server.config import Settings  # noqa: PLC0415
     from nextcloud_mcp_server.errors import NextcloudMCPServer  # noqa: PLC0415
 
     example = _example_plugin()
     viewer_settings = MagicMock(vector_sync_enabled=True)
     viewer_settings.get_collection_name.return_value = "pact"
+    client = _fake_client()
     with (
-        patch.object(dv, "get_client", AsyncMock(return_value=_fake_client())),
+        patch.object(dv, "get_client", AsyncMock(return_value=client)),
         patch.object(
             dv, "get_qdrant_client", AsyncMock(return_value=FakeQdrant(_PAYLOADS))
         ),
         patch.object(dv, "get_settings", return_value=viewer_settings),
         patch.object(dv, "browser_base", return_value=None),
+        # The record viewer reads the note through the real fetch_document_text
+        # (the indexer's title rebuild); no browser base means no deep-link
+        # capability call.
+        patch.object(rv, "get_client", AsyncMock(return_value=client)),
+        patch.object(rv, "browser_base", return_value=None),
         # Only the example plugin, enabled: an installed sar plugin is not
         # part of this contract.
         patch.object(plugins, "load_plugins", return_value=(example,)),
@@ -204,6 +257,12 @@ def test_verify_astrolabe_mcp_jsonrpc_pact(provider_url: str) -> None:
     verifier.state_handler(_PROVIDER_STATES, teardown=False)
 
     if _LOCAL_PACT_DIR:  # an explicit local pact wins over the broker
+        # A state without a handler fails here, naming them all, before the
+        # pact core would retry its state change for minutes.
+        if missing := unhandled_states(
+            _LOCAL_PACT_DIR, PROVIDER_NAME, _PROVIDER_STATES
+        ):
+            pytest.fail(f"pact provider states without a handler: {missing}")
         # Strict on purpose: a local dir is a pact someone chose to check, so
         # finding none there is an error, unlike an empty broker.
         verifier.add_source(_LOCAL_PACT_DIR)
