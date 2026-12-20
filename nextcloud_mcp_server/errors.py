@@ -34,7 +34,6 @@ from nextcloud_mcp_server.request_context import (
     reset_request_context,
     set_request_context,
 )
-from nextcloud_mcp_server.serialization import compact_tool_result
 
 #: ``summary``/``hint`` per status. 429 is rare -- ``retry_on_429`` in
 #: ``client/base.py`` absorbs it -- but ``_stream_request`` re-raises it once
@@ -213,9 +212,8 @@ def _cause_message(exc: BaseException, tool_name: str) -> str:
 
 
 class NextcloudMCPServer(MCPServer):
-    """MCPServer that rewrites raw HTTP failures into LLM-friendly messages,
-    hides tools this Nextcloud instance cannot serve, and strips the SDK's
-    ``indent=2`` from tool results (GH #1395).
+    """MCPServer that rewrites raw HTTP failures into LLM-friendly messages and
+    hides tools this Nextcloud instance cannot serve.
 
     Subclass rather than patch: ``MCPServer._setup_handlers`` binds
     ``self.call_tool``/``self.list_tools`` during ``__init__``, so a later
@@ -290,9 +288,7 @@ class NextcloudMCPServer(MCPServer):
         # (``Exception`` directly), so it neither shadows nor is shadowed by the
         # other two and its position is free.
         try:
-            return compact_tool_result(
-                await super().call_tool(name, arguments, context)
-            )
+            return await super().call_tool(name, arguments, context)
         except UnexpectedToolError as e:
             # mcp 2.x replaces an unanticipated exception's message with a bare
             # "Error executing tool <name>", withholding the original. 1.x
