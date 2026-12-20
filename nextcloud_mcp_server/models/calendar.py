@@ -433,6 +433,15 @@ class Todo(BaseModel):
             "whether a recurring todo is overdue."
         ),
     )
+    recurrence_resolved: Optional[bool] = Field(
+        None,
+        description=(
+            "Recurring todos only: whether the recurrence set could be expanded. "
+            "False means the pending_*/current_* fields below are absent because "
+            "expansion failed — NOT that the backlog is empty. Null for "
+            "non-recurring todos and for series that have not started yet."
+        ),
+    )
     href: str = Field(default="", description="CalDAV href")
     etag: str = Field(default="", description="ETag for versioning")
     calendar_name: Optional[str] = Field(
@@ -511,6 +520,25 @@ class CompleteTodoResponse(BaseResponse):
         default=None,
         description="Original start of the completed occurrence, when only one "
         "occurrence of a recurring todo was completed",
+    )
+    verified: bool = Field(
+        default=True,
+        description=(
+            "Whether the stored resource was re-read and confirmed to carry the "
+            "completion. A 2xx PUT alone does not prove the server kept the "
+            "override's STATUS/PERCENT-COMPLETE/COMPLETED. False means the "
+            "confirmation read did not find a complete override — or could not "
+            "run at all."
+        ),
+    )
+    already_complete: bool = Field(
+        default=False,
+        description=(
+            "True when the occurrence's override already carried the completion "
+            "before this call, so no write was made. False for a fresh "
+            "completion and for whole-todo completions, which this field does "
+            "not describe."
+        ),
     )
 
 

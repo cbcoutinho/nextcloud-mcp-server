@@ -1497,6 +1497,9 @@ def configure_calendar_tools(mcp: MCPServer):
         Returns:
             CompleteTodoResponse carrying the three values actually written,
             plus ``recurrence_id`` when only one occurrence was completed.
+            For an occurrence completion, ``verified`` says whether the stored
+            resource was re-read and confirmed complete, and ``already_complete``
+            says the occurrence was already done before this call (no write).
 
         Raises:
             ToolError: If ``etag`` was given and the todo changed since, or if
@@ -1518,15 +1521,24 @@ def configure_calendar_tools(mcp: MCPServer):
         except ValueError as e:
             raise ToolError(str(e)) from e
 
+        # An occurrence that was already complete reports the stored timestamp,
+        # not a fresh one this call never wrote; a whole-todo completion has no
+        # verification step and keeps the payload's values.
+        if recurrence_id and result.get("already_complete"):
+            completed_value = result.get("completed") or payload["completed"]
+        else:
+            completed_value = payload["completed"]
         return CompleteTodoResponse(
             uid=todo_uid,
             calendar_name=calendar_name,
             status=payload["status"],
             percent_complete=payload["percent_complete"],
-            completed=payload["completed"],
+            completed=completed_value,
             href=result.get("href", ""),
             etag=result.get("etag", ""),
             recurrence_id=recurrence_id,
+            verified=bool(result.get("verified", True)),
+            already_complete=bool(result.get("already_complete", False)),
         )
 
     @mcp.tool(

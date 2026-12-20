@@ -244,8 +244,15 @@ await nc_calendar_complete_todo(
 )
 ```
 
+The response reports `verified: true` when the stored resource was re-read and
+confirmed to carry the completion. `verified: false` means the write was sent
+but the confirmation could not be read back — treat it as "probably done, check
+before believing it", not as a failure. A recurring todo completed without a
+`recurrence_id` also reports `verified` against the master.
+
 Not idempotent: a second call without an explicit `completed` restamps the
-timestamp.
+timestamp. (Completing an already-completed *occurrence* is the exception — see
+below.)
 
 ## Guarding a todo update against a concurrent change
 
@@ -309,6 +316,7 @@ set client-side and describe the **unfinished backlog** of the series:
 | `pending_count` | How many occurrences have started and are not done (`0` = up to date) |
 | `oldest_pending_dtstart` / `oldest_pending_due` | The oldest unfinished occurrence — how far the backlog reaches back |
 | `current_dtstart` / `current_due` | The most recent unfinished occurrence — the one to work on now |
+| `recurrence_resolved` | `false` when the expansion failed, so the fields above are absent because they could not be computed — not because the backlog is empty |
 
 An occurrence is **pending** when it has started (`DTSTART <= now`) and is not
 done. Expansion applies `EXDATE` and `RECURRENCE-ID` overrides, which is what
@@ -329,7 +337,20 @@ instance.
 Two bounds worth knowing: the backlog is searched over the last three years, so
 `pending_count` is a lower bound for a long-abandoned series; and if the
 recurrence cannot be resolved at all (no `DTSTART` to anchor the rule, or an
-unexpandable rule) every field above is omitted rather than guessed.
+unexpandable rule) every field above is omitted and `recurrence_resolved` is
+`false` — "unknown", never silently "nothing pending".
+
+### Completing one occurrence
+
+`nc_calendar_complete_todo` takes an optional `recurrence_id`. The completion is
+written as an RFC 5545 override for that single instance — a component tagged
+with `RECURRENCE-ID` — and the series master is left untouched, so the rest of
+the series keeps repeating and `status` on the master keeps reading
+`NEEDS-ACTION`. The write is verified by re-reading the stored resource: the
+response's `verified` says the override is confirmed complete, and
+`already_complete: true` says the occurrence was already done before the call —
+in which case nothing is written and the original completion timestamp is
+reported back instead of a new one.
 
 ### Creating and changing a recurring todo
 
