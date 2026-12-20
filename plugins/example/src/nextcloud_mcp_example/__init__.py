@@ -1,20 +1,16 @@
-"""An example plugin: one opt-in tool behind its own scope (ADR-044).
+"""An example plugin: a page, its launch tool and one tool behind its own scope
+(ADR-044).
 
-Everything it adds is named after the plugin (tool ``example_…``, scope
-``example.…``), and it imports the server only through ``plugin_api``.
+Everything it adds is named after the plugin (view ``ui://example/…``, tools
+``example_…``, scope ``example.…``), and it imports the server only through
+``plugin_api``. The view and its tools live in ``home_view``, imported only once
+the plugin is available.
 """
 
 from mcp.server.mcpserver import MCPServer
-from mcp.types import ToolAnnotations
 from pydantic import BaseModel
 
-from nextcloud_mcp_server.plugin_api import (
-    BaseResponse,
-    Plugin,
-    Settings,
-    plugin_setting,
-    require_scopes,
-)
+from nextcloud_mcp_server.plugin_api import Plugin, Settings, plugin_setting
 
 
 class ExampleSettings(BaseModel):
@@ -29,24 +25,18 @@ def available(settings: Settings) -> bool:
     return ExampleSettings.model_validate(values).example_plugin_enabled
 
 
-class PingResponse(BaseResponse):
-    reply: str
+def register_tools(_mcp: MCPServer) -> None:
+    """Nothing: both tools belong to the view and register with it."""
 
 
-def register_tools(mcp: MCPServer) -> None:
-    @mcp.tool(
-        title="Example Ping",
-        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False),
-    )
-    @require_scopes("example.read")
-    async def example_ping() -> PingResponse:
-        """Answer "pong": shows the example plugin is installed and enabled."""
-        return PingResponse(reply="pong")
+def views() -> None:
+    from nextcloud_mcp_example import home_view  # noqa: F401, PLC0415
 
 
 plugin = Plugin(
     name="example",
     available=available,
     register_tools=register_tools,
+    views=views,
     scopes=frozenset({"example.read"}),
 )

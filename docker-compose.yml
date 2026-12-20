@@ -221,7 +221,13 @@ services:
       - login-flow
 
   mcp:
-    build: .
+    # The MCP Apps view tests (tests/mcp_apps) run against this service, so it
+    # installs and enables the example plugin, whose page calls a view-callable
+    # tool.
+    build:
+      context: .
+      args:
+        PLUGINS: example
     restart: always
     command: ["--transport", "streamable-http"]
     depends_on:
@@ -238,6 +244,7 @@ services:
       - NEXTCLOUD_USERNAME=admin
       - NEXTCLOUD_PASSWORD=admin
       - NEXTCLOUD_PUBLIC_ISSUER_URL=http://localhost:8080
+      - EXAMPLE_PLUGIN_ENABLED=true
 
       # Pin the token DB inside the mcp-data volume so the runtime default
       # (ephemeral tempfile) doesn't silently apply inside containers.

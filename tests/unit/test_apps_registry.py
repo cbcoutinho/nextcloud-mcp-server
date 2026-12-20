@@ -17,8 +17,10 @@ from pydantic import BaseModel
 from nextcloud_mcp_server import apps as registry
 from nextcloud_mcp_server.apps import (
     EFFECT_META_KEY,
+    LAUNCH_META_KEY,
     SCOPES_META_KEY,
     VERSION_META_KEY,
+    VIEWS_META_KEY,
     app_tool,
     build_apps,
     inline_shared,
@@ -240,3 +242,181 @@ async def test_an_in_place_tool_checks_scopes_before_elicitation(monkeypatch):
             item=1,
             confirmation=AcceptedElicitation(data=Confirm(confirm=True)),
         )
+
+
+# --- View-callable tools: opens_view=False (ADR-043 §4, nextcloud-mcp/views) --
+
+OTHER = "ui://test/other.html"
+
+
+def _by_name(apps) -> dict:
+    return {b.kwargs.get("name") or b.fn.__name__: b for b in apps.tools()}
+
+
+def test_a_marked_tool_names_its_views_and_does_not_open_one():
+    @app_tool(URI, "notes.read", effect="read", opens_view=False, title="Look")
+    async def look(ctx: Context) -> str:
+        return ""
+
+    (binding,) = build_apps(SETTINGS).tools()  # ty: ignore[invalid-argument-type]
+    assert "ui" not in binding.meta
+    assert "ui/resourceUri" not in binding.meta
+    assert LAUNCH_META_KEY not in binding.meta
+    assert VERSION_META_KEY not in binding.meta
+    assert binding.meta[VIEWS_META_KEY] == [URI]
+    assert binding.meta[SCOPES_META_KEY] == ["notes.read"]
+    assert binding.meta[EFFECT_META_KEY] == "read"
+    assert binding.kwargs["annotations"].read_only_hint is True
+    assert binding.kwargs["title"] == "Look"
+
+
+def test_a_tool_declared_without_opens_view_stays_bound():
+    @app_tool(URI, "notes.read", effect="read")
+    async def look(ctx: Context) -> str:
+        return ""
+
+    apps = build_apps(SETTINGS)  # ty: ignore[invalid-argument-type]
+    (binding,) = apps.tools()
+    (res,) = apps.resources()
+    assert binding.meta["ui"] == {"resourceUri": URI}
+    assert VIEWS_META_KEY not in binding.meta
+    assert res.resource.meta[SCOPES_META_KEY] == ["notes.read"]
+    assert binding.meta[VERSION_META_KEY] == res.resource.meta[VERSION_META_KEY]
+    assert res.resource.meta[VERSION_META_KEY] == registry.view_version("<p>v1</p>")
+
+
+def test_a_view_scopes_union_includes_the_tools_marked_for_it():
+    register_view(OTHER, lambda: "<p>o</p>", title="Other")
+
+    @app_tool(URI, "notes.read", effect="read")
+    async def look(ctx: Context) -> str:
+        return ""
+
+    @app_tool((URI, OTHER), "deck.read", effect="read", opens_view=False)
+    async def both(ctx: Context) -> str:
+        return ""
+
+    @app_tool(OTHER, "files.write", effect="copy", opens_view=False)
+    async def other_only(ctx: Context) -> str:
+        return ""
+
+    apps = build_apps(SETTINGS)  # ty: ignore[invalid-argument-type]
+    unions = {
+        str(r.resource.uri): r.resource.meta[SCOPES_META_KEY] for r in apps.resources()
+    }
+    assert unions == {
+        URI: ["deck.read", "notes.read"],
+        OTHER: ["deck.read", "files.write"],
+    }
+    tools = _by_name(apps)
+    assert sorted(tools) == ["both", "look", "other_only"]  # each listed once
+    assert tools["both"].meta[VIEWS_META_KEY] == [URI, OTHER]
+
+
+def test_a_marked_tool_names_only_its_enabled_views(monkeypatch):
+    register_view(OTHER, lambda: "", title="Off", enabled=lambda s: False)
+
+    @app_tool((URI, OTHER), effect="read", opens_view=False, name="both")
+    async def both(ctx: Context) -> str:
+        return ""
+
+    @app_tool(OTHER, effect="read", opens_view=False, name="hidden")
+    async def hidden(ctx: Context) -> str:
+        return ""
+
+    tools = _by_name(build_apps(SETTINGS))  # ty: ignore[invalid-argument-type]
+    assert list(tools) == ["both"]
+    assert tools["both"].meta[VIEWS_META_KEY] == [URI]
+
+
+def test_a_marked_tool_keeps_both_visibilities_without_a_ui_entry():
+    @app_tool(URI, effect="read", opens_view=False, visibility=["app", "model"])
+    async def look(ctx: Context) -> str:
+        return ""
+
+    (binding,) = build_apps(SETTINGS).tools()  # ty: ignore[invalid-argument-type]
+    assert "ui" not in binding.meta and "visibility" not in binding.kwargs
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        (
+            {"launch": {"placement": "navigation", "label": "X", "icon": "x"}},
+            "launch tool opens its view",
+        ),
+        ({"visibility": ["app"]}, "both the model and the view"),
+        ({"visibility": ["model"]}, "both the model and the view"),
+        (
+            {"effect": "in_place", "approval": True, "visibility": ["app"]},
+            "approval=True",
+        ),
+    ],
+)
+def test_opens_view_false_refuses_what_needs_a_bound_tool(kwargs, match):
+    kwargs = {"effect": "read", **kwargs}
+    with pytest.raises(ValueError, match=match):
+        app_tool(URI, "files.write", opens_view=False, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "views",
+    [
+        (URI, "ui://test/unregistered.html"),
+        "ui://test/unregistered.html",
+    ],
+)
+def test_a_marked_tool_needs_registered_views(views):
+    with pytest.raises(ValueError, match="register_view"):
+        app_tool(views, effect="read", opens_view=False)
+
+
+@pytest.mark.parametrize(
+    "views",
+    [(), (URI, URI), tuple(f"ui://test/{i}.html" for i in range(17))],
+)
+def test_a_marker_holds_1_to_16_distinct_views(views):
+    for uri in views:
+        if uri not in registry._VIEWS:
+            register_view(uri, lambda: "", title="v")
+    with pytest.raises(ValueError, match="distinct views"):
+        app_tool(views, effect="read", opens_view=False)
+
+
+@pytest.mark.parametrize(
+    "uri", ["ui://test/a b.html", 'ui://test/"x".html', "ui://" + "a" * 512]
+)
+def test_a_marker_names_only_uris_a_host_accepts(uri):
+    register_view(uri, lambda: "", title="v")
+    with pytest.raises(ValueError, match="not a view URI"):
+        app_tool(uri, effect="read", opens_view=False)
+
+
+def test_a_bound_tool_opens_exactly_one_view():
+    register_view(OTHER, lambda: "", title="Other")
+    with pytest.raises(ValueError, match="opens one view"):
+        app_tool((URI, OTHER), effect="read")
+
+
+async def test_a_marked_tool_keeps_its_scope_gating(monkeypatch):
+    """Listed once, and a caller without the scope neither sees nor calls it."""
+    from mcp.server.mcpserver import MCPServer
+
+    from nextcloud_mcp_server.auth.scope_authorization import has_required_scopes
+
+    @app_tool(URI, "notes.read", effect="read", opens_view=False)
+    async def look(ctx: Context) -> str:
+        return "seen"
+
+    mcp = MCPServer("t", extensions=[build_apps(SETTINGS)])  # ty: ignore[invalid-argument-type]
+    assert [t.name for t in await mcp.list_tools()] == ["look"]
+
+    monkeypatch.setattr(
+        "nextcloud_mcp_server.auth.scope_authorization.get_settings",
+        lambda: SimpleNamespace(enable_login_flow=True),
+    )
+    listed = mcp._tool_manager.get_tool("look").fn  # what tools/list filters on
+    assert not has_required_scopes(listed, {"files.read"})
+    assert has_required_scopes(listed, {"notes.read"})
+    with pytest.raises(InsufficientScopeError):
+        await look(ctx=_ctx(elicitation=False))
