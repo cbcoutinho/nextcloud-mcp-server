@@ -165,6 +165,39 @@ def test_adding_a_tool_to_a_core_view_fails(monkeypatch):
         register_plugin_views(get_settings())
 
 
+def test_marking_a_tool_for_a_core_view_fails(monkeypatch):
+    """opens_view=False names views too: a plugin marks a tool only for its own."""
+
+    def views():
+        uri = register_view("ui://bad/v.html", lambda: "", title="x")
+        app_tool(
+            (uri, "ui://nextcloud-mcp/document-viewer.html"),
+            "bad.read",
+            effect="read",
+            opens_view=False,
+            name="bad_peek",
+        )(_noop)
+
+    _installed(monkeypatch, _plugin("bad", views))
+    with pytest.raises(ValueError, match="document-viewer.html'.*which it doesn't own"):
+        register_plugin_views(get_settings())
+
+
+def test_marking_a_tool_for_another_plugins_view_fails(monkeypatch):
+    def views():
+        app_tool(
+            example_plugin.VIEW_URI,
+            "bad.read",
+            effect="read",
+            opens_view=False,
+            name="bad_peek",
+        )(_noop)
+
+    _installed(monkeypatch, example_plugin.plugin, _plugin("bad", views))
+    with pytest.raises(ValueError, match="'bad'.*which it doesn't own"):
+        register_plugin_views(get_settings())
+
+
 def test_a_plain_tool_outside_the_plugin_namespace_fails(monkeypatch):
     def register_tools(mcp):
         mcp.tool(name="ping")(_noop)
