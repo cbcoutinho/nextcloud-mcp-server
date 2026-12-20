@@ -12,7 +12,9 @@ are fakes, not against the live docker stack.
 The server is the real ``NextcloudMCPServer`` with the real app extensions,
 served stateless with JSON responses, as astrolabe's client expects. Only
 what lies behind the tools is faked: the Nextcloud client and the Qdrant
-index, with one indexed file (4242).
+index, with one indexed file (4242). The in-repo example plugin is served
+enabled, for its view-callable ``example_ping`` (``nextcloud-mcp/views``,
+Deck card #2422).
 
 Environment-gated like the ``/api/v1`` verifier; one pact source is needed:
 - ``PACT_VERIFY_MCP=true`` with ``PACT_BROKER`` (+ ``PACT_USERNAME`` /
@@ -26,11 +28,14 @@ Environment-gated like the ``/api/v1`` verifier; one pact source is needed:
 ``PACT_PUBLISH_RESULTS`` work as in ``test_mcp_provider_verification.py``.
 """
 
+import importlib
 import os
 import socket
+import sys
 import threading
 import time
 from collections.abc import Iterator
+from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -94,7 +99,27 @@ _PROVIDER_STATES = {
     "file 4242 is indexed": _no_setup,
     "file 4242 is indexed with a chunk at offsets 120..480": _no_setup,
     "file 4242 is indexed but no chunk has offsets 121..480": _no_setup,
+    # The provider always serves the example plugin enabled (provider_url).
+    "the example plugin's view tools are listed": _no_setup,
 }
+
+
+_EXAMPLE_SRC = Path(__file__).parents[2] / "plugins" / "example" / "src"
+
+
+def _example_plugin():
+    """The in-repo example plugin, whose view and view-callable ``example_ping``
+    back the state above. Installed (``uv sync --group plugin-example``) it
+    loads as the server finds it, by its entry point; otherwise, as in the
+    provider job, from its source tree, which needs nothing but the server."""
+    from importlib.metadata import entry_points  # noqa: PLC0415
+
+    if eps := entry_points(group="nextcloud_mcp_server.plugins", name="example"):
+        (ep,) = eps
+        return ep.load()
+    if str(_EXAMPLE_SRC) not in sys.path:
+        sys.path.append(str(_EXAMPLE_SRC))
+    return importlib.import_module("nextcloud_mcp_example").plugin
 
 
 def _fake_client() -> MagicMock:
@@ -111,11 +136,13 @@ def _fake_client() -> MagicMock:
 @pytest.fixture
 def provider_url() -> Iterator[str]:
     """The real server, stateless with JSON responses, on a free local port."""
+    from nextcloud_mcp_server import plugins  # noqa: PLC0415
     from nextcloud_mcp_server.app import _app_extensions  # noqa: PLC0415
     from nextcloud_mcp_server.apps.document_viewer import tools as dv  # noqa: PLC0415
     from nextcloud_mcp_server.config import Settings  # noqa: PLC0415
     from nextcloud_mcp_server.errors import NextcloudMCPServer  # noqa: PLC0415
 
+    example = _example_plugin()
     viewer_settings = MagicMock(vector_sync_enabled=True)
     viewer_settings.get_collection_name.return_value = "pact"
     with (
@@ -125,6 +152,10 @@ def provider_url() -> Iterator[str]:
         ),
         patch.object(dv, "get_settings", return_value=viewer_settings),
         patch.object(dv, "browser_base", return_value=None),
+        # Only the example plugin, enabled: an installed sar plugin is not
+        # part of this contract.
+        patch.object(plugins, "load_plugins", return_value=(example,)),
+        patch.dict(os.environ, {"EXAMPLE_PLUGIN_ENABLED": "true"}),
         # Single-user mode (ADR-043 §9A): no OAuth, so a request without a token
         # passes the scope checks. Pinned here, not read from the environment,
         # where a login-flow setting refuses every call for lacking a token.
