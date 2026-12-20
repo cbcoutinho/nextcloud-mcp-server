@@ -129,6 +129,7 @@ def client(mocker):
     mocker.patch.object(CalendarClient, "_conditional_put", put)
     instance._store = store
     instance._put = put
+    instance._todo = todo
     return instance
 
 
@@ -226,3 +227,49 @@ async def test_completion_rejects_an_id_the_series_never_produces(client):
     with pytest.raises(ValueError, match="No occurrence"):
         await client.complete_todo_occurrence("tasks", "2808c82d", "20261225T183000Z")
     client._put.assert_not_called()
+
+
+# ---- the read-back semantics -----------------------------------------------
+
+
+async def test_expansion_failure_reports_unresolved_not_zero_pending(client, mocker):
+    """The misleading ``pending_count=0`` that started this investigation: an
+    unexpandable series must say ``recurrence_resolved=False`` — "unknown",
+    never silently "nothing pending"."""
+    mocker.patch(
+        "nextcloud_client.calendar.recurring_ical_events.of",
+        side_effect=RuntimeError("server rejected the REPORT"),
+    )
+
+    parsed = _client()._parse_ical_todo(RECURRING_TODO, now=NOW)
+
+    assert parsed is not None
+    assert parsed["recurrence_resolved"] is False
+    # Every pending field must be absent: present-but-zero would re-create
+    # the original confusion.
+    assert "pending_count" not in parsed
+    assert "current_dtstart" not in parsed
+
+
+async def test_verification_survives_a_broken_re_read(client, mocker):
+    """A completion whose confirming read blew up is unverified, never a
+    failed completion: the PUT landed, and raising here would report a
+    success as an error."""
+    loads = 0
+
+    def _load(**kwargs):
+        nonlocal loads
+        loads += 1
+        if loads > 1:
+            # The write's own read succeeded; the verification read fails.
+            raise RuntimeError("connection reset during verification")
+        client._todo.data = client._store["body"]
+
+    client._todo.load = mocker.AsyncMock(side_effect=_load)
+
+    result = await client.complete_todo_occurrence("tasks", "2808c82d", OCCURRENCE_ID)
+
+    assert result["verified"] is False
+    assert result["already_complete"] is False
+    # The write still went through — the failure is in the confirmation only.
+    client._put.assert_called_once()
