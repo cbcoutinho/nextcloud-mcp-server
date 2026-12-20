@@ -20,6 +20,7 @@ from anyio.abc import TaskGroup
 from anyio.streams.memory import MemoryObjectReceiveStream, MemoryObjectSendStream
 from mcp.server.apps import Apps
 from mcp.server.auth.settings import AuthSettings
+from mcp.server.extension import Extension
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from nextcloud_client import NextcloudClient
@@ -142,6 +143,7 @@ from nextcloud_mcp_server.utils.parsing import split_csv
 if TYPE_CHECKING:
     # Annotation-only in this module (the file uses `from __future__ import
     # annotations`, so these are never evaluated at runtime).
+    from nextcloud_mcp_server.server.webdav_upload import FileUploads
     from nextcloud_mcp_server.vector.oauth_sync import ProvisionSignal
     from nextcloud_mcp_server.vector.queue import IngestTransport, TaskProducer
 
@@ -1766,6 +1768,23 @@ def _lazy_endpoint(module: str, name: str) -> Callable[[Request], Awaitable[Resp
     return endpoint
 
 
+def _file_uploads(enabled_apps: list[str] | None) -> FileUploads | None:
+    """The MCP Files extension (GH #1831), if the WebDAV tools are enabled and
+    the installed SDK has it: no released one does yet."""
+    if enabled_apps is not None and "webdav" not in enabled_apps:
+        return None
+    try:
+        from nextcloud_mcp_server.server.webdav_upload import (  # noqa: PLC0415
+            FileUploads,
+        )
+    except ModuleNotFoundError as e:
+        if not (e.name or "").startswith("mcp.extensions"):
+            raise
+        logger.info("File uploads are off: this mcp version has no Files extension")
+        return None
+    return FileUploads()
+
+
 def _app_extensions(settings: Settings) -> list[Apps]:
     """MCP App views (ADR-043): core's, then each available plugin's (ADR-044
     §2), all registered before the extension is built. Each view decides
@@ -1811,6 +1830,12 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
     # multi-user OAuth mode — in this mode the MCP server is an OIDC relying
     # party and Login Flow v2 acquires per-user Nextcloud app passwords.
     oauth_enabled = mode == AuthMode.LOGIN_FLOW
+
+    uploads = _file_uploads(enabled_apps)
+    extensions: list[Extension] = [*_app_extensions(settings)]
+    if uploads is not None:
+        extensions.append(uploads.extension)
+
     # Log hybrid authentication status for multi-user BasicAuth with offline access
     if mode == AuthMode.MULTI_USER_BASIC and settings.enable_offline_access:
         logger.info(
@@ -2117,7 +2142,7 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
             lifespan=oauth_lifespan,
             token_verifier=login_flow_verifier,
             auth=auth_settings,
-            extensions=_app_extensions(settings),
+            extensions=extensions,
         )
     else:
         # BasicAuth modes (single-user or multi-user)
@@ -2125,10 +2150,12 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
         mcp = NextcloudMCPServer(
             "Nextcloud MCP",
             lifespan=app_lifespan_basic,
-            extensions=_app_extensions(settings),
+            extensions=extensions,
         )
 
     configure_capabilities_resource(mcp)
+    if uploads is not None:
+        uploads.register(mcp)
 
     # If no specific apps are specified, enable all
     if enabled_apps is None:

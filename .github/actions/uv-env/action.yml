@@ -28,4 +28,8 @@ runs:
         # NOTE: `uv sync` installs the dev group, which carries pyroscope-io --
         # no Windows wheel. Any job on a Windows runner must skip this action
         # and build the wheel directly (see package-smoke).
-        uv sync --frozen --no-build --no-editable
+        #
+        # TEMPORARY (Deck card #1488): mcp comes from a git branch, so it has no
+        # wheel. Everything else is still installed without building.
+        uv sync --frozen --no-build --no-editable --no-install-package mcp --no-install-package mcp-types
+        uv sync --frozen --no-editable

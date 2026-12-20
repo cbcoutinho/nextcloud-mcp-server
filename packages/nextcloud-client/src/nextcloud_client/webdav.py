@@ -4,6 +4,7 @@ import logging
 import mimetypes
 import re
 import xml.etree.ElementTree as ET
+from collections.abc import AsyncIterable
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -1222,9 +1223,10 @@ class WebDAVClient(BaseNextcloudClient):
     async def write_file(
         self,
         path: str,
-        content: bytes,
+        content: bytes | AsyncIterable[bytes],
         content_type: Optional[str] = None,
         if_match: Optional[str] = None,
+        content_length: Optional[int] = None,
     ) -> Dict[str, Any]:
         """Write content to a file via WebDAV PUT.
 
@@ -1245,11 +1247,14 @@ class WebDAVClient(BaseNextcloudClient):
 
         Args:
             path: Destination path.
-            content: Raw bytes to write.
+            content: Raw bytes to write, or a stream of them. A stream is sent
+                once and never retried.
             content_type: MIME type (guessed from ``path`` if omitted).
             if_match: ``None`` to create a new file (fails if it exists); an
                 etag from :meth:`read_file` to overwrite only if unchanged; or
                 the literal ``"*"`` to force-overwrite an existing file.
+            content_length: Size of a streamed ``content``. Without it the request
+                is chunked, which not every web server in front of PHP accepts.
 
         Returns:
             ``{"status_code": ...}`` on success. On a 412 (a precondition above
@@ -1271,6 +1276,8 @@ class WebDAVClient(BaseNextcloudClient):
                 content_type = "application/octet-stream"
 
         headers = {"Content-Type": content_type}
+        if content_length is not None:
+            headers["Content-Length"] = str(content_length)
         # Always send a precondition so a write can never silently clobber an
         # existing file. The server (Sabre checkPreconditions) evaluates it
         # atomically before the PUT, so this is race-free.
