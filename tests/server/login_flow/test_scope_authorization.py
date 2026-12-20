@@ -598,6 +598,7 @@ async def test_all_tools_classified():
         "nc_calendar_list_todos",
         "nc_calendar_create_todo",
         "nc_calendar_update_todo",
+        "nc_calendar_move_todo",
         "nc_calendar_delete_todo",
         "nc_calendar_search_todos",
         # Notes tools

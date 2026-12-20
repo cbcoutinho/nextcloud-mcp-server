@@ -16,6 +16,7 @@
 | `nc_calendar_bulk_operations` | **New:** Bulk update, delete, or move events matching filter criteria |
 | `nc_calendar_manage_calendar` | **New:** Create, delete, and manage calendar properties |
 | `nc_calendar_complete_todo` | **New:** Mark a todo complete, setting `STATUS`, `PERCENT-COMPLETE` and `COMPLETED` together |
+| `nc_calendar_move_todo` | Move a task to another calendar atomically, preserving its UID and complete iCalendar resource |
 
 ### Calendar Integration
 
@@ -220,6 +221,53 @@ availability = await nc_calendar_find_availability(
 #     "attendees_checked": [],
 #     "business_hours_only": true}
 ```
+
+## Subtasks and parent links
+
+`nc_calendar_create_todo` accepts `parent_uid` to create a subtask. Only the
+child stores `RELATED-TO;RELTYPE=PARENT:<uid>`; creating or changing this link
+does not rewrite either parent. `nc_calendar_list_todos` and
+`nc_calendar_search_todos` return `parent_uid` (or `null` for a task with no
+parent).
+
+```python
+child = await nc_calendar_create_todo(
+    calendar_name="personal", summary="Collect documents", parent_uid="parent-uid"
+)
+await nc_calendar_update_todo(
+    calendar_name="personal", todo_uid=child["uid"], parent_uid="another-parent-uid"
+)
+await nc_calendar_update_todo(
+    calendar_name="personal", todo_uid=child["uid"], parent_uid=""
+)
+```
+
+On update, omitting `parent_uid` (or passing `None`) keeps the current parent;
+an empty string removes the parent relation. Other `RELATED-TO` relations
+are preserved. The parent UID is a reference; the tools do not validate the
+hierarchy or prevent cycles.
+
+## Moving a task between lists
+
+```python
+result = await nc_calendar_move_todo(
+    source_calendar_name="personal",
+    target_calendar_name="work",
+    todo_uid="task-uid",
+)
+# result contains success, timestamp, uid, calendar_name and the new href.
+```
+
+The destination calendar must already exist and differ from the source.
+CalDAV `MOVE` preserves the entire resource, including recurrence overrides,
+parent links and unknown properties, without reserializing it. The request
+uses `Overwrite: F` and the source ETag in `If-Match`: a destination conflict
+or a concurrent source edit refuses the move and leaves the source in place.
+Re-read the task before retrying after a concurrent edit.
+
+Moving a parent does **not** move its subtasks. They remain in their current
+list and continue pointing to the same parent UID, now in another calendar.
+Move each subtask separately if the whole hierarchy should share a list.
 
 ## Completing a todo
 

@@ -359,6 +359,9 @@ class Todo(BaseModel):
     """Model for a CalDAV todo/task (VTODO)."""
 
     uid: str = Field(description="Todo UID")
+    parent_uid: Optional[str] = Field(
+        None, description="UID of this task's parent task"
+    )
     summary: str = Field(description="Todo summary/title")
     description: str = Field(default="", description="Todo description")
     status: str = Field(
@@ -485,6 +488,14 @@ class UpdateTodoResponse(BaseResponse):
             "detect a concurrent change; empty if the server sent none."
         ),
     )
+
+
+class MoveTodoResponse(BaseResponse):
+    """Response model for moving a todo between calendars."""
+
+    uid: str = Field(description="UID of the moved todo")
+    calendar_name: str = Field(description="Name of the destination calendar")
+    href: str = Field(description="CalDAV href of the todo in the destination calendar")
 
 
 class CompleteTodoResponse(BaseResponse):

@@ -1196,6 +1196,154 @@ def test_todo_reminders_round_trip():
     ]
 
 
+def test_todo_parent_round_trip_and_clear():
+    client = _pure_client()
+    created = client._create_ical_todo(
+        {"summary": "Child", "parent_uid": "parent-uid"}, "child-uid"
+    )
+    parsed = client._parse_ical_todo(created)
+    assert parsed["parent_uid"] == "parent-uid"
+
+    updated = client._merge_ical_todo_properties(created, {"parent_uid": ""})
+    assert "parent_uid" not in client._parse_ical_todo(updated)
+
+
+def test_todo_parent_change_preserves_non_parent_related_to():
+    client = _pure_client()
+    from icalendar import Calendar, vText
+
+    created = client._create_ical_todo(
+        {"summary": "Child", "parent_uid": "old-parent"}, "child-uid"
+    )
+    cal = Calendar.from_ical(created)
+    todo = next(c for c in cal.walk() if c.name == "VTODO")
+    related = vText("related-task")
+    related.params["RELTYPE"] = "SIBLING"
+    todo.add("RELATED-TO", related)
+
+    updated = client._merge_ical_todo_properties(
+        cal.to_ical().decode(), {"parent_uid": "new-parent"}
+    )
+    parsed = Calendar.from_ical(updated)
+    component = next(c for c in parsed.walk() if c.name == "VTODO")
+    raw_relations = component.get("RELATED-TO")
+    relations = raw_relations if isinstance(raw_relations, list) else [raw_relations]
+    assert {
+        (str(value), value.params.get("RELTYPE", "PARENT")) for value in relations
+    } == {
+        ("new-parent", "PARENT"),
+        ("related-task", "SIBLING"),
+    }
+    assert client._parse_ical_todo(updated)["parent_uid"] == "new-parent"
+
+
+@pytest.mark.anyio
+async def test_move_todo_uses_atomic_conditional_move(mocker):
+    from nextcloud_client.calendar import CalendarClient
+
+    client = CalendarClient("https://cloud.example.org", "alice")
+    raw_ical = b"BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:stable-uid\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+    source_todo = mocker.Mock(data=raw_ical, etag='"source-etag"')
+    source_todo.load = mocker.AsyncMock()
+    source_todo.url = "https://cloud.example.org/source/stable-uid.ics"
+    source = mocker.Mock()
+    source.url = "https://cloud.example.org/remote.php/dav/calendars/alice/source/"
+    target = mocker.Mock()
+    target.url = "https://cloud.example.org/remote.php/dav/calendars/alice/target/"
+    response = mocker.Mock(status=201, headers={})
+    move = mocker.patch.object(
+        client._dav_client, "request", mocker.AsyncMock(return_value=response)
+    )
+    mocker.patch.object(client, "_ensure_calendar_home", mocker.AsyncMock())
+    mocker.patch.object(
+        client, "_get_calendar", mocker.AsyncMock(side_effect=[source, target])
+    )
+    mocker.patch.object(
+        client,
+        "_async_object_by_uid",
+        mocker.AsyncMock(return_value=source_todo),
+    )
+
+    result = await client.move_todo("source", "target", "stable-uid")
+
+    move.assert_awaited_once_with(
+        source_todo.url,
+        "MOVE",
+        "",
+        {
+            "Destination": target.url + "stable-uid.ics",
+            "Overwrite": "F",
+            "If-Match": '"source-etag"',
+        },
+    )
+    assert result == {
+        "uid": "stable-uid",
+        "href": target.url + "stable-uid.ics",
+        "calendar_name": "target",
+    }
+
+
+@pytest.mark.anyio
+async def test_move_todo_refuses_to_move_without_source_etag(mocker):
+    from nextcloud_client.calendar import CalendarClient
+
+    client = CalendarClient("https://cloud.example.org", "alice")
+    source_todo = mocker.Mock(
+        data=b"raw calendar", url="https://cloud.example.org/source/task.ics"
+    )
+    source_todo.load = mocker.AsyncMock()
+    source = mocker.Mock()
+    target = mocker.Mock()
+    mocker.patch.object(client, "_ensure_calendar_home", mocker.AsyncMock())
+    mocker.patch.object(
+        client, "_get_calendar", mocker.AsyncMock(side_effect=[source, target])
+    )
+    mocker.patch.object(
+        client, "_async_object_by_uid", mocker.AsyncMock(return_value=source_todo)
+    )
+    mocker.patch.object(client, "_object_etag", mocker.AsyncMock(return_value=""))
+    move = mocker.patch.object(client._dav_client, "request", mocker.AsyncMock())
+
+    with pytest.raises(ValueError, match="without its source ETag"):
+        await client.move_todo("source", "target", "stable-uid")
+
+    move.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_create_todo_puts_child_without_calendar_save_hook(mocker):
+    from nextcloud_client.calendar import CalendarClient
+
+    client = CalendarClient("https://cloud.example.org", "alice")
+    calendar = mocker.Mock(url="https://cloud.example.org/calendar/target/")
+    mocker.patch.object(client, "_ensure_calendar_home", mocker.AsyncMock())
+    mocker.patch.object(
+        client, "_get_calendar", mocker.AsyncMock(return_value=calendar)
+    )
+    mocker.patch("nextcloud_client.calendar.uuid.uuid4", return_value="child-uid")
+    response = mocker.Mock(status=201, headers={"etag": '"child-etag"'})
+    put = mocker.patch.object(
+        client._dav_client, "put", mocker.AsyncMock(return_value=response)
+    )
+    ical = "raw task bytes\r\n"
+    mocker.patch.object(client, "_create_ical_todo", return_value=ical)
+
+    result = await client.create_todo("target", {"summary": "Child"})
+
+    put.assert_awaited_once_with(
+        calendar.url + "child-uid.ics",
+        ical,
+        {"Content-Type": "text/calendar; charset=utf-8"},
+    )
+    calendar.save_todo.assert_not_called()
+    assert result == {
+        "uid": "child-uid",
+        "href": calendar.url + "child-uid.ics",
+        "etag": '"child-etag"',
+        "status_code": 201,
+    }
+
+
 def test_todo_reminder_without_a_description_says_todo():
     """The per-component default has to reach the explicit reminders branch.
 
