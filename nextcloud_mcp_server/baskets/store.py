@@ -64,8 +64,6 @@ _BEAT_SECONDS = 2.0
 # the time; the database's clock if they ever don't.
 _STALE_SECONDS = 90
 _ROWS_PER_INSERT = 100
-# login name -> canonical UID, which owns the baskets (GH #980).
-_uids: dict[str, str] = {}
 
 
 class BasketNotFound(WorkflowError):
@@ -120,13 +118,13 @@ async def open_storage() -> RefreshTokenStorage:
 
 async def uid_of(nc: NextcloudClient) -> str:
     """The user's canonical UID. Refuses rather than fall back to the login
-    name, which would file a basket under an owner who never sees it again."""
-    if nc.username not in _uids:
-        await nc.webdav._ensure_principal_id()
-        if not nc.webdav._principal_discovered:
-            raise WorkflowError("Nextcloud did not say who you are; try again")
-        _uids[nc.username] = nc.webdav._principal_or_username()
-    return _uids[nc.username]
+    name, which would file a basket under an owner who never sees it again.
+    Asked of each client, never cached by login name: a reused login (LDAP)
+    must not inherit the former user's baskets (GHSA-j4j2-4425-9j4g)."""
+    await nc.webdav._ensure_principal_id()
+    if not nc.webdav._principal_discovered:
+        raise WorkflowError("Nextcloud did not say who you are; try again")
+    return nc.webdav._principal_or_username()
 
 
 _ITEM = "doc_type, doc_id, title, path, added_by, added_at, data"

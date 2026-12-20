@@ -1,7 +1,10 @@
 """Basket workflows: the state machine rules."""
 
+from types import SimpleNamespace
+
 import pytest
 
+from nextcloud_mcp_server.baskets import store
 from nextcloud_mcp_server.baskets.workflow import (
     DataField,
     State,
@@ -72,3 +75,24 @@ def test_fields_keep_only_declared_names_and_coerce_lists():
     }
     with pytest.raises(WorkflowError, match="Subject is required"):
         check_fields(fields, {"subject": " \n "})
+
+
+async def test_uid_of_is_not_cached_by_login_name():
+    """GHSA-j4j2-4425-9j4g: a reused login (LDAP) with a new UID must not
+    inherit the former user's UID, and so their baskets."""
+
+    def client(principal: str):
+        async def discover():
+            pass
+
+        return SimpleNamespace(
+            username="alice",
+            webdav=SimpleNamespace(
+                _ensure_principal_id=discover,
+                _principal_discovered=True,
+                _principal_or_username=lambda: principal,
+            ),
+        )
+
+    assert await store.uid_of(client("old-uuid")) == "old-uuid"
+    assert await store.uid_of(client("new-uuid")) == "new-uuid"
