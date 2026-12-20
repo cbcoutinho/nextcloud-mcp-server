@@ -2967,7 +2967,9 @@ class CalendarClient:
         return None
 
     @staticmethod
-    def _series_has_occurrence(cal: Any, master: Any, rid: Any) -> bool:
+    def _series_has_occurrence(
+        cal: Any, master: Any, rid: Any, component_type: str = "VEVENT"
+    ) -> bool:
         """Whether the series rule (minus its EXDATEs) produces an occurrence at ``rid``.
 
         Only the master is expanded, so a cancelled occurrence (EXDATE) or one
@@ -2987,7 +2989,9 @@ class CalendarClient:
         )
         key = _occurrence_key(rid)
         try:
-            occurrences = recurring_ical_events.of(series).between(rid, rid + step)
+            occurrences = recurring_ical_events.of(
+                series, components=[component_type]
+            ).between(rid, rid + step)
         except Exception:
             logger.warning(
                 "Could not expand the series to check occurrence %s", rid, exc_info=True
@@ -3021,7 +3025,9 @@ class CalendarClient:
         override = self._find_override(
             cal, _occurrence_key(rid), component_type=component_type
         )
-        if override is None and not self._series_has_occurrence(cal, master, rid):
+        if override is None and not self._series_has_occurrence(
+            cal, master, rid, component_type
+        ):
             raise ValueError(
                 f"No occurrence of this series starts at {recurrence_id}. Pass the "
                 "occurrence's original start, as nc_calendar_list_events reports it "
