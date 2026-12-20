@@ -479,6 +479,11 @@ class PDFHighlighter:
         line (page coordinates). Robust to markdown re-ordering and space-fused
         tokens; None when the chunk can't be located.
 
+        The rects are in **unrotated** page coordinates (the space
+        ``get_text("words")`` reports in), where a text line is horizontal, so
+        merging words per line is exact. Callers that need displayed (rotated)
+        coordinates map each rect through ``page.rotation_matrix``.
+
         Location is by content only (no char-offset disambiguation): if the same
         text repeats on a page, the densest occurrence wins — same behaviour as the
         legacy first-match phrase search.
@@ -843,9 +848,13 @@ class PDFHighlighter:
 
         Returns:
             dict mapping chunk_index to (normalized_bboxes, page_number).
-            Each bbox is (x0, y0, x1, y1) in [0, 1] relative to page width
-            and height, top-left origin. Chunks whose bbox cannot be located
-            are omitted from the result.
+            Each bbox is (x0, y0, x1, y1) in [0, 1] relative to the
+            **displayed** (rotated) page's width and height, top-left origin --
+            the space viewers draw in. The unrotated line rects from
+            ``_find_chunk_line_rects`` are mapped through
+            ``page.rotation_matrix`` before normalisation (identity on upright
+            pages). Chunks whose bbox cannot be located are omitted from the
+            result.
         """
         results: dict[int, tuple[list[tuple[float, float, float, float]], int]] = {}
 
@@ -932,7 +941,10 @@ class PDFHighlighter:
                         # to the page (not a document-wide cache) so it is freed
                         # with the window rather than growing to O(document).
                         flat = PDFHighlighter._page_flat_tokens(page)
+                        # page.rect is the displayed (rotated) page; word rects
+                        # are unrotated, so map them through rotation_matrix.
                         page_rect = page.rect
+                        rot = page.rotation_matrix
                         w = page_rect.width or 1.0
                         h = page_rect.height or 1.0
                         _c = PDFHighlighter._clamp01
@@ -943,6 +955,10 @@ class PDFHighlighter:
                             )
                             if not rects:
                                 continue
+                            if page.rotation:
+                                # Rect * Matrix returns the normalised bounding
+                                # rect of the transformed corners (x0<=x1, y0<=y1).
+                                rects = [tuple(pymupdf.Rect(r) * rot) for r in rects]
                             normalized = [
                                 (_c(r[0] / w), _c(r[1] / h), _c(r[2] / w), _c(r[3] / h))
                                 for r in rects
