@@ -2011,6 +2011,26 @@ def test_clearing_dtstart_of_a_recurring_todo_is_rejected():
         client._merge_ical_todo_properties(stored, {"dtstart": ""})
 
 
+def test_empty_completed_removes_the_stored_completed_date():
+    """An explicit "" clears COMPLETED instead of being silently ignored."""
+    client = _pure_client()
+    stored = client._create_ical_todo(
+        {
+            "summary": "Done task",
+            "status": "COMPLETED",
+            "percent_complete": 100,
+            "completed": "2026-12-04T10:30:00",
+        },
+        "uid-todo-clear-completed",
+    )
+
+    merged = client._merge_ical_todo_properties(stored, {"completed": ""})
+
+    parsed = client._parse_ical_todo(merged)
+    assert parsed.get("completed") is None
+    assert parsed["summary"] == "Done task"
+
+
 def test_clearing_dtstart_and_recurrence_together_works():
     client = _pure_client()
     stored = client._create_ical_todo(

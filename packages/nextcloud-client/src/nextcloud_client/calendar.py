@@ -3514,7 +3514,10 @@ class CalendarClient:
         # Handle completed date
         if "completed" in todo_data:
             completed_str = todo_data["completed"]
-            if completed_str:
+            if completed_str == "":
+                component.pop("COMPLETED", None)
+                logger.debug("Removed COMPLETED")
+            elif completed_str:
                 completed_dt = self._ensure_timezone_aware(completed_str)
                 component["COMPLETED"] = vDDDTypes(completed_dt)
                 logger.debug("Set COMPLETED to %s", completed_dt)

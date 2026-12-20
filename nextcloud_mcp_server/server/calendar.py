@@ -1380,7 +1380,8 @@ def configure_calendar_tools(mcp: MCPServer):
                 still becomes a date-time on an existing timed todo.
                 Pass an empty string to remove it (refused while the todo
                 recurs unless recurrence_rule="" is passed as well).
-            completed: Completion timestamp (ISO format)
+            completed: Completion timestamp (ISO format).
+                Pass an empty string to remove the completion date.
             categories: New categories (comma-separated)
             reminders: Replacement alarm list. Omit to keep the stored alarms,
                 or pass ``[]`` to clear them.
