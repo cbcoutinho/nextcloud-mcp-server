@@ -10,6 +10,7 @@ caldav build whichever auth its backend needs.
 import logging
 import string
 from datetime import timedelta
+from typing import Any
 
 import pytest
 from hypothesis import event, example, given
@@ -158,12 +159,17 @@ def test_webcal_caching_header_enabled_on_client(mocker):
 # --- a UID containing a space must not reach caldav unencoded ---
 
 
-async def test_calendar_url_is_encoded_for_a_uid_with_a_space():
+async def test_calendar_url_is_encoded_for_a_uid_with_a_space(mocker: Any) -> None:
     """``DAVObject.__init__`` rejects any URL containing a space."""
     # Unmocked: the guard under test is caldav's own.
     from nextcloud_client.calendar import CalendarClient
 
     client = CalendarClient("https://cloud.example.org", "Ada Lovelace")
+    mocker.patch.object(
+        client,
+        "list_calendars",
+        mocker.AsyncMock(return_value=[{"name": "personal"}]),
+    )
 
     assert (
         client._get_calendar_url("personal")
@@ -201,7 +207,7 @@ def test_home_url_is_normalised_before_storage(mocker):
     )
 
 
-async def test_event_objects_from_a_report_re_encode_their_href(mocker):
+async def test_event_objects_from_a_report_re_encode_their_href(mocker: Any) -> None:
     """caldav decodes the hrefs it parses, so events built from one need re-encoding."""
     import datetime as dt
 
@@ -224,6 +230,11 @@ async def test_event_objects_from_a_report_re_encode_their_href(mocker):
 </d:multistatus>""".encode()
 
     client = CalendarClient("https://cloud.example.org", "Ada Lovelace")
+    mocker.patch.object(
+        client,
+        "list_calendars",
+        mocker.AsyncMock(return_value=[{"name": "personal"}]),
+    )
     calendar = await client._get_calendar("personal")
     mocker.patch.object(
         calendar.client,
@@ -269,7 +280,9 @@ def test_a_calendar_name_containing_a_hash_is_not_truncated():
 # covered in test_calendar_name_resolution.py.
 
 
-async def test_event_objects_from_a_report_keep_a_hash_in_their_href(mocker):
+async def test_event_objects_from_a_report_keep_a_hash_in_their_href(
+    mocker: Any,
+) -> None:
     """An event whose UID contains '#' must not have its URL truncated.
 
     Nextcloud names the object after the client-supplied UID, and caldav
@@ -297,6 +310,11 @@ async def test_event_objects_from_a_report_keep_a_hash_in_their_href(mocker):
 </d:multistatus>""".encode()
 
     client = CalendarClient("https://cloud.example.org", "alice")
+    mocker.patch.object(
+        client,
+        "list_calendars",
+        mocker.AsyncMock(return_value=[{"name": "personal"}]),
+    )
     calendar = await client._get_calendar("personal")
     mocker.patch.object(
         calendar.client,

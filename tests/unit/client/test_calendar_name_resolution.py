@@ -115,12 +115,13 @@ async def test_an_unknown_name_with_a_percent_is_an_error_naming_the_calendar():
     assert "nc_calendar_list_calendars" in message
 
 
-async def test_a_name_without_a_percent_costs_no_extra_request():
-    """Both readings coincide, so the URL is built directly (today's behaviour)."""
+async def test_a_name_without_a_percent_is_checked_against_the_cached_list():
+    """Ordinary names are validated too, and repeated lookups reuse the list."""
     client = _client(["personal"])
 
-    assert await client._resolve_calendar_url("My #1 (Cal)") == _url("My #1 (Cal)")
-    client._dav_client.propfind.assert_not_called()  # type: ignore[attr-defined]
+    assert await client._resolve_calendar_url("personal") == _url("personal")
+    assert await client._resolve_calendar_url("personal") == _url("personal")
+    client._dav_client.propfind.assert_awaited_once()  # type: ignore[attr-defined]
 
 
 # --- the round trip as a property ---
