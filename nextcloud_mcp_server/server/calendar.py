@@ -1414,7 +1414,8 @@ def configure_calendar_tools(mcp: MCPServer):
                 still becomes a date-time on an existing timed todo.
                 Pass an empty string to remove it (refused while the todo
                 recurs unless recurrence_rule="" is passed as well).
-            completed: Completion timestamp (ISO format)
+            completed: Completion timestamp (ISO format).
+                Pass an empty string to remove the completion date.
             categories: New categories (comma-separated)
             reminders: Replacement alarm list. Omit to keep the stored alarms,
                 or pass ``[]`` to clear them.
@@ -1500,6 +1501,7 @@ def configure_calendar_tools(mcp: MCPServer):
         ctx: Context,
         completed: Optional[str] = None,
         etag: str = "",
+        recurrence_id: Optional[str] = None,
     ) -> CompleteTodoResponse:
         """Mark a todo/task complete.
 
@@ -1507,6 +1509,15 @@ def configure_calendar_tools(mcp: MCPServer):
         nc_calendar_update_todo requires knowing that all three are needed and
         setting each explicitly — passing status="COMPLETED" alone leaves
         PERCENT-COMPLETE stale and writes no completion timestamp.
+
+        One occurrence of a recurring todo: pass ``recurrence_id``, the
+        occurrence's original start from the series rule. ``nc_calendar_list_todos``
+        exposes no per-occurrence ids; derive them from the rule and DTSTART, or
+        use the ``pending_*``/``current_*`` dates it reports. Only that
+        occurrence is marked complete (an RFC 5545 override carrying the three
+        properties is written on it); every other occurrence keeps the series'
+        values, and the series itself is left as is. Without ``recurrence_id``
+        the completion applies to the whole todo.
 
         Args:
             calendar_name: Name of the calendar containing the todo
@@ -1519,30 +1530,64 @@ def configure_calendar_tools(mcp: MCPServer):
                 caller who *does* want a guarded completion is not pushed back
                 onto nc_calendar_update_todo and the three-property footgun
                 this tool exists to spare them.
+            recurrence_id: The occurrence's original start, derived from the
+                series rule and DTSTART, to complete only that occurrence of a
+                recurring todo. Leave unset to complete the whole todo.
 
         Returns:
-            CompleteTodoResponse carrying the three values actually written.
+            CompleteTodoResponse carrying the three values actually written,
+            plus ``recurrence_id`` when only one occurrence was completed.
+            For an occurrence completion, ``verified`` says whether the stored
+            resource was re-read and confirmed complete, and
+            ``already_complete`` says the occurrence was already done before
+            this call — in which case nothing was written and the stored
+            completion timestamp is reported back.
 
         Raises:
-            ToolError: If ``etag`` was given and the todo changed since.
+            ToolError: If ``etag`` was given and the todo changed since, if
+                ``recurrence_id`` names no occurrence of a repeating todo, or
+                if the named occurrence is cancelled — completing it would
+                rewrite a deliberate removal, so it is refused, not written.
         """
         client = await get_client(ctx)
         payload = _completion_payload(completed)
         try:
-            result = await client.calendar.update_todo(
-                calendar_name, todo_uid, payload, etag
-            )
+            if recurrence_id:
+                result = await client.calendar.complete_todo_occurrence(
+                    calendar_name, todo_uid, recurrence_id, completed, etag
+                )
+            else:
+                result = await client.calendar.update_todo(
+                    calendar_name, todo_uid, payload, etag
+                )
         except DavPreconditionFailed as e:
             raise _stale_etag_error(todo_uid, e) from e
+        except ValueError as e:
+            raise ToolError(str(e)) from e
 
+        # An occurrence that was already complete reports the stored timestamp,
+        # not a fresh one this call never wrote; a whole-todo completion has no
+        # verification step and keeps the payload's values.
+        if recurrence_id and result.get("already_complete"):
+            completed_value = result.get("completed") or payload["completed"]
+        else:
+            completed_value = payload["completed"]
         return CompleteTodoResponse(
             uid=todo_uid,
             calendar_name=calendar_name,
             status=payload["status"],
             percent_complete=payload["percent_complete"],
-            completed=payload["completed"],
+            completed=completed_value,
             href=result.get("href", ""),
             etag=result.get("etag", ""),
+            recurrence_id=recurrence_id,
+            # No coercion to bool: a whole-todo completion has no verification
+            # step, and the client's result carries no ``verified`` key, so the
+            # honest answer there is None ("not checked"), not True. Only the
+            # occurrence path re-reads the stored resource and reports True or
+            # False.
+            verified=result.get("verified"),
+            already_complete=bool(result.get("already_complete", False)),
         )
 
     @mcp.tool(

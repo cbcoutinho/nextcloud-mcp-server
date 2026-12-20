@@ -1614,19 +1614,21 @@ class CalendarClient:
         event_uid: str,
         etag: str,
         rewrite: Any,
+        component_type: str = "VEVENT",
     ) -> dict[str, Any]:
         """Read the event resource, apply ``rewrite(raw_ical)``, PUT it back guarded by ETag."""
         await self._ensure_calendar_home()
         calendar = await self._get_calendar(calendar_name)
         event = await self._async_object_by_uid(
-            calendar, event_uid, cdav.CompFilter("VEVENT")
+            calendar, event_uid, cdav.CompFilter(component_type)
         )
         await _maybe_await(event.load(only_if_unloaded=True))
         if not etag:
             etag = await self._object_etag(event)
         updated_ical = await _maybe_await(rewrite(str(event.data or "")))
+        kind = "todo" if component_type == "VTODO" else "event"
         new_etag = await self._conditional_put(
-            event, updated_ical, etag, kind="event", uid=event_uid
+            event, updated_ical, etag, kind=kind, uid=event_uid
         )
         return {"uid": event_uid, "href": str(event.url), "etag": new_etag}
 
@@ -1660,6 +1662,189 @@ class CalendarClient:
         result = await self._rewrite_event(calendar_name, event_uid, etag, rewrite)
         logger.debug("Updated occurrence %s of event %s", recurrence_id, event_uid)
         return {**result, "recurrence_id": recurrence_id, "status_code": 200}
+
+    async def complete_todo_occurrence(
+        self,
+        calendar_name: str,
+        todo_uid: str,
+        recurrence_id: str,
+        completed: str | None = None,
+        etag: str = "",
+    ) -> dict[str, Any]:
+        """Mark one occurrence of a recurring todo complete, leaving the series as is.
+
+        Writes the override (RFC 5545 RECURRENCE-ID) the completion needs —
+        STATUS, PERCENT-COMPLETE and COMPLETED — directly on the override
+        component, so every other occurrence keeps the series' values. This is
+        the shape clients that materialise recurrences (jtx Board via DAVx5,
+        for one) use for a finished instance, and ``_occurrence_is_done``
+        reads it back. Completing the same occurrence again edits that
+        override.
+
+        The PUT is not the proof: a 2xx only means the resource was stored, and
+        the master component still reads open for a recurring todo whatever the
+        occurrence's state. So the write is followed by a re-read that confirms
+        the stored override actually carries the three properties
+        (``verified``), and an occurrence that was already complete before this
+        call skips the completion write (``already_complete``) — re-stamping an
+        existing completion would otherwise change the ETag and, on servers that
+        re-evaluate completion state per write, emit spurious activity
+        notifications.
+
+        Args:
+            completed: Completion timestamp (ISO format). Defaults to now,
+                whole seconds, UTC — matching what
+                ``nextcloud_mcp_server.server.calendar._completion_payload``
+                writes.
+
+        Returns:
+            Dict with ``uid``, ``href``, ``etag``, ``recurrence_id``,
+            ``status_code``, ``already_complete`` and ``verified``, plus
+            ``completed`` when the occurrence was already done.
+
+        Raises:
+            ValueError: If the todo does not repeat, ``recurrence_id`` names
+                no occurrence, or the named occurrence is cancelled — a
+                cancelled instance was removed on purpose, and reporting a
+                completion that was never written would lie.
+            DavPreconditionFailed: If the todo changed since ``etag`` was read.
+        """
+        # Explicit read-modify-write rather than _rewrite_event: the
+        # already-complete case must skip the completion PUT entirely (a no-op
+        # PUT still churns the ETag and, on servers that re-derive completion
+        # state per write, emits a spurious transition), which a rewrite
+        # callback that returns the body unchanged cannot express.
+        await self._ensure_calendar_home()
+        calendar = await self._get_calendar(calendar_name)
+        todo = await self._async_object_by_uid(
+            calendar, todo_uid, cdav.CompFilter("VTODO")
+        )
+        await _maybe_await(todo.load(only_if_unloaded=True))
+        if not etag:
+            etag = await self._object_etag(todo)
+
+        cal = Calendar.from_ical(str(todo.data or ""))
+        master, rid, override = self._occurrence_target(cal, recurrence_id, "VTODO")
+        completed_dt = (
+            self._ensure_timezone_aware(completed)
+            if completed
+            else dt.datetime.now(dt.UTC).replace(microsecond=0)
+        )
+
+        if override is not None and _occurrence_is_done(override):
+            # A CANCELLED override is not a completed one. The backlog expander
+            # counts CANCELLED as "not pending" (it must — a cancelled instance
+            # is out of the backlog), and _occurrence_is_done shares that set,
+            # but reporting already_complete: true here would claim a
+            # completion this call never wrote: no COMPLETED timestamp, no
+            # PERCENT-COMPLETE, and a caller who asked to complete the
+            # occurrence would be told it was already done. Cancellation is a
+            # deliberate removal, so the completion is refused with an explicit
+            # error rather than silently rewriting the instance's fate.
+            if str(
+                override.get("status") or ""
+            ).upper() == "CANCELLED" and not override.get("COMPLETED"):
+                raise ValueError(
+                    f"Occurrence {recurrence_id} of todo {todo_uid} is cancelled, "
+                    "not complete. Cancelling removes the instance; completing it "
+                    "would rewrite that decision, so it is refused here. The "
+                    "completion was not written."
+                )
+            # Already complete: report the stored completion and write nothing.
+            stored = (
+                override["COMPLETED"].dt.isoformat()
+                if override.get("COMPLETED")
+                else completed_dt.isoformat()
+            )
+            logger.debug(
+                "Occurrence %s of todo %s was already complete; no write",
+                recurrence_id,
+                todo_uid,
+            )
+            return {
+                "uid": todo_uid,
+                "href": str(todo.url),
+                "etag": etag,
+                "recurrence_id": recurrence_id,
+                "status_code": 200,
+                "already_complete": True,
+                "verified": True,
+                "completed": stored,
+            }
+
+        if override is None:
+            override = self._new_override(master, rid)
+            cal.add_component(override)
+        override["STATUS"] = "COMPLETED"
+        override["PERCENT-COMPLETE"] = 100
+        override["COMPLETED"] = vDDDTypes(completed_dt)
+        # This path used to leave the master's DTSTAMP/LAST-MODIFIED at their
+        # old values while the override inherited the same stale DTSTAMP via
+        # deepcopy; every other write path here restamps.
+        now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+        master["DTSTAMP"] = vDDDTypes(now)
+        master["LAST-MODIFIED"] = vDDDTypes(now)
+
+        new_etag = await self._conditional_put(
+            todo, cal.to_ical().decode("utf-8"), etag, kind="todo", uid=todo_uid
+        )
+        # Verify against the stored resource, not the rewrite: a 2xx proves the
+        # PUT landed, not that the server kept the override's completion.
+        verified = await self._verify_todo_occurrence_done(
+            calendar_name, todo_uid, recurrence_id
+        )
+        if not verified:
+            logger.warning(
+                "Completion of occurrence %s of todo %s did not survive the "
+                "write; the stored override is not marked complete",
+                recurrence_id,
+                todo_uid,
+            )
+        logger.debug("Completed occurrence %s of todo %s", recurrence_id, todo_uid)
+        return {
+            "uid": todo_uid,
+            "href": str(todo.url),
+            "etag": new_etag,
+            "recurrence_id": recurrence_id,
+            "status_code": 200,
+            "already_complete": False,
+            "verified": verified,
+        }
+
+    async def _verify_todo_occurrence_done(
+        self, calendar_name: str, todo_uid: str, recurrence_id: str
+    ) -> bool:
+        """Re-read the resource and confirm the occurrence's override is complete.
+
+        A PUT returning 2xx proves the resource was stored, not that the server
+        kept the override's STATUS/PERCENT-COMPLETE/COMPLETED. This re-fetches
+        and checks with the same reader the backlog fields use
+        (``_occurrence_is_done``), so the tool reports what the stored resource
+        says rather than what the write intended.
+        """
+        try:
+            await self._ensure_calendar_home()
+            calendar = await self._get_calendar(calendar_name)
+            todo = await self._async_object_by_uid(
+                calendar, todo_uid, cdav.CompFilter("VTODO")
+            )
+            await _maybe_await(todo.load(only_if_unloaded=True))
+            if not todo.data:
+                return False
+            cal = Calendar.from_ical(str(todo.data))
+            _, _, override = self._occurrence_target(cal, recurrence_id, "VTODO")
+            return override is not None and _occurrence_is_done(override)
+        except Exception:
+            # A failed verification is "unverified", never a failed completion:
+            # the write itself succeeded, and refusing to report it because the
+            # confirming read broke would be the worse trade.
+            logger.warning(
+                "Could not verify the stored override for occurrence %s of todo %s",
+                recurrence_id,
+                todo_uid,
+                exc_info=True,
+            )
+            return False
 
     async def delete_event_occurrence(
         self,
@@ -3030,16 +3215,20 @@ class CalendarClient:
     # ============= Helper Methods - Single occurrences =============
 
     @staticmethod
-    def _find_override(cal: Any, key: tuple[str, Any]) -> Any | None:
+    def _find_override(
+        cal: Any, key: tuple[str, Any], component_type: str = "VEVENT"
+    ) -> Any | None:
         """Return the override VEVENT whose RECURRENCE-ID matches ``key``."""
-        for component in cal.walk("VEVENT"):
+        for component in cal.walk(component_type):
             rid = component.get("recurrence-id")
             if rid is not None and _occurrence_key(rid.dt) == key:
                 return component
         return None
 
     @staticmethod
-    def _series_has_occurrence(cal: Any, master: Any, rid: Any) -> bool:
+    def _series_has_occurrence(
+        cal: Any, master: Any, rid: Any, component_type: str = "VEVENT"
+    ) -> bool:
         """Whether the series rule (minus its EXDATEs) produces an occurrence at ``rid``.
 
         Only the master is expanded, so a cancelled occurrence (EXDATE) or one
@@ -3059,7 +3248,9 @@ class CalendarClient:
         )
         key = _occurrence_key(rid)
         try:
-            occurrences = recurring_ical_events.of(series).between(rid, rid + step)
+            occurrences = recurring_ical_events.of(
+                series, components=[component_type]
+            ).between(rid, rid + step)
         except Exception:
             logger.warning(
                 "Could not expand the series to check occurrence %s", rid, exc_info=True
@@ -3068,31 +3259,57 @@ class CalendarClient:
         return any(_occurrence_key(occ["DTSTART"].dt) == key for occ in occurrences)
 
     def _occurrence_target(
-        self, cal: Any, recurrence_id: str
+        self, cal: Any, recurrence_id: str, component_type: str = "VEVENT"
     ) -> tuple[Any, Any, Any | None]:
         """Resolve ``recurrence_id`` to (master, parsed id, existing override).
 
+        Args:
+            component_type: ``"VTODO"`` for todos, ``"VEVENT"`` for events.
+
         Raises:
-            ValueError: If the event does not repeat, or no occurrence of the
-                series starts at ``recurrence_id``.
+            ValueError: If the stored object does not repeat, the series
+                carries no DTSTART to anchor its occurrences on, or no
+                occurrence of the series starts at ``recurrence_id``.
         """
-        master = _select_master_vevent(cal)
+        master = (
+            self._select_master_vtodo(cal)
+            if component_type == "VTODO"
+            else _select_master_vevent(cal)
+        )
         if master is None or "recurrence-id" in master:
             raise ValueError(
                 "The stored object holds no series to take an occurrence from"
             )
         if "rrule" not in master and "rdate" not in master:
+            what = "todo" if component_type == "VTODO" else "event"
             raise ValueError(
-                "This event does not repeat; update or delete it without recurrence_id"
+                f"This {what} does not repeat; update or delete it without "
+                "recurrence_id"
+            )
+        if "dtstart" not in master:
+            # RFC 5545 anchors recurrence on DTSTART, but VTODOs may carry only
+            # DUE (stored data from #2154 has such series). Without an anchor
+            # the occurrence id cannot be parsed and no expansion is possible;
+            # a raw KeyError from master["DTSTART"] would say none of this.
+            raise ValueError(
+                "The recurring todo carries no DTSTART to anchor its occurrences "
+                "on, so occurrences cannot be resolved. Add a DTSTART to the "
+                "master before completing a single occurrence."
             )
         rid = _parse_recurrence_id(recurrence_id, master["DTSTART"].dt)
-        override = self._find_override(cal, _occurrence_key(rid))
-        if override is None and not self._series_has_occurrence(cal, master, rid):
+        override = self._find_override(
+            cal, _occurrence_key(rid), component_type=component_type
+        )
+        if override is None and not self._series_has_occurrence(
+            cal, master, rid, component_type
+        ):
             raise ValueError(
-                f"No occurrence of this series starts at {recurrence_id}. Pass the "
-                "occurrence's original start, as nc_calendar_list_events reports it "
-                "in recurrence_id; an occurrence that was already cancelled cannot "
-                "be changed."
+                f"No occurrence of this series starts at {recurrence_id}. Pass an "
+                "original instance start from the series rule — for a todo, the "
+                "dates nc_calendar_list_todos reports under pending_*/current_* "
+                "(its expansion exposes no per-occurrence recurrence_id); for an "
+                "event, the recurrence_id nc_calendar_list_events reports. An "
+                "occurrence that was already cancelled cannot be changed."
             )
         return master, rid, override
 
@@ -3106,7 +3323,15 @@ class CalendarClient:
         instance, not a rule.
         """
         override = copy.deepcopy(master)
-        for prop in ("RRULE", "RDATE", "EXDATE", "DTSTART", "DTEND", "DURATION"):
+        for prop in (
+            "RRULE",
+            "RDATE",
+            "EXDATE",
+            "DTSTART",
+            "DTEND",
+            "DUE",
+            "DURATION",
+        ):
             if prop in override:
                 del override[prop]
         start = master["DTSTART"].dt
@@ -3117,6 +3342,12 @@ class CalendarClient:
             if isinstance(end, dt.datetime) and end.tzinfo is not None:
                 new_end = new_end.astimezone(end.tzinfo)
             override.add("dtend", new_end)
+        elif "DUE" in master:
+            due = master["DUE"].dt
+            new_due = rid + (due - start)
+            if isinstance(due, dt.datetime) and due.tzinfo is not None:
+                new_due = new_due.astimezone(due.tzinfo)
+            override.add("due", new_due)
         elif "DURATION" in master:
             override.add("duration", master["DURATION"].dt)
         override.add("recurrence-id", rid)
@@ -3352,19 +3583,22 @@ class CalendarClient:
             # The series only begins in the future, so nothing has started and
             # there is no backlog. Querying this span would ask for a window
             # that ends before it starts, which the expander rejects.
-            return {"pending_count": 0}
+            return {"pending_count": 0, "recurrence_resolved": True}
 
         try:
             occurrences = recurring_ical_events.of(cal, components=["VTODO"]).between(
                 window_start, now
             )
         except Exception as e:
+            # Distinguishing "expansion failed" from "nothing pending" matters:
+            # an empty dict omits every pending field, which a consumer reads as
+            # an empty backlog. The explicit False says the opposite.
             logger.warning(
                 "Client-side VTODO recurrence expansion failed (%s); "
                 "falling back to the master DTSTART/DUE",
                 e,
             )
-            return {}
+            return {"recurrence_resolved": False}
 
         pending = sorted(
             (
@@ -3376,11 +3610,12 @@ class CalendarClient:
         )
         if not pending:
             # Every started occurrence is done — the series is up to date.
-            return {"pending_count": 0}
+            return {"pending_count": 0, "recurrence_resolved": True}
 
         oldest, newest = pending[0], pending[-1]
         occurrence_data: dict[str, Any] = {
             "pending_count": len(pending),
+            "recurrence_resolved": True,
             "oldest_pending_dtstart": oldest.get("dtstart").dt.isoformat(),
             "current_dtstart": newest.get("dtstart").dt.isoformat(),
         }
@@ -3476,136 +3711,136 @@ class CalendarClient:
         logger.debug("Merging todo properties: %s", list(todo_data.keys()))
         cal = Calendar.from_ical(raw_ical)
 
-        for component in cal.walk():
-            if component.name == "VTODO":
-                # Update only provided properties
-                if "summary" in todo_data:
-                    component["SUMMARY"] = todo_data["summary"]
-                if "description" in todo_data:
-                    component["DESCRIPTION"] = todo_data["description"]
-                if "parent_uid" in todo_data:
-                    existing_relations = component.get("RELATED-TO")
-                    relations = _as_list(existing_relations)
-                    retained = [
-                        relation
-                        for relation in relations
-                        if str(relation.params.get("RELTYPE", "PARENT")).upper()
-                        != "PARENT"
-                    ]
-                    if relations:
-                        del component["RELATED-TO"]
-                    for relation in retained:
-                        component.add("RELATED-TO", relation)
-                    if todo_data["parent_uid"]:
-                        related = vText(todo_data["parent_uid"])
-                        related.params["RELTYPE"] = "PARENT"
-                        component.add("related-to", related)
-                if "status" in todo_data:
-                    status_value = todo_data["status"].upper()
-                    component["STATUS"] = status_value
-                    logger.debug("Set STATUS to %s", status_value)
-                if "priority" in todo_data:
-                    component["PRIORITY"] = todo_data["priority"]
-                if "percent_complete" in todo_data:
-                    percent_value = todo_data["percent_complete"]
-                    component["PERCENT-COMPLETE"] = percent_value
-                    logger.debug("Set PERCENT-COMPLETE to %s", percent_value)
+        # An update describes the series, so it must land on the master VTODO.
+        # A recurring todo stores its modified instances in the same resource,
+        # each tagged with a RECURRENCE-ID; walking all components and taking
+        # the first VTODO in document order could stamp such an override
+        # instead, leaving the series and every untouched occurrence unchanged.
+        # _select_master_vtodo prefers the component without a RECURRENCE-ID.
+        component = self._select_master_vtodo(cal)
+        if component is None:
+            return cal.to_ical().decode("utf-8")
 
-                # Due / start dates, paired the same way as
-                # _create_ical_todo — except a side that isn't being
-                # updated votes with the value type already stored.
-                # An explicit empty string clears the property. Without
-                # this, "" was dropped by the truthiness filter below and
-                # a stored DUE/DTSTART could never be removed.
-                for prop in ("due", "dtstart"):
-                    if todo_data.get(prop) == "":
-                        component.pop(prop.upper(), None)
-                        logger.debug("Removed %s", prop.upper())
+        # Update only provided properties
+        if "summary" in todo_data:
+            component["SUMMARY"] = todo_data["summary"]
+        if "description" in todo_data:
+            component["DESCRIPTION"] = todo_data["description"]
+        if "parent_uid" in todo_data:
+            existing_relations = component.get("RELATED-TO")
+            relations = _as_list(existing_relations)
+            retained = [
+                relation
+                for relation in relations
+                if str(relation.params.get("RELTYPE", "PARENT")).upper() != "PARENT"
+            ]
+            if relations:
+                del component["RELATED-TO"]
+            for relation in retained:
+                component.add("RELATED-TO", relation)
+            if todo_data["parent_uid"]:
+                related = vText(todo_data["parent_uid"])
+                related.params["RELTYPE"] = "PARENT"
+                component.add("related-to", related)
+        if "status" in todo_data:
+            status_value = todo_data["status"].upper()
+            component["STATUS"] = status_value
+            logger.debug("Set STATUS to %s", status_value)
+        if "priority" in todo_data:
+            component["PRIORITY"] = todo_data["priority"]
+        if "percent_complete" in todo_data:
+            percent_value = todo_data["percent_complete"]
+            component["PERCENT-COMPLETE"] = percent_value
+            logger.debug("Set PERCENT-COMPLETE to %s", percent_value)
 
-                supplied = {
-                    prop: todo_data[prop]
-                    for prop in ("due", "dtstart")
-                    if todo_data.get(prop)
-                }
-                date_only = all(
-                    self._is_date_only(v) for v in supplied.values()
-                ) and all(
-                    self._stored_is_all_day(component, prop.upper()) is not False
-                    for prop in ("due", "dtstart")
-                    if prop not in supplied
-                )
+        # Due / start dates, paired the same way as
+        # _create_ical_todo — except a side that isn't being
+        # updated votes with the value type already stored.
+        # An explicit empty string clears the property. Without
+        # this, "" was dropped by the truthiness filter below and
+        # a stored DUE/DTSTART could never be removed.
+        for prop in ("due", "dtstart"):
+            if todo_data.get(prop) == "":
+                component.pop(prop.upper(), None)
+                logger.debug("Removed %s", prop.upper())
 
-                # A partial update cannot flip one half of the pair on its
-                # own: writing the supplied side as a DATE-TIME while the
-                # side left out stays a stored DATE is exactly the mismatch
-                # §3.8.2.3 forbids, and there is no defensible time of day
-                # to invent for the property the caller didn't mention.
-                # _validate_all_day_flip rejects the same flip for VEVENT.
-                stranded = [
-                    prop
-                    for prop in ("due", "dtstart")
-                    if supplied
-                    and not date_only
-                    and prop not in supplied
-                    and self._stored_is_all_day(component, prop.upper())
-                ]
-                if stranded:
-                    raise ValueError(
-                        "changing a whole-day todo to a timed one requires "
-                        f"passing {' and '.join(sorted(supplied.keys() | set(stranded)))} "
-                        "together, so DUE and DTSTART cannot end up with "
-                        "mismatched value types"
-                    )
+        supplied = {
+            prop: todo_data[prop] for prop in ("due", "dtstart") if todo_data.get(prop)
+        }
+        date_only = all(self._is_date_only(v) for v in supplied.values()) and all(
+            self._stored_is_all_day(component, prop.upper()) is not False
+            for prop in ("due", "dtstart")
+            if prop not in supplied
+        )
 
-                for prop, value in supplied.items():
-                    parsed = self._parse_todo_date(value, date_only=date_only)
-                    component[prop.upper()] = vDDDTypes(parsed)
-                    logger.debug("Set %s to %s", prop.upper(), parsed)
+        # A partial update cannot flip one half of the pair on its
+        # own: writing the supplied side as a DATE-TIME while the
+        # side left out stays a stored DATE is exactly the mismatch
+        # §3.8.2.3 forbids, and there is no defensible time of day
+        # to invent for the property the caller didn't mention.
+        # _validate_all_day_flip rejects the same flip for VEVENT.
+        stranded = [
+            prop
+            for prop in ("due", "dtstart")
+            if supplied
+            and not date_only
+            and prop not in supplied
+            and self._stored_is_all_day(component, prop.upper())
+        ]
+        if stranded:
+            raise ValueError(
+                "changing a whole-day todo to a timed one requires "
+                f"passing {' and '.join(sorted(supplied.keys() | set(stranded)))} "
+                "together, so DUE and DTSTART cannot end up with "
+                "mismatched value types"
+            )
 
-                # Recurrence, after the dates so UNTIL follows the new DTSTART.
-                _apply_recurrence_update(
-                    component, todo_data, todo_data.get("dtstart"), "todo"
-                )
-                if todo_data.get("dtstart") == "" and "RRULE" in component:
-                    raise ValueError(_TODO_CLEAR_DTSTART_OF_RECURRING)
-                if (
-                    todo_data.get("recurrence_rule")
-                    and "RRULE" in component
-                    and "DTSTART" not in component
-                ):
-                    raise ValueError(_TODO_RRULE_NEEDS_DTSTART)
+        for prop, value in supplied.items():
+            parsed = self._parse_todo_date(value, date_only=date_only)
+            component[prop.upper()] = vDDDTypes(parsed)
+            logger.debug("Set %s to %s", prop.upper(), parsed)
 
-                # Handle completed date
-                if "completed" in todo_data:
-                    completed_str = todo_data["completed"]
-                    if completed_str:
-                        completed_dt = self._ensure_timezone_aware(completed_str)
-                        component["COMPLETED"] = vDDDTypes(completed_dt)
-                        logger.debug("Set COMPLETED to %s", completed_dt)
+        # Recurrence, after the dates so UNTIL follows the new DTSTART.
+        _apply_recurrence_update(component, todo_data, todo_data.get("dtstart"), "todo")
+        if todo_data.get("dtstart") == "" and "RRULE" in component:
+            raise ValueError(_TODO_CLEAR_DTSTART_OF_RECURRING)
+        if (
+            todo_data.get("recurrence_rule")
+            and "RRULE" in component
+            and "DTSTART" not in component
+        ):
+            raise ValueError(_TODO_RRULE_NEEDS_DTSTART)
 
-                # Handle categories
-                if "categories" in todo_data:
-                    categories_str = todo_data["categories"]
-                    if categories_str:
-                        component["CATEGORIES"] = [
-                            c.strip() for c in categories_str.split(",")
-                        ]
-                        logger.debug("Set CATEGORIES to %s", categories_str)
+        # Handle completed date
+        if "completed" in todo_data:
+            completed_str = todo_data["completed"]
+            if completed_str == "":
+                component.pop("COMPLETED", None)
+                logger.debug("Removed COMPLETED")
+            elif completed_str:
+                completed_dt = self._ensure_timezone_aware(completed_str)
+                component["COMPLETED"] = vDDDTypes(completed_dt)
+                logger.debug("Set COMPLETED to %s", completed_dt)
 
-                # Handle reminders (VALARM)
-                self._apply_reminders(
-                    component,
-                    todo_data,
-                    todo_data.get("summary") or str(component.get("summary", "")),
-                    _TODO_REMINDER_DESCRIPTION,
-                )
+        # Handle categories
+        if "categories" in todo_data:
+            categories_str = todo_data["categories"]
+            if categories_str:
+                component["CATEGORIES"] = [c.strip() for c in categories_str.split(",")]
+                logger.debug("Set CATEGORIES to %s", categories_str)
 
-                # Update timestamps
-                now = dt.datetime.now(dt.UTC)
-                component["LAST-MODIFIED"] = vDDDTypes(now)
-                component["DTSTAMP"] = vDDDTypes(now)
+        # Handle reminders (VALARM)
+        self._apply_reminders(
+            component,
+            todo_data,
+            todo_data.get("summary") or str(component.get("summary", "")),
+            _TODO_REMINDER_DESCRIPTION,
+        )
 
-                break
+        # Update timestamps
+        now = dt.datetime.now(dt.UTC)
+        component["LAST-MODIFIED"] = vDDDTypes(now)
+        component["DTSTAMP"] = vDDDTypes(now)
 
         return cal.to_ical().decode("utf-8")
 

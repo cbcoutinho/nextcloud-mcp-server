@@ -436,6 +436,16 @@ class Todo(BaseModel):
             "whether a recurring todo is overdue."
         ),
     )
+    recurrence_resolved: Optional[bool] = Field(
+        None,
+        description=(
+            "Recurring todos only: whether the recurrence set could be expanded. "
+            "False means the pending_*/current_* fields below are absent because "
+            "expansion failed — NOT that the backlog is empty. A series that "
+            "has not started yet counts as resolved (nothing is pending, so "
+            "there is nothing to expand). Null only for non-recurring todos."
+        ),
+    )
     href: str = Field(default="", description="CalDAV href")
     etag: str = Field(default="", description="ETag for versioning")
     calendar_name: Optional[str] = Field(
@@ -516,6 +526,33 @@ class CompleteTodoResponse(BaseResponse):
         description=(
             "ETag after the write. Pass it as `etag` on the next update to "
             "detect a concurrent change; empty if the server sent none."
+        ),
+    )
+    recurrence_id: str | None = Field(
+        default=None,
+        description="Original start of the completed occurrence, when only one "
+        "occurrence of a recurring todo was completed",
+    )
+    verified: bool | None = Field(
+        default=None,
+        description=(
+            "Whether the stored resource was re-read and confirmed to carry the "
+            "completion. A 2xx PUT alone does not prove the server kept the "
+            "override's STATUS/PERCENT-COMPLETE/COMPLETED. False means the "
+            "confirmation read did not find a complete override — or could not "
+            "run at all. Null when verification does not apply: a whole-todo "
+            "completion has no re-read step, so no claim is made about the "
+            "stored resource either way."
+        ),
+    )
+    already_complete: bool = Field(
+        default=False,
+        description=(
+            "True when the occurrence's override already carried the completion "
+            "before this call, so no write was made at all and the stored "
+            "completion timestamp is reported back instead of a fresh one. "
+            "False for a fresh completion and for whole-todo completions, "
+            "which this field does not describe."
         ),
     )
 
