@@ -3040,7 +3040,15 @@ class CalendarClient:
         instance, not a rule.
         """
         override = copy.deepcopy(master)
-        for prop in ("RRULE", "RDATE", "EXDATE", "DTSTART", "DTEND", "DURATION"):
+        for prop in (
+            "RRULE",
+            "RDATE",
+            "EXDATE",
+            "DTSTART",
+            "DTEND",
+            "DUE",
+            "DURATION",
+        ):
             if prop in override:
                 del override[prop]
         start = master["DTSTART"].dt
@@ -3051,6 +3059,12 @@ class CalendarClient:
             if isinstance(end, dt.datetime) and end.tzinfo is not None:
                 new_end = new_end.astimezone(end.tzinfo)
             override.add("dtend", new_end)
+        elif "DUE" in master:
+            due = master["DUE"].dt
+            new_due = rid + (due - start)
+            if isinstance(due, dt.datetime) and due.tzinfo is not None:
+                new_due = new_due.astimezone(due.tzinfo)
+            override.add("due", new_due)
         elif "DURATION" in master:
             override.add("duration", master["DURATION"].dt)
         override.add("recurrence-id", rid)
