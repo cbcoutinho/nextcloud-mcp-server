@@ -1625,6 +1625,60 @@ class CalendarClient:
         logger.debug("Updated occurrence %s of event %s", recurrence_id, event_uid)
         return {**result, "recurrence_id": recurrence_id, "status_code": 200}
 
+    async def complete_todo_occurrence(
+        self,
+        calendar_name: str,
+        todo_uid: str,
+        recurrence_id: str,
+        completed: str | None = None,
+        etag: str = "",
+    ) -> dict[str, Any]:
+        """Mark one occurrence of a recurring todo complete, leaving the series as is.
+
+        Writes the override (RFC 5545 RECURRENCE-ID) the completion needs —
+        STATUS, PERCENT-COMPLETE and COMPLETED — directly on the override
+        component, so every other occurrence keeps the series' values. This is
+        the shape clients that materialise recurrences (jtx Board via DAVx5,
+        for one) use for a finished instance, and ``_occurrence_is_done``
+        reads it back. Completing the same occurrence again edits that
+        override.
+
+        Args:
+            completed: Completion timestamp (ISO format). Defaults to now,
+                whole seconds, UTC — matching what
+                ``nextcloud_mcp_server.server.calendar._completion_payload``
+                writes.
+
+        Raises:
+            ValueError: If the todo does not repeat, or ``recurrence_id`` names
+                no occurrence.
+            DavPreconditionFailed: If the todo changed since ``etag`` was read.
+        """
+
+        async def rewrite(raw: str) -> str:
+            cal = Calendar.from_ical(raw)
+            master, rid, override = self._occurrence_target(cal, recurrence_id, "VTODO")
+            if override is None:
+                override = self._new_override(master, rid)
+                cal.add_component(override)
+            completed_dt = (
+                self._ensure_timezone_aware(completed)
+                if completed
+                else dt.datetime.now(dt.UTC).replace(microsecond=0)
+            )
+            override["STATUS"] = "COMPLETED"
+            override["PERCENT-COMPLETE"] = 100
+            override["COMPLETED"] = vDDDTypes(completed_dt)
+            return cal.to_ical().decode("utf-8")
+
+        result = await self._rewrite_event(
+            calendar_name, todo_uid, etag, rewrite, component_type="VTODO"
+        )
+        logger.debug(
+            "Completed occurrence %s of todo %s", recurrence_id, todo_uid
+        )
+        return {**result, "recurrence_id": recurrence_id, "status_code": 200}
+
     async def delete_event_occurrence(
         self,
         calendar_name: str,
