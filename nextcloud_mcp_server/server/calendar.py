@@ -1475,9 +1475,12 @@ def configure_calendar_tools(mcp: MCPServer):
         One occurrence of a recurring todo: pass ``recurrence_id``, the
         occurrence's original start exactly as ``nc_calendar_list_todos``
         reports it. Only that occurrence is marked complete (an RFC 5545
-        override carrying the three properties is written on it), and every
-        other occurrence keeps the series' values. Without ``recurrence_id``
-        the completion applies to the whole todo.
+        override carrying the three properties is written on it), every other
+        occurrence keeps the series' values, and the master's DTSTART/DUE are
+        rolled to the next occurrence the way a web-UI tick does — otherwise
+        master-centric readers keep showing the completed occurrence as due and
+        pending. Without ``recurrence_id`` the completion applies to the whole
+        todo.
 
         Args:
             calendar_name: Name of the calendar containing the todo
@@ -1498,8 +1501,13 @@ def configure_calendar_tools(mcp: MCPServer):
             CompleteTodoResponse carrying the three values actually written,
             plus ``recurrence_id`` when only one occurrence was completed.
             For an occurrence completion, ``verified`` says whether the stored
-            resource was re-read and confirmed complete, and ``already_complete``
-            says the occurrence was already done before this call (no write).
+            resource was re-read and confirmed complete, ``already_complete``
+            says the occurrence was already done before this call, and
+            ``master_rolled``/``master_stale``/``new_master_dtstart`` report
+            what happened to the master's dates. ``master_stale`` is the one
+            worth checking: it means the occurrence is complete but the master
+            could not be advanced, so readers of the master may still show the
+            occurrence as pending.
 
         Raises:
             ToolError: If ``etag`` was given and the todo changed since, or if
@@ -1539,6 +1547,9 @@ def configure_calendar_tools(mcp: MCPServer):
             recurrence_id=recurrence_id,
             verified=bool(result.get("verified", True)),
             already_complete=bool(result.get("already_complete", False)),
+            master_rolled=bool(result.get("master_rolled", False)),
+            master_stale=bool(result.get("master_stale", False)),
+            new_master_dtstart=result.get("new_master_dtstart"),
         )
 
     @mcp.tool(

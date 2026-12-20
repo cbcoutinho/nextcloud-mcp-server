@@ -344,13 +344,36 @@ unexpandable rule) every field above is omitted and `recurrence_resolved` is
 
 `nc_calendar_complete_todo` takes an optional `recurrence_id`. The completion is
 written as an RFC 5545 override for that single instance — a component tagged
-with `RECURRENCE-ID` — and the series master is left untouched, so the rest of
-the series keeps repeating and `status` on the master keeps reading
-`NEEDS-ACTION`. The write is verified by re-reading the stored resource: the
-response's `verified` says the override is confirmed complete, and
-`already_complete: true` says the occurrence was already done before the call —
-in which case nothing is written and the original completion timestamp is
-reported back instead of a new one.
+with `RECURRENCE-ID` — so the rest of the series keeps repeating and `status` on
+the master keeps reading `NEEDS-ACTION`.
+
+The master's `DTSTART`/`DUE` are then **rolled forward to the next occurrence**,
+the way ticking an instance in the Nextcloud web UI does. Leaving the master on
+the completed occurrence makes it read "due today, `NEEDS-ACTION`" to anything
+that renders off the master, so the occurrence looks pending even though it is
+done. The roll keeps the master's own value shape — an all-day series stays a
+`DATE`, a `TZID`-bound series stays in its zone — and preserves the
+`DTSTART`→`DUE` span.
+
+The roll loops until the master is past the completed occurrence, so a series
+left several intervals behind heals fully in one call and one write.
+
+| field | meaning |
+| --- | --- |
+| `verified` | the stored override was re-read and confirmed complete |
+| `already_complete` | the occurrence was already done before the call; the original completion timestamp is reported back instead of a new one |
+| `master_rolled` | the master's `DTSTART`/`DUE` were advanced |
+| `master_stale` | the master could **not** be advanced — see below |
+| `new_master_dtstart` | where the master landed, in the zone it was stored with |
+
+`master_stale: true` is the one worth checking. The occurrence is complete
+either way, but the master could not be moved — the recurrence rule could not be
+expanded, or it runs out while the master is still behind — so master-centric
+readers, the web UI included, may still show the occurrence as pending.
+
+An `already_complete` occurrence normally writes nothing (re-stamping an
+existing completion would churn the `ETag`), unless the master is stale, in
+which case that staleness is exactly what needs fixing and the roll is written.
 
 ### Creating and changing a recurring todo
 

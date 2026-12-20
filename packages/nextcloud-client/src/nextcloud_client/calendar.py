@@ -1633,7 +1633,7 @@ class CalendarClient:
         completed: str | None = None,
         etag: str = "",
     ) -> dict[str, Any]:
-        """Mark one occurrence of a recurring todo complete, leaving the series as is.
+        """Mark one occurrence of a recurring todo complete, advancing the series.
 
         Writes the override (RFC 5545 RECURRENCE-ID) the completion needs —
         STATUS, PERCENT-COMPLETE and COMPLETED — directly on the override
@@ -1643,15 +1643,30 @@ class CalendarClient:
         reads it back. Completing the same occurrence again edits that
         override.
 
+        The master's DTSTART/DUE are then rolled to the next occurrence, the
+        way a web-UI tick does. Without that roll the master keeps reading
+        "due today, NEEDS-ACTION" while the occurrence is done, and every
+        master-centric reader — the Nextcloud web UI included — shows the
+        occurrence as still pending. The roll loops until the master is past
+        the completed occurrence, so a series left behind by several completions
+        heals fully in this one write.
+
         The PUT is not the proof: a 2xx only means the resource was stored, and
         the master component still reads open for a recurring todo whatever the
         occurrence's state. So the write is followed by a re-read that confirms
         the stored override actually carries the three properties
         (``verified``), and an occurrence that was already complete before this
-        call short-circuits without a PUT (``already_complete``) — re-stamping
-        an existing completion would otherwise change the ETag and, on servers
-        that re-evaluate completion state per write, emit spurious activity
-        notifications.
+        call skips the completion write (``already_complete``) — re-stamping an
+        existing completion would otherwise change the ETag and, on servers that
+        re-evaluate completion state per write, emit spurious activity
+        notifications. A stale master still gets rolled in that case, because
+        leaving it behind is precisely what makes the occurrence look pending.
+
+        The result reports the roll rather than hiding it: ``master_rolled``
+        says the master's dates moved, ``master_stale`` says they could not be
+        (expansion failed, or the rule ran out while the master was behind).
+        Swallowing that into a log line would ship the next tool that reports
+        success while master-centric readers still show old dates.
 
         Args:
             completed: Completion timestamp (ISO format). Defaults to now,
@@ -1659,16 +1674,22 @@ class CalendarClient:
                 ``nextcloud_mcp_server.server.calendar._completion_payload``
                 writes.
 
+        Returns:
+            Dict with ``uid``, ``href``, ``etag``, ``recurrence_id``,
+            ``status_code``, ``already_complete``, ``verified``,
+            ``master_rolled``, ``master_stale`` and ``new_master_dtstart``,
+            plus ``completed`` when the occurrence was already done.
+
         Raises:
             ValueError: If the todo does not repeat, or ``recurrence_id`` names
                 no occurrence.
             DavPreconditionFailed: If the todo changed since ``etag`` was read.
         """
         # Explicit read-modify-write rather than _rewrite_event: the
-        # already-complete case must skip the PUT entirely (a no-op PUT still
-        # churns the ETag and, on servers that re-derive completion state per
-        # write, emits a spurious transition), which a rewrite callback that
-        # returns the body unchanged cannot express.
+        # already-complete case must skip the completion PUT entirely (a no-op
+        # PUT still churns the ETag and, on servers that re-derive completion
+        # state per write, emits a spurious transition), which a rewrite
+        # callback that returns the body unchanged cannot express.
         await self._ensure_calendar_home()
         calendar = await self._get_calendar(calendar_name)
         todo = await self._async_object_by_uid(
@@ -1687,12 +1708,44 @@ class CalendarClient:
         )
 
         if override is not None and _occurrence_is_done(override):
-            # Already complete: report the stored completion, write nothing.
+            # Already complete: report the stored completion. The master may
+            # still be behind — a completion written before the roll convention
+            # left it there — and that is the state that makes master-centric
+            # readers show the occurrence as pending, so heal it here rather
+            # than short-circuiting straight past it.
             stored = (
                 override["COMPLETED"].dt.isoformat()
                 if override.get("COMPLETED")
                 else completed_dt.isoformat()
             )
+            roll = self._roll_master_to_next_occurrence(cal, master, rid)
+            if roll["rolled"] is not None:
+                now = dt.datetime.now(dt.UTC).replace(microsecond=0)
+                master["DTSTAMP"] = vDDDTypes(now)
+                master["LAST-MODIFIED"] = vDDDTypes(now)
+                new_etag = await self._conditional_put(
+                    todo, cal.to_ical().decode("utf-8"), etag, kind="todo", uid=todo_uid
+                )
+                logger.debug(
+                    "Occurrence %s of todo %s was already complete; rolled the "
+                    "master to %s",
+                    recurrence_id,
+                    todo_uid,
+                    roll["rolled"],
+                )
+                return {
+                    "uid": todo_uid,
+                    "href": str(todo.url),
+                    "etag": new_etag,
+                    "recurrence_id": recurrence_id,
+                    "status_code": 200,
+                    "already_complete": True,
+                    "verified": True,
+                    "completed": stored,
+                    "master_rolled": True,
+                    "master_stale": roll["stale"],
+                    "new_master_dtstart": roll["rolled"],
+                }
             logger.debug(
                 "Occurrence %s of todo %s was already complete; no write",
                 recurrence_id,
@@ -1707,6 +1760,9 @@ class CalendarClient:
                 "already_complete": True,
                 "verified": True,
                 "completed": stored,
+                "master_rolled": False,
+                "master_stale": roll["stale"],
+                "new_master_dtstart": None,
             }
 
         if override is None:
@@ -1721,6 +1777,9 @@ class CalendarClient:
         now = dt.datetime.now(dt.UTC).replace(microsecond=0)
         master["DTSTAMP"] = vDDDTypes(now)
         master["LAST-MODIFIED"] = vDDDTypes(now)
+        # Roll the master forward the way a web-UI tick does. Computed before
+        # the PUT so a multi-interval heal is still a single write.
+        roll = self._roll_master_to_next_occurrence(cal, master, rid)
 
         new_etag = await self._conditional_put(
             todo, cal.to_ical().decode("utf-8"), etag, kind="todo", uid=todo_uid
@@ -1737,6 +1796,14 @@ class CalendarClient:
                 recurrence_id,
                 todo_uid,
             )
+        if roll["stale"]:
+            logger.warning(
+                "Completed occurrence %s of todo %s but the master could not be "
+                "rolled forward; master-centric readers may still show it as "
+                "pending",
+                recurrence_id,
+                todo_uid,
+            )
         logger.debug("Completed occurrence %s of todo %s", recurrence_id, todo_uid)
         return {
             "uid": todo_uid,
@@ -1746,6 +1813,9 @@ class CalendarClient:
             "status_code": 200,
             "already_complete": False,
             "verified": verified,
+            "master_rolled": roll["rolled"] is not None,
+            "master_stale": roll["stale"],
+            "new_master_dtstart": roll["rolled"],
         }
 
     async def _verify_todo_occurrence_done(
@@ -3139,6 +3209,167 @@ class CalendarClient:
                 "be changed."
             )
         return master, rid, override
+
+    # A roll walks the rule one interval at a time, so a pathological series —
+    # or a master left years behind by completions written before this
+    # convention — must not be able to spin here. The cap bounds the walk, not
+    # the calendar: hitting it is reported as stale rather than retried.
+    _ROLL_MAX_STEPS = 1000
+
+    # Window for each single step of the walk. An open-ended RRULE has no
+    # "next occurrence" the expander can be asked for without scanning to the
+    # end of time, so each step asks for occurrences inside a bounded window
+    # and treats an empty one as "the rule does not produce anything here".
+    _ROLL_STEP_WINDOW = dt.timedelta(days=400)
+
+    @staticmethod
+    def _series_for_expansion(cal: Any, master: Any) -> Any:
+        """A Calendar holding just the master plus its VTIMEZONEs.
+
+        Expanding the whole resource would expand every override too; the roll
+        only needs what the rule itself produces. Mirrors the series-only view
+        :meth:`_series_has_occurrence` builds.
+        """
+        series = Calendar()
+        for sub in cal.subcomponents:
+            if sub.name == "VTIMEZONE":
+                series.add_component(sub)
+        series.add_component(master)
+        return series
+
+    @classmethod
+    def _roll_master_to_next_occurrence(
+        cls,
+        cal: Any,
+        master: Any,
+        target: dt.date | dt.datetime,
+    ) -> dict[str, Any]:
+        """Advance the master's DTSTART/DUE past the completed ``target``.
+
+        A web-UI tick of a recurring VTODO leaves the master sitting on the
+        *next* occurrence, so master-centric readers — the Nextcloud web UI and
+        anything that renders off the master's DTSTART/DUE — show a consistent
+        world. Writing only the occurrence override leaves the master reading
+        "due today, NEEDS-ACTION" forever, which is exactly the disagreement
+        this replaces.
+
+        The walk, not a single step: an occurrence completed before this
+        convention existed left the master ``n`` intervals behind, and healing
+        one interval per call would leave such a series visibly wrong after the
+        call that is supposed to fix it. Every shift is applied to the
+        in-memory tree, so the whole roll still costs one PUT.
+
+        Each step re-reads the master's own DTSTART, because the previous step
+        moved it — comparing against the value captured on the way in would
+        never let the walk terminate. It stops once the master is past
+        ``target``, when the rule produces nothing further, or at
+        :attr:`_ROLL_MAX_STEPS` intervals.
+
+        Returns ``rolled`` (the new DTSTART as ISO text, or None when the master
+        did not move) and ``stale`` (True when the master could not be brought
+        past the completed occurrence — see :meth:`complete_todo_occurrence`
+        for why this is reported rather than logged).
+        """
+        if master.get("dtstart") is None:
+            # Nothing to roll: without a DTSTART there is no anchor to move.
+            return {"rolled": None, "stale": False}
+
+        series = cls._series_for_expansion(cal, master)
+        landed: str | None = None
+        exhausted = False
+
+        for _ in range(cls._ROLL_MAX_STEPS):
+            current = master["DTSTART"].dt
+            # Already past the completed occurrence: the master and the
+            # occurrence agree, so there is nothing to heal. Equality is *not*
+            # enough — a master sitting on the occurrence being completed is
+            # precisely the state that reads as "due today, pending".
+            if _occurrence_key(current) > _occurrence_key(target):
+                return {"rolled": landed, "stale": False}
+            try:
+                occurrences = recurring_ical_events.of(
+                    series, components=["VTODO"]
+                ).between(current, current + cls._ROLL_STEP_WINDOW)
+            except Exception:
+                # A failed expansion is "could not roll", never a failed
+                # completion: the override is the authoritative record of the
+                # occurrence's state. Reported so the caller can see it.
+                logger.warning(
+                    "Could not expand the series to roll the master of todo %s "
+                    "past %s",
+                    master.get("uid", "unknown"),
+                    current,
+                    exc_info=True,
+                )
+                return {"rolled": landed, "stale": True}
+            upcoming = [
+                occ["DTSTART"].dt
+                for occ in occurrences
+                if occ.get("DTSTART") is not None
+                and _occurrence_key(occ["DTSTART"].dt) > _occurrence_key(current)
+            ]
+            if not upcoming:
+                # The rule produces nothing after the master: it has run out.
+                exhausted = True
+                break
+            landed = cls._shift_master_to(master, min(upcoming, key=_as_utc_datetime))
+        else:
+            logger.warning(
+                "Gave up rolling the master of todo %s after %d intervals",
+                master.get("uid", "unknown"),
+                cls._ROLL_MAX_STEPS,
+            )
+            return {"rolled": landed, "stale": True}
+
+        # The rule ran out while the master was still behind: there is no next
+        # occurrence to roll to. Reported as stale rather than silently
+        # accepted, because master-centric readers will keep showing the old
+        # date.
+        return {"rolled": landed, "stale": exhausted}
+
+    @staticmethod
+    def _shift_master_to(master: Any, target: dt.date | dt.datetime) -> str:
+        """Move the master's DTSTART to ``target``, keeping its value shape.
+
+        The zone the master was parsed with is carried through untouched —
+        floating stays floating, TZID stays in its zone, UTC stays UTC.
+        Normalising to an instant here would silently change an all-day or
+        zone-bound series into a floating one.
+        """
+        current = master["DTSTART"].dt
+
+        if not isinstance(current, dt.datetime):
+            # All-day series: the value stays a DATE, moved by whole days. A
+            # datetime target (the expansion may return one for a DATE series)
+            # is reduced to its day rather than combined with a time the master
+            # does not have.
+            value: dt.date | dt.datetime = (
+                target.date() if isinstance(target, dt.datetime) else target
+            )
+        else:
+            if isinstance(target, dt.date) and not isinstance(target, dt.datetime):
+                # A bare date for a timed master means that day at the master's
+                # start time, so an all-day occurrence id does not move a timed
+                # series' time of day.
+                target = dt.datetime.combine(target, current.timetz())
+            if current.tzinfo is None:
+                # Floating master: drop any zone the expansion attached, or the
+                # roll would acquire one it never had.
+                value = target.replace(tzinfo=None)
+            else:
+                # Zone-bound master: carry the master's own zone through, so the
+                # rolled value keeps its TZID rather than silently becoming
+                # floating or UTC.
+                value = target.astimezone(current.tzinfo)
+        master["DTSTART"] = vDDDTypes(value)
+
+        if "DUE" in master:
+            due = master["DUE"].dt
+            if isinstance(current, dt.datetime) and isinstance(due, dt.datetime):
+                # Preserve the DTSTART→DUE span across the roll.
+                master["DUE"] = vDDDTypes(value + (due - current))
+        # DURATION is relative to DTSTART and needs no roll.
+        return master["DTSTART"].dt.isoformat()
 
     @staticmethod
     def _new_override(master: Any, rid: Any) -> Any:

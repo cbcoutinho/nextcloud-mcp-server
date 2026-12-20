@@ -122,3 +122,71 @@ async def test_whole_todo_completion_never_claims_verification(
     assert result.verified is True
     assert result.already_complete is False
     assert result.recurrence_id is None
+    # A whole-todo completion has no next occurrence to advance to, so it must
+    # not claim the master was rolled.
+    assert result.master_rolled is False
+    assert result.master_stale is False
+    assert result.new_master_dtstart is None
+
+
+async def test_occurrence_completion_forwards_the_roll_outcome(
+    calendar_tools, stub_client, mocker
+):
+    """The roll outcome reaches the caller: where the master landed is part of
+    what the caller needs to know happened."""
+    stub_client.calendar.complete_todo_occurrence.return_value = {
+        "uid": "todo-1",
+        "href": "/dav/todo-1.ics",
+        "etag": '"new"',
+        "recurrence_id": "20261217T183000Z",
+        "status_code": 200,
+        "already_complete": False,
+        "verified": True,
+        "master_rolled": True,
+        "master_stale": False,
+        "new_master_dtstart": "2026-12-18T18:30:00+00:00",
+    }
+
+    result = await calendar_tools.get_tool("nc_calendar_complete_todo").fn(
+        calendar_name="Personal",
+        todo_uid="todo-1",
+        ctx=mocker.MagicMock(),
+        recurrence_id="20261217T183000Z",
+    )
+
+    assert result.master_rolled is True
+    assert result.master_stale is False
+    assert result.new_master_dtstart == "2026-12-18T18:30:00+00:00"
+
+
+async def test_unrolled_master_is_reported_not_dropped(
+    calendar_tools, stub_client, mocker
+):
+    """A completion whose master could not be rolled is a success with a
+    caveat, and the caveat must survive the trip to the caller."""
+    stub_client.calendar.complete_todo_occurrence.return_value = {
+        "uid": "todo-1",
+        "href": "/dav/todo-1.ics",
+        "etag": '"new"',
+        "recurrence_id": "20261217T183000Z",
+        "status_code": 200,
+        "already_complete": False,
+        "verified": True,
+        "master_rolled": False,
+        "master_stale": True,
+        "new_master_dtstart": None,
+    }
+
+    result = await calendar_tools.get_tool("nc_calendar_complete_todo").fn(
+        calendar_name="Personal",
+        todo_uid="todo-1",
+        ctx=mocker.MagicMock(),
+        recurrence_id="20261217T183000Z",
+    )
+
+    assert result.master_rolled is False
+    assert result.master_stale is True
+    assert result.new_master_dtstart is None
+    # The completion itself still stands.
+    assert result.status == "COMPLETED"
+    assert result.percent_complete == 100

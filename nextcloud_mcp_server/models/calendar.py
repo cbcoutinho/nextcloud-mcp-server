@@ -535,9 +535,38 @@ class CompleteTodoResponse(BaseResponse):
         default=False,
         description=(
             "True when the occurrence's override already carried the completion "
-            "before this call, so no write was made. False for a fresh "
-            "completion and for whole-todo completions, which this field does "
-            "not describe."
+            "before this call, so no completion write was made. A stale master "
+            "is still rolled in that case, so this does not guarantee no write "
+            "at all. False for a fresh completion and for whole-todo "
+            "completions, which this field does not describe."
+        ),
+    )
+    master_rolled: bool = Field(
+        default=False,
+        description=(
+            "Whether the master's DTSTART/DUE were advanced to the next "
+            "occurrence, the way a web-UI tick leaves them. Only meaningful for "
+            "an occurrence completion; False for a whole-todo completion, which "
+            "has no next occurrence to advance to."
+        ),
+    )
+    master_stale: bool = Field(
+        default=False,
+        description=(
+            "True when the completion succeeded but the master could not be "
+            "rolled forward — the recurrence rule could not be expanded, or it "
+            "runs out while the master is still behind the completed occurrence. "
+            "Master-centric readers, the Nextcloud web UI included, may still "
+            "show the occurrence as pending until the master is corrected. The "
+            "occurrence itself is complete either way."
+        ),
+    )
+    new_master_dtstart: Optional[str] = Field(
+        None,
+        description=(
+            "The master's DTSTART after the roll, in the zone the master was "
+            "stored with. Null when the master did not move, for a whole-todo "
+            "completion, or when the roll could not be computed."
         ),
     )
 
