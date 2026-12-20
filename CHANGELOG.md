@@ -5,6 +5,18 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.273.0 (2026-12-20)
+
+### Feat
+
+- **calendar**: todo parent links (RELATED-TO) and move between task lists
+
+### Fix
+
+- **calendar**: centralize visible-calendar validation
+- **calendar**: validate calendar_name against visible calendars; scope bulk update to calendar_name
+- **calendar**: move tasks atomically and leave parent resources untouched
+
 ## v0.272.4 (2026-12-19)
 
 ### Fix
