@@ -1,5 +1,12 @@
 # ADR-021: Configuration Consolidation and Simplification
 
+> **Note (2026-12-21):** the server-rendered `/app` web UI and the browser
+> login (`/oauth/login`, `/oauth/login-callback`, `/oauth/logout`) described
+> below were removed because Astrolabe is the UI. Besides MCP, the server now
+> offers only the `/api/v1` management API and the MCP App views; provisioning
+> goes through the MCP tools (`nc_auth_provision_access` / `nc_auth_check_status`
+> or Flow 2). The text below is kept as written.
+
 **Status:** Accepted — implemented; partly superseded by ADR-022 (`oauth_single_audience` renamed to `login_flow`; `oauth_token_exchange` removed) and by ADR-025 for the loading mechanism (dynaconf replaced the `os.getenv` calls this ADR describes). The renames shipped: `ENABLE_SEMANTIC_SEARCH` and `ENABLE_BACKGROUND_OPERATIONS` are the current names, with `VECTOR_SYNC_ENABLED` / `ENABLE_OFFLINE_ACCESS` still honoured as deprecated aliases that log a warning (`config.py:_get_semantic_search_enabled`, `_get_background_operations_enabled`) and are slated for removal in v1.0.0.
 **Date:** 2025-12-21
 **Deciders:** Development Team

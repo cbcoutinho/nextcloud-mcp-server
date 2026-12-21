@@ -32,6 +32,7 @@ Generate the app password in Nextcloud under **Settings → Security → Devices
 - ✅ All MCP tools available (no scope enforcement — trusted environment)
 - ❌ No per-user identity; all actions appear from the same account in Nextcloud
 - ❌ Not suitable for shared deployments
+- ❌ The server does not authenticate its MCP or API clients in this mode, so it must only be reachable by trusted clients, for example on loopback or a private network
 
 See [Configuration](configuration.md) for the full environment variable reference.
 

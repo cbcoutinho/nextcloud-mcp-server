@@ -429,8 +429,8 @@ class RefreshTokenStorage:
 
         Raises:
             RuntimeError: when the underlying SQLite library is older than
-                3.35, which is required for ``DELETE ... RETURNING`` used by
-                ``delete_browser_session`` (PR #758 round-5 review low 2).
+                3.35, which is required for the ``... RETURNING`` statements
+                used by the approvals and baskets stores.
                 Ubuntu 20.04 ships SQLite 3.31, so deployers on that
                 baseline must upgrade or use a newer Python image.
         """
@@ -441,8 +441,8 @@ class RefreshTokenStorage:
 
         if is_sqlite and sqlite3.sqlite_version_info < (3, 35):
             raise RuntimeError(
-                "SQLite >= 3.35 is required (DELETE ... RETURNING is used "
-                "by delete_browser_session); detected "
+                "SQLite >= 3.35 is required (RETURNING is used "
+                "by the approvals and baskets stores); detected "
                 f"{sqlite3.sqlite_version}. Upgrade SQLite or use a Python "
                 "image with a newer bundled libsqlite3."
             )
@@ -1711,143 +1711,6 @@ class RefreshTokenStorage:
 
         if deleted > 0:
             logger.info("Cleaned up %s expired OAuth session(s)", deleted)
-
-        return deleted
-
-    # ============================================================================
-    # Browser Sessions (OAuth admin UI)
-    # ============================================================================
-    #
-    # Maps a cryptographically random `session_id` (cookie value) to the
-    # authenticated user_id. Replaces the prior `mcp_session=<user_id>`
-    # cookie pattern (issue #626 finding 2). Cookie value is opaque, expires,
-    # and can be revoked server-side without forcing the user to roll their
-    # IdP `sub`.
-
-    async def create_browser_session(
-        self,
-        session_id: str,
-        user_id: str,
-        ttl_seconds: int = 86400 * 30,
-    ) -> None:
-        """Persist a random session_id → user_id mapping for browser auth."""
-        if not self._initialized:
-            await self.initialize()
-
-        now = int(time.time())
-        expires_at = now + ttl_seconds
-
-        async with self._db() as db:
-            await db.execute(
-                """
-                INSERT INTO browser_sessions
-                (session_id, user_id, created_at, expires_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT (session_id) DO UPDATE SET
-                    user_id = EXCLUDED.user_id,
-                    created_at = EXCLUDED.created_at,
-                    expires_at = EXCLUDED.expires_at
-                """,
-                (session_id, user_id, now, expires_at),
-            )
-            await db.commit()
-
-        logger.debug(
-            "Stored browser session %s for user %s (expires in %ss)",
-            session_id[:8],
-            user_id,
-            ttl_seconds,
-        )
-
-        # Audit log to match the pattern used by the other security-relevant
-        # storage operations (PR #758 round-3 nit 5). Browser session
-        # establishment is a security-relevant event.
-        await self._audit_log(
-            event="create_browser_session",
-            user_id=user_id,
-            resource_type="browser_session",
-            resource_id=session_id[:8],
-        )
-
-    async def get_browser_session_user(self, session_id: str) -> str | None:
-        """Look up the user_id bound to a browser session_id, or None.
-
-        Returns None when the session is unknown or expired. Expired rows
-        are deleted on encounter to keep the table small.
-        """
-        if not self._initialized:
-            await self.initialize()
-
-        async with self._db() as db:
-            async with db.execute(
-                "SELECT user_id, expires_at FROM browser_sessions WHERE session_id = ?",
-                (session_id,),
-            ) as cursor:
-                row = await cursor.fetchone()
-
-        if not row:
-            return None
-
-        if row["expires_at"] < time.time():
-            logger.debug("Browser session %s expired", session_id[:8])
-            await self.delete_browser_session(session_id)
-            return None
-
-        return row["user_id"]
-
-    async def delete_browser_session(self, session_id: str) -> bool:
-        """Delete a browser session row. Returns True when a row was removed."""
-        if not self._initialized:
-            await self.initialize()
-
-        # DELETE ... RETURNING (SQLite ≥ 3.35) reads ``user_id`` atomically
-        # with the delete itself, so the audit log can't race against a
-        # concurrent delete that empties the row between SELECT and DELETE
-        # (PR #758 round-3 review).
-        user_id: str | None = None
-        async with self._db() as db:
-            async with db.execute(
-                "DELETE FROM browser_sessions WHERE session_id = ? RETURNING user_id",
-                (session_id,),
-            ) as cursor:
-                row = await cursor.fetchone()
-            await db.commit()
-
-        deleted = row is not None
-        if deleted:
-            user_id = row[0]
-            logger.debug("Deleted browser session %s", session_id[:8])
-            if user_id:
-                await self._audit_log(
-                    event="delete_browser_session",
-                    user_id=user_id,
-                    resource_type="browser_session",
-                    resource_id=session_id[:8],
-                )
-        return deleted
-
-    async def cleanup_expired_browser_sessions(self) -> int:
-        """Remove expired ``browser_sessions`` rows.
-
-        Returns the number of rows deleted. Called by the periodic cleanup
-        task in ``app.py``. Without this users who never explicitly log out
-        leave session rows behind that only get deleted lazily on lookup
-        (PR #758 finding 6).
-        """
-        if not self._initialized:
-            await self.initialize()
-
-        now = int(time.time())
-
-        async with self._db() as db:
-            cursor = await db.execute(
-                "DELETE FROM browser_sessions WHERE expires_at < ?", (now,)
-            )
-            await db.commit()
-            deleted = cursor.rowcount
-
-        if deleted > 0:
-            logger.info("Cleaned up %s expired browser session(s)", deleted)
 
         return deleted
 

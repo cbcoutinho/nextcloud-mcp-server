@@ -300,8 +300,8 @@ PUBLIC_API_PATHS = frozenset({"/api/v1/status", "/api/v1/vector-sync/status"})
 def path_needs_setup(path: str, *, guard_mcp: bool) -> bool:
     """Whether a request path needs completed OIDC setup.
 
-    ``guard_mcp`` covers the MCP endpoint and the browser app, which use OAuth
-    only in LOGIN_FLOW mode; in the multi-user BasicAuth hybrid they keep being
+    ``guard_mcp`` covers the MCP endpoint, which uses OAuth only in LOGIN_FLOW
+    mode; in the multi-user BasicAuth hybrid they keep being
     served while setup is pending.
     """
 
@@ -312,4 +312,4 @@ def path_needs_setup(path: str, *, guard_mcp: bool) -> bool:
         return True
     if under("/api/v1") and path not in PUBLIC_API_PATHS:
         return True
-    return guard_mcp and (under("/mcp") or under("/app"))
+    return guard_mcp and under("/mcp")

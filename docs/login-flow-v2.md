@@ -344,21 +344,8 @@ Login Flow with whatever Nextcloud accepts at its login screen: their UID, an
 email address, or an LDAP login.
 
 A grant that does not match — or that cannot be verified at all — is refused:
-nothing is stored, and the app password it produced is revoked. Both the browser
-route and the MCP tools go through this check.
-
-### Provisioning Endpoints
-
-The server exposes browser endpoints for management UIs (Astrolabe, custom dashboards):
-
-| Endpoint | Purpose |
-|----------|---------|
-| `GET /app/provision?redirect_uri=…` | Start Login Flow v2 and redirect to Nextcloud's grant page |
-| `GET /app/provision/status?id=…` | Check whether the background poll has completed |
-
-Both require a valid OAuth bearer token in the `Authorization` header (the user's identity is taken from the token, not from a query parameter).
-
-Implementation: [`nextcloud_mcp_server/auth/provision_routes.py`](../nextcloud_mcp_server/auth/provision_routes.py).
+nothing is stored, and the app password it produced is revoked. The MCP
+provisioning tools go through this check.
 
 ### Provisioning via MCP Tools (Elicitation)
 
@@ -544,13 +531,9 @@ As a non-recommended stopgap you can extend the DCR client lifetime globally:
 
 Check that `TOKEN_STORAGE_DB` is on a persistent volume. The default (`/tmp` or per-process tempfile) is wiped on container restart, so each restart loses every stored app password.
 
-### "Failed to start login flow" / 502 from `/app/provision`
-
-The MCP server cannot reach Nextcloud at `NEXTCLOUD_HOST`. Verify network connectivity and that `NEXTCLOUD_HOST` uses an address reachable from the server (not the user's browser). For Docker Compose deployments, this is typically the internal service hostname (e.g. `http://app:80`).
-
 ### "Login URL points to localhost in browser"
 
-`NEXTCLOUD_PUBLIC_ISSUER_URL` is missing or wrong. Set it to the public URL of Nextcloud as the user's browser sees it. The server rewrites the login URL's origin from the internal `NEXTCLOUD_HOST` to the browser-reachable Nextcloud URL before redirecting the browser.
+`NEXTCLOUD_PUBLIC_ISSUER_URL` is missing or wrong. Set it to the public URL of Nextcloud as the user's browser sees it. The server rewrites the login URL's origin from the internal `NEXTCLOUD_HOST` to the browser-reachable Nextcloud URL before returning it to the user.
 
 ### Login page 404s / lands on the IdP (external IdP, e.g. Keycloak)
 

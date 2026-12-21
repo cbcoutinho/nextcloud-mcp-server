@@ -72,11 +72,7 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
         start_time = time.time()
 
         # Skip tracing for health/metrics/polling endpoints to reduce noise
-        should_trace = not (
-            path.startswith("/health/")
-            or path == "/metrics"
-            or path == "/app/vector-sync/status"
-        )
+        should_trace = not (path.startswith("/health/") or path == "/metrics")
 
         try:
             if should_trace:
