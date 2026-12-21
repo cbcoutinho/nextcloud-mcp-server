@@ -535,7 +535,6 @@ async def validate_authorization_request(
     params = _authorization_params(request)
     if isinstance(params, JSONResponse):
         return params
-    client_id, redirect_uri = params.client_id, params.redirect_uri
 
     # Validate client: a URL client_id names its own metadata document (CIMD,
     # GH #1470); anything else must be in the registry. A client that is
@@ -544,7 +543,10 @@ async def validate_authorization_request(
     # stronger statement of intent than the shape of the identifier, and
     # routing it through a document fetch would break it.
     registry = get_client_registry()
-    if is_cimd_client_id(client_id) and registry.get_client(client_id) is None:
+    if (
+        is_cimd_client_id(params.client_id)
+        and registry.get_client(params.client_id) is None
+    ):
         # Resolving the document is an outbound request this caller triggers,
         # so it gets the same per-IP cap as the DCR proxy.
         if _rate_limit_exceeded(
@@ -559,12 +561,12 @@ async def validate_authorization_request(
                 status_code=429,
                 headers={"Retry-After": str(_CIMD_RATE_LIMIT_WINDOW)},
             )
-        error_msg = await validate_cimd_client(client_id, redirect_uri)
+        error_msg = await validate_cimd_client(params.client_id, params.redirect_uri)
         is_valid = error_msg is None
     else:
         is_valid, error_msg = registry.validate_client(
-            client_id=client_id,
-            redirect_uri=redirect_uri,
+            client_id=params.client_id,
+            redirect_uri=params.redirect_uri,
             scopes=request.query_params.get("scope", "").split()
             if request.query_params.get("scope")
             else None,
