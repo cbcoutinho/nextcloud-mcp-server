@@ -16,7 +16,7 @@ from httpx2 import (
 from .activity import ActivityClient
 from .auth import BearerAuth
 from .base import MAX_BUFFERED_RESPONSE_BYTES as MAX_BUFFERED_RESPONSE_BYTES
-from .base import STREAMING_REQUEST_EXTENSION
+from .base import STREAMING_REQUEST_EXTENSION as STREAMING_REQUEST_EXTENSION
 from .base import ResponseTooLarge as ResponseTooLarge
 from .calendar import CalendarClient
 from .collectives import CollectivesClient
@@ -25,6 +25,7 @@ from .cookbook import CookbookClient
 from .deck import DeckClient
 from .groups import GroupsClient
 from .http import USER_AGENT, nextcloud_httpx_client, nextcloud_httpx_transport
+from .log_safety import sanitize_url
 from .lucarne import LucarneClient
 from .mail import MailClient
 from .news import NewsClient
@@ -42,79 +43,61 @@ from .webdav import WebDAVClient
 
 logger = logging.getLogger(__name__)
 
-# Headers that carry a credential. The Authorization header holds the user's
-# app password (Basic) or OAuth token (Bearer): a full-account credential.
-_SECRET_HEADERS = frozenset({"authorization", "proxy-authorization", "cookie"})
-
-
-def _redacted_headers(headers) -> dict[str, str]:
-    """``headers`` for a log line, with every credential replaced.
-
-    The auth scheme stays visible ("Basic <redacted>"), which is what a
-    debugging session needs to know; the credential never reaches the log.
-    """
-    redacted: dict[str, str] = {}
-    for name, value in headers.items():
-        if name.lower() not in _SECRET_HEADERS:
-            redacted[name] = value
-        elif name.lower() == "cookie":
-            redacted[name] = "<redacted>"
-        else:
-            scheme = value.split(" ", 1)[0] if " " in value else ""
-            redacted[name] = f"{scheme} <redacted>".strip()
-    return redacted
-
 
 async def log_request(request: Request) -> None:
-    """Log the outgoing request at DEBUG, without touching a streamed body.
+    """Log the outgoing request at DEBUG: method, URL template, size, header names.
 
-    httpx2 only buffers a request body up front when it is given as bytes, str,
-    form data or JSON. For a streamed body (an async iterable, or multipart
-    ``files=``) ``request.content`` raises ``RequestNotRead`` instead. It used
-    to be evaluated as a log argument even with DEBUG off, so any such request
-    on the shared client would fail in this hook before it was sent.
+    Never the body, the header values or the raw URL: a WebDAV URL holds the
+    user and the path, a ``Destination`` header holds a path, and a PROPPATCH
+    body holds names (Deck card #2362). The URL goes through the one sanitiser,
+    :func:`nextcloud_client.log_safety.sanitize_url`.
+
+    The body is never read here. httpx2 only buffers a request body up front
+    when it is given as bytes, str, form data or JSON; for a streamed body (an
+    async iterable, or multipart ``files=``) ``request.content`` raises
+    ``RequestNotRead``, so its size is logged as ``streaming``.
     """
     if not logger.isEnabledFor(logging.DEBUG):
         return
-    logger.debug(
-        "Request event hook: %s %s - Waiting for content",
-        request.method,
-        request.url,
-    )
     try:
-        body: object = request.content
+        size: object = len(request.content)
     except RequestNotRead:
-        body = "<streaming; body not read>"
-    logger.debug("Request body: %s", body)
-    logger.debug("Headers: %s", _redacted_headers(request.headers))
+        size = "streaming"
+    logger.debug(
+        "Request %s %s body_bytes=%s headers=%s",
+        request.method,
+        sanitize_url(request.url),
+        size,
+        sorted(request.headers.keys()),
+    )
 
 
-async def log_response(response: Response):
-    """Log the response body at DEBUG, without ever consuming a streamed one.
+async def log_response(response: Response) -> None:
+    """Log the response at DEBUG: status, URL template, Content-Length, elapsed.
 
-    Two bugs lived in the three lines this replaces, and together they defeated
-    the entire streamed-download path in production:
+    The body is never read and never logged. Two reasons:
 
-    1. ``aread()`` ran **unconditionally**, while only the logging was gated by
-       DEBUG. Every response in the app was therefore fully buffered and
-       stringified regardless of log level, purely to serve a line nobody saw.
-    2. httpx2 invokes response hooks BEFORE the body is fetched, so on a streamed
-       GET that ``aread()`` pulled the whole document into memory and left the
-       caller's ``aiter_bytes()`` loop with nothing to stream. A 1 GB ingest
-       download became a 1 GB buffer plus its decoded ``.text`` copy -- ~3.6x the
-       file size resident -- which OOMKilled the fast-tier ingest workers.
-
-    So: bail out before the read when DEBUG is off, and never read a request the
-    caller marked as streaming.
+    * It holds tenant data: a PROPFIND answer lists file and folder names
+      (Deck card #2362).
+    * httpx2 invokes response hooks BEFORE the body is fetched, so an
+      ``aread()`` here would buffer a streamed download in full and leave the
+      caller's ``aiter_bytes()`` loop with nothing to stream. That once
+      OOMKilled the fast-tier ingest workers on a 1 GB document.
     """
     if not logger.isEnabledFor(logging.DEBUG):
         return
-    if response.request.extensions.get(STREAMING_REQUEST_EXTENSION):
-        # Reading here would consume the stream the caller is about to iterate.
-        logger.debug("Response [%s] <streaming; body not read>", response.status_code)
-        return
-    await response.aread()
-    logger.debug("Response [%s] %s", response.status_code, response.text)
+    try:
+        elapsed: object = f"{response.elapsed.total_seconds():.3f}s"
+    except RuntimeError:
+        # ``elapsed`` is only set once the response is closed.
+        elapsed = "unknown"
+    logger.debug(
+        "Response [%s] %s content_length=%s elapsed=%s",
+        response.status_code,
+        sanitize_url(response.request.url),
+        response.headers.get("Content-Length", "unknown"),
+        elapsed,
+    )
 
 
 def _as_mime_tuple(value: str | Sequence[str] | None) -> tuple[str, ...]:
