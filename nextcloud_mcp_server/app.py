@@ -23,10 +23,6 @@ from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from nextcloud_client import NextcloudClient
-from opentelemetry.instrumentation.httpx import (
-    HTTPX2ClientInstrumentor,
-    HTTPXClientInstrumentor,
-)
 from pydantic import AnyHttpUrl
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
@@ -124,6 +120,7 @@ from nextcloud_mcp_server.observability import (
     setup_profiling,
     setup_tracing,
 )
+from nextcloud_mcp_server.observability.http_client_hooks import instrument_http_clients
 from nextcloud_mcp_server.observability.metrics import (
     instrument_call_tool_outcomes,
     record_dependency_check,
@@ -166,8 +163,9 @@ if TYPE_CHECKING:
     from nextcloud_mcp_server.vector.queue import IngestTransport, TaskProducer
 
 logger = logging.getLogger(__name__)
-HTTPX2ClientInstrumentor().instrument()  # our clients, mcp, openai, mistralai
-HTTPXClientInstrumentor().instrument()  # qdrant-client and huggingface-hub still use httpx
+# httpx2: our clients, mcp, openai, mistralai; httpx: qdrant-client and
+# huggingface-hub. The hooks template the client spans' URLs (Deck card #2362).
+instrument_http_clients()
 
 
 def build_dcr_scopes(

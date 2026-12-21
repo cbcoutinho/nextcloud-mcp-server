@@ -30,6 +30,7 @@ from nextcloud_mcp_server.observability.metrics import (
 from nextcloud_mcp_server.server import AVAILABLE_APPS, configure_app_tools
 from nextcloud_mcp_server.server.auth_tools import register_auth_tools
 from nextcloud_mcp_server.server.oauth_tools import register_oauth_tools
+from tests.unit._leak_patterns import assert_no_leak
 
 pytestmark = pytest.mark.unit
 
@@ -92,7 +93,7 @@ class TestToolCallLine:
         assert record.mcp_tool == "nc_semantic_search"
         assert record.outcome == "success"
         assert isinstance(record.duration_ms, int)
-        assert "'query': 'safeguarding policy'" in record.mcp_tool_args
+        assert "'query': '<19 chars>'" in record.mcp_tool_args
         assert "'limit': 3" in record.mcp_tool_args
         # No unregistered-name noise on the normal path
         assert not hasattr(record, "mcp_tool_requested")
@@ -203,6 +204,49 @@ class TestToolCallLine:
         assert record.mcp_user == "alice"
         assert record.mcp_client_id == "claude-ai"
 
+    async def test_name_like_arguments_render_by_length(self, caplog):
+        """C6 (Deck card #2362): names, paths and addresses by length only."""
+        args = {
+            "path": "Invented Folder/Quarterly report - long title.pdf",
+            "title": "Invented title.docx",
+            "folder_name": "Invented Folder",
+            "dest": "Invented Archive/copy.pdf",
+            "source_url": "https://cloud.example.test/s/invented.pdf?x=1",
+            "email": "someone@example.test",
+            "content": "private body",
+            "limit": 3,
+            "include_trash": True,
+            "cursor": None,
+        }
+        token = auth_context_var.set(
+            AuthenticatedUser(
+                AccessToken(token="t", client_id="c", scopes=[], resource="alice")
+            )
+        )
+        try:
+            with caplog.at_level(logging.INFO, logger=LOGGER):
+                await _wrap(_ok)(_request(**args))
+        finally:
+            auth_context_var.reset(token)
+
+        record = _line(caplog)
+        for field in ("mcp_tool", "mcp_user", "mcp_tool_args", "outcome"):
+            assert hasattr(record, field), field
+        rendered = record.mcp_tool_args
+        for key in ("path", "title", "folder_name", "dest", "source_url", "email"):
+            assert f"'{key}': '<{len(args[key])} chars>'" in rendered
+        assert "'content': <12 chars>" in rendered
+        assert "'limit': 3" in rendered
+        assert "'include_trash': True" in rendered
+        assert "'cursor': None" in rendered
+        assert_no_leak(
+            f"{record.getMessage()} {rendered}",
+            "Invented",
+            "Quarterly",
+            "someone@",
+            "private body",
+        )
+
 
 def test_every_tool_function_is_named_after_the_tool_it_registers():
     """Keeps the per-tool metrics joinable with the per-call ones.
@@ -251,18 +295,19 @@ class TestSanitizeToolArgs:
         for secret in ("eyJ...", "shh", "hunter2"):
             assert secret not in rendered
         assert rendered.count("[redacted]") == 4
-        assert "'query': 'notes'" in rendered
+        # C6: a query is name-like, so only its length is kept.
+        assert "'query': '<5 chars>'" in rendered
 
     def test_redacts_a_secret_the_tool_never_declared(self):
         """A caller can send any key to any tool; the key still gets caught."""
         assert "hunter2" not in _sanitize_tool_args({"password": "hunter2"})
 
     def test_long_value_capped_without_hiding_later_arguments(self):
-        rendered = _sanitize_tool_args({"query": "x" * 5000, "path": "/notes/a.md"})
+        rendered = _sanitize_tool_args({"filter": "x" * 5000, "path": "/notes/a.md"})
 
         assert "x" * 150 in rendered
         assert "x" * 300 not in rendered
-        assert "'path': '/notes/a.md'" in rendered
+        assert "'path': '<11 chars>'" in rendered
 
     def test_free_text_bodies_logged_by_size_only(self):
         """#1644: note/file bodies and messages never reach the log line."""
@@ -284,7 +329,9 @@ class TestSanitizeToolArgs:
         assert "'new_description': <10 chars>" in rendered
         assert "'message_id': 42" in rendered
         assert "'description': None" in rendered
-        assert "'path': '/notes/a.md'" in rendered
+        # C6: names and paths by length, quoted; bodies stay unquoted.
+        assert "'path': '<11 chars>'" in rendered
+        assert "/notes/a.md" not in rendered
 
     def test_many_arguments_capped_overall(self):
         rendered = _sanitize_tool_args({f"k{i}": "y" * 150 for i in range(50)})
