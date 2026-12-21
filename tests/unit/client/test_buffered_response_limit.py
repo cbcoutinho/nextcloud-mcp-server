@@ -433,7 +433,7 @@ async def test_debug_log_hook_does_not_read_an_oversized_body_first(
     assert "aborted" in caplog.text
 
 
-async def test_debug_log_still_shows_a_normal_body(small_limit, caplog):
+async def test_debug_log_shows_the_size_not_the_body(small_limit, caplog):
     http = _http(
         lambda r: httpx2.Response(200, content=b"small body"),
         event_hooks={"response": [log_response]},
@@ -443,7 +443,8 @@ async def test_debug_log_still_shows_a_normal_body(small_limit, caplog):
     with caplog.at_level(logging.DEBUG, logger="nextcloud_client"):
         await client._make_request("GET", "/ocs/v2.php/x")
 
-    assert "Response [200] small body" in caplog.text
+    assert "Response [200] body_bytes=10" in caplog.text
+    assert "small body" not in caplog.text
 
 
 def test_limit_and_error_are_exported():
