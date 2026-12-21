@@ -20,7 +20,7 @@ from nextcloud_client import NextcloudClient, log_request, log_response
 pytestmark = pytest.mark.unit
 
 HOOK_LOGGER = "nextcloud_client"
-PLACEHOLDER = "<streaming; body not read>"
+PLACEHOLDER = "body_bytes=streaming"
 
 
 class _Body:
@@ -125,7 +125,9 @@ async def test_multipart_body_is_sent(caplog, level):
 
 async def test_buffered_body_still_logged_at_debug(caplog):
     await _send(caplog, logging.DEBUG, content=b"hello")
-    assert "Request body: b'hello'" in caplog.text
+    # Size only: a request body can hold names (Deck card #2362).
+    assert "body_bytes=5" in caplog.text
+    assert "hello" not in caplog.text
 
 
 @pytest.mark.parametrize("level", [logging.INFO, logging.DEBUG], ids=["info", "debug"])
@@ -163,7 +165,7 @@ async def test_hook_never_reads_the_request(monkeypatch, caplog):
     monkeypatch.setattr(httpx2.Request, "read", boom)
     monkeypatch.setattr(httpx2.Request, "aread", boom)
     await log_request(request)
-    assert f"Request body: {PLACEHOLDER}" in caplog.text
+    assert PLACEHOLDER in caplog.text
 
 
 async def test_other_exceptions_from_content_propagate(caplog):
@@ -212,8 +214,9 @@ async def test_debug_log_never_contains_the_credential(caplog, auth, secret, sch
     ) as client:
         await client.get("https://nc.example/x", headers=headers)
 
-    assert "Headers:" in caplog.text
-    assert f"{scheme} <redacted>" in caplog.text
+    # Header names only, never their values (Deck card #2362).
+    assert "'authorization'" in caplog.text
+    assert f"{scheme} " not in caplog.text
     for leaked in (
         secret,
         base64.b64encode(f"alice:{secret}".encode()).decode(),
