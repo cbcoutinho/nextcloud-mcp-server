@@ -5,6 +5,22 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.276.0 (2026-12-21)
+
+### BREAKING CHANGE
+
+- the /app route and everything under it (/app/,
+/app/revoke, /app/vector-sync/status, /app/provision,
+/app/provision/status, /app/static) and the /oauth/login,
+/oauth/login-callback and /oauth/logout routes are removed, and migration
+015 drops the browser_sessions table. Users who gave offline access only
+through the browser login keep working until their stored token expires;
+they must then provision again through the MCP tools.
+
+### Feat
+
+- remove the /app web UI and the browser login
+
 ## v0.275.0 (2026-12-21)
 
 ### Feat
