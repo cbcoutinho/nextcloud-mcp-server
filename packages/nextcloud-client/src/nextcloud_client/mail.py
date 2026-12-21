@@ -597,6 +597,7 @@ class MailClient(BaseNextcloudClient):
         bcc: list[dict[str, str]] | None,
         in_reply_to: str | None = None,
         ai_generated: bool = False,
+        attachment_paths: list[str] | None = None,
     ) -> dict[str, Any]:
         """Build the request body shared by ``POST /api/outbox`` and ``POST /api/drafts``.
 
@@ -606,6 +607,12 @@ class MailClient(BaseNextcloudClient):
         exist since Mail 4.2.0; earlier versions took a single ``body``.
         ``isAiGenerated`` exists since Mail 5.12.0 and is sent only for drafts
         (``ai_generated``), so the outbox body stays as it was.
+
+        ``attachment_paths`` become ``{"type": "cloud", "fileName": path}``
+        entries, which Mail resolves against the user's own files
+        (``AttachmentService::handleCloudAttachment``). Mail silently drops an
+        entry whose path does not resolve to a readable file, so callers must
+        check the paths first if a missing attachment matters.
         """
         payload: dict[str, Any] = {
             "accountId": account_id,
@@ -627,6 +634,10 @@ class MailClient(BaseNextcloudClient):
             payload["inReplyToMessageId"] = in_reply_to
         if ai_generated:
             payload["isAiGenerated"] = True
+        if attachment_paths:
+            payload["attachments"] = [
+                {"type": "cloud", "fileName": path} for path in attachment_paths
+            ]
         return payload
 
     async def send_message(
@@ -639,6 +650,7 @@ class MailClient(BaseNextcloudClient):
         cc: list[dict[str, str]] | None = None,
         bcc: list[dict[str, str]] | None = None,
         references: str | None = None,
+        attachment_paths: list[str] | None = None,
     ) -> dict[str, Any]:
         """Send an email via the Mail 5.x outbox API.
 
@@ -673,6 +685,7 @@ class MailClient(BaseNextcloudClient):
             cc=cc,
             bcc=bcc,
             in_reply_to=references,
+            attachment_paths=attachment_paths,
         )
 
         create_result = await self._api_write("POST", "/outbox", json_data=create_data)
@@ -705,6 +718,7 @@ class MailClient(BaseNextcloudClient):
         is_html: bool = False,
         cc: list[dict[str, str]] | None = None,
         bcc: list[dict[str, str]] | None = None,
+        attachment_paths: list[str] | None = None,
     ) -> dict[str, Any]:
         """Stage a draft in the Mail app's database. Never sends anything.
 
@@ -731,6 +745,8 @@ class MailClient(BaseNextcloudClient):
             is_html: Whether ``body`` contains HTML.
             cc: Optional CC recipients (same format as ``to``).
             bcc: Optional BCC recipients (same format as ``to``).
+            attachment_paths: Optional Nextcloud file paths to attach (see
+                :meth:`send_message`).
 
         Returns:
             The staged ``LocalMessage`` dict (``id``, ``accountId``, ``subject``, ...).
@@ -747,6 +763,7 @@ class MailClient(BaseNextcloudClient):
             cc=cc,
             bcc=bcc,
             ai_generated=True,
+            attachment_paths=attachment_paths,
         )
         result = await self._api_write("POST", "/drafts", json_data=payload)
         draft = result.get("data") if isinstance(result, dict) else None
@@ -799,6 +816,7 @@ class MailClient(BaseNextcloudClient):
         is_html: bool = False,
         cc: list[dict[str, str]] | None = None,
         bcc: list[dict[str, str]] | None = None,
+        attachment_paths: list[str] | None = None,
     ) -> dict[str, Any]:
         """Save a draft to the account's IMAP Drafts mailbox without sending it.
 
@@ -819,6 +837,8 @@ class MailClient(BaseNextcloudClient):
             is_html: Whether ``body`` contains HTML.
             cc: Optional CC recipients (same format as ``to``).
             bcc: Optional BCC recipients (same format as ``to``).
+            attachment_paths: Optional Nextcloud file paths to attach (see
+                :meth:`send_message`).
 
         Returns:
             ``{"draft", "response"}``: the staged ``LocalMessage`` dict, and the
@@ -833,6 +853,7 @@ class MailClient(BaseNextcloudClient):
             is_html=is_html,
             cc=cc,
             bcc=bcc,
+            attachment_paths=attachment_paths,
         )
         draft_id = draft["id"]
         try:

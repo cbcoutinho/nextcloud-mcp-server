@@ -867,6 +867,40 @@ async def test_send_message_outbox_payload(mocker):
     }
 
 
+async def test_send_message_outbox_payload_with_attachments(mocker):
+    """Attachments go out as Mail's ``cloud`` type, which Mail reads from Files."""
+    mock_make_request = mocker.patch.object(
+        MailClient,
+        "_make_request",
+        side_effect=[
+            create_mock_response(json_data={"data": {"id": 42}}),
+            create_mock_response(status_code=204, content=b""),
+        ],
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    await client.send_message(
+        1,
+        [{"email": "a@b.com"}],
+        "Hi",
+        "body",
+        attachment_paths=["/Documents/invoice.pdf", "/Photos/a.png"],
+    )
+
+    payload = mock_make_request.call_args_list[0].kwargs["json"]
+    assert payload["attachments"] == [
+        {"type": "cloud", "fileName": "/Documents/invoice.pdf"},
+        {"type": "cloud", "fileName": "/Photos/a.png"},
+    ]
+
+
+async def test_outbox_payload_omits_attachments_when_none(mocker):
+    payload = MailClient._local_message_payload(
+        1, [], "s", "b", False, cc=None, bcc=None, attachment_paths=[]
+    )
+    assert "attachments" not in payload
+
+
 # --- Drafts -----------------------------------------------------------------
 
 

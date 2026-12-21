@@ -10,6 +10,7 @@ from typing import Annotated
 
 from httpx2 import HTTPStatusError, RequestError
 from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult, ToolAnnotations
 from nextcloud_client import NextcloudClient
@@ -21,6 +22,7 @@ from nextcloud_client.mail import (
 from pydantic import Field
 
 from nextcloud_mcp_server.auth import require_scopes
+from nextcloud_mcp_server.auth.scope_authorization import check_scopes
 from nextcloud_mcp_server.context import get_client
 from nextcloud_mcp_server.models.mail import (
     GetAttachmentResponse,
@@ -43,6 +45,7 @@ from nextcloud_mcp_server.models.mail import (
     ViewMailAttachmentResponse,
 )
 from nextcloud_mcp_server.observability.metrics import instrument_tool
+from nextcloud_mcp_server.server.tag_exclusion import resolve_tool_file_info
 from nextcloud_mcp_server.utils.image_view import (
     DEFAULT_MAX_SIZE,
     MAX_SIZE,
@@ -61,6 +64,22 @@ logger = logging.getLogger(__name__)
 # address, or a list encoded twice fails that validation with an error naming
 # the parameter, before any request reaches the Mail app.
 Recipients = list[MailRecipient]
+
+# Upper bound on files attached to one message. Mail loads every attached file
+# into memory while building the MIME message, and a model looping over a
+# folder should be stopped before it mails the whole folder.
+MAX_ATTACHMENTS = 20
+
+AttachmentPaths = Annotated[
+    list[str],
+    Field(
+        max_length=MAX_ATTACHMENTS,
+        description="Paths of files in the user's Nextcloud to attach, e.g. "
+        '["/Documents/invoice.pdf"]. Every path is checked before anything is '
+        "sent: a missing file, a folder or a file hidden from this server "
+        "fails the call.",
+    ),
+]
 
 # How long nc_mail_list_messages waits for Mail to fetch a mailbox's changes
 # from IMAP before it answers from the cache. Long enough for an ordinary
@@ -546,6 +565,7 @@ async def nc_mail_send_message(
     bcc: Recipients | None = None,
     references: str | None = None,
     include_signature: bool = True,
+    attachments: AttachmentPaths | None = None,
 ) -> SendMessageResponse:
     """Send an email through a configured Nextcloud Mail account (requires mail.send scope).
 
@@ -571,6 +591,10 @@ async def nc_mail_send_message(
         include_signature: Append the account's signature, converted to the
             body format, as the Mail app does (default true). No-op when the
             account has none.
+        attachments: Optional paths of files in the user's Nextcloud to
+            attach, e.g. ``["/Documents/invoice.pdf"]`` (at most 20). Needs
+            the files.read scope. Each path is checked first: if one is
+            missing, a folder, or hidden from this server, nothing is sent.
 
     Returns:
         SendMessageResponse with success status and optional message
@@ -585,6 +609,7 @@ async def nc_mail_send_message(
         )
 
     client = await get_client(ctx)
+    files = await _resolve_attachments(ctx, client, attachments)
     try:
         body, is_html = await _compose_body(
             client, account_id, body, is_html, include_signature
@@ -598,8 +623,12 @@ async def nc_mail_send_message(
             cc=cc_list or None,
             bcc=bcc_list or None,
             references=references or None,
+            attachment_paths=[f["path"] for f in files] or None,
         )
-        return SendMessageResponse(success=True, message="Message sent successfully")
+        return SendMessageResponse(
+            success=True,
+            message=f"Message sent successfully{_attachment_note(files)}",
+        )
     except RequestError as e:
         raise MCPError(code=-1, message=f"Network error sending message: {str(e)}")
     except HTTPStatusError as e:
@@ -608,6 +637,64 @@ async def nc_mail_send_message(
             message=f"Failed to send message: {e.response.status_code} "
             f"{e.response.text[:500]}",
         )
+
+
+async def _resolve_attachments(
+    ctx: Context, client: NextcloudClient, paths: list[str] | None
+) -> list[dict]:
+    """Check every attachment path before the message is staged.
+
+    Mail drops a ``cloud`` attachment whose path does not resolve without any
+    error (``AttachmentService::handleCloudAttachment`` returns null), so
+    without this check a typo would send the mail with the file silently
+    missing. Attaching a file also reads it, so the call needs ``files.read``
+    and goes through the same ``EXCLUDED_TAGS``/``ALLOWED_TAGS`` policy as the
+    file tools: mailing a file must not be a way around them.
+
+    Returns:
+        The DAV properties of each file, in the order given, with duplicates
+        removed.
+
+    Raises:
+        MCPError: If ``files.read`` is missing, or a path is empty, excluded,
+            missing or a folder. Nothing has been sent at that point.
+    """
+    if not paths:
+        return []
+    allowed, missing = await check_scopes(ctx, "files.read")
+    if not allowed:
+        raise MCPError(
+            code=-1,
+            message="Attaching files needs the files.read scope "
+            f"(missing: {', '.join(sorted(missing))}). Nothing was sent.",
+        )
+    infos: list[dict] = []
+    seen: set[str] = set()
+    for raw in paths:
+        path = "/" + raw.strip().strip("/")
+        if path == "/":
+            raise MCPError(code=-1, message="Empty attachment path. Nothing was sent.")
+        if path in seen:
+            continue
+        seen.add(path)
+        try:
+            info = await resolve_tool_file_info(
+                client.webdav, path, f"{path!r} is a folder; only files can be attached"
+            )
+        except ToolError as e:
+            raise MCPError(
+                code=-1, message=f"Cannot attach {path!r}: {e}. Nothing was sent."
+            ) from e
+        infos.append({**info, "path": path})
+    return infos
+
+
+def _attachment_note(infos: list[dict]) -> str:
+    """`` with N attachment(s): a.pdf, b.png`` for the response, or ``""``."""
+    if not infos:
+        return ""
+    names = ", ".join(i.get("name") or i["path"] for i in infos)
+    return f" with {len(infos)} attachment(s): {names}"
 
 
 def _recipient_dicts(recipients: list[MailRecipient] | None) -> list[dict[str, str]]:
@@ -634,6 +721,7 @@ async def nc_mail_save_draft(
     cc: Recipients | None = None,
     bcc: Recipients | None = None,
     include_signature: bool = True,
+    attachments: AttachmentPaths | None = None,
 ) -> SaveDraftResponse:
     """Save an email as a draft WITHOUT sending it (requires mail.draft scope).
 
@@ -677,6 +765,9 @@ async def nc_mail_save_draft(
         include_signature: Append the account's signature, converted to the
             body format, as the Mail app does (default true). No-op when the
             account has none.
+        attachments: Optional paths of files in the user's Nextcloud to
+            attach, as for nc_mail_send_message (at most 20, needs
+            files.read, every path checked first).
 
     Returns:
         SaveDraftResponse confirming the draft was saved. Find the draft in
@@ -687,6 +778,7 @@ async def nc_mail_save_draft(
     bcc_list = _recipient_dicts(bcc)
 
     client = await get_client(ctx)
+    files = await _resolve_attachments(ctx, client, attachments)
     try:
         body, is_html = await _compose_body(
             client, account_id, body, is_html, include_signature
@@ -699,6 +791,7 @@ async def nc_mail_save_draft(
             is_html=is_html,
             cc=cc_list or None,
             bcc=bcc_list or None,
+            attachment_paths=[f["path"] for f in files] or None,
         )
     except RequestError as e:
         raise MCPError(
@@ -720,8 +813,8 @@ async def nc_mail_save_draft(
         account_id=account_id,
         subject=subject,
         move_result=move_result if isinstance(move_result, str) else None,
-        message=f"Draft saved to the Drafts mailbox of account {account_id}. "
-        "Nothing was sent.",
+        message=f"Draft saved to the Drafts mailbox of account {account_id}"
+        f"{_attachment_note(files)}. Nothing was sent.",
     )
 
 
