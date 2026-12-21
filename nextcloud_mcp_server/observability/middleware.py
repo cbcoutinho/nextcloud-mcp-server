@@ -9,6 +9,7 @@ HTTP requests with:
 """
 
 import logging
+import re
 import time
 from typing import Callable
 
@@ -28,6 +29,29 @@ from nextcloud_mcp_server.observability.tracing import (
 )
 
 logger = logging.getLogger(__name__)
+
+# The management API's per-user routes carry a raw user id in the path
+# (``/api/v1/users/{user_id}/<suffix>`` in app.py). They are the only routes
+# with a path parameter; every other route is a fixed path, and none takes a
+# file name. A path that matches no route is recorded as sent (Deck card #2362).
+_USER_ROUTE = re.compile(
+    r"^/api/v1/users/[^/]+/(session|revoke|app-password|access|scopes)$"
+)
+
+
+def template_route_path(path: str) -> str:
+    """Return the route template for a per-user management API path.
+
+    ``/api/v1/users/<id>/session`` becomes ``/api/v1/users/{user_id}/session``;
+    every other path is returned unchanged. Used for ``http.path``,
+    ``http.route``, the span name, the ``endpoint`` metric label and the
+    user-agent log line, so the user id reaches none of them.
+    """
+    match = _USER_ROUTE.match(path)
+    if match is None:
+        return path
+    return f"/api/v1/users/{{user_id}}/{match.group(1)}"
+
 
 # Nextcloud's reqId is 20 chars; the cap is slack for other callers, not a
 # format assumption. Bounds what an untrusted header can put on every span.
@@ -62,7 +86,7 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
         """
         # Extract request details
         method = request.method
-        path = request.url.path
+        path = template_route_path(request.url.path)
         endpoint = self._get_endpoint_label(path)
 
         # Increment in-flight requests counter
@@ -241,8 +265,8 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
         if path.startswith("/oidc/"):
             return "/oidc/*"
 
-        # Catch-all for other paths
-        return path
+        # Catch-all for other paths (per-user routes as their template)
+        return template_route_path(path)
 
     def _record_request_metrics(
         self,

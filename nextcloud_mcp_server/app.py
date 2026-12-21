@@ -126,6 +126,7 @@ from nextcloud_mcp_server.observability.metrics import (
     record_dependency_check,
     set_dependency_health,
 )
+from nextcloud_mcp_server.observability.middleware import template_route_path
 from nextcloud_mcp_server.observability.readiness import ReadinessCache
 from nextcloud_mcp_server.plugins import (
     check_plugins,
@@ -3605,7 +3606,8 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
     _UA_LOGGED_PATH_PREFIXES = ("/api/v1/", "/webhooks/nextcloud")
 
     async def log_client_user_agent(request, call_next):
-        path = request.url.path
+        # The route template, not the raw path: per-user routes hold a user id.
+        path = template_route_path(request.url.path)
         if path.startswith(_UA_LOGGED_PATH_PREFIXES):
             ua = request.headers.get("user-agent") or "(none)"
             logger.info(
