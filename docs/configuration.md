@@ -888,6 +888,12 @@ sum(rate(astrolabe_document_ingest_rejected_total{reason="oversize"}[1h]))
 > letters for the tenant, not just oversize ones, so genuinely corrupt files are
 > re-attempted once too. On a large tenant that is a thundering herd — roll the
 > change out one tenant at a time and watch ingest queue depth.
+>
+> To re-drive only some dead letters (for example those an OCR outage left
+> behind), use the targeted admin endpoint instead:
+> `POST /api/v1/admin/dead-letters/redrive`, filtered by reason, failure
+> window, document type or path prefix. See
+> [Recovering documents dead-lettered by an outage](observability.md#recovering-documents-dead-lettered-by-an-outage).
 
 #### Markdown page ceiling (structured tier)
 
