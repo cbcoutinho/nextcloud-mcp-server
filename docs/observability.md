@@ -226,6 +226,58 @@ A dead-lettered document looks fully indexed to every count-based check (the
 tombstone keeps folder totals reconciling) and its ingest job completes with
 status *success*, so this gauge is the only signal that it is missing from search.
 
+#### Recovering documents dead-lettered by an outage
+
+A backend outage (for example the OCR GPU being offline) can dead-letter
+documents that would index fine once it is back. Their markers are keyed by
+etag and escalation-tier signature, and neither changes for a static archive,
+so a plain re-index does **not** retry them. Clear just those markers with the
+admin re-drive endpoint; the next scan then re-queues the documents through the
+normal freshness gate, at the scanner's own pace.
+
+`POST /api/v1/admin/dead-letters/redrive` (requires the `admin` scope):
+
+| Body key | Type | Meaning |
+|---|---|---|
+| `dry_run` | bool, default `true` | Count and sample only; delete nothing |
+| `reason` | string | Exact match on the marker's `reason` (`error`, `timeout`, …) |
+| `failed_after` / `failed_before` | int (unix seconds) | Inclusive window on the marker's `failed_at` |
+| `doc_type` | string | Exact match (`file`, `note`, …) |
+| `path_prefix` | string | Prefix of the marker's `file_path` |
+
+Filters are ANDed and at least one is required (an empty body is a 400). Only
+terminal markers (`dead_letter=true`) are matched; soft markers that are still
+counting consecutive failures are left alone. The response is
+`{"dry_run", "matched", "deleted", "sample"}`, with up to 20
+`{"doc_type", "doc_id"}` sample entries. If Qdrant fails partway through, the
+endpoint answers 503 and reports how many markers it had already deleted.
+
+Procedure:
+
+1. **Find the outage window** (its start and end, in unix seconds) from the
+   gateway or worker logs.
+2. **Dry-run** with the reason and the window:
+   ```bash
+   curl -X POST "$MCP/api/v1/admin/dead-letters/redrive" \
+     -H "Authorization: Bearer $ADMIN_TOKEN" -H 'Content-Type: application/json' \
+     -d '{"reason": "error", "failed_after": 1700000000, "failed_before": 1700086400}'
+   ```
+   Note that `reason=error` is also what a genuine parse error records, so the
+   window is what narrows the set to the outage.
+3. **Compare `matched`** with what the outage lost (for example the gauge's rise
+   over the window). If it is short, a later failure of the same document has
+   rewritten `failed_at` past the window. Dry-run again with `path_prefix`
+   together with `reason`, in place of the window.
+4. **Run for real** with the same filter and `"dry_run": false`.
+5. **Watch** `mcp_vector_sync_dead_lettered_documents` drop by `deleted`, and
+   `mcp_vector_sync_queue_size` while the next scan re-queues the documents. A
+   genuinely broken file inside the window is retried once and dead-letters
+   again, which is expected.
+
+This is the targeted alternative to changing `DOCUMENT_MAX_PDF_SIZE_MB` (see
+[configuration](configuration.md#document-parsing-robustness-pdf)), which re-drives *every*
+dead letter at once.
+
 ### Document Ingest Metrics
 
 Throughput at the parse boundary, labelled by `processor` and `tier`
