@@ -161,8 +161,8 @@ from starting:
    `{"error": "oidc_setup_pending", ...}`: the MCP endpoint (LOGIN_FLOW only),
    `/oauth/*`, `/.well-known/oauth-authorization-server`,
    `/.well-known/oauth-protected-resource[/mcp]` (also when
-   `NEXTCLOUD_PUBLIC_ISSUER_URL` is set), the browser app `/app` (LOGIN_FLOW
-   only), and the bearer-authenticated `/api/v1/*` routes. `/health/*`,
+   `NEXTCLOUD_PUBLIC_ISSUER_URL` is set), and the bearer-authenticated
+   `/api/v1/*` routes. `/health/*`,
    `/api/v1/status` and `/api/v1/vector-sync/status` are not affected. In the
    hybrid, BasicAuth MCP operations keep being served.
 
