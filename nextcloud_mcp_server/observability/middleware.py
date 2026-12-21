@@ -189,10 +189,11 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
             logger.exception(
                 "Request failed: %s %s",
                 method,
-                path,
+                # Already templated; repeated so the log-safety guard sees it.
+                template_route_path(path),
                 extra={
                     "method": method,
-                    "path": path,
+                    "path": template_route_path(path),
                     "duration_seconds": duration,
                     # Same key the span carries, so a crash found in the logs
                     # can be tied back to the Nextcloud request that caused it

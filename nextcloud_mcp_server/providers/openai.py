@@ -8,6 +8,7 @@ Supports:
 
 import logging
 
+from nextcloud_client.log_safety import sanitize_url
 from openai import APIConnectionError, APIError, APIStatusError, AsyncOpenAI, Omit, omit
 
 from ..retry import retry_on_transient
@@ -109,7 +110,7 @@ class OpenAIProvider(Provider):
         logger.info(
             "Initialized OpenAI provider: base_url=%s "
             "(embedding_model=%s, dimension=%s, requested_dimensions=%s)",
-            base_url or "default",
+            sanitize_url(base_url or "default"),
             embedding_model,
             self._dimension,
             embedding_dimensions,

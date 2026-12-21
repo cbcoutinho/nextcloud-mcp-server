@@ -453,9 +453,7 @@ class TokenBrokerService:
         )
 
         if response.status_code != 200:
-            logger.error(
-                "Token refresh failed: %s - %s", response.status_code, response.text
-            )
+            logger.error("Token refresh failed: HTTP %s", response.status_code)
             raise Exception(f"Token refresh failed: {response.status_code}")
 
         token_data = response.json()
@@ -535,9 +533,8 @@ class TokenBrokerService:
 
         if response.status_code != 200:
             logger.error(
-                "Token refresh with scopes failed: %s - %s",
+                "Token refresh with scopes failed: HTTP %s",
                 response.status_code,
-                response.text,
             )
             logger.error("  client_id used: %s...", self.client_id[:16])
             raise Exception(f"Token refresh failed: {response.status_code}")

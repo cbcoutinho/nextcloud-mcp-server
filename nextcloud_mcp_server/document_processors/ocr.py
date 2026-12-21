@@ -35,6 +35,7 @@ from typing import TYPE_CHECKING, Any
 
 import anyio
 import httpx2
+from nextcloud_client.log_safety import describe_file
 
 from nextcloud_mcp_server.config import Settings, get_settings
 from nextcloud_mcp_server.user_agent import service_httpx_client
@@ -57,8 +58,6 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-#: Log stand-in for a document handed over as bare bytes, with no filename.
-_UNNAMED = "<bytes>"
 
 # Connect timeout for the OCR backend request. The overall (read) timeout is
 # configurable via DOCUMENT_OCR_TIMEOUT_SECONDS and resolved per call.
@@ -723,7 +722,8 @@ class OcrProcessor(DocumentProcessor):
         # this is the backstop for every other caller of a processor.
         if not content:
             logger.warning(
-                "OCR skipped for %s: document has no bytes", filename or _UNNAMED
+                "OCR skipped for %s: document has no bytes",
+                describe_file(None, filename),
             )
             return ProcessingResult(
                 text="",
@@ -765,7 +765,7 @@ class OcrProcessor(DocumentProcessor):
         if backend is None:
             logger.warning(
                 "OCR requested for %s but no backend is configured (provider=%s)",
-                filename or _UNNAMED,
+                describe_file(None, filename),
                 settings.document_ocr_provider,
             )
             return ProcessingResult(
@@ -788,7 +788,9 @@ class OcrProcessor(DocumentProcessor):
             # rather than being conflated with provider errors.
             timeout = settings.document_ocr_timeout_seconds
             logger.warning(
-                "OCR timed out for %s after %.1fs", filename or _UNNAMED, timeout
+                "OCR timed out for %s after %.1fs",
+                describe_file(None, filename),
+                timeout,
             )
             return ProcessingResult(
                 text="",
@@ -798,7 +800,7 @@ class OcrProcessor(DocumentProcessor):
                 error=f"OCR timed out after {timeout:.1f}s",
             )
         except Exception as e:
-            logger.warning("OCR failed for %s: %s", filename or _UNNAMED, e)
+            logger.warning("OCR failed for %s: %s", describe_file(None, filename), e)
             return ProcessingResult(
                 text="",
                 metadata={"parse_failed_reason": "error"},
@@ -934,6 +936,8 @@ class OcrProcessor(DocumentProcessor):
         store = await BatchOcrJobStore.shared()
         mime = content_type.split(";")[0].strip().lower()
         poll_seconds = settings.document_ocr_batch_poll_seconds
+        # Identifies the document in log lines without its name.
+        label = f"doc_type={doc_type} doc_id={doc_id}"
 
         job = await self._live_tracked_job(
             store,
@@ -942,7 +946,7 @@ class OcrProcessor(DocumentProcessor):
             doc_type=doc_type,
             etag=etag,
             settings=settings,
-            label=filename or doc_id,
+            label=label,
         )
         if job is None:
             # New submission. Drop any superseded-version rows for this doc first
@@ -961,7 +965,7 @@ class OcrProcessor(DocumentProcessor):
             )
             logger.info(
                 "batch OCR job submitted for %s (job_id=%s); deferring poll",
-                filename or doc_id,
+                label,
                 job_id,
             )
             return self._pending(poll_seconds)
@@ -982,7 +986,7 @@ class OcrProcessor(DocumentProcessor):
             logger.warning(
                 "batch OCR job %s not found on gateway (404); re-submitting %s",
                 job.job_id,
-                filename or doc_id,
+                label,
             )
             await store.delete(
                 user_id=user_id, doc_id=doc_id, doc_type=doc_type, etag=etag

@@ -7,6 +7,7 @@ from typing import Any
 
 import anyio
 import httpx2
+from nextcloud_client.log_safety import sanitize_url
 
 from nextcloud_mcp_server.auth.storage import RefreshTokenStorage
 from nextcloud_mcp_server.utils.parsing import parse_retry_after
@@ -215,7 +216,6 @@ async def register_client(
                 logger.error(
                     "Failed to register client: HTTP %s", e.response.status_code
                 )
-                logger.error("Response: %s", e.response.text)
                 raise
             except KeyError as e:
                 logger.error(
@@ -349,7 +349,6 @@ async def delete_client(
                         client_id[:16],
                         response.status_code,
                     )
-                    logger.debug("Response: %s", response.text)
                     return False
 
             except httpx2.HTTPStatusError as e:
@@ -358,7 +357,6 @@ async def delete_client(
                     client_id[:16],
                     e.response.status_code,
                 )
-                logger.debug("Response: %s", e.response.text)
                 return False
             except Exception as e:
                 logger.error(
@@ -417,7 +415,7 @@ async def ensure_oauth_client(
     # Register new client
     logger.info("Registering new OAuth client...")
     if resource_url:
-        logger.info("  with resource_url: %s", resource_url)
+        logger.info("  with resource_url: %s", sanitize_url(resource_url))
     client_info = await register_client(
         nextcloud_url=nextcloud_url,
         registration_endpoint=registration_endpoint,

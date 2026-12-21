@@ -32,6 +32,7 @@ from urllib.parse import unquote, urlencode, urlsplit
 from urllib.parse import urlparse as parse_url
 
 import httpx2
+from nextcloud_client.log_safety import sanitize_url
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 
@@ -745,7 +746,7 @@ async def oauth_authorize(request: Request) -> RedirectResponse | JSONResponse:
     }
 
     auth_url = f"{authorization_endpoint}?{urlencode(idp_params)}"
-    logger.info("Redirecting to Nextcloud OIDC: %s", auth_url.split("?")[0])
+    logger.info("Redirecting to Nextcloud OIDC: %s", sanitize_url(auth_url))
 
     return RedirectResponse(auth_url, status_code=302)
 

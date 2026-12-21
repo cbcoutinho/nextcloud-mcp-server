@@ -23,6 +23,7 @@ from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from nextcloud_client import NextcloudClient
+from nextcloud_client.log_safety import sanitize_url
 from pydantic import AnyHttpUrl
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
@@ -1384,7 +1385,7 @@ async def setup_oauth_config(discovery: dict[str, Any], discovery_url: str):
     if not settings.nextcloud_mcp_server_url:
         logger.warning(
             "NEXTCLOUD_MCP_SERVER_URL not set, defaulting to: %s. This should be set explicitly for proper audience validation.",
-            mcp_server_url,
+            sanitize_url(mcp_server_url),
         )
     if not settings.nextcloud_resource_uri:
         logger.warning(
@@ -1420,7 +1421,9 @@ async def setup_oauth_config(discovery: dict[str, Any], discovery_url: str):
     logger.info(
         "✓ Multi-audience mode enabled (ADR-005) - tokens must contain both MCP and Nextcloud audiences"
     )
-    logger.info("  Required MCP audience: %s or %s", client_id, mcp_server_url)
+    logger.info(
+        "  Required MCP audience: %s or %s", client_id, sanitize_url(mcp_server_url)
+    )
     logger.info("  Required Nextcloud audience: %s", nextcloud_resource_uri)
 
     if introspection_uri:
@@ -1512,7 +1515,7 @@ async def setup_oauth_config_for_multi_user_basic(
     )
     logger.info(
         "Performing OIDC discovery for multi-user BasicAuth hybrid mode: %s",
-        discovery_url,
+        sanitize_url(discovery_url),
     )
 
     # Perform OIDC discovery with the same cold-start retry/backoff as the
@@ -1528,7 +1531,7 @@ async def setup_oauth_config_for_multi_user_basic(
         logger.error(
             "OIDC discovery failed: HTTP %s from %s",
             e.response.status_code,
-            discovery_url,
+            sanitize_url(discovery_url),
         )
         raise ValueError(
             f"OIDC discovery failed: HTTP {e.response.status_code} from {discovery_url}. "
@@ -1541,7 +1544,9 @@ async def setup_oauth_config_for_multi_user_basic(
         ) from e
     except (KeyError, ValueError) as e:
         logger.error(
-            "OIDC discovery failed: Invalid response from %s: %s", discovery_url, e
+            "OIDC discovery failed: Invalid response from %s: %s",
+            sanitize_url(discovery_url),
+            e,
         )
         raise ValueError(
             f"OIDC discovery failed: Invalid response from {discovery_url}. "
@@ -1996,7 +2001,7 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
             oidc_setup = OidcSetup(hybrid_discovery_url)
             logger.info(
                 "Performing OIDC discovery for multi-user BasicAuth hybrid mode: %s",
-                hybrid_discovery_url,
+                sanitize_url(hybrid_discovery_url),
             )
 
             async def _hybrid_attempt() -> None:
@@ -2077,7 +2082,9 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
             login_flow["token_verifier"] = verifier
 
         oidc_attempt = _login_flow_attempt
-        logger.info("Performing OIDC discovery: %s", login_flow_discovery_url)
+        logger.info(
+            "Performing OIDC discovery: %s", sanitize_url(login_flow_discovery_url)
+        )
         # A 4xx or a configuration error in this burst still ends startup.
         _run_oidc_setup_burst(oidc_setup, oidc_attempt, settings, fatal=True)
 
@@ -3613,12 +3620,13 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
             logger.info(
                 "%s %s from %s",
                 request.method,
-                path,
+                # Already templated; repeated so the log-safety guard sees it.
+                template_route_path(path),
                 ua,
                 extra={
                     "user_agent": ua,
                     "http_method": request.method,
-                    "http_path": path,
+                    "http_path": template_route_path(path),
                 },
             )
         return await call_next(request)

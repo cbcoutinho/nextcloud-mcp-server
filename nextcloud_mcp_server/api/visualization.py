@@ -377,8 +377,7 @@ async def _search_with_acl(
         logger.debug(
             "Top verified results: %s",
             ", ".join(
-                f"{r.doc_type}_{r.id} (score={r.score:.3f}, title='{r.title}')"
-                for r in results[:5]
+                f"{r.doc_type}_{r.id} (score={r.score:.3f})" for r in results[:5]
             ),
         )
     return results, dropped

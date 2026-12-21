@@ -563,7 +563,7 @@ async def resolve_prefix_folder_ids(
                 folder, f"Nextcloud returned HTTP {exc.response.status_code}"
             ) from exc
         except RequestError as exc:
-            logger.warning("Folder lookup failed for %r", folder, exc_info=True)
+            logger.warning("Folder lookup failed", exc_info=True)
             raise FolderLookupError(folder, "network error, try again") from exc
         if fileid:
             resolved.append(fileid)

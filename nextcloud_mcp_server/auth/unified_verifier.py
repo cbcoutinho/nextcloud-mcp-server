@@ -24,6 +24,7 @@ import httpx2
 import jwt
 from jwt import PyJWKClient
 from mcp.server.auth.provider import AccessToken, TokenVerifier
+from nextcloud_client.log_safety import sanitize_url
 
 from nextcloud_mcp_server.config import Settings, cfg
 from nextcloud_mcp_server.observability.metrics import (
@@ -139,7 +140,7 @@ class UnifiedTokenVerifier(TokenVerifier):
         logger.info(
             "UnifiedTokenVerifier initialized (multi-audience). MCP audience: %s or %s, Nextcloud resource URI: %s, Valid issuers: %s",
             settings.oidc_client_id,
-            settings.nextcloud_mcp_server_url,
+            sanitize_url(settings.nextcloud_mcp_server_url),
             settings.nextcloud_resource_uri,
             self.valid_issuers,
         )

@@ -14,6 +14,7 @@ from urllib.parse import urlencode
 from urllib.parse import urlparse as parse_url
 
 import httpx2
+from nextcloud_client.log_safety import sanitize_url
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 
@@ -167,7 +168,7 @@ async def oauth_login(request: Request) -> RedirectResponse | JSONResponse:
     # write-time so we never store an attacker-controlled absolute URL on
     # the oauth_session row (issue #758 finding 3).
     next_url = _safe_next_url(request.query_params.get("next"), "/app")
-    logger.debug("oauth_login - next_url: %s", next_url)
+    logger.debug("oauth_login - next_url: %s", sanitize_url(next_url))
 
     # Generate state for CSRF protection
     state = secrets.token_urlsafe(32)
@@ -241,7 +242,7 @@ async def oauth_login(request: Request) -> RedirectResponse | JSONResponse:
         }
 
         auth_url = f"{oauth_client.authorization_endpoint}?{urlencode(idp_params)}"
-        logger.debug("Redirecting to external IdP login: %s", auth_url.split("?")[0])
+        logger.debug("Redirecting to external IdP login: %s", sanitize_url(auth_url))
     else:
         # Integrated mode (Nextcloud OIDC)
         discovery_url = oauth_config.get("discovery_url")
@@ -301,7 +302,7 @@ async def oauth_login(request: Request) -> RedirectResponse | JSONResponse:
         logger.debug("Building Nextcloud OIDC auth URL with params: %s", idp_params)
 
         auth_url = f"{authorization_endpoint}?{urlencode(idp_params)}"
-        logger.debug("Redirecting to Nextcloud OIDC login: %s", auth_url)
+        logger.debug("Redirecting to Nextcloud OIDC login: %s", sanitize_url(auth_url))
 
     return RedirectResponse(auth_url, status_code=302)
 
@@ -711,7 +712,9 @@ async def oauth_logout(request: Request) -> RedirectResponse | JSONResponse:
     if oauth_ctx and not _origin_matches_self(request, oauth_ctx):
         logger.warning(
             "Logout blocked: cross-origin request from %s",
-            request.headers.get("origin") or request.headers.get("referer"),
+            sanitize_url(
+                request.headers.get("origin") or request.headers.get("referer") or ""
+            ),
         )
         return JSONResponse({"error": "forbidden"}, status_code=403)
 

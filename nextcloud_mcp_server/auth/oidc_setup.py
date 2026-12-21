@@ -24,6 +24,7 @@ from typing import Any, Literal, TypeVar
 
 import anyio
 import httpx2
+from nextcloud_client.log_safety import sanitize_url
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
 
@@ -213,7 +214,7 @@ async def run_oidc_setup_in_background(
     logger.warning(
         "OIDC setup pending: retrying %s in the background; routes that need "
         "it answer 503 until it completes",
-        setup.discovery_url,
+        sanitize_url(setup.discovery_url),
     )
     await anyio.sleep(setup.next_delay)
     await run_oidc_setup_attempts(

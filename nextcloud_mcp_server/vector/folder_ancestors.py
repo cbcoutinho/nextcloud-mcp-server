@@ -22,6 +22,8 @@ import logging
 from pathlib import PurePosixPath
 from typing import Protocol
 
+from nextcloud_client.log_safety import describe_file
+
 logger = logging.getLogger(__name__)
 
 
@@ -76,8 +78,8 @@ async def resolve_folder_ancestors(
                 fileid = await webdav.get_fileid(dir_path)
             except Exception as exc:  # noqa: BLE001 — best-effort; skip this folder
                 logger.debug(
-                    "Ancestor fileid resolve failed for %r (%s); skipping",
-                    dir_path,
+                    "Ancestor fileid resolve failed for folder %s (%s); skipping",
+                    describe_file(None, dir_path),
                     exc,
                 )
                 fileid = None

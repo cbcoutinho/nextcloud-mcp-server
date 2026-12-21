@@ -14,11 +14,12 @@ import threading
 from pathlib import Path
 
 from alembic.config import Config
+from nextcloud_client.log_safety import sanitize_url
 from sqlalchemy import create_engine, inspect, text
 
 import nextcloud_mcp_server.alembic as alembic_package
 from alembic import command
-from nextcloud_mcp_server.config import get_database_url, mask_db_password
+from nextcloud_mcp_server.config import get_database_url
 
 logger = logging.getLogger(__name__)
 
@@ -125,7 +126,7 @@ def get_alembic_config(database_url: str | Path | None = None) -> Config:
     config.set_main_option("sqlalchemy.url", url)
 
     logger.debug("Alembic script location: %s", script_location)
-    logger.debug("Database URL: %s", mask_db_password(url))
+    logger.debug("Database URL: %s", sanitize_url(url))
 
     return config
 
@@ -164,7 +165,7 @@ def get_current_revision(database_url: str | Path | None = None) -> str | None:
     if url.startswith("sqlite:///"):
         path = url[len("sqlite:///") :]
         if path and not Path(path).exists():
-            logger.debug("Database does not exist: %s", path)
+            logger.debug("Database does not exist: %s", sanitize_url(url))
             return None
 
     try:

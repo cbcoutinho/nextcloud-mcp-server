@@ -250,8 +250,7 @@ def _log_top_results(verified_results: list[SearchResult]) -> None:
     logger.debug(
         "Top verified results: %s",
         ", ".join(
-            f"{r.doc_type}_{r.id} (score={r.score:.3f}, title='{r.title}')"
-            for r in verified_results[:5]
+            f"{r.doc_type}_{r.id} (score={r.score:.3f})" for r in verified_results[:5]
         ),
     )
 

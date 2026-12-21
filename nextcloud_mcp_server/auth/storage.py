@@ -47,6 +47,7 @@ import httpx2
 import sqlalchemy as sa
 from anyio import to_thread
 from cryptography.fernet import Fernet
+from nextcloud_client.log_safety import sanitize_url
 from nextcloud_client.ocs import OCS_REQUEST_HEADERS
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -56,7 +57,6 @@ from nextcloud_mcp_server.config import (
     get_database_url,
     is_ephemeral_token_db,
     is_sqlite_url,
-    mask_db_password,
 )
 from nextcloud_mcp_server.http import nextcloud_httpx_client
 from nextcloud_mcp_server.migrations import stamp_database, upgrade_database
@@ -384,11 +384,11 @@ class RefreshTokenStorage:
                 logger.info(
                     "Using ephemeral token storage at %s "
                     "(set DATABASE_URL or TOKEN_STORAGE_DB to persist tokens across restarts)",
-                    sqlite_path,
+                    sanitize_url(database_url),
                 )
         else:
             logger.info(
-                "Using centralized token storage at %s", mask_db_password(database_url)
+                "Using centralized token storage at %s", sanitize_url(database_url)
             )
         encryption_key_b64 = cfg("TOKEN_ENCRYPTION_KEY")
 
@@ -490,7 +490,7 @@ class RefreshTokenStorage:
                 if has_schema:
                     logger.info(
                         "Detected pre-Alembic database at %s, stamping with initial revision",
-                        mask_db_password(self.database_url),
+                        sanitize_url(self.database_url),
                     )
                     await to_thread.run_sync(stamp_database, self.database_url, "001")
                     logger.info(
@@ -500,7 +500,7 @@ class RefreshTokenStorage:
                 else:
                     logger.info(
                         "Initializing new database at %s with migrations",
-                        mask_db_password(self.database_url),
+                        sanitize_url(self.database_url),
                     )
                     await to_thread.run_sync(
                         upgrade_database, self.database_url, "head"
@@ -516,7 +516,7 @@ class RefreshTokenStorage:
         self._initialized = True
         logger.info(
             "Initialized refresh token storage at %s",
-            mask_db_password(self.database_url),
+            sanitize_url(self.database_url),
         )
 
     def _build_postgres_engine(self) -> AsyncEngine:

@@ -8,6 +8,8 @@ and retrieve user app passwords for background sync operations.
 import logging
 import time
 
+from nextcloud_client.log_safety import sanitize_url
+
 from ..http import nextcloud_httpx_client
 
 logger = logging.getLogger(__name__)
@@ -60,7 +62,9 @@ class AstrolabeClient:
         discovery_url = f"{self.nextcloud_host}/.well-known/openid-configuration"
 
         async with nextcloud_httpx_client() as client:
-            logger.debug("Discovering token endpoint from %s", discovery_url)
+            logger.debug(
+                "Discovering token endpoint from %s", sanitize_url(discovery_url)
+            )
             discovery_resp = await client.get(discovery_url)
             discovery_resp.raise_for_status()
             token_endpoint = discovery_resp.json()["token_endpoint"]

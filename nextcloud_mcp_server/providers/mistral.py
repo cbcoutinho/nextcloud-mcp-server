@@ -12,6 +12,7 @@ import logging
 # (which lazy-loads SDKError). There is no `mistralai.models` subpackage either.
 from mistralai.client import Mistral
 from mistralai.client.errors import SDKError
+from nextcloud_client.log_safety import sanitize_url
 
 from ..retry import retry_on_transient
 from .base import Provider
@@ -105,7 +106,7 @@ class MistralProvider(Provider):
         logger.info(
             "Initialized Mistral provider: base_url=%s, embedding_model=%s, "
             "dimension=%s",
-            base_url or "default",
+            sanitize_url(base_url or "default"),
             embedding_model,
             self._dimension,
         )

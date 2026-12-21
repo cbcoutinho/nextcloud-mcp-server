@@ -124,7 +124,7 @@ class SpooledDocumentSource:
         try:
             self.spool_path.unlink(missing_ok=True)
         except OSError:  # pragma: no cover - best effort
-            logger.warning("Could not remove spool file %s", self.spool_path)
+            logger.warning("Could not remove spool file", exc_info=True)
 
 
 @dataclass

@@ -5,6 +5,7 @@ from collections.abc import Iterator
 from typing import Any
 
 import httpx2
+from nextcloud_client.log_safety import sanitize_url
 
 from nextcloud_mcp_server.user_agent import service_httpx_client
 
@@ -128,7 +129,7 @@ class OllamaProvider(Provider):
         logger.info(
             "Initialized Ollama provider: %s "
             "(embedding_model=%s, verify_ssl=%s, requested_dimensions=%s)",
-            base_url,
+            sanitize_url(base_url),
             embedding_model,
             verify_ssl,
             embedding_dimensions,

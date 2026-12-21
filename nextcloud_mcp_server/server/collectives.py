@@ -9,6 +9,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import MCPError
 from mcp.types import ToolAnnotations
 from nextcloud_client.collectives import OCSError
+from nextcloud_client.log_safety import describe_file
 from nextcloud_client.webdav import normalize_etag
 from pydantic import Field, ValidationError
 
@@ -344,7 +345,7 @@ def configure_collectives_tools(mcp: MCPServer):
             except (HTTPStatusError, OSError, UnicodeDecodeError) as e:
                 logger.warning(
                     "Failed to read page content via WebDAV: %s: %s",
-                    webdav_path,
+                    describe_file(page.id, webdav_path),
                     e,
                 )
 

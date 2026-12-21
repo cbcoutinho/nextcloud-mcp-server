@@ -10,6 +10,7 @@ import logging
 from pathlib import Path
 
 import anyio
+from nextcloud_client.log_safety import sanitize_url
 from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
@@ -62,7 +63,7 @@ def get_database_url() -> str:
         url = f"sqlite+aiosqlite:///{db_path}"
         logger.warning(
             "No database URL configured, using default: %s. Set sqlalchemy.url in alembic.ini or pass -x database_url=...",
-            url,
+            sanitize_url(url),
         )
 
     return url

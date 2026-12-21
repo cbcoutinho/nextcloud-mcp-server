@@ -12,6 +12,7 @@ import logging
 import ssl
 from urllib.parse import urlparse, urlunparse
 
+from nextcloud_client.log_safety import sanitize_url
 from pydantic import BaseModel, Field
 
 from nextcloud_mcp_server.http import nextcloud_httpx_client
@@ -139,8 +140,8 @@ class LoginFlowV2Client:
                 if rewritten != login_url:
                     logger.debug(
                         "Rewrote Login Flow v2 login_url to public host: %s → %s",
-                        login_url,
-                        rewritten,
+                        sanitize_url(login_url),
+                        sanitize_url(rewritten),
                     )
                 login_url = rewritten
 
@@ -154,7 +155,10 @@ class LoginFlowV2Client:
                 f"Malformed Login Flow v2 initiate response from Nextcloud (missing key: {e})"
             ) from e
 
-        logger.info("Login Flow v2 initiated: login_url=%s...", result.login_url[:60])
+        logger.info(
+            "Login Flow v2 initiated: login_url=%s...",
+            sanitize_url(result.login_url)[:60],
+        )
         return result
 
     def _rewrite_to_nextcloud_host(self, url: str) -> str:
@@ -167,7 +171,11 @@ class LoginFlowV2Client:
         """
         result = rewrite_url_origin(url, self.nextcloud_host)
         if result != url:
-            logger.debug("Rewrote Login Flow v2 URL: %s → %s", url, result)
+            logger.debug(
+                "Rewrote Login Flow v2 URL: %s → %s",
+                sanitize_url(url),
+                sanitize_url(result),
+            )
         return result
 
     async def poll(self, poll_endpoint: str, poll_token: str) -> LoginFlowPollResult:

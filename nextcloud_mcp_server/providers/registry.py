@@ -3,6 +3,7 @@
 import logging
 
 import httpx2
+from nextcloud_client.log_safety import sanitize_url
 
 from ..config import get_settings
 from .base import Provider
@@ -53,7 +54,7 @@ def create_provider() -> Provider:
         token_provider = build_gateway_token_provider(settings)
         logger.info(
             "Using embedding gateway provider: url=%s, model=%s, auth=%s",
-            settings.embedding_gateway_url,
+            sanitize_url(settings.embedding_gateway_url),
             settings.embedding_gateway_model,
             token_provider.auth_label if token_provider else "none",
         )
@@ -87,7 +88,7 @@ def create_provider() -> Provider:
         _warn_image_model_unsupported(settings.image_embedding_model, "OpenAI")
         logger.info(
             "Using OpenAI provider: base_url=%s, embedding_model=%s",
-            settings.openai_base_url or "default",
+            sanitize_url(settings.openai_base_url or "default"),
             settings.openai_embedding_model,
         )
         return OpenAIProvider(
@@ -102,7 +103,7 @@ def create_provider() -> Provider:
         _warn_image_model_unsupported(settings.image_embedding_model, "Mistral")
         logger.info(
             "Using Mistral provider: base_url=%s, embedding_model=%s",
-            settings.mistral_base_url or "default",
+            sanitize_url(settings.mistral_base_url or "default"),
             settings.mistral_embedding_model,
         )
         return MistralProvider(
@@ -116,7 +117,7 @@ def create_provider() -> Provider:
         _warn_image_model_unsupported(settings.image_embedding_model, "Ollama")
         logger.info(
             "Using Ollama provider: %s, embedding_model=%s",
-            settings.ollama_base_url,
+            sanitize_url(settings.ollama_base_url),
             settings.ollama_embedding_model,
         )
         return OllamaProvider(

@@ -34,6 +34,7 @@ from typing import Any
 
 import anyio
 import httpx2
+from nextcloud_client.log_safety import sanitize_url
 
 from nextcloud_mcp_server.user_agent import service_httpx_client
 
@@ -177,9 +178,8 @@ class FileTokenProvider:
             token = (await anyio.Path(self.path).read_text()).strip()
         except OSError:
             logger.exception(
-                "Cannot read embedding-gateway token file %s "
-                "(EMBEDDING_GATEWAY_TOKEN_FILE); is the projected volume mounted?",
-                self.path,
+                "Cannot read the embedding-gateway token file "
+                "(EMBEDDING_GATEWAY_TOKEN_FILE); is the projected volume mounted?"
             )
             raise
         if not token:
@@ -236,7 +236,7 @@ class GatewayProvider(OpenAIProvider):
         logger.info(
             "Initialized gateway embedding provider: base_url=%s, model=%s, "
             "auth=%s, requested_dimensions=%s",
-            normalized_base_url,
+            sanitize_url(normalized_base_url),
             embedding_model,
             token_provider.auth_label if token_provider else "none",
             embedding_dimensions,

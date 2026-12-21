@@ -92,8 +92,7 @@ async def _collective_id_from_api(
         page_map = await _build_page_map(nc_client)
     except Exception:
         logger.warning(
-            "Could not list collectives for %s to place page %s",
-            user_id,
+            "Could not list collectives to place page %s",
             page_id,
             exc_info=True,
         )

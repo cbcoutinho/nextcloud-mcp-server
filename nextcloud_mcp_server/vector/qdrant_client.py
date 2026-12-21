@@ -9,6 +9,7 @@ from typing import Any, cast
 import anyio
 import anyio.to_thread
 from anyio import CapacityLimiter
+from nextcloud_client.log_safety import sanitize_url
 from qdrant_client import AsyncQdrantClient, models
 from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.models import (
@@ -891,7 +892,9 @@ async def get_qdrant_client() -> AsyncQdrantClient:
             # Detect mode and initialize client accordingly
             if settings.qdrant_url:
                 # Network mode
-                logger.info("Using Qdrant network mode: %s", settings.qdrant_url)
+                logger.info(
+                    "Using Qdrant network mode: %s", sanitize_url(settings.qdrant_url)
+                )
                 provisional = AsyncQdrantClient(
                     url=settings.qdrant_url,
                     api_key=settings.qdrant_api_key,
