@@ -24,6 +24,7 @@ import anyio
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.document_source import DocumentSource, resolve_path
 
+from ._text_normalize import normalize_zero_width
 from .base import DocumentProcessor, ProcessingResult
 
 logger = logging.getLogger(__name__)
@@ -44,7 +45,11 @@ def _extract_window(
             try:
                 textpage = page.get_textpage()
                 try:
-                    page_texts.append(textpage.get_text_bounded() or "")
+                    # Length-preserving, so page_boundaries built from these
+                    # lengths stay exact (see normalize_zero_width).
+                    page_texts.append(
+                        normalize_zero_width(textpage.get_text_bounded() or "")
+                    )
                 finally:
                     textpage.close()
             finally:
