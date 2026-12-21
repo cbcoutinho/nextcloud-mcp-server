@@ -251,6 +251,9 @@ counting consecutive failures are left alone. The response is
 `{"dry_run", "matched", "deleted", "sample"}`, with up to 20
 `{"doc_type", "doc_id"}` sample entries. If Qdrant fails partway through, the
 endpoint answers 503 and reports how many markers it had already deleted.
+Only `doc_type` is filtered in Qdrant; `reason`, the `failed_at` window and
+`path_prefix` are checked page by page, so every call scrolls all terminal
+markers (of that `doc_type`, if given), however narrow the filter.
 
 Procedure:
 
