@@ -33,6 +33,7 @@ from email.message import EmailMessage
 from pathlib import Path
 
 import pytest
+from mcp.shared.exceptions import MCPError
 from PIL import Image
 
 pytestmark = [pytest.mark.integration]
@@ -537,6 +538,77 @@ async def test_save_draft_lands_in_drafts_and_delivers_nothing(
         assert found[0].split() == [], f"draft {subject!r} was delivered"
     finally:
         imap.logout()
+
+
+async def test_save_draft_attaches_a_nextcloud_file(
+    nc_mcp_client, nc_client, provisioned_mail_account
+):
+    """A file named by path ends up as a MIME attachment of the IMAP draft.
+
+    Drafts and the outbox take the same ``attachments`` payload, and the
+    outbox send cannot pass against GreenMail (see test_send_message_via_outbox),
+    so the draft is where the ``cloud`` attachment type is proven end to end.
+    """
+    token = uuid.uuid4().hex[:8]
+    path = f"/mail-attachment-{token}.pdf"
+    await nc_client.webdav.write_file(path, _minimal_pdf_bytes(), "application/pdf")
+    try:
+        account_id = await _first_account_id(nc_mcp_client)
+        saved = _tool_payload(
+            await nc_mcp_client.call_tool(
+                "nc_mail_save_draft",
+                {
+                    "account_id": account_id,
+                    "to": [{"email": f"attach-{token}@example.org"}],
+                    "subject": f"Attachment probe {token}",
+                    "body": "see attached",
+                    "attachments": [path],
+                },
+            )
+        )
+        assert f"mail-attachment-{token}.pdf" in saved["message"]
+
+        accounts = await nc_client.mail.list_accounts()
+        account = next(a for a in accounts if a["id"] == account_id)
+        mailboxes = await nc_client.mail.get_mailboxes(account_id)
+        drafts_name = next(
+            m["name"]
+            for m in mailboxes
+            if m["databaseId"] == account.get("draftsMailboxId")
+        )
+        imap = imaplib.IMAP4("localhost", 3143)
+        try:
+            imap.login(ADMIN_EMAIL, "greenmail-test-pw")
+            imap.select(drafts_name, readonly=True)
+            _, found = imap.search(None, "SUBJECT", token)
+            ids = found[0].split()
+            assert len(ids) == 1, f"expected one draft with {token} in {drafts_name}"
+            _, structure = imap.fetch(ids[0], "(BODYSTRUCTURE)")
+            assert f"mail-attachment-{token}.pdf".encode() in structure[0], (
+                f"attachment missing from the draft: {structure}"
+            )
+        finally:
+            imap.logout()
+    finally:
+        await nc_client.webdav.delete_resource(path)
+
+
+async def test_save_draft_refuses_a_missing_attachment(
+    nc_mcp_client, provisioned_mail_account
+):
+    """Mail would drop the unknown path and save anyway; the tool must not."""
+    account_id = await _first_account_id(nc_mcp_client)
+    arguments = {
+        "account_id": account_id,
+        "to": [{"email": "nobody@example.org"}],
+        "subject": "should not be saved",
+        "body": "x",
+        "attachments": [f"/no-such-file-{uuid.uuid4().hex}.pdf"],
+    }
+    # The tool raises MCPError, which the SDK passes through as a JSON-RPC
+    # error rather than an isError result.
+    with pytest.raises(MCPError, match="Nothing was sent"):
+        await nc_mcp_client.call_tool("nc_mail_save_draft", arguments)
 
 
 async def test_list_messages_fetches_a_new_draft_before_listing(

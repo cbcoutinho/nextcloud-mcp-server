@@ -83,6 +83,21 @@ parameter, before any request reaches the Mail app. Surrounding spaces are
 stripped from addresses. `nc_mail_send_message` needs at least one recipient
 across `to`, `cc` and `bcc`, so a Bcc-only message is fine.
 
+### Attachments
+
+`nc_mail_send_message` and `nc_mail_save_draft` take an optional
+`attachments` list of paths to files in the user's Nextcloud
+(`["/Documents/invoice.pdf"]`, at most 20). They are passed to the Mail app as
+its `cloud` attachment type, and Mail copies each file into the message.
+
+Mail drops a path that does not resolve to a readable file and sends the
+message without it, raising no error. So the tool checks every path first,
+through the same guard as the file tools: the file must exist, must not be a
+folder, and must not be hidden by `EXCLUDED_TAGS`/`ALLOWED_TAGS`. If one path
+fails, nothing is sent or saved. Attaching reads the files, so a call with
+attachments also needs `files.read`; a call without them still needs only
+`mail.send` or `mail.draft`. Each path costs one PROPFIND before the send.
+
 ### Saving drafts
 
 `nc_mail_save_draft` prepares a message without sending it. It takes the same
