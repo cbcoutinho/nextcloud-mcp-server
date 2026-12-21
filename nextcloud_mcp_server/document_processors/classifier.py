@@ -38,6 +38,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from ._text_normalize import normalize_zero_width
+
 logger = logging.getLogger(__name__)
 
 # Page-sampling: classify at most this many pages on large docs (evenly spaced)
@@ -91,6 +93,10 @@ _LAYOUT_RE = re.compile(
     r"|</?\w+/?>|\|"
 )
 _EMPHASIS_RE = re.compile(r"[*_#`]+")
+# Zero-width joiners (U+200C, U+200D) and no-break marks (U+2060, U+FEFF) are
+# not separators; ``_text_quality`` drops them from its local copy so they
+# neither lengthen nor split a token. Scoring only: stored text keeps them.
+_SCORING_IGNORED = str.maketrans(dict.fromkeys("\u200c\u200d\u2060\ufeff"))
 
 # Whitespace control characters that legitimately appear in extracted text
 # (tab / newline / carriage-return / form-feed / vertical-tab). Every OTHER C0
@@ -133,7 +139,15 @@ def _text_quality(text: str) -> float:
     whitespace (words mashed together) and very long tokens. Empty text scores
     0 -- "no usable layer". TOC leaders and markdown markup are ignored (see
     ``_LAYOUT_RE``), so plain and markdown output of one page score alike.
+
+    Zero-width characters: U+200B ZERO WIDTH SPACE counts as a word separator
+    (via :func:`normalize_zero_width`), so U+200B-separated prose scores like
+    space-separated prose. U+200C/U+200D (joiners) and U+2060/U+FEFF
+    (no-break) are dropped from the local copy before tokenising, so a word
+    containing one is neither lengthened nor split. This affects scoring only;
+    the caller's text is unchanged.
     """
+    text = normalize_zero_width(text).translate(_SCORING_IGNORED)
     text = _EMPHASIS_RE.sub("", _LAYOUT_RE.sub(" ", text))
     if not text:
         return 0.0

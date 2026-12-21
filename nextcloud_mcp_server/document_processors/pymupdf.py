@@ -25,6 +25,7 @@ from nextcloud_mcp_server.document_source import (
 from nextcloud_mcp_server.observability.metrics import record_document_parse_mode
 
 from ._isolation import PdfParseFailed, run_isolated_pdf_parse, uses_markdown
+from ._text_normalize import normalize_zero_width
 from .base import DocumentProcessor, ProcessingResult, ProcessorError
 
 logger = logging.getLogger(__name__)
@@ -206,7 +207,9 @@ class PyMuPDFProcessor(DocumentProcessor):
         page_boundaries: list[dict[str, Any]] = []
         current_offset = 0
         for chunk in page_chunks:
-            text = chunk.get("text", "")
+            # Length-preserving (U+200B -> space), so the boundaries below
+            # stay exact -- see normalize_zero_width.
+            text = normalize_zero_width(chunk.get("text", ""))
             # 1-based, from pymupdf4llm's classic extractor (the worker forces
             # it via use_layout(False); layout mode would name this
             # ``page_number`` instead). The ``page`` key written below is *our*

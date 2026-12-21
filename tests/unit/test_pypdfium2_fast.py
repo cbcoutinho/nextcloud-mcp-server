@@ -149,3 +149,113 @@ async def test_process_source_parses_from_a_path_not_bytes(tmp_path):
         from_path.metadata["page_boundaries"] == from_bytes.metadata["page_boundaries"]
     )
     assert from_path.metadata["file_size"] == len(content)
+
+
+# --- zero-width separators (U+200B) ------------------------------------------
+# Some born-digital PDFs separate words with U+200B instead of U+0020. The
+# base-14 fonts used by the fixtures above cannot carry U+200B, so these tests
+# stub pypdfium2 and feed the per-page text directly.
+
+
+class _FakeTextPage:
+    def __init__(self, text: str):
+        self._text = text
+
+    def get_text_bounded(self) -> str:
+        return self._text
+
+    def close(self) -> None:
+        pass
+
+
+class _FakePage:
+    def __init__(self, text: str):
+        self._text = text
+
+    def get_textpage(self) -> _FakeTextPage:
+        return _FakeTextPage(self._text)
+
+    def close(self) -> None:
+        pass
+
+
+class _FakePdfDocument:
+    """Stands in for ``pypdfium2.PdfDocument``; ``content`` is the page texts."""
+
+    def __init__(self, content):
+        self._pages = list(content)
+
+    def __len__(self) -> int:
+        return len(self._pages)
+
+    def __getitem__(self, i: int) -> _FakePage:
+        return _FakePage(self._pages[i])
+
+    def get_metadata_dict(self) -> dict:
+        return {}
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.fixture
+def fake_pdfium(monkeypatch):
+    import sys
+    import types
+
+    fake = types.ModuleType("pypdfium2")
+    monkeypatch.setattr(fake, "PdfDocument", _FakePdfDocument, raising=False)
+    monkeypatch.setitem(sys.modules, "pypdfium2", fake)
+
+
+_ZWSP_PAGES = [
+    "Quarterly\u200breport\u200bfor\u200bthe\u200bharbour\u200bproject.\n",
+    "The\u200bbudget\u200bwas\u200bapproved\u200bon\u200btime.",
+    "Next\u200bsteps\u200bfollow\u200bbelow.",
+]
+
+
+@pytest.mark.usefixtures("fake_pdfium")
+def test_extract_replaces_zero_width_space_with_space():
+    text, _ = _extract(_ZWSP_PAGES, page_window=2)  # ty: ignore[invalid-argument-type]
+
+    assert "\u200b" not in text
+    assert "Quarterly report for the harbour project." in text
+    assert "The budget was approved on time." in text
+
+
+@pytest.mark.usefixtures("fake_pdfium")
+def test_extract_zero_width_page_boundaries_match_space_separated():
+    spaced = [p.replace("\u200b", " ") for p in _ZWSP_PAGES]
+
+    zw_text, zw_meta = _extract(_ZWSP_PAGES, page_window=2)  # ty: ignore[invalid-argument-type]
+    sp_text, sp_meta = _extract(spaced, page_window=2)  # ty: ignore[invalid-argument-type]
+
+    assert zw_text == sp_text
+    assert zw_meta["page_boundaries"] == sp_meta["page_boundaries"]
+    # Exact offsets into the joined text (pdf_highlighter / chunker contract).
+    offset = 0
+    for n, (page, b) in enumerate(zip(spaced, zw_meta["page_boundaries"]), start=1):
+        assert b == {
+            "page": n,
+            "start_offset": offset,
+            "end_offset": offset + len(page),
+        }
+        assert zw_text[b["start_offset"] : b["end_offset"]] == page
+        offset += len(page)
+    assert offset == len(zw_text)
+
+
+@pytest.mark.usefixtures("fake_pdfium")
+async def test_zero_width_extract_chunks_into_separate_words():
+    from nextcloud_mcp_server.vector.document_chunker import PageAwareChunker
+
+    text, meta = _extract(_ZWSP_PAGES)  # ty: ignore[invalid-argument-type]
+    chunks = await PageAwareChunker(chunk_size=2048, overlap=0).chunk_text(
+        text, meta["page_boundaries"]
+    )
+
+    joined = " ".join(c.text for c in chunks)
+    assert "\u200b" not in joined
+    for word in ("Quarterly", "report", "harbour", "budget", "approved"):
+        assert word in joined.split()
