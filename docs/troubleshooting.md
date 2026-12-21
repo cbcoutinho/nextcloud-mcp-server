@@ -243,6 +243,19 @@ pwd  # Should be in the project directory containing .env
 
 ## Server Issues
 
+### Issue: MCP requests answer 503 with `oidc_setup_pending`
+
+**Cause:** The server started while Nextcloud or the identity provider was
+unreachable (or answered 5xx), so OIDC discovery is still being retried in the
+background. `/health/ready` shows `checks.oidc_discovery` as `pending: ...` or
+`error: ...` with the last cause.
+
+**Solution:** Nothing to restart. Once discovery succeeds, the server completes
+OAuth setup in place and serves normally; clients retry after the
+`Retry-After: 30` they get. If the check stays at `error: HTTP 404 from ...`,
+the discovery URL or the OIDC app is misconfigured. See
+[Starting while Nextcloud or the IdP is down](configuration.md#starting-while-nextcloud-or-the-idp-is-down).
+
 ### Issue: "Address already in use" / Port conflict
 
 **Cause:** Another process is using port 8000.

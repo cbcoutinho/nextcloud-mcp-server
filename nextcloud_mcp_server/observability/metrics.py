@@ -958,6 +958,16 @@ dependency_health = Gauge(
     ["dependency"],  # dependency: nextcloud | keycloak | qdrant | unstructured
 )
 
+#: States of startup OIDC discovery (Deck card #2451). ``not_applicable`` is
+#: a mode without startup discovery (single-user BasicAuth).
+OIDC_DISCOVERY_STATES = ("pending", "ok", "error", "not_applicable")
+
+oidc_discovery_state = Gauge(
+    "mcp_oidc_discovery_state",
+    "Startup OIDC discovery state (1 on the current state, 0 on the others)",
+    ["state"],
+)
+
 dependency_check_duration_seconds = Histogram(
     "mcp_dependency_check_duration_seconds",
     "Dependency health check duration in seconds",
@@ -1593,6 +1603,12 @@ def set_dependency_health(dependency: str, is_healthy: bool) -> None:
         is_healthy: True if dependency is healthy, False otherwise
     """
     dependency_health.labels(dependency=dependency).set(1 if is_healthy else 0)
+
+
+def set_oidc_discovery_state(state: str) -> None:
+    """Put 1 on ``state`` and 0 on every other OIDC discovery state."""
+    for name in OIDC_DISCOVERY_STATES:
+        oidc_discovery_state.labels(state=name).set(1 if name == state else 0)
 
 
 def record_dependency_check(dependency: str, duration: float) -> None:
