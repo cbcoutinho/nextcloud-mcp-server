@@ -512,6 +512,9 @@ async def redrive_dead_letters(
                             "doc_id": str(payload.get("doc_id", "")),
                         }
                     )
+            # Deleting this page's points before the next scroll is safe:
+            # Qdrant's next_page_offset is a point ID, not a position, so
+            # removing already-read points does not skip any unread ones.
             if ids and not dry_run:
                 await qdrant_client.delete(
                     collection_name=collection,
