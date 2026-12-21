@@ -469,7 +469,7 @@ def _bad_authorization_request(error: str, description: str) -> JSONResponse:
 
 def _authorization_params(
     request: Request,
-) -> tuple[str, str, str, str, str] | JSONResponse:
+) -> AuthorizationRequest | JSONResponse:
     """The required ``/oauth/authorize`` parameters, or the 400 for the first
     one that is missing or unacceptable. The client itself is checked by the
     caller."""
@@ -509,7 +509,13 @@ def _authorization_params(
         )
     if not client_id:
         return _bad_authorization_request("invalid_request", "client_id is required")
-    return client_id, redirect_uri, state, code_challenge, code_challenge_method
+    return AuthorizationRequest(
+        client_id=client_id,
+        redirect_uri=redirect_uri,
+        state=state,
+        code_challenge=code_challenge,
+        code_challenge_method=code_challenge_method,
+    )
 
 
 async def validate_authorization_request(
@@ -529,7 +535,7 @@ async def validate_authorization_request(
     params = _authorization_params(request)
     if isinstance(params, JSONResponse):
         return params
-    client_id, redirect_uri, state, code_challenge, code_challenge_method = params
+    client_id, redirect_uri = params.client_id, params.redirect_uri
 
     # Validate client: a URL client_id names its own metadata document (CIMD,
     # GH #1470); anything else must be in the registry. A client that is
@@ -574,13 +580,7 @@ async def validate_authorization_request(
             status_code=401,
         )
 
-    return AuthorizationRequest(
-        client_id=client_id,
-        redirect_uri=redirect_uri,
-        state=state,
-        code_challenge=code_challenge,
-        code_challenge_method=code_challenge_method,
-    )
+    return params
 
 
 async def oauth_authorize(request: Request) -> RedirectResponse | JSONResponse:
