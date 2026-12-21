@@ -9,6 +9,7 @@ client shares the one ``httpx2.AsyncClient`` that carries this hook.
 
 from __future__ import annotations
 
+import base64
 import logging
 from collections.abc import AsyncIterator
 
@@ -180,3 +181,42 @@ async def test_other_exceptions_from_content_propagate(caplog):
     caplog.set_level(logging.DEBUG, logger=HOOK_LOGGER)
     with pytest.raises(ValueError, match="not RequestNotRead"):
         await log_request(_Broken())  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    ("auth", "secret", "scheme"),
+    [
+        (
+            httpx2.BasicAuth("alice", "app-password-SECRET"),
+            "app-password-SECRET",
+            "Basic",
+        ),
+        (None, "bearer-token-SECRET", "Bearer"),
+    ],
+    ids=["basic", "bearer"],
+)
+async def test_debug_log_never_contains_the_credential(caplog, auth, secret, scheme):
+    """The Authorization header is a full-account credential (ADR-045)."""
+    headers = {"Cookie": "oc_sessionPassphrase=cookie-SECRET"}
+    if auth is None:
+        headers["Authorization"] = f"Bearer {secret}"
+    caplog.set_level(logging.DEBUG, logger=HOOK_LOGGER)
+
+    async def handler(request: httpx2.Request) -> httpx2.Response:
+        return httpx2.Response(204)
+
+    async with httpx2.AsyncClient(
+        transport=httpx2.MockTransport(handler),
+        event_hooks={"request": [log_request]},
+        auth=auth,
+    ) as client:
+        await client.get("https://nc.example/x", headers=headers)
+
+    assert "Headers:" in caplog.text
+    assert f"{scheme} <redacted>" in caplog.text
+    for leaked in (
+        secret,
+        base64.b64encode(f"alice:{secret}".encode()).decode(),
+        "cookie-SECRET",
+    ):
+        assert leaked not in caplog.text
