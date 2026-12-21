@@ -147,7 +147,6 @@ class HealthCheckFilter(logging.Filter):
                 "/health/live",
                 "/health/ready",
                 "/metrics",
-                "/app/vector-sync/status",
             ]
         )
 

@@ -1,4 +1,4 @@
-"""Login callbacks store refresh tokens under Nextcloud's UID (#1326).
+"""The Flow 2 callback stores refresh tokens under Nextcloud's UID (#1326).
 
 Behind ``user_oidc`` the IdP ``sub`` is not the Nextcloud UID, and
 ``UnifiedTokenVerifier`` keys every later request on the UID. A callback
@@ -12,7 +12,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 from cryptography.fernet import Fernet
 
-from nextcloud_mcp_server.auth.browser_oauth_routes import oauth_login_callback
 from nextcloud_mcp_server.auth.oauth_routes import oauth_callback_nextcloud
 from nextcloud_mcp_server.auth.storage import RefreshTokenStorage
 
@@ -71,28 +70,21 @@ def _request(storage, state):
 
 
 @pytest.mark.parametrize(("whoami", "expected_key"), CASES, ids=CASE_IDS)
-@pytest.mark.parametrize(
-    ("module", "callback", "flow_type"),
-    [
-        ("oauth_routes", oauth_callback_nextcloud, "flow2"),
-        ("browser_oauth_routes", oauth_login_callback, "browser"),
-    ],
-    ids=["flow2", "browser"],
-)
 async def test_callback_stores_refresh_token_under_nextcloud_uid(
-    storage, module, callback, flow_type, whoami, expected_key
+    storage, whoami, expected_key
 ):
+    flow_type = "flow2"
     state = f"state-{flow_type}"
     await storage.store_oauth_session(
         session_id=state,
-        client_id="browser-ui",
-        client_redirect_uri="/app",
+        client_id="mcp-client",
+        client_redirect_uri="https://mcp.example.com/oauth/callback",
         state=state,
         mcp_authorization_code="pkce-verifier",
         flow_type=flow_type,
     )
     whoami_mock = AsyncMock(return_value=whoami)
-    base = f"nextcloud_mcp_server.auth.{module}"
+    base = "nextcloud_mcp_server.auth.oauth_routes"
 
     with (
         patch(
@@ -107,12 +99,8 @@ async def test_callback_stores_refresh_token_under_nextcloud_uid(
             new=AsyncMock(return_value={"sub": RAW_SUB, "preferred_username": "alice"}),
         ),
         patch(f"{base}.ocs_whoami", new=whoami_mock),
-        patch(
-            "nextcloud_mcp_server.auth.browser_oauth_routes._get_userinfo_endpoint",
-            new=AsyncMock(return_value=None),
-        ),
     ):
-        await callback(_request(storage, state))
+        await oauth_callback_nextcloud(_request(storage, state))
 
     # Asked with the token the IdP issued for Nextcloud, never a claim.
     whoami_mock.assert_awaited_once_with(bearer="nc-audience-token")

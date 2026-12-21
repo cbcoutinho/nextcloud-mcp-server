@@ -553,7 +553,7 @@ async def test_background_retries_config_error_then_succeeds():
     [
         ("/mcp", True, True),
         ("/mcp", False, False),
-        ("/app/", True, True),
+        ("/app/", True, False),
         ("/oauth/token", False, True),
         ("/.well-known/oauth-protected-resource/mcp", False, True),
         ("/api/v1/scopes", False, True),

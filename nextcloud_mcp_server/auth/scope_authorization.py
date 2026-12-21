@@ -208,11 +208,10 @@ def require_scopes(*required_scopes: str):
                 # again (which would loop).
                 if elicit_result == "accepted":
                     # Note: stored-scope lookups are cached for
-                    # _SCOPE_CACHE_TTL (5 min). All three provisioning
+                    # _SCOPE_CACHE_TTL (5 min). Both provisioning
                     # paths invalidate the cache on completion: the
                     # in-tool poller in nc_auth_check_status
-                    # (auth_tools.py), the Astrolabe web route
-                    # (provision_routes.py), and the BasicAuth REST
+                    # (auth_tools.py) and the BasicAuth REST
                     # endpoint (api/passwords.py). However, if the
                     # LFv2 poller is still in-flight at acknowledge-
                     # time the next retry can still hit a not-yet-

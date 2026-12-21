@@ -10,7 +10,7 @@ import traceback
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlparse
 
 import anyio
@@ -30,18 +30,15 @@ from opentelemetry.instrumentation.httpx import (
 from pydantic import AnyHttpUrl
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
-from starlette.middleware.authentication import AuthenticationMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.responses import (
     FileResponse,
     JSONResponse,
-    RedirectResponse,
     Response,
 )
 from starlette.routing import BaseRoute, Mount, Route
-from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Receive, Send
 from starlette.types import Scope as StarletteScope
 
@@ -66,11 +63,6 @@ from nextcloud_mcp_server.auth import (
     has_required_scopes,
     is_jwt_token,
 )
-from nextcloud_mcp_server.auth.browser_oauth_routes import (
-    oauth_login,
-    oauth_login_callback,
-    oauth_logout,
-)
 from nextcloud_mcp_server.auth.client_registration import ensure_oauth_client
 from nextcloud_mcp_server.auth.credential_cache import ValidatedCredentialCache
 from nextcloud_mcp_server.auth.oauth_routes import (
@@ -91,19 +83,9 @@ from nextcloud_mcp_server.auth.oidc_setup import (
     run_oidc_setup_attempts,
     run_oidc_setup_in_background,
 )
-from nextcloud_mcp_server.auth.provision_routes import (
-    provision_page,
-    provision_status,
-)
-from nextcloud_mcp_server.auth.session_backend import SessionAuthBackend
 from nextcloud_mcp_server.auth.storage import RefreshTokenStorage, get_shared_storage
 from nextcloud_mcp_server.auth.token_broker import TokenBrokerService
 from nextcloud_mcp_server.auth.unified_verifier import UnifiedTokenVerifier
-from nextcloud_mcp_server.auth.userinfo_routes import (
-    revoke_session,
-    user_info_html,
-    vector_sync_status_fragment,
-)
 from nextcloud_mcp_server.config import (
     Settings,
     get_document_processor_config,
@@ -467,10 +449,9 @@ def _wire_vector_sync_state(
 ) -> None:
     """Publish the ingest transport + sync events to every state surface.
 
-    Both lifespan paths (single-user and multi-user) previously duplicated these
-    writes three times each: ``app.state``, the module singleton
-    ``_vector_sync_state`` (read by MCPServer session lifespans), and the mounted
-    ``/app`` browser sub-app. ``document_send_stream``/``document_receive_stream``
+    Both lifespan paths (single-user and multi-user) write these to two
+    surfaces: ``app.state`` and the module singleton ``_vector_sync_state``
+    (read by MCPServer session lifespans). ``document_send_stream``/``document_receive_stream``
     come from the transport — ``None`` in postgres mode (no in-process stream) —
     and ``task_producer`` is the transport's producer in both modes (Deck #183,
     ADR-028).
@@ -481,7 +462,7 @@ def _wire_vector_sync_state(
     ``provision_signal`` is likewise excluded on purpose — only ``user_manager_task``
     consumes it (request handlers reach it via ``notify_user_provisioned``), so the
     multi-user lifespan sets it on the singleton directly rather than fanning it out
-    to ``app.state``/the browser sub-app.
+    to ``app.state``.
     """
     send_stream = transport.send_stream
     receive_stream = transport.receive_stream
@@ -498,14 +479,6 @@ def _wire_vector_sync_state(
     _apply(app.state)
     _apply(_vector_sync_state)
     logger.info("Vector sync state published (app.state + module singleton)")
-
-    # Also share with the mounted /app browser sub-app, if present.
-    for route in app.routes:
-        if isinstance(route, Mount) and route.path == "/app":
-            browser_app = cast(Starlette, route.app)
-            _apply(browser_app.state)
-            logger.info("Vector sync state shared with browser_app for /app")
-            break
 
 
 def _clear_vector_sync_state() -> None:
@@ -2292,9 +2265,6 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
         from nextcloud_mcp_server.auth.oauth_routes import (  # noqa: PLC0415
             _cleanup_expired_proxy_codes,
         )
-        from nextcloud_mcp_server.auth.provision_routes import (  # noqa: PLC0415
-            _cleanup_expired_sessions as _cleanup_expired_provision_sessions,
-        )
 
         while True:
             try:
@@ -2302,44 +2272,20 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
                 count = await storage.delete_expired_login_flow_sessions()
                 if count:
                     logger.info("Cleaned up %s expired login flow sessions", count)
-                # Browser session rows are otherwise only cleaned up lazily
-                # when a user revisits — PR #758 finding 6.
-                await storage.cleanup_expired_browser_sessions()
                 # Also clean up expired AS proxy codes/sessions
                 _cleanup_expired_proxy_codes()
-                # Clean up expired web provision sessions
-                _cleanup_expired_provision_sessions()
             except Exception as e:
                 logger.warning("Login flow cleanup error: %s", e)
             await anyio.sleep(3600)  # Every hour
 
     @asynccontextmanager
     async def _maybe_login_flow_cleanup(app: Starlette):
-        """Start Login Flow cleanup task and provision poll task group.
-
-        The task group is always created (even when Login Flow cleanup is
-        disabled) because provision routes use it to spawn background poll
-        tasks via ``browser_app.state.poll_task_group``.
-        """
+        """Start the hourly Login Flow cleanup task when Login Flow is enabled."""
+        if not settings.enable_login_flow:
+            yield
+            return
         async with anyio.create_task_group() as tg:
-            if settings.enable_login_flow:
-                tg.start_soon(_login_flow_cleanup_loop)
-            # Share task group with provision routes for background polling
-            browser_app = next(
-                (
-                    cast(Starlette, route.app)
-                    for route in app.routes
-                    if isinstance(route, Mount) and route.path == "/app"
-                ),
-                None,
-            )
-            if browser_app is None:
-                logger.warning(
-                    "Could not find /app mount to share poll task group; "
-                    "web provisioning will return 500"
-                )
-            else:
-                browser_app.state.poll_task_group = tg
+            tg.start_soon(_login_flow_cleanup_loop)
             yield
             tg.cancel_scope.cancel()
 
@@ -2434,18 +2380,8 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
         }
         app.state.oauth_context = oauth_context_dict
 
-        # Also set oauth_context on browser_app for session authentication
-        # browser_app is in the same function scope (defined later in create_app)
-        # We need to find it in the mounted routes
-        for route in app.routes:
-            if isinstance(route, Mount) and route.path == "/app":
-                browser_app = cast(Starlette, route.app)
-                browser_app.state.oauth_context = oauth_context_dict
-                logger.info("OAuth context shared with browser_app for session auth")
-                break
-
         logger.info(
-            "OAuth context initialized for login routes (client_id=%s...)",
+            "OAuth context initialized (client_id=%s...)",
             client_id[:16],
         )
 
@@ -2967,23 +2903,6 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
                         "The Astrolabe admin UI will not be able to reach it."
                     )
 
-            # Also share with browser_app for its session-authenticated routes
-            for route in app.routes:
-                if isinstance(route, Mount) and route.path == "/app":
-                    browser_app = cast(Starlette, route.app)
-                    browser_app.state.storage = basic_auth_storage
-                    if (
-                        settings.enable_multi_user_basic_auth
-                        and settings.enable_offline_access
-                        and hasattr(app.state, "oauth_context")
-                    ):
-                        browser_app.state.oauth_context = app.state.oauth_context
-                        logger.info(
-                            "OAuth context shared with browser_app for management APIs"
-                        )
-                    logger.info("Storage shared with browser_app")
-                    break
-
         if oauth_enabled and oidc_setup is not None and not oidc_setup.ready:
             # LOGIN_FLOW background sync needs the completed setup; the
             # deferred OIDC setup task selects and starts it (Deck card #2451).
@@ -3396,7 +3315,7 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
         # Add unified OAuth callback endpoint supporting both flows
         routes.append(Route("/oauth/callback", oauth_callback, methods=["GET"]))
         logger.info(
-            "OAuth unified callback enabled: /oauth/callback?flow={browser|provisioning}"
+            "OAuth unified callback enabled: /oauth/callback (AS proxy + Flow 2)"
         )
 
         # Add OAuth resource provisioning routes (ADR-004 Progressive Consent Flow 2)
@@ -3439,81 +3358,12 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
             "/oauth/register, /.well-known/oauth-authorization-server (ADR-023)"
         )
 
-    # Add browser OAuth login routes for Management API access
-    # Available in OAuth modes AND multi-user BasicAuth with offline access
-    # (hybrid mode). Separate from MCP tool auth - Management API uses OAuth
-    if oauth_provisioning_available:
-        routes.append(
-            Route("/oauth/login", oauth_login, methods=["GET"], name="oauth_login")
+    if mode == AuthMode.SINGLE_USER_BASIC:
+        logger.warning(
+            "Single-user BasicAuth mode: this server does not authenticate its MCP "
+            "or API clients. Only expose it to trusted clients, for example on "
+            "loopback or a private network."
         )
-        # Keep old callback endpoint as backwards-compatible alias
-        routes.append(
-            Route(
-                "/oauth/login-callback",
-                oauth_login_callback,
-                methods=["GET"],
-                name="oauth_login_callback",
-            )
-        )
-        # POST-only: defends against passive CSRF (e.g. <img src="…/logout">)
-        # — see PR #758 finding 5.
-        routes.append(
-            Route("/oauth/logout", oauth_logout, methods=["POST"], name="oauth_logout")
-        )
-        logger.info(
-            "Browser OAuth routes enabled: /oauth/login, /oauth/login-callback (legacy), /oauth/logout"
-        )
-
-    # Add user info routes (available in both BasicAuth and OAuth modes)
-    # Create a separate Starlette app for browser routes that need session auth
-    # This prevents SessionAuthBackend from interfering with MCPServer's OAuth
-    browser_routes = [
-        Route("/", user_info_html, methods=["GET"]),  # /app → user info with all tabs
-        Route(
-            "/revoke",
-            revoke_session,
-            methods=["POST"],
-            name="revoke_session_endpoint",
-        ),  # /app/revoke → revoke_session
-        # Vector sync status fragment (htmx polling)
-        Route(
-            "/vector-sync/status",
-            vector_sync_status_fragment,
-            methods=["GET"],
-        ),  # /app/vector-sync/status
-    ]
-
-    # Login Flow v2 web provisioning (only when Login Flow is enabled)
-    if settings.enable_login_flow:
-        browser_routes += [
-            Route("/provision", provision_page, methods=["GET"]),  # /app/provision
-            Route(
-                "/provision/status", provision_status, methods=["GET"]
-            ),  # /app/provision/status
-        ]
-
-    # Add static files mount if directory exists
-    static_dir = os.path.join(os.path.dirname(__file__), "auth", "static")
-    if os.path.isdir(static_dir):
-        browser_routes.append(
-            Mount("/static", StaticFiles(directory=static_dir), name="static")
-        )
-        logger.info("Mounted static files from %s", static_dir)
-
-    browser_app = Starlette(routes=browser_routes)
-    browser_app.add_middleware(
-        AuthenticationMiddleware,  # type: ignore[invalid-argument-type]
-        backend=SessionAuthBackend(oauth_enabled=oauth_enabled),
-    )
-
-    # Add redirect from /app to /app/ (Starlette requires trailing slash for mounted apps)
-    routes.append(
-        Route("/app", lambda request: RedirectResponse("/app/", status_code=307))
-    )
-
-    # Mount browser app at /app (webapp and admin routes)
-    routes.append(Mount("/app", app=browser_app))
-    logger.info("App routes with session auth: /app, /app/revoke")
 
     # Favicon for connector directory discovery (Google favicon service)
     favicon_path = os.path.join(
@@ -3531,9 +3381,7 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
     routes.append(Mount("/", app=mcp_app))
 
     app = Starlette(routes=routes, lifespan=starlette_lifespan)
-    logger.info(
-        "Routes: /user/* with SessionAuth, /mcp with MCPServer OAuth Bearer tokens"
-    )
+    logger.info("Routes: /mcp (MCPServer), /api/v1 management API")
 
     # Store supported scopes on app.state for AS metadata endpoint (ADR-023)
     if oauth_enabled:

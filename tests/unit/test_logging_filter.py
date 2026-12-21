@@ -104,7 +104,7 @@ class TestHealthCheckFilter:
             level=logging.INFO,
             pathname="",
             lineno=0,
-            msg='127.0.0.1:12345 - "POST /oauth/login HTTP/1.1" 302',
+            msg='127.0.0.1:12345 - "POST /oauth/token HTTP/1.1" 200',
             args=(),
             exc_info=None,
         )

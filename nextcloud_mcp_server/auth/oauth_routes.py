@@ -35,7 +35,6 @@ import httpx2
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 
-from nextcloud_mcp_server.auth.browser_oauth_routes import oauth_login_callback
 from nextcloud_mcp_server.auth.cimd import (
     cimd_enabled,
     is_cimd_client_id,
@@ -964,8 +963,6 @@ async def oauth_callback_nextcloud(request: Request):
     logger.info("Retrieved code_verifier for Flow 2 callback (state=%s…)", state[:16])
     # One-time-use session: delete eagerly so the stored code_verifier
     # can't be replayed for the remainder of the oauth_sessions TTL.
-    # Mirrors browser_oauth_routes.oauth_login_callback (PR #758
-    # follow-up review).
     await storage.delete_oauth_session(state)
 
     # Exchange code for tokens
@@ -1164,10 +1161,7 @@ async def oauth_callback(request: Request):
     storage = oauth_ctx["storage"]
     oauth_session = await storage.get_oauth_session(state)
 
-    # Determine flow type from session, default to "browser" for backwards compatibility
-    flow_type = (
-        oauth_session.get("flow_type", "browser") if oauth_session else "browser"
-    )
+    flow_type = oauth_session.get("flow_type") if oauth_session else None
 
     logger.info("Unified callback: flow_type=%s (from session lookup)", flow_type)
 
@@ -1176,21 +1170,17 @@ async def oauth_callback(request: Request):
         logger.info("Routing to Flow 2 (resource provisioning)")
         return await oauth_callback_nextcloud(request)
 
-    elif flow_type == "browser":
-        # Browser UI Login - establish browser session for /user/page access
-        logger.info("Routing to browser login flow")
-        return await oauth_login_callback(request)
-
-    else:
-        # Unknown flow type
-        logger.warning("Unknown flow_type in OAuth session: %s", flow_type)
-        return JSONResponse(
-            {
-                "error": "invalid_request",
-                "error_description": f"Unknown flow type: {flow_type}",
-            },
-            status_code=400,
-        )
+    # No AS-proxy session and no Flow 2 session for this state.
+    logger.warning(
+        "Unified callback: no matching OAuth session (flow_type=%s)", flow_type
+    )
+    return JSONResponse(
+        {
+            "error": "invalid_request",
+            "error_description": "Unknown or expired OAuth state",
+        },
+        status_code=400,
+    )
 
 
 # ---------------------------------------------------------------------------
