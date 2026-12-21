@@ -7,9 +7,10 @@ from nextcloud_mcp_server.vector._errors import format_exception_group
 
 
 @pytest.mark.unit
-def test_format_plain_exception_returns_repr():
-    exc = httpx2.ConnectError("Connection error")
-    assert format_exception_group(exc) == repr(exc)
+def test_format_plain_exception_returns_its_class():
+    # The class only: a message can hold a URL or a file name (Deck card #2362).
+    exc = httpx2.ConnectError("Connection error /Invented Folder/x.pdf")
+    assert format_exception_group(exc) == "ConnectError"
 
 
 @pytest.mark.unit
@@ -22,9 +23,6 @@ def test_format_exception_group_names_leaf_cause():
     formatted = format_exception_group(group)
 
     assert "ConnectError" in formatted
-    # Assert the full leaf repr survives, not just the type name -- guards a
-    # future format change that kept the type but dropped the message.
-    assert repr(leaf) in formatted
     assert "unhandled errors in a TaskGroup" not in formatted
     assert "1 sub-exception" in formatted
 
@@ -104,16 +102,35 @@ class TestEndpointContext:
         assert "/api/embed" in formatted
 
     @pytest.mark.unit
-    def test_request_unset_degrades_to_plain_repr(self):
+    def test_request_unset_degrades_to_the_class(self):
         # httpx2.RequestError.request RAISES RuntimeError when unset rather than
         # returning None, so a naive getattr would propagate out of a logging
         # helper and lose the log line entirely.
         exc = httpx2.ReadTimeout("")
 
-        assert format_exception_group(exc) == repr(exc)
+        assert format_exception_group(exc) == "ReadTimeout"
 
     @pytest.mark.unit
     def test_non_httpx_exception_is_unchanged(self):
-        exc = ValueError("bad value")
+        exc = ValueError("bad value for Invented.pdf")
 
-        assert format_exception_group(exc) == repr(exc)
+        assert format_exception_group(exc) == "ValueError"
+
+
+@pytest.mark.unit
+def test_webdav_endpoint_is_templated():
+    request = httpx2.Request(
+        "GET", "https://cloud.example.test/remote.php/dav/files/u7/Invented/a.pdf"
+    )
+    exc = httpx2.HTTPStatusError(
+        "Client error for url .../Invented/a.pdf",
+        request=request,
+        response=httpx2.Response(404, request=request),
+    )
+
+    formatted = format_exception_group(exc)
+
+    assert formatted == (
+        "HTTPStatusError on GET cloud.example.test"
+        "/remote.php/dav/files/{user}/{path} (HTTP 404)"
+    )

@@ -16,10 +16,13 @@ operator seeing that line could not tell the embedding endpoint from Nextcloud
 or Qdrant). ``_describe`` appends the request's method/host/path and any HTTP
 status, so the line names the endpoint that failed.
 
-Credentials are never logged: the URL is rebuilt from scheme/host/port/path
+Exception messages are never logged, only their class: a message can hold a
+request URL or a file name (Deck card #2362). Credentials are never logged: the URL is rebuilt from scheme/host/port/path
 rather than stringified, because ``str(httpx2.URL)`` renders inline userinfo in
 the clear (only ``repr`` obfuscates it) and the query string can carry tokens.
 """
+
+from nextcloud_client.log_safety import sanitize_url_path
 
 
 def format_exception_group(exc: BaseException) -> str:
@@ -57,14 +60,19 @@ def _endpoint(exc: BaseException) -> str | None:
         if not host:
             return None
         port = f":{url.port}" if url.port else ""
-        return f"{method} {host}{port}{url.path}"
+        # The templated path: a WebDAV path holds the user and the file name.
+        return f"{method} {host}{port}{sanitize_url_path(url)}"
     except Exception:
         return None
 
 
 def _describe(exc: BaseException) -> str:
-    """``repr(exc)`` plus the endpoint/status context httpx2 leaves out."""
-    parts = [repr(exc)]
+    """The exception's class plus the endpoint/status context httpx2 leaves out.
+
+    The class, not ``repr(exc)``: an exception's message can hold the request
+    URL (httpx2's status errors do) or a file name (Deck card #2362).
+    """
+    parts = [type(exc).__name__]
     endpoint = _endpoint(exc)
     if endpoint:
         parts.append(f"on {endpoint}")

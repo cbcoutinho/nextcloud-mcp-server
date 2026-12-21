@@ -1075,7 +1075,7 @@ async def process_document(
         "vector_sync.process_document",
         attributes={
             "vector_sync.operation": "process",
-            "vector_sync.user_id": doc_task.user_id,
+            # No user id, nor anything derived from it (Deck card #2362).
             "vector_sync.doc_id": doc_task.doc_id,
             "vector_sync.doc_type": doc_task.doc_type,
             "vector_sync.doc_operation": doc_task.operation,
@@ -1280,16 +1280,22 @@ async def process_document(
                         retry_delay *= 2  # Exponential backoff
                     else:
                         reason = _drop_reason(e)
+                        # Inside the vector_sync.process_document span, so the
+                        # formatter's trace id links this line to its trace.
                         logger.error(
-                            "Failed to index %s_%s after %s retries (%s): %s",
+                            "Failed to index %s_%s operation=%s after %s retries "
+                            "(%s): %s",
                             doc_task.doc_type,
                             doc_task.doc_id,
+                            doc_task.operation,
                             max_retries,
                             reason,
                             format_exception_group(e),
                             extra={
                                 "doc_id": doc_task.doc_id,
                                 "doc_type": doc_task.doc_type,
+                                "operation": doc_task.operation,
+                                "error_class": type(e).__name__,
                                 "attempt": max_retries,
                                 "max_retries": max_retries,
                                 "status": "error",

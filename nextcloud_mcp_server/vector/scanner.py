@@ -1113,7 +1113,7 @@ async def scan_user_documents(
         "vector_sync.scan_user_documents",
         attributes={
             "vector_sync.operation": "scan",
-            "vector_sync.user_id": user_id,
+            # No user id, nor anything derived from it (Deck card #2362).
             "vector_sync.initial_sync": initial_sync,
             "vector_sync.scan_id": scan_id,
         },

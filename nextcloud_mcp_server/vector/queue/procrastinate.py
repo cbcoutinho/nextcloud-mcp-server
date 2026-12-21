@@ -41,6 +41,7 @@ from datetime import datetime, timedelta, timezone
 from types import TracebackType
 from typing import TYPE_CHECKING, Any
 
+from nextcloud_client.log_safety import FileDescriptor, describe_file
 from procrastinate import (
     App,
     BaseRetryStrategy,
@@ -185,24 +186,78 @@ async def process_document_task(context: JobContext, **task_kwargs: Any) -> None
 
     known = {f.name for f in fields(DocumentTask)}
     task = DocumentTask(**{k: v for k, v in task_kwargs.items() if k in known})
-    user_id, doc_type, doc_id = task.user_id, task.doc_type, task.doc_id
+    # procrastinate's own job lines are raised to WARNING and stripped to these
+    # keys (logging_config.ProcrastinateKeepListFilter), so the app logs each
+    # job's start and end itself, by id and extension only (Deck card #2362).
+    desc = _describe_task(task)
+    extra = {
+        "doc_id": task.doc_id,
+        "doc_type": task.doc_type,
+        "operation": task.operation,
+        **desc.extra,
+    }
+    logger.info(
+        "ingest.job_start doc_id=%s doc_type=%s operation=%s %s",
+        task.doc_id,
+        task.doc_type,
+        task.operation,
+        desc,
+        extra=extra,
+    )
     try:
-        nc_client = await _resolve_client(user_id)
-    except NotProvisionedError:
-        # A deprovisioned user must not pin a worker slot retrying forever.
-        # Finish the job as a no-op; the next scan re-enqueues once the user
-        # re-provisions an app password. Other errors (transient DB/network)
-        # propagate so procrastinate's retry strategy handles them.
-        logger.warning(
-            "ingest.skip_no_credentials user=%s doc=%s:%s", user_id, doc_type, doc_id
+        try:
+            nc_client = await _resolve_client(task.user_id)
+        except NotProvisionedError:
+            # A deprovisioned user must not pin a worker slot retrying forever.
+            # Finish the job as a no-op; the next scan re-enqueues once the user
+            # re-provisions an app password. Other errors (transient DB/network)
+            # propagate so procrastinate's retry strategy handles them.
+            logger.warning(
+                "ingest.skip_no_credentials doc=%s:%s", task.doc_type, task.doc_id
+            )
+            outcome = "skipped"
+        else:
+            try:
+                # Durable retry is procrastinate's job; disable the in-process loop.
+                await process_document(task, nc_client, max_retries=1, tier=tier)
+            finally:
+                await nc_client.close()
+            outcome = "success"
+    except BaseException as exc:
+        deferred = _is_control_flow(exc)
+        logger.log(
+            logging.INFO if deferred else logging.WARNING,
+            "ingest.job_end outcome=%s doc_id=%s doc_type=%s operation=%s %s "
+            "error_class=%s",
+            "deferred" if deferred else "failed",
+            task.doc_id,
+            task.doc_type,
+            task.operation,
+            desc,
+            type(exc).__name__,
+            extra={**extra, "error_class": type(exc).__name__},
         )
-        return
+        raise
+    logger.info(
+        "ingest.job_end outcome=%s doc_id=%s doc_type=%s operation=%s %s",
+        outcome,
+        task.doc_id,
+        task.doc_type,
+        task.operation,
+        desc,
+        extra=extra,
+    )
 
-    try:
-        # Durable retry is procrastinate's job; disable the in-process loop.
-        await process_document(task, nc_client, max_retries=1, tier=tier)
-    finally:
-        await nc_client.close()
+
+def _describe_task(task: DocumentTask) -> FileDescriptor:
+    """The C5 placeholder for a job: a file's id is its doc_id."""
+    file_id = task.doc_id if task.doc_type == "file" else None
+    return describe_file(file_id, task.file_path)
+
+
+def _is_control_flow(exc: BaseException) -> bool:
+    """An escalation hop or a batch-OCR re-poll: deferred, not failed."""
+    return type(exc).__name__ in {"EscalateError", "BatchPending"}
 
 
 async def reclaim_stalled_ingest_jobs(context: JobContext, timestamp: int) -> None:

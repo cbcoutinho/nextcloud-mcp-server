@@ -10,6 +10,7 @@ This module provides:
 
 import logging
 import sys
+import traceback
 from collections.abc import Iterator
 from typing import Any
 
@@ -119,6 +120,124 @@ def install_expected_exception_filter() -> None:
         logger = logging.getLogger(name)
         if not any(isinstance(f, ExpectedExceptionFilter) for f in logger.filters):
             logger.addFilter(exc_filter)
+
+
+# procrastinate's own job records carry the deferred task's keyword arguments.
+# In the installed 3.11.0 (``procrastinate/jobs.py``) ``Job.call_string``
+# (line 136) renders every kwarg with ``repr`` and ``Job.log_context`` (line
+# 123) adds it and the raw ``task_kwargs`` to a dict. The worker puts that dict
+# into ``extra["job"]`` (``Worker._log_extra``, ``worker.py`` line 157) and
+# formats ``call_string`` into the message with an f-string (``_log_job_outcome``,
+# ``worker.py`` line 223, logged at line 240); the deferrer puts a list of them
+# into ``extra["jobs"]`` (``jobs.py`` lines 172 and 182). For a document job the
+# kwargs are a ``DocumentTask``: file path, user and owner ids, metadata, etag.
+PROCRASTINATE_LOGGERS: tuple[str, ...] = ("procrastinate.jobs", "procrastinate.worker")
+_KEPT_TASK_KWARGS: tuple[str, ...] = ("doc_id", "doc_type", "operation")
+
+
+def _call_string(task_name: object, job_id: object, kwargs: dict) -> str:
+    """``Job.call_string`` as procrastinate 3.11.0 builds it (``jobs.py:136``)."""
+    rendered = ", ".join(f"{key}={value!r}" for key, value in kwargs.items())
+    return f"{task_name}[{job_id}]({rendered})"
+
+
+def _scrubbed_exc_text(record: logging.LogRecord) -> str | None:
+    """The traceback's frames and the exception's class, without its message.
+
+    An exception message can hold a request URL or a file name; the frames
+    only hold code.
+    """
+    exc_type, _exc, tb = record.exc_info or (None, None, None)
+    if exc_type is None:
+        return None
+    frames = "".join(traceback.format_tb(tb)) if tb is not None else ""
+    return f"Traceback (most recent call last):\n{frames}{exc_type.__name__}"
+
+
+class ProcrastinateKeepListFilter(logging.Filter):
+    """Keep only ``doc_id``, ``doc_type`` and ``operation`` of a job's arguments.
+
+    Applies to ``procrastinate.jobs`` and ``procrastinate.worker`` records that
+    carry a job (``extra["job"]``) or a list of jobs (``extra["jobs"]``): every
+    other task argument is removed from those ``extra`` attributes and from the
+    formatted message. When a removed value would still show in the message,
+    the message is replaced by a fixed text naming the task and the kept keys.
+    An attached exception keeps its traceback frames and class, not its
+    message (Deck card #2362).
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        jobs = self._jobs(record)
+        if not jobs:
+            return True
+        message = record.getMessage()
+        dropped: list[object] = []
+        safe_jobs: list[dict] = []
+        for job in jobs:
+            kwargs = job.get("task_kwargs") or {}
+            if not isinstance(kwargs, dict):
+                kwargs = {}
+            kept = {k: kwargs[k] for k in _KEPT_TASK_KWARGS if k in kwargs}
+            dropped.extend(v for k, v in kwargs.items() if k not in kept)
+            safe_call = _call_string(job.get("task_name"), job.get("id"), kept)
+            original = job.get("call_string") or _call_string(
+                job.get("task_name"), job.get("id"), kwargs
+            )
+            message = message.replace(str(original), safe_call)
+            safe_jobs.append({**job, "task_kwargs": kept, "call_string": safe_call})
+
+        if self._still_leaks(message, dropped):
+            message = self._fixed_text(record, safe_jobs[0])
+        record.msg, record.args = message, ()
+        if hasattr(record, "job"):
+            record.job = safe_jobs[0]
+        if hasattr(record, "jobs"):
+            record.jobs = safe_jobs
+        if record.exc_info:
+            record.exc_text = _scrubbed_exc_text(record)
+            record.exc_info = None
+        return True
+
+    @staticmethod
+    def _jobs(record: logging.LogRecord) -> list[dict]:
+        job = getattr(record, "job", None)
+        if isinstance(job, dict):
+            return [job]
+        jobs = getattr(record, "jobs", None)
+        if isinstance(jobs, list):
+            return [j for j in jobs if isinstance(j, dict)]
+        return []
+
+    @staticmethod
+    def _still_leaks(message: str, dropped: list[object]) -> bool:
+        for value in dropped:
+            if value is None or isinstance(value, bool | int | float):
+                continue
+            if repr(value) in message or (str(value) and str(value) in message):
+                return True
+        return False
+
+    @staticmethod
+    def _fixed_text(record: logging.LogRecord, job: dict) -> str:
+        kwargs = job.get("task_kwargs") or {}
+        kept = " ".join(f"{k}={kwargs.get(k)}" for k in _KEPT_TASK_KWARGS)
+        what = "failed" if record.levelno >= logging.WARNING else "event"
+        return f"job {what}: task={job.get('task_name')} {kept}"
+
+
+def install_procrastinate_filters() -> None:
+    """Attach :class:`ProcrastinateKeepListFilter` and raise both to WARNING.
+
+    The imperative twin of the ``dictConfig`` entries in
+    :func:`get_uvicorn_logging_config`, for the standalone ingest worker. The
+    app logs each document job's start and end itself (Deck card #2362).
+    """
+    keep_list = ProcrastinateKeepListFilter()
+    for name in PROCRASTINATE_LOGGERS:
+        logger = logging.getLogger(name)
+        logger.setLevel(logging.WARNING)
+        if not any(isinstance(f, ProcrastinateKeepListFilter) for f in logger.filters):
+            logger.addFilter(keep_list)
 
 
 class HealthCheckFilter(logging.Filter):
@@ -284,6 +403,7 @@ def setup_logging(
     # library loggers (e.g. procrastinate.worker). This is the worker path; the
     # uvicorn dictConfig wires the same filter declaratively.
     install_expected_exception_filter()
+    install_procrastinate_filters()
 
     root_logger.info(
         "Logging configured: format=%s, level=%s, trace_context=%s",
@@ -398,6 +518,9 @@ def get_uvicorn_logging_config(
             "expected_exception_filter": {
                 "()": "nextcloud_mcp_server.observability.logging_config.ExpectedExceptionFilter",
             },
+            "procrastinate_keep_list_filter": {
+                "()": "nextcloud_mcp_server.observability.logging_config.ProcrastinateKeepListFilter",
+            },
         },
         "handlers": {
             "default": {
@@ -420,10 +543,23 @@ def get_uvicorn_logging_config(
             # procrastinate re-logs every propagated task exception (including our
             # tier-escalation control-flow signals and transient network blips)
             # with a full traceback; strip those, keeping genuine bugs' tracebacks.
+            # WARNING, and only doc_id/doc_type/operation of a job's arguments:
+            # its INFO lines and its failure records otherwise carry the whole
+            # DocumentTask (file path, user and owner ids). The app logs each
+            # document job's start and end itself (Deck card #2362).
             "procrastinate.worker": {
                 "handlers": ["default"],
-                "level": "INFO",
-                "filters": ["expected_exception_filter"],
+                "level": "WARNING",
+                "filters": [
+                    "expected_exception_filter",
+                    "procrastinate_keep_list_filter",
+                ],
+                "propagate": False,
+            },
+            "procrastinate.jobs": {
+                "handlers": ["default"],
+                "level": "WARNING",
+                "filters": ["procrastinate_keep_list_filter"],
                 "propagate": False,
             },
             # asyncio logs "Task exception was never retrieved" with a traceback
