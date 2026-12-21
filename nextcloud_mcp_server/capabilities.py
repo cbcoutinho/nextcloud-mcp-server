@@ -377,6 +377,11 @@ async def filter_by_capability(mcp: Any, tools: list) -> list:
 
     try:
         client, user_id = await _gate_client(mcp)
+        # Fetch once up front. Failures are not cached, so without this a
+        # rejected credential cost one failed OCS login per gated tool, and
+        # each one feeds Nextcloud's brute-force throttle for this server's IP.
+        if await _capabilities(client, user_id) is None:
+            return tools
         hidden = {
             tool.name
             for tool, (app, min_version, feature) in gated

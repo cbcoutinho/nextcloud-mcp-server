@@ -58,6 +58,10 @@ services:
       # app-hooks/before-starting/27-create-login-flow-mcp-client.sh when set.
       - LOGIN_FLOW_OIDC_CLIENT_ID=${LOGIN_FLOW_OIDC_CLIENT_ID:-}
       - LOGIN_FLOW_OIDC_CLIENT_SECRET=${LOGIN_FLOW_OIDC_CLIENT_SECRET:-}
+      # Nextcloud OAuth2 client for mcp-stateless-oauth2, created by
+      # app-hooks/before-starting/28-create-stateless-oauth2-client.sh when set.
+      - STATELESS_NC_OAUTH2_CLIENT_ID=${STATELESS_NC_OAUTH2_CLIENT_ID:-}
+      - STATELESS_NC_OAUTH2_CLIENT_SECRET=${STATELESS_NC_OAUTH2_CLIENT_SECRET:-}
       # Astrolabe signs its sync-event deliveries to MCP_SERVER_URL's
       # /webhooks/nextcloud with this; 25-configure-mcp-server-url.sh stores it.
       - WEBHOOK_SECRET=${WEBHOOK_SECRET:-dev-webhook-secret-change-me}
@@ -568,6 +572,78 @@ services:
       - ./settings.toml.example:/app/settings.toml:ro
     profiles:
       - login-flow
+
+  # Stateless OAuth 2.1 facade over Login Flow v2 (ADR-045).
+  # Test with: docker compose --profile stateless up --build -d
+  # No volume and a read-only root filesystem: the mode keeps no state, and
+  # this service proves it starts and serves without writing anything.
+  mcp-stateless:
+    build: .
+    restart: always
+    command: ["--transport", "streamable-http", "--port", "8006"]
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - 127.0.0.1:8006:8006
+    read_only: true
+    tmpfs:
+      # Python's tempfile needs a writable directory; nothing is stored here.
+      - /tmp
+    environment:
+      - MCP_DEPLOYMENT_MODE=login_flow_stateless
+      # Opt-in upstream (the default is nc_oauth2, below).
+      - MCP_STATELESS_UPSTREAM=login_flow_v2
+      - NEXTCLOUD_HOST=http://app:80
+      # The browser reaches Nextcloud here; Login Flow v2 login URLs use it.
+      - NEXTCLOUD_PUBLIC_URL=http://localhost:8080
+      - NEXTCLOUD_MCP_SERVER_URL=http://localhost:8006
+      - TOKEN_ENCRYPTION_KEY=${TOKEN_ENCRYPTION_KEY:?TOKEN_ENCRYPTION_KEY must be set in .env (see env.sample)}
+      # A bare client id accepts any loopback redirect URI.
+      - ALLOWED_MCP_CLIENTS=stateless-it
+      - OTEL_SERVICE_NAME=${OTEL_SERVICE_NAME:-nextcloud-mcp-stateless}
+      - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+    volumes:
+      - ./settings.toml.example:/app/settings.toml:ro
+    profiles:
+      - stateless
+
+  # The same facade over Nextcloud's built-in OAuth 2.0 clients
+  # (MCP_STATELESS_UPSTREAM=nc_oauth2). The Nextcloud client must exist before
+  # this starts; app-hooks/before-starting/28-create-stateless-oauth2-client.sh
+  # creates it from STATELESS_NC_OAUTH2_CLIENT_ID/_SECRET (both required; the
+  # server refuses to start without them, but `:?` here would break every other
+  # profile, since compose interpolates services outside the active profile too).
+  # Test with: docker compose --profile stateless up --build -d
+  mcp-stateless-oauth2:
+    build: .
+    restart: always
+    command: ["--transport", "streamable-http", "--port", "8007"]
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - 127.0.0.1:8007:8007
+    read_only: true
+    tmpfs:
+      - /tmp
+    environment:
+      - MCP_DEPLOYMENT_MODE=login_flow_stateless
+      - MCP_STATELESS_UPSTREAM=nc_oauth2
+      - NEXTCLOUD_HOST=http://app:80
+      # The browser reaches Nextcloud here; the OAuth2 authorize page uses it.
+      - NEXTCLOUD_PUBLIC_URL=http://localhost:8080
+      - NEXTCLOUD_MCP_SERVER_URL=http://localhost:8007
+      - TOKEN_ENCRYPTION_KEY=${TOKEN_ENCRYPTION_KEY:?TOKEN_ENCRYPTION_KEY must be set in .env (see env.sample)}
+      - NC_OAUTH2_CLIENT_ID=${STATELESS_NC_OAUTH2_CLIENT_ID:-}
+      - NC_OAUTH2_CLIENT_SECRET=${STATELESS_NC_OAUTH2_CLIENT_SECRET:-}
+      - ALLOWED_MCP_CLIENTS=stateless-it
+      - OTEL_SERVICE_NAME=${OTEL_SERVICE_NAME:-nextcloud-mcp-stateless-oauth2}
+      - OTEL_EXPORTER_OTLP_ENDPOINT=${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+    volumes:
+      - ./settings.toml.example:/app/settings.toml:ro
+    profiles:
+      - stateless
 
   qdrant:
     image: docker.io/qdrant/qdrant:v1.20.4@sha256:82ffd84c4e2fff9634e7d2ef1e48c17f397585e0f96e6d90362b95c89d8e6439

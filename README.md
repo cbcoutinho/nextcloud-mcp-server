@@ -108,13 +108,14 @@ Want to see another Nextcloud app supported? [Open an issue](https://github.com/
 
 ## Authentication
 
-The MCP server authenticates to Nextcloud using **app-specific passwords** (Basic Auth). Three deployment modes are supported:
+The MCP server authenticates to Nextcloud using **app-specific passwords** (Basic Auth). Four deployment modes are supported:
 
 | Mode | Best for |
 |------|----------|
 | Single-User (BasicAuth) | Personal use, development, single-user deployments |
 | Multi-User (BasicAuth pass-through) | Multi-user setups where clients send credentials via Authorization header |
 | Multi-User (Login Flow v2) | Multi-user / hosted deployments — clients authenticate to the MCP server via OAuth, and the server obtains a per-user app password from Nextcloud and uses it transparently |
+| Multi-User (stateless OAuth) | MCP hosts that store their users' OAuth tokens (e.g. LibreChat) — one-step OAuth connect, and the server keeps no database or volume; the Nextcloud credential travels encrypted inside the tokens ([docs](docs/stateless-oauth.md)) |
 
 OAuth-direct-to-Nextcloud is no longer supported (it required upstream patches to `user_oidc` that were never merged). Login Flow v2 replaces it for multi-user deployments and works with stock Nextcloud.
 
@@ -148,13 +149,14 @@ For result *ordering* — turning the fused rank score into a calibrated relevan
 
 - **[Installation](docs/installation.md)** — Docker, Compose profiles, local, VM
 - **[Configuration](docs/configuration.md)** — Environment variables, document processing, semantic search setup
-- **[Authentication](docs/authentication.md)** — Basic Auth, Login Flow v2
+- **[Authentication](docs/authentication.md)** — Basic Auth, Login Flow v2, stateless OAuth
 - **[Running the Server](docs/running.md)** — Start, manage, troubleshoot
 - **[App Documentation](docs/)** — Per-app guides (Notes, Calendar, Contacts, WebDAV, Deck, Cookbook, Tables)
 - **[Semantic Search Architecture](docs/semantic-search-architecture.md)** + **[Vector Sync UI](docs/user-guide/vector-sync-ui.md)**
 - **[Reranking](docs/reranking.md)** — cross-encoder relevance scoring (Infinity, vLLM, Cohere); no embedding gateway required
 - **[Subject access requests](docs/subject-access-requests.md)** · **[Building a page for a plugin](docs/plugin-views.md)**
 - **[Login Flow v2](docs/login-flow-v2.md)** — recommended multi-user setup (architecture, env vars, scope reference, troubleshooting)
+- **[Stateless OAuth](docs/stateless-oauth.md)** — multi-user without storage, for MCP hosts that keep the tokens (Login Flow v2 or Nextcloud OAuth 2.0 clients)
 - **[Troubleshooting](docs/troubleshooting.md)** · **[Comparison with Context Agent](docs/comparison-context-agent.md)**
 
 ## Contributing

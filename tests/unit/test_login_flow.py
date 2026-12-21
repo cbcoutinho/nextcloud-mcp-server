@@ -281,3 +281,25 @@ async def test_rewrite_url_origin_noop_when_same():
     url = "https://cloud.example.com/login/v2/poll"
     result = rewrite_url_origin(url, "https://cloud.example.com")
     assert result == url
+
+
+@pytest.mark.parametrize("status_code", [429, 500, 503])
+async def test_poll_nextcloud_hiccup_is_unavailable_not_expired(
+    flow_client, status_code
+):
+    """Throttling or a 5xx says nothing about the flow; callers retry."""
+    mock_client = AsyncMock()
+    mock_client.post.return_value = _mock_response(status_code, {})
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=False)
+
+    with patch(
+        "nextcloud_mcp_server.auth.login_flow.nextcloud_httpx_client",
+        return_value=mock_client,
+    ):
+        result = await flow_client.poll(
+            poll_endpoint="https://cloud.example.com/login/v2/poll",
+            poll_token="tok",
+        )
+
+    assert result.status == "unavailable"

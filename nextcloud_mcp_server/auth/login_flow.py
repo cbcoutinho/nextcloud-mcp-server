@@ -50,7 +50,10 @@ class LoginFlowInitResponse(BaseModel):
 class LoginFlowPollResult(BaseModel):
     """Result of polling Login Flow v2."""
 
-    status: str = Field(description="Flow status: 'pending', 'completed', or 'expired'")
+    status: str = Field(
+        description="Flow status: 'pending', 'completed', 'expired', or "
+        "'unavailable' (Nextcloud answered 429 or 5xx; poll again later)"
+    )
     server: str | None = Field(None, description="Nextcloud server URL (on completion)")
     login_name: str | None = Field(
         None, description="Nextcloud login name (on completion)"
@@ -177,6 +180,7 @@ class LoginFlowV2Client:
         initiate response. Nextcloud returns:
         - 200 with credentials when the user completes login
         - 404 when still pending
+        - 429/5xx while Nextcloud is throttling or down (``unavailable``)
         - Other errors for expired/invalid flows
 
         Args:
@@ -216,6 +220,14 @@ class LoginFlowV2Client:
         if response.status_code == 404:
             logger.debug("Login Flow v2 still pending")
             return LoginFlowPollResult(status="pending")
+
+        if response.status_code == 429 or response.status_code >= 500:
+            # Nextcloud is throttling or down; the flow itself may well be fine.
+            logger.warning(
+                "Login Flow v2 poll: Nextcloud answered HTTP %s, retry later",
+                response.status_code,
+            )
+            return LoginFlowPollResult(status="unavailable")
 
         # Any other status indicates the flow has expired or is invalid
         logger.warning(
