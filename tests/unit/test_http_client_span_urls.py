@@ -8,7 +8,7 @@ transport, so no server is needed.
 
 from __future__ import annotations
 
-import httpx
+import httpx  # noqa: TID251 -- the legacy client is instrumented too (qdrant, huggingface)
 import httpx2
 import pytest
 from opentelemetry.instrumentation.httpx import (

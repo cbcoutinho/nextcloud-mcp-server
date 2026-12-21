@@ -1,12 +1,12 @@
 """The file descriptor (C5) and the one URL sanitiser (C4, C0.4, C0.5)."""
 
 import pytest
-
 from nextcloud_client.log_safety import (
     describe_file,
     sanitize_url,
     sanitize_url_path,
 )
+
 from tests.unit._leak_patterns import assert_no_leak
 
 pytestmark = pytest.mark.unit
