@@ -247,7 +247,10 @@ def initialize_document_processors():
                 progress_interval=unst_config.get("progress_interval", 10),
             )
             registry.register(processor, priority=10)
-            logger.info("Registered Unstructured processor: %s", unst_config["api_url"])
+            logger.info(
+                "Registered Unstructured processor: %s",
+                sanitize_url(unst_config["api_url"]),
+            )
             registered_count += 1
         except Exception as e:
             logger.warning("Failed to register Unstructured processor: %s", e)
@@ -293,7 +296,7 @@ def initialize_document_processors():
             logger.info(
                 "Registered Custom processor '%s': %s",
                 custom_config["name"],
-                custom_config["api_url"],
+                sanitize_url(custom_config["api_url"]),
             )
             registered_count += 1
         except Exception as e:
@@ -319,7 +322,10 @@ def initialize_document_processors():
                 progress_interval=docling_config.get("progress_interval", 10),
             )
             registry.register(processor, priority=20)  # Above unstructured (10)
-            logger.info("Registered Docling processor: %s", docling_config["api_url"])
+            logger.info(
+                "Registered Docling processor: %s",
+                sanitize_url(docling_config["api_url"]),
+            )
             registered_count += 1
         except Exception as e:
             logger.warning("Failed to register Docling processor: %s", e)

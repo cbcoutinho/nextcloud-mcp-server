@@ -608,8 +608,7 @@ async def _discover_tagged_files(
         f["_index_mode"] = payload_keys.INDEX_MODE_HYBRID
         logger.debug(
             "Scanned file %s carries the hybrid tag %r -> index_mode=%s",
-            f.get("path"),
-            f.get("id"),
+            describe_file(f.get("id"), f.get("path")),
             settings.vector_sync_tag,
             payload_keys.INDEX_MODE_HYBRID,
         )
@@ -633,10 +632,9 @@ async def _discover_tagged_files(
         if str(f["id"]) in hybrid_ids:
             # File carries both tags: hybrid wins (superset of keyword).
             logger.debug(
-                "Scanned file %s (ID: %s) carries both the hybrid tag %r and the "
+                "Scanned file %s carries both the hybrid tag %r and the "
                 "keyword-only tag %r; hybrid precedence -> index_mode=%s",
-                f.get("path"),
-                f.get("id"),
+                describe_file(f.get("id"), f.get("path")),
                 settings.vector_sync_tag,
                 keyword_tag,
                 payload_keys.INDEX_MODE_HYBRID,
@@ -644,9 +642,8 @@ async def _discover_tagged_files(
             continue
         f["_index_mode"] = payload_keys.INDEX_MODE_KEYWORD
         logger.debug(
-            "Scanned file %s (ID: %s) carries the keyword-only tag %r -> index_mode=%s",
-            f.get("path"),
-            f.get("id"),
+            "Scanned file %s carries the keyword-only tag %r -> index_mode=%s",
+            describe_file(f.get("id"), f.get("path")),
             keyword_tag,
             payload_keys.INDEX_MODE_KEYWORD,
         )
@@ -1394,7 +1391,7 @@ async def scan_user_documents(
                     )
                 except Exception as exc:  # noqa: BLE001 — display-only; next scan retries
                     logger.debug(
-                        "Per-user path upsert failed for file %s (ID: %s) (%s); "
+                        "Per-user path upsert failed for file %s (%s); "
                         "next scan retries",
                         describe_file(file_id, file_path),
                         exc,

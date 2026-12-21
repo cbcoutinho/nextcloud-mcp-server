@@ -18,6 +18,7 @@ from typing import Annotated, Any, Literal
 from mcp.server.apps import ResourceCsp
 from mcp.server.mcpserver import Context
 from mcp.types import CallToolResult, TextContent
+from nextcloud_client.log_safety import describe_file
 from nextcloud_client.webdav import normalize_etag
 from pydantic import Field
 from qdrant_client.models import FieldCondition, Filter, MatchValue, Range
@@ -134,7 +135,10 @@ async def open_document(
     client, row = await _resolve(ctx, file_id)
     info = await client.webdav.get_file_info(row["path"])
     if not info:
-        logger.warning("No file info for %s; opening without an etag", row["path"])
+        logger.warning(
+            "No file info for %s; opening without an etag",
+            describe_file(file_id, row["path"]),
+        )
     etag = normalize_etag((info or {}).get("etag"))
     focus = chunk_index
     if focus is None and chunk_start is not None and chunk_end is not None:
