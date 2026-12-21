@@ -5,6 +5,13 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.274.8 (2026-12-21)
+
+### Refactor
+
+- **auth**: use params fields directly in validate_authorization_request
+- **auth**: return AuthorizationRequest from _authorization_params
+
 ## v0.274.7 (2026-12-21)
 
 ### Refactor
