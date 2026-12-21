@@ -122,9 +122,9 @@ NEXTCLOUD_PUBLIC_ISSUER_URL=https://your.nextcloud.instance.com
 | `NEXTCLOUD_OIDC_CLIENT_SECRET` | ✅ Strongly recommended | OIDC client secret paired with `NEXTCLOUD_OIDC_CLIENT_ID`. |
 | `ENABLE_DCR` | Optional (default `false`) | Lets MCP clients register themselves through the server's `/oauth/register` (RFC 7591), which forwards to the IdP's registration endpoint. Off, only `ALLOWED_MCP_CLIENTS` entries and CIMD clients can sign in, and the AS metadata advertises no `registration_endpoint` unless a static client exists. Turn it on for clients such as Claude Code that register on first connect. Unrelated to the server's own relying-party DCR fallback above. |
 | `OIDC_DISCOVERY_URL` | Optional | Override the IdP discovery URL. Defaults to `${NEXTCLOUD_HOST}/.well-known/openid-configuration` (Nextcloud's built-in OIDC). Set to a Keycloak realm or AWS Cognito user-pool discovery URL to use an external IdP. |
-| `OIDC_DISCOVERY_MAX_ATTEMPTS` | Optional (default `10`) | Number of attempts for the OIDC discovery fetch performed at startup. Discovery is retried on transport errors (e.g. connect timeouts) and 5xx responses with capped exponential backoff + jitter, so a cold-start network race (e.g. Cilium egress programming) doesn't crashloop the server. `4xx` responses (real misconfiguration) fail immediately. Set to `1` to restore fail-fast-on-first-error behavior. |
-| `OIDC_DISCOVERY_BACKOFF_BASE` | Optional (default `1.0`) | Base delay in seconds for the first discovery retry; subsequent retries grow exponentially (`base * 2**n`) with full jitter. |
-| `OIDC_DISCOVERY_BACKOFF_MAX` | Optional (default `15.0`) | Per-retry cap in seconds for the discovery backoff. With the defaults, worst-case startup blocks on the order of ~90s of backoff (`1+2+4+8+15×5`) **plus** the per-attempt connect timeouts (~5s each on the LOGIN_FLOW path, 30s on the hybrid multi-user-basic path) before a persistently-down IdP finally exits — size your k8s `startupProbe`/`livenessProbe` accordingly. |
+| `OIDC_DISCOVERY_MAX_ATTEMPTS` | Optional (default `10`) | Number of attempts in the *foreground burst* of startup OIDC discovery, before the server starts serving. Transport errors (e.g. connect timeouts), 5xx responses and malformed bodies are retried with capped exponential backoff + full jitter. When the burst is spent on such failures the server **does not exit**: it starts, the routes that need OAuth answer `503` with `Retry-After: 30`, and discovery continues in the background without a retry limit until it succeeds (see [Starting while Nextcloud or the IdP is down](#starting-while-nextcloud-or-the-idp-is-down)). A `4xx` during the burst (real misconfiguration) still fails startup immediately in LOGIN_FLOW mode. |
+| `OIDC_DISCOVERY_BACKOFF_BASE` | Optional (default `1.0`) | Base delay in seconds for the first discovery retry; subsequent retries grow exponentially (`base * 2**n`) with full jitter. Applies to the foreground burst and to the background loop. |
+| `OIDC_DISCOVERY_BACKOFF_MAX` | Optional (default `15.0`) | Per-retry cap in seconds for the discovery backoff, in the foreground burst and in the background loop. With the defaults the burst blocks startup for at most ~90s of backoff (`1+2+4+8+15×5`) plus the per-attempt timeouts; after that the server serves and keeps retrying every ≤15s. |
 
 > **⚠️ Use a static OIDC client with Nextcloud's built-in `oidc` app.** If you
 > don't set `NEXTCLOUD_OIDC_CLIENT_ID` / `NEXTCLOUD_OIDC_CLIENT_SECRET`, the MCP
@@ -139,6 +139,61 @@ NEXTCLOUD_PUBLIC_ISSUER_URL=https://your.nextcloud.instance.com
 > [issue #907](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/907).
 
 See [Login Flow v2](login-flow-v2.md) for full setup, scope reference, and troubleshooting.
+
+### Starting while Nextcloud or the IdP is down
+
+OIDC discovery runs at startup in LOGIN_FLOW mode (Nextcloud OIDC or an
+external IdP) and in the multi-user BasicAuth hybrid (semantic search with
+background operations). A Nextcloud or IdP outage no longer stops the server
+from starting:
+
+1. **Foreground burst.** Before the server serves, discovery is tried up to
+   `OIDC_DISCOVERY_MAX_ATTEMPTS` times with the backoff above. When it
+   succeeds, setup completes before the first request, as before.
+2. **Hand-off.** When every burst attempt failed transiently (transport error,
+   timeout, 5xx, malformed body), the server starts anyway and serves
+   `/health/live` and `/health/ready`. Discovery continues in a background task
+   with the same backoff and no retry limit. Once it succeeds, setup completes
+   in place (token verifier, client registration, OAuth routes, background
+   sync); no restart is needed.
+3. **While pending**, every route that needs OAuth answers `503` with
+   `Retry-After: 30` and a JSON body
+   `{"error": "oidc_setup_pending", ...}`: the MCP endpoint (LOGIN_FLOW only),
+   `/oauth/*`, `/.well-known/oauth-authorization-server`,
+   `/.well-known/oauth-protected-resource[/mcp]` (also when
+   `NEXTCLOUD_PUBLIC_ISSUER_URL` is set), the browser app `/app` (LOGIN_FLOW
+   only), and the bearer-authenticated `/api/v1/*` routes. `/health/*`,
+   `/api/v1/status` and `/api/v1/vector-sync/status` are not affected. In the
+   hybrid, BasicAuth MCP operations keep being served.
+
+**Which errors fail fast.** Only a `4xx`, or a configuration problem in the
+document (a missing `issuer` or `userinfo_endpoint`, no client credentials and
+no DCR), found *during the foreground burst in LOGIN_FLOW mode* ends startup.
+After the hand-off the same errors are logged at error level, reported as
+`error`, and retried; a later success still completes setup. The hybrid never
+ends startup over discovery.
+
+**`/health/ready`** keeps answering `200` (it does not gate on Nextcloud, see
+Deck #302) and reports
+`checks.oidc_discovery` as `pending: <last transient cause>`,
+`error: <HTTP status and URL, or the configuration problem>`, `ok`, or
+`not_applicable` in modes without startup discovery. The Prometheus gauge
+`mcp_oidc_discovery_state{state="pending|ok|error|not_applicable"}` is 1 on the
+current state and 0 on the others.
+
+**Log lines to expect:**
+
+- `OIDC discovery attempt N failed: HTTP 503 from <url>; retrying in Xs`
+  (warning), one per failed attempt;
+- `OIDC setup failed (attempt N): HTTP 404 from <url>; retrying in Xs`
+  (error), for a 4xx or configuration problem after the hand-off;
+- `OIDC setup pending: retrying <url> in the background; ...` (warning), once
+  at the hand-off;
+- `OIDC setup completed after N attempts` (info), once, when it succeeds after
+  a failure.
+
+No `startupProbe` or longer `livenessProbe` is needed for discovery: the
+process stays up and live while it retries.
 
 ---
 
