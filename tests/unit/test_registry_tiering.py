@@ -889,6 +889,7 @@ def test_classification_scores_logged_only_for_non_fast_verdicts(caplog):
 
     assert classify("x").recommended_tier == "ocr"  # near-empty page
     (msg,) = [m for m in caplog.messages if m.startswith("Classified")]
-    assert "a.pdf as ocr" in msg
+    assert "file_id=none ext=pdf as ocr" in msg
+    assert "a.pdf" not in msg
     assert "mean_text_quality=" in msg
     assert "ocr_page_fraction=1.0" in msg

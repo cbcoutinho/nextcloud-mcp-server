@@ -8,6 +8,7 @@ from typing import Any, Optional
 
 import anyio
 import httpx2
+from nextcloud_client.log_safety import sanitize_url
 
 from nextcloud_mcp_server.user_agent import service_httpx_client
 
@@ -71,7 +72,7 @@ class UnstructuredProcessor(DocumentProcessor):
 
         logger.info(
             "Initialized UnstructuredProcessor: %s, strategy=%s, languages=%s, progress_interval=%ss",
-            api_url,
+            sanitize_url(api_url),
             default_strategy,
             self.default_languages,
             progress_interval,

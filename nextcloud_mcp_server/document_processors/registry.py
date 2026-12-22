@@ -6,6 +6,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+from nextcloud_client.log_safety import describe_file
+
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.document_source import DocumentSource
 from nextcloud_mcp_server.observability.metrics import (
@@ -101,7 +103,7 @@ def _log_escalation_verdict(
     logger.info(
         "Classified %s as %s: mean_text_quality=%s ocr_page_fraction=%s "
         "mean_control_ratio=%s flags=%s pages=%s",
-        filename or "<bytes>",
+        describe_file(None, filename),
         classification.recommended_tier,
         classification.mean_text_quality,
         classification.ocr_page_fraction,
@@ -500,7 +502,7 @@ class ProcessorRegistry:
             logger.debug(
                 "No structured processor registered; %s falls through to the "
                 "OCR gate (recommended_tier=%s)",
-                filename or "<bytes>",
+                describe_file(None, filename),
                 classification.recommended_tier,
             )
             return
@@ -513,7 +515,7 @@ class ProcessorRegistry:
         record_document_escalation("fast", "structured", reason)
         logger.info(
             "Escalating %s fast->structured (reason=%s)",
-            filename or "<bytes>",
+            describe_file(None, filename),
             reason,
         )
         structured_result = await run(structured, True)
@@ -525,7 +527,7 @@ class ProcessorRegistry:
         logger.warning(
             "structured escalation did not succeed for %s (%s); keeping "
             "the tier-1 result (OCR not attempted)",
-            filename or "<bytes>",
+            describe_file(None, filename),
             structured_result.metadata.get("parse_failed_reason", "error"),
         )
 
@@ -575,7 +577,7 @@ class ProcessorRegistry:
         record_document_escalation("fast", "structured", "markdown_requested")
         logger.info(
             "Escalating %s fast->structured (reason=markdown_requested)",
-            filename or "<bytes>",
+            describe_file(None, filename),
         )
         markdown_result = await run(structured, True)
         if markdown_result.success:
@@ -587,7 +589,7 @@ class ProcessorRegistry:
         state.result.metadata["markdown_skipped_reason"] = "parse_failed"
         logger.warning(
             "markdown promotion did not succeed for %s (%s); keeping the tier-1 text",
-            filename or "<bytes>",
+            describe_file(None, filename),
             markdown_result.metadata.get("parse_failed_reason", "error"),
         )
 
@@ -673,7 +675,7 @@ class ProcessorRegistry:
         record_document_escalation(state.from_tier, ocr_tier, reason)
         logger.info(
             "Escalating %s %s->%s (reason=%s)",
-            filename or "<bytes>",
+            describe_file(None, filename),
             state.from_tier,
             ocr_tier,
             reason,
@@ -693,7 +695,7 @@ class ProcessorRegistry:
             "OCR escalation to %s did not succeed for %s (%s); keeping the "
             "tier-1 result",
             ocr_tier,
-            filename or "<bytes>",
+            describe_file(None, filename),
             ocr_result.metadata.get("parse_failed_reason", "error"),
         )
         return result
@@ -720,7 +722,7 @@ class ProcessorRegistry:
             size_mb = size_bytes / (1024 * 1024)
             logger.warning(
                 "Document %s is %.1f MB (> %.1f MB cap); failing fast as oversize",
-                filename or "<bytes>",
+                describe_file(None, filename),
                 size_mb,
                 max_size_mb,
             )
@@ -802,7 +804,7 @@ class ProcessorRegistry:
                     # OCR-enabled tenant is visible at LOG_LEVEL=INFO.
                     logger.warning(
                         "Scan detection failed for %s; using text-only signals",
-                        filename or "<bytes>",
+                        describe_file(None, filename),
                     )
             classification = classify_from_text(
                 result.text,
@@ -816,7 +818,7 @@ class ProcessorRegistry:
         except Exception:
             logger.warning(
                 "Tier-0 classification failed for %s",
-                filename or "<bytes>",
+                describe_file(None, filename),
                 exc_info=True,
             )
             return None
@@ -1200,7 +1202,7 @@ class ProcessorRegistry:
                 # records the exception itself via record_exception=True.
                 logger.warning(
                     "Parse failed for %s with '%s' after %.2fs",
-                    filename or "<bytes>",
+                    describe_file((options or {}).get("doc_id"), filename),
                     processor.name,
                     duration,
                     extra={
@@ -1249,7 +1251,7 @@ class ProcessorRegistry:
 
             logger.info(
                 "Parsed %s with '%s': %s pages, %s chars in %.2fs",
-                filename or "<bytes>",
+                describe_file((options or {}).get("doc_id"), filename),
                 processor.name,
                 pages,
                 chars,

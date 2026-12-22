@@ -149,7 +149,9 @@ def _media_pictures(content: bytes) -> list[Picture]:
             except Exception as exc:  # noqa: BLE001
                 # An unreadable image (or an EMF Pillow cannot size) costs
                 # this picture only.
-                logger.debug("Skipping unreadable xlsx picture %s: %s", name, exc)
+                logger.debug(
+                    "Skipping unreadable xlsx picture (%s): %s", content_type, exc
+                )
                 continue
             picture = picture_if_eligible(content_type, size, blob)
             if picture is not None:

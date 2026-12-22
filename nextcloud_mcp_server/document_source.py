@@ -123,8 +123,11 @@ class SpooledDocumentSource:
         """Remove the spool file. Safe to call repeatedly."""
         try:
             self.spool_path.unlink(missing_ok=True)
-        except OSError:  # pragma: no cover - best effort
-            logger.warning("Could not remove spool file %s", self.spool_path)
+        except OSError as exc:  # pragma: no cover - best effort
+            # The spool path is server-made, but keep paths out of logs anyway.
+            logger.warning(
+                "Could not remove an ingest spool file: %s", type(exc).__name__
+            )
 
 
 @dataclass
