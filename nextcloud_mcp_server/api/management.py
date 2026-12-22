@@ -171,8 +171,8 @@ async def validate_token_and_get_user(
 ) -> tuple[str, dict[str, Any]]:
     """Validate OAuth bearer token and extract user ID.
 
-    Uses verify_token_for_management_api which accepts any valid Nextcloud OIDC
-    token (not just MCP-audience tokens). This is needed because Astrolabe
+    Uses verify_token_for_management_api which accepts tokens of the clients in
+    ALLOWED_MGMT_CLIENT (not just MCP-audience tokens). This is needed because Astrolabe
     (NC PHP app) uses its own OAuth client, separate from MCP server's client.
 
     Security Model:
@@ -205,8 +205,8 @@ async def validate_token_and_get_user(
     token_verifier = request.app.state.oauth_context["token_verifier"]
 
     # Validate token for management API (handles both JWT and opaque tokens)
-    # Uses verify_token_for_management_api which accepts any valid Nextcloud token
-    # without requiring MCP audience - needed for Astrolabe integration (ADR-018)
+    # Uses verify_token_for_management_api which accepts tokens of the
+    # ALLOWED_MGMT_CLIENT clients without requiring MCP audience - needed for Astrolabe integration (ADR-018)
     access_token = await token_verifier.verify_token_for_management_api(token)
 
     if not access_token:

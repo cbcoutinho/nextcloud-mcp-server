@@ -498,6 +498,12 @@ The MCP server can issue or accept either JWT or opaque access tokens depending 
 
 JWTs are preferred for production because validation is local and stateless. Opaque tokens are useful when you need server-side revocation without JWT blocklist infrastructure.
 
+**Astrolabe's OIDC client should issue JWT access tokens.** The management API (`/api/v1/*`) accepts an opaque token only when introspection confirms it, and the Nextcloud `oidc` app reports another client's opaque token as inactive. Earlier versions accepted those tokens without checking `ALLOWED_MGMT_CLIENT`. If Astrolabe gets `401` responses after an upgrade, and the server logs show `introspect` rejections with reason `inactive`, set the client's access token type to JWT. With the Nextcloud `oidc` app, this makes JWT the default for new clients:
+
+```bash
+php occ config:app:set oidc default_token_type --value='jwt'
+```
+
 ## Troubleshooting
 
 ### "Access forbidden" after the connection worked for a while

@@ -198,7 +198,7 @@ oauth_token_validations_total = Counter(
     # UnifiedTokenVerifier._OUR_FAULT_REASONS (which decides `result`) and
     # docs/observability.md (which carries the alert queries). Do not re-list
     # them in docstrings: a third copy drifted out of sync inside a single PR.
-    # method: jwt | introspect | userinfo | allowlist | unknown
+    # method: jwt | introspect | allowlist | unknown
     # result: valid | invalid (caller's token) | error (ours) — derived from
     #         reason in _reject(), never set independently
     # reason: none (valid) | expired | inactive | bad_signature | bad_issuer

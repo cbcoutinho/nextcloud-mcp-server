@@ -99,10 +99,6 @@ class TestSetupOAuthConfigForMultiUserBasic:
             hybrid_auth_settings.introspection_uri
             == "https://nextcloud.example.com/apps/oidc/introspect"
         )
-        assert (
-            hybrid_auth_settings.userinfo_uri
-            == "https://nextcloud.example.com/apps/oidc/userinfo"
-        )
 
         # Verify token verifier was created
         assert verifier is not None
@@ -196,10 +192,6 @@ class TestSetupOAuthConfigForMultiUserBasic:
         assert (
             hybrid_auth_settings.introspection_uri
             == oidc_discovery_response["introspection_endpoint"]
-        )
-        assert (
-            hybrid_auth_settings.userinfo_uri
-            == oidc_discovery_response["userinfo_endpoint"]
         )
 
         # Verify issuer is used directly for JWT validation

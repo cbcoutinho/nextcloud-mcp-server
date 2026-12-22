@@ -102,7 +102,7 @@ most consequential changes are silent — see the alerts below.
   rejection ends the MCP session and forces the user to re-authenticate, so
   `reason` and `client_id` are what turn a bare failure count into an
   actionable one.
-  - `method`: `jwt` | `introspect` | `userinfo` | `allowlist` | `unknown`
+  - `method`: `jwt` | `introspect` | `allowlist` | `unknown`
   - `result`: `valid` | `invalid` (the caller's token) | `error` (ours).
     Derived from `reason`, not set independently, so the two cannot drift.
   - `reason`: `expired`, `inactive`, `bad_signature`, `bad_issuer`,

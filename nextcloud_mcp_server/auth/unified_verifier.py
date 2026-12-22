@@ -79,17 +79,6 @@ class UnifiedTokenVerifier(TokenVerifier):
             self.introspection_uri = settings.introspection_uri
             logger.info("Token introspection enabled: %s", self.introspection_uri)
 
-        # Userinfo fallback (for opaque tokens minted for a *different* OIDC
-        # client, e.g. Astrolabe, which the Nextcloud oidc app's introspection
-        # endpoint reports inactive cross-client). A 200 from userinfo proves
-        # the bearer is a live token for its user regardless of issuing client.
-        self.userinfo_uri: str | None = None
-        if hasattr(settings, "userinfo_uri") and settings.userinfo_uri:
-            self.userinfo_uri = settings.userinfo_uri
-            logger.info(
-                "Userinfo token validation fallback enabled: %s", self.userinfo_uri
-            )
-
         # Build list of valid issuers (internal + public may differ in Docker)
         # AS proxy obtains tokens via internal URL (e.g. http://app:80), while
         # NEXTCLOUD_PUBLIC_ISSUER_URL is the browser-facing URL (e.g. http://localhost:8080)
@@ -104,10 +93,8 @@ class UnifiedTokenVerifier(TokenVerifier):
         # Token cache: token_hash -> (userinfo, expiry_timestamp)
         self._token_cache: dict[str, tuple[dict[str, Any], float]] = {}
         self.cache_ttl = 3600  # 1 hour default
-        # Userinfo responses carry no token `exp`, so userinfo-validated opaque
-        # tokens fall back to a TTL here. Keep it short: a revoked/expired token
-        # is still honored from cache until this window elapses (no exp to gate).
-        self.userinfo_cache_ttl = 300  # 5 minutes
+        # How long to trust an identity when Nextcloud could not confirm the UID.
+        self.unresolved_uid_cache_ttl = 300  # 5 minutes
 
         # NOTE: ALLOWED_MCP_CLIENTS and ALLOWED_MGMT_CLIENT are currently separate
         # env vars to keep the MCP-route and management-API auth surfaces
@@ -117,20 +104,10 @@ class UnifiedTokenVerifier(TokenVerifier):
             split_csv(cfg("ALLOWED_MGMT_CLIENT", ""))
         )
         if not self._allowed_mgmt_clients:
-            if self.userinfo_uri:
-                # An empty allowlist is NOT a kill switch when userinfo is
-                # configured: opaque tokens validated via the userinfo fallback
-                # bypass ALLOWED_MGMT_CLIENT (per-user authz still applies).
-                logger.warning(
-                    "ALLOWED_MGMT_CLIENT is unset: JWT/introspection management "
-                    "tokens will be rejected, but opaque tokens may still be "
-                    "accepted via the userinfo fallback."
-                )
-            else:
-                logger.warning(
-                    "ALLOWED_MGMT_CLIENT is unset or empty: management API will "
-                    "reject all requests until configured."
-                )
+            logger.warning(
+                "ALLOWED_MGMT_CLIENT is unset or empty: management API will "
+                "reject all requests until configured."
+            )
         else:
             logger.info(
                 "Management API allowlist: %s", sorted(self._allowed_mgmt_clients)
@@ -187,12 +164,10 @@ class UnifiedTokenVerifier(TokenVerifier):
            - Verifies token signature against Nextcloud's JWKS (cryptographic proof)
            - Verifies token is not expired
            - Extracts user identity from validated token claims
-           - NOTE: for opaque cross-client tokens (e.g. Astrolabe) that
-             introspection reports inactive, authentication falls back to the
-             userinfo endpoint — a live IdP liveness check (200 + ``sub``)
-             rather than local JWKS/expiry verification. Such tokens are stamped
-             ``_auth_via_userinfo`` and bypass the client allowlist (step 4);
-             per-user authorization (step 2) remains the security gate.
+           - Opaque tokens are checked by introspection instead. One it does not
+             confirm is rejected: no other endpoint says which client a token
+             was issued to, so ALLOWED_MGMT_CLIENT could not be applied
+           - Requires the token's client to be in ALLOWED_MGMT_CLIENT
 
         2. **Authorization layer** (management API endpoints):
            - EVERY endpoint verifies: token user == requested_resource_owner,
@@ -248,36 +223,6 @@ class UnifiedTokenVerifier(TokenVerifier):
 
         if access_token is None:
             return None
-
-        # Opaque tokens validated via the userinfo fallback carry no verifiable
-        # client_id, so the ALLOWED_MGMT_CLIENT allowlist cannot apply. Such
-        # tokens are stamped with ``_auth_via_userinfo`` in the cache; for them
-        # we rely on the per-user authorization every management endpoint
-        # enforces (token sub == requested resource owner).
-        # Recover the via-userinfo flag from the cache entry. On a cache miss
-        # this is the entry _verify_without_audience_check just wrote (no await
-        # between that write and this read, so it is always present); on a cache
-        # hit it was written by an earlier call.
-        cached_entry = self._token_cache.get(cache_key)
-        via_userinfo = bool(cached_entry and cached_entry[0].get("_auth_via_userinfo"))
-        if via_userinfo:
-            # Warn once on fresh validation; subsequent cache-hit re-validations
-            # (frequent Astrolabe polling) log at DEBUG to avoid flooding.
-            if from_cache:
-                logger.debug(
-                    "Opaque token (userinfo-validated) served from cache for "
-                    "user %s; allowlist not enforced",
-                    access_token.resource,
-                )
-            else:
-                logger.warning(
-                    "Opaque token validated via userinfo endpoint; "
-                    "ALLOWED_MGMT_CLIENT allowlist not enforced for user %s "
-                    "(per-user authorization applies)",
-                    access_token.resource,
-                )
-            self._record_mgmt_grant(outcome, from_cache, access_token.client_id)
-            return access_token
 
         # Enforce ALLOWED_MGMT_CLIENT allowlist (fail-closed when unset)
         token_client_id = access_token.client_id
@@ -446,38 +391,13 @@ class UnifiedTokenVerifier(TokenVerifier):
                 if not payload:
                     return self._reject_chain(chain, token)
             else:
-                # Opaque token: try introspection first (only when configured),
-                # then fall back to userinfo. userinfo validates opaque tokens
-                # minted for a *different* OIDC client (e.g. Astrolabe) that
-                # introspection reports inactive cross-client.
-                payload = None
-                if self.introspection_uri:
-                    validation_method = "introspect"
-                    payload = await self._introspect_token(token, chain=chain)
-
-                # Fall through to userinfo when introspection is unconfigured or
-                # returned None. NOTE: _introspect_token returns None for BOTH an
-                # active=false response (the nx101294 cross-client case we must
-                # handle) AND a network/timeout error — both reach userinfo here.
-                # That is safe: userinfo is itself an authoritative live check (a
-                # revoked/invalid token gets a 401), so a flapping introspection
-                # endpoint cannot cause an invalid token to be accepted.
-                if payload is None and self.userinfo_uri:
-                    # Set validation_method first so a userinfo exception caught
-                    # by the outer handler is attributed correctly.
-                    validation_method = "userinfo"
-                    payload = await self._validate_via_userinfo(token, chain=chain)
-                    if not payload:
-                        return self._reject_chain(chain, token)
-
-                if payload is None:
-                    if not self.introspection_uri and not self.userinfo_uri:
-                        # Nothing was even attempted: an opaque token arrived and
-                        # this server has no way to validate one. That is the
-                        # management-API twin of the quiet `jwks_client is None`
-                        # branch this PR started from, and it was quieter still —
-                        # not DEBUG, nothing at all.
-                        return self._reject("unknown", "not_configured", token)
+                # Opaque token: introspection is the only check that also names
+                # the client, which the ALLOWED_MGMT_CLIENT check needs.
+                if not self.introspection_uri:
+                    return self._reject("unknown", "not_configured", token)
+                validation_method = "introspect"
+                payload = await self._introspect_token(token, chain=chain)
+                if not payload:
                     return self._reject_chain(chain, token)
 
             # Both branches above either set a populated payload or have already
@@ -492,14 +412,10 @@ class UnifiedTokenVerifier(TokenVerifier):
             # Same canonical-UID resolution as the MCP-audience path (#1326).
             resolved_username = await self._resolve_canonical_uid(token, payload)
 
-            # Cache and return the token. via_userinfo is derived from how we
-            # actually validated — never from a payload claim (see
-            # _create_access_token_with_cache_key).
             access_token = self._create_access_token_with_cache_key(
                 token,
                 payload,
                 cache_key,
-                via_userinfo=(validation_method == "userinfo"),
                 resolved_username=resolved_username,
                 uid_resolved=resolved_username is not None,
             )
@@ -739,10 +655,9 @@ class UnifiedTokenVerifier(TokenVerifier):
     ) -> None:
         """Record a rejection, or defer it when a fallback may still succeed.
 
-        A verifier that falls back — JWT then introspection, introspection then
-        userinfo — asks two validators about one token. Each failing stage used
-        to record and log independently, so a single expired token produced two
-        metric increments and two WARNINGs. That is the *same* "two breadcrumbs
+        A verifier that falls back — JWT then introspection — asks two validators
+        about one token. Each failing stage used to record and log independently,
+        so a single expired token produced two metric increments and two WARNINGs. That is the *same* "two breadcrumbs
         to correlate" problem this work set out to remove, rebuilt one layer up
         and made louder by promoting the lines to WARNING.
 
@@ -866,8 +781,8 @@ class UnifiedTokenVerifier(TokenVerifier):
             # or unreachable. Nothing is wrong with the caller's token. This is
             # NOT an InvalidTokenError subclass, so without an explicit clause
             # it lands in the generic handler as "unknown", and a JWKS outage
-            # reads differently from the introspection and userinfo outages it
-            # is the exact peer of.
+            # reads differently from the introspection outage it is the
+            # exact peer of.
             return self._note(chain, "jwt", "network_error", token, str(e))
         except Exception as e:
             return self._note(chain, "jwt", "unknown", token, str(e))
@@ -952,94 +867,6 @@ class UnifiedTokenVerifier(TokenVerifier):
         except Exception as e:
             return self._note(chain, "introspect", "unknown", token, str(e))
 
-    async def _validate_via_userinfo(
-        self, token: str, chain: list[tuple[str, str, str | None]] | None = None
-    ) -> dict[str, Any] | None:
-        """Validate an opaque token by calling the OIDC userinfo endpoint.
-
-        Fallback for opaque access tokens that the Nextcloud ``oidc`` app's
-        introspection endpoint reports ``active=false`` cross-client (i.e.
-        tokens minted for a *different* client such as Astrolabe). A 200 from
-        userinfo with a ``sub`` claim proves the bearer is a valid, unexpired
-        token for that user.
-
-        Unlike introspection, userinfo returns neither ``client_id`` nor
-        ``scope``. The caller signals this path via the ``via_userinfo`` argument
-        to :meth:`_create_access_token_with_cache_key` (never inferred from a
-        payload claim, so a malicious IdP response cannot forge it), and the
-        management-API allowlist is relaxed for it (authorization is still
-        enforced per-user by every management endpoint).
-
-        Caution: userinfo-validated tokens carry **empty scopes**. Callers must
-        not gate management endpoints on scopes for this path (e.g. a future
-        ``@require_scopes``) or they would silently reject valid cross-client
-        tokens; the per-user ``sub`` check is the authorization gate.
-
-        Security note — bounded staleness: userinfo carries no token ``exp``, so
-        a validated token is cached for ``userinfo_cache_ttl`` (5 min) rather
-        than the 1-hour default. A revoked/expired opaque token may therefore be
-        honored from cache for up to that window before re-validation.
-
-        Args:
-            token: Bearer token to validate.
-
-        Returns:
-            Userinfo claims if valid, else None.
-        """
-        # Defensive: the management-API caller already gates on
-        # self.userinfo_uri before invoking this, but the guard keeps the method
-        # safe to call directly (e.g. in unit tests).
-        if not self.userinfo_uri:
-            return self._note(chain, "userinfo", "not_configured", token)
-
-        # userinfo_uri comes from the OIDC discovery document (admin-configured),
-        # not from user input — but guard the scheme anyway to satisfy SSRF
-        # scanners and to fail fast on a misconfigured endpoint.
-        if not self.userinfo_uri.startswith(("https://", "http://")):
-            return self._note(
-                chain,
-                "userinfo",
-                "not_configured",
-                token,
-                f"refusing non-HTTP userinfo_uri: {self.userinfo_uri}",
-            )
-
-        try:
-            response = await self.http_client.get(
-                self.userinfo_uri,
-                headers={"Authorization": f"Bearer {token}"},
-            )
-        except httpx2.TimeoutException:
-            return self._note(chain, "userinfo", "network_error", token, "timeout")
-        except httpx2.RequestError as e:
-            return self._note(chain, "userinfo", "network_error", token, str(e))
-
-        if response.status_code != 200:
-            # userinfo answers 401 for an expired or revoked opaque token; that
-            # is the caller's token being bad, not our configuration.
-            return self._note(
-                chain,
-                "userinfo",
-                "inactive" if response.status_code == 401 else "unknown",
-                token,
-                f"HTTP {response.status_code}",
-            )
-
-        try:
-            data = response.json()
-        except Exception as e:
-            return self._note(
-                chain, "userinfo", "unknown", token, f"unparseable response: {e}"
-            )
-
-        if not data.get("sub"):
-            return self._note(
-                chain, "userinfo", "unknown", token, "response missing 'sub' claim"
-            )
-
-        logger.debug("Token validated via userinfo for user: %s", data.get("sub"))
-        return data
-
     async def _resolve_canonical_uid(
         self, token: str, payload: Mapping[str, Any]
     ) -> str | None:
@@ -1083,7 +910,7 @@ class UnifiedTokenVerifier(TokenVerifier):
                 :meth:`_resolve_canonical_uid`, when the caller already ran
                 that (async) lookup. Falls back to the raw claim when omitted.
             uid_resolved: False when the UID lookup failed. The fallback
-                identity is then cached for ``userinfo_cache_ttl`` at most, so
+                identity is then cached for ``unresolved_uid_cache_ttl`` at most, so
                 a Nextcloud blip cannot pin it for the token's lifetime.
 
         Returns:
@@ -1105,7 +932,6 @@ class UnifiedTokenVerifier(TokenVerifier):
         payload: dict[str, Any],
         cache_key: str,
         *,
-        via_userinfo: bool = False,
         resolved_username: str | None = None,
         uid_resolved: bool = True,
     ) -> AccessToken | None:
@@ -1116,17 +942,13 @@ class UnifiedTokenVerifier(TokenVerifier):
             token: The bearer token
             payload: Validated token payload
             cache_key: Key to use for caching (allows separate caches for MCP vs management API)
-            via_userinfo: True when the token was validated via the userinfo
-                fallback. Sourced from the caller (how validation happened), never
-                from a payload claim — it gates the allowlist relaxation and the
-                short cache TTL, so it must not be forgeable by the IdP response.
             resolved_username: Canonical Nextcloud UID from
                 :meth:`_resolve_canonical_uid`, when the caller already ran
                 that (async) lookup. Falls back to the raw claim when omitted,
                 so this stays sync and callers that never resolve (tests,
                 cache reconstruction) are unaffected.
             uid_resolved: False when the UID lookup failed. The fallback
-                identity is then cached for ``userinfo_cache_ttl`` at most, so
+                identity is then cached for ``unresolved_uid_cache_ttl`` at most, so
                 a Nextcloud blip cannot pin it for the token's lifetime.
 
         Returns:
@@ -1155,43 +977,23 @@ class UnifiedTokenVerifier(TokenVerifier):
         # Extract expiration
         exp = payload.get("exp")
         if not exp:
-            # userinfo-validated tokens never carry exp (userinfo describes the
-            # user, not the token). Cache them only briefly so a revoked/expired
-            # opaque token can't be honored for the full hour-long default TTL.
-            if via_userinfo:
-                ttl = self.userinfo_cache_ttl
-                # userinfo never returns exp, so this fires on every fresh
-                # userinfo validation — keep it at DEBUG (the bounded-staleness
-                # window is documented on _validate_via_userinfo).
-                logger.debug(
-                    "Token validated via userinfo has no 'exp'; caching for %ss only",
-                    ttl,
-                )
-            else:
-                ttl = self.cache_ttl
-                logger.warning("No 'exp' claim in token, using default TTL")
-            exp = int(time.time() + ttl)
+            logger.warning("No 'exp' claim in token, using default TTL")
+            exp = int(time.time() + self.cache_ttl)
 
-        # Cache the result with the provided key. Drop any `_auth_via_userinfo`
-        # carried in the IdP payload — that flag is the allowlist-bypass signal
-        # and must originate ONLY from the trusted in-process `via_userinfo`
-        # argument, never from a (potentially malicious) introspection/userinfo
-        # claim.
+        # Cache the result with the provided key.
         userinfo = {
             "sub": username,
             "scope": scope_string,
             **{
                 k: v
                 for k, v in payload.items()
-                if k not in ("sub", "scope", "_auth_via_userinfo", "preferred_username")
+                if k not in ("sub", "scope", "preferred_username")
             },
         }
-        if via_userinfo:
-            userinfo["_auth_via_userinfo"] = True
         cache_exp = (
             exp
             if uid_resolved
-            else min(exp, int(time.time()) + self.userinfo_cache_ttl)
+            else min(exp, int(time.time()) + self.unresolved_uid_cache_ttl)
         )
         self._token_cache[cache_key] = (userinfo, cache_exp)
 

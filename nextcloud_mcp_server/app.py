@@ -1249,14 +1249,12 @@ async def setup_oauth_config(discovery: dict[str, Any], discovery_url: str):
 
     # Extract OIDC endpoints
     issuer = discovery["issuer"]
-    userinfo_uri = discovery["userinfo_endpoint"]
     jwks_uri = discovery.get("jwks_uri")
     introspection_uri = discovery.get("introspection_endpoint")
     registration_endpoint = discovery.get("registration_endpoint")
 
     logger.info("OIDC endpoints discovered:")
     logger.info("  Issuer: %s", issuer)
-    logger.info("  Userinfo: %s", userinfo_uri)
     if jwks_uri:
         logger.info("  JWKS: %s", jwks_uri)
     if introspection_uri:
@@ -1376,8 +1374,6 @@ async def setup_oauth_config(discovery: dict[str, Any], discovery_url: str):
         settings.jwks_uri = jwks_uri
     if not settings.introspection_uri:
         settings.introspection_uri = introspection_uri
-    if not settings.userinfo_uri:
-        settings.userinfo_uri = userinfo_uri
     if not settings.oidc_issuer:
         # Use client_issuer which handles public URL override
         settings.oidc_issuer = client_issuer
@@ -1542,13 +1538,11 @@ async def _complete_multi_user_basic_setup(
 
     # Extract OIDC endpoints from discovery
     issuer = discovery["issuer"]
-    userinfo_uri = discovery["userinfo_endpoint"]
     jwks_uri = discovery.get("jwks_uri")
     introspection_uri = discovery.get("introspection_endpoint")
 
     logger.info("OIDC endpoints configured for management API:")
     logger.info("  Issuer: %s", issuer)
-    logger.info("  Userinfo: %s", userinfo_uri)
     logger.info("  JWKS: %s", jwks_uri)
     logger.info("  Introspection: %s", introspection_uri)
 
@@ -1570,8 +1564,6 @@ async def _complete_multi_user_basic_setup(
         settings.jwks_uri = jwks_uri
     if not settings.introspection_uri:
         settings.introspection_uri = introspection_uri
-    if not settings.userinfo_uri:
-        settings.userinfo_uri = userinfo_uri
     if not settings.oidc_issuer:
         settings.oidc_issuer = client_issuer
     if not settings.nextcloud_mcp_server_url:
@@ -2363,7 +2355,6 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
             "storage": login_flow["refresh_token_storage"]
             or await get_shared_storage(),
             "oauth_client": login_flow["oauth_client"],
-            # For querying IdP userinfo endpoint
             "token_verifier": login_flow_verifier,
             "config": {
                 "mcp_server_url": mcp_server_url,

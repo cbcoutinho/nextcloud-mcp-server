@@ -167,7 +167,7 @@ from starting:
    hybrid, BasicAuth MCP operations keep being served.
 
 **Which errors fail fast.** Only a `4xx`, or a configuration problem in the
-document (a missing `issuer` or `userinfo_endpoint`, no client credentials and
+document (a missing `issuer`, no client credentials and
 no DCR), found *during the foreground burst in LOGIN_FLOW mode* ends startup.
 After the hand-off the same errors are logged at error level, reported as
 `error`, and retried; a later success still completes setup. The hybrid never
