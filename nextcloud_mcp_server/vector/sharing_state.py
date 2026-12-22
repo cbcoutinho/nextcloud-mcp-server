@@ -350,11 +350,10 @@ async def _refresh_claimed(
         )
     except Exception as exc:  # noqa: BLE001 — non-fatal; next scan retries
         logger.warning(
-            "Failed to update %s on %s_%s for user:%s (%s); the next scan retries",
+            "Failed to update %s on %s_%s (%s); the next scan retries",
             sorted(update),
             doc_type,
             doc_id,
-            user_id,
             exc,
             exc_info=True,
         )
@@ -546,15 +545,10 @@ async def reconcile_document_path(
         and caller_user_id != owner_id
     ):
         logger.debug(
-            "Skipping path reconcile for %s_%s: caller user:%s is not the owner "
-            "(user:%s); keeping owner-pinned path %r (reader path %r served "
-            "relationally)",
+            "Skipping path reconcile for %s_%s: caller is not the owner; "
+            "keeping the owner-pinned path (reader path served relationally)",
             doc_type,
             doc_id,
-            caller_user_id,
-            owner_id,
-            stored_path,
-            current_path,
         )
         return False
     qdrant_client = await get_qdrant_client()
@@ -569,11 +563,9 @@ async def reconcile_document_path(
         wait=True,
     )
     logger.info(
-        "Reconciled path for %s_%s after rename/move: %r -> %r",
+        "Reconciled path for %s_%s after rename/move",
         doc_type,
         doc_id,
-        stored_path,
-        current_path,
     )
     return True
 
@@ -726,9 +718,8 @@ async def claim_existing_index(
         await add_principal(doc_id, doc_type, user_id, existing.get(ACL_PRINCIPALS_KEY))
     except Exception as exc:  # noqa: BLE001 — non-fatal; recovered on next scan
         logger.warning(
-            "Failed to grant read principal user:%s on %s_%s (%s); "
+            "Failed to grant read principal on %s_%s (%s); "
             "verify-on-read and the next scan will reconcile",
-            user_id,
             doc_type,
             doc_id,
             exc,
@@ -770,10 +761,9 @@ async def release_document_for_user(
         )
     except Exception as exc:  # noqa: BLE001 — display-only cleanup; non-fatal
         logger.debug(
-            "Per-user path-row cleanup failed for %s_%s user:%s (%s)",
+            "Per-user path-row cleanup failed for %s_%s (%s)",
             doc_type,
             doc_id,
-            user_id,
             exc,
         )
 
@@ -832,8 +822,7 @@ async def release_document_for_user(
             wait=True,
         )
         logger.info(
-            "Released principal %s for %s_%s — %d reader(s) remain",
-            user_principal(user_id),
+            "Released a principal for %s_%s — %d reader(s) remain",
             doc_type,
             doc_id,
             len(remaining),

@@ -18,6 +18,8 @@ captured payloads.
 import logging
 import re
 
+from nextcloud_client.log_safety import describe_file
+
 from nextcloud_mcp_server.vector.scanner import DocumentTask
 
 logger = logging.getLogger(__name__)
@@ -244,7 +246,7 @@ def _parse_file_event(
         logger.warning(
             "Webhook %s for %s missing node.id; falling back to scanner",
             event_class,
-            path,
+            describe_file(None, path),
         )
         return None
 

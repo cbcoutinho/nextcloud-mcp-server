@@ -130,11 +130,10 @@ async def handle_nextcloud_webhook(request: Request) -> JSONResponse:
         if task_group is not None:
             coalescer.submit(task, producer, task_group)
             logger.info(
-                "Webhook queued %s_%s (%s) for user %s; coalescing for %ss",
+                "Webhook queued %s_%s (%s); coalescing for %ss",
                 task.doc_type,
                 task.doc_id,
                 task.operation,
-                task.user_id,
                 coalescer.window_seconds,
             )
             return _queued_response(task)
@@ -169,11 +168,10 @@ async def handle_nextcloud_webhook(request: Request) -> JSONResponse:
         )
 
     logger.info(
-        "Webhook queued %s_%s (%s) for user %s",
+        "Webhook queued %s_%s (%s)",
         task.doc_type,
         task.doc_id,
         task.operation,
-        task.user_id,
     )
     return _queued_response(task)
 

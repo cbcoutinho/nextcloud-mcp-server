@@ -74,8 +74,7 @@ async def delete_document_points(
     await release_document_for_user(doc_id, doc_type, user_id)
 
     logger.info(
-        "Released %s_%s for user=%s; document was inaccessible at verification time",
+        "Released %s_%s; document was inaccessible at verification time",
         doc_type,
         doc_id,
-        user_id,
     )

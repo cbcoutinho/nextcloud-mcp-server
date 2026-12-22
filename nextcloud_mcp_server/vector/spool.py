@@ -17,6 +17,8 @@ from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any
 
+from nextcloud_client.log_safety import describe_file
+
 from nextcloud_mcp_server.document_source import (
     SpooledDocumentSource,
     spool_target,
@@ -50,7 +52,9 @@ async def spooled_document(
             file_path, target, max_bytes=max_bytes
         )
         logger.debug(
-            "Spooled %s to %s (%s bytes, %s)", file_path, target, written, content_type
+            "Spooled %s to %s",
+            describe_file(None, file_path, size=written, content_type=content_type),
+            target,
         )
         yield SpooledDocumentSource(
             spool_path=target,

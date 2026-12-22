@@ -30,6 +30,7 @@ if TYPE_CHECKING:
 from contextlib import AsyncExitStack
 
 from nextcloud_client import NextcloudClient
+from nextcloud_client.log_safety import describe_file
 from nextcloud_client.models.deck import DeckCard
 
 from nextcloud_mcp_server.acl_hash import compute_acl_hash
@@ -132,6 +133,13 @@ logger = logging.getLogger(__name__)
 # Shared span-attribute key (avoids duplicating the string literal across the
 # many vector_sync spans that report a chunk count).
 _ATTR_CHUNK_COUNT = "vector_sync.chunk_count"
+
+
+def _error_class(exc: BaseException) -> str:
+    """The class name of ``exc``, or of its first leaf for an exception group."""
+    while isinstance(exc, BaseExceptionGroup) and exc.exceptions:
+        exc = exc.exceptions[0]
+    return type(exc).__name__
 
 
 def _drop_reason(exc: BaseException) -> str:
@@ -249,13 +257,14 @@ async def _parse_pdf_tier(
     # ``options`` threads per-document identity (user_id/doc_id/doc_type/etag) to
     # the OCR tier so batch mode can key its job-tracking table (Deck #332). Other
     # tiers ignore it. The inline path (registry.process) passes None.
-    filename = source.filename
+    # Logged by id and extension only: the file name is tenant data (#2362).
+    file_desc = describe_file((options or {}).get("doc_id"), source.filename)
     is_pdf = _is_pdf(source.content_type)
     if not is_pdf and tier != "ocr":
         # A standalone image only the OCR tier reads (#1882): the text tiers have
         # nothing to extract, so hop straight to the OCR queue without parsing.
         record_document_escalation(tier, "ocr", "image")
-        logger.info("Escalating %s %s->ocr (reason=image)", filename, tier)
+        logger.info("Escalating %s %s->ocr (reason=image)", file_desc, tier)
         raise EscalateError(from_tier=tier, to_tier="ocr", reason="image")
     result = await registry.process_tier_source(source, tier, options=options)
     if result.metadata.get(OCR_BATCH_PENDING_KEY):
@@ -276,7 +285,7 @@ async def _parse_pdf_tier(
                 logger.info(
                     "Escalation suppressed for %s: %s->%s disabled (reason=%s), "
                     "indexing at current tier",
-                    filename or "<bytes>",
+                    file_desc,
                     tier,
                     decision.to_tier,
                     decision.reason,
@@ -285,7 +294,7 @@ async def _parse_pdf_tier(
                 record_document_escalation(tier, decision.to_tier, decision.reason)
                 logger.info(
                     "Escalating %s %s->%s (reason=%s)",
-                    filename or "<bytes>",
+                    file_desc,
                     tier,
                     decision.to_tier,
                     decision.reason,
@@ -565,20 +574,25 @@ def empty_download_result(
         # of the guard would be the one thing here with no signal at all, which
         # is the invisibility this whole change exists to end.
         document_download_truncated_total.inc()
+        file_desc = describe_file(getattr(doc_task, "doc_id", None), file_path)
         logger.warning(
             "Empty download for %s: scanner saw %d bytes, got 0; re-queueing",
-            file_path,
+            file_desc,
             scanned_size,
+            extra=file_desc.extra,
         )
         raise httpx2.RemoteProtocolError(
-            f"Empty download for {file_path!r}: scanner saw {scanned_size} bytes, got 0"
+            f"Empty download for {file_desc}: scanner saw {scanned_size} bytes, got 0"
         )
     from nextcloud_mcp_server.document_processors.base import (  # noqa: PLC0415
         EMPTY_DOCUMENT_REASON,
         ProcessingResult,
     )
 
-    logger.warning("Document %s has no bytes; failing as empty", file_path)
+    file_desc = describe_file(getattr(doc_task, "doc_id", None), file_path)
+    logger.warning(
+        "Document %s has no bytes; failing as empty", file_desc, extra=file_desc.extra
+    )
     record_document_ingest_rejected(doc_task.doc_type, EMPTY_DOCUMENT_REASON)
     return ProcessingResult(
         text="",
@@ -976,9 +990,8 @@ async def _reconcile_tag_event(
         doc_task.operation = "delete"
         logger.info(
             "Tag reconcile: file %s carries no index tag or is denied by "
-            "EXCLUDED_TAGS / ALLOWED_TAGS; releasing for %s",
+            "EXCLUDED_TAGS / ALLOWED_TAGS; releasing it",
             doc_task.doc_id,
-            doc_task.user_id,
         )
         return
 
@@ -996,12 +1009,12 @@ async def _reconcile_tag_event(
     last_modified = match.get("last_modified_timestamp")
     if last_modified:
         doc_task.modified_at = int(last_modified)
+    file_desc = describe_file(doc_task.doc_id, doc_task.file_path)
     logger.info(
-        "Tag reconcile: indexing %s (file %s, mode=%s) for %s",
-        doc_task.file_path,
-        doc_task.doc_id,
+        "Tag reconcile: indexing %s (mode=%s)",
+        file_desc,
         doc_task.index_mode,
-        doc_task.user_id,
+        extra=file_desc.extra,
     )
 
 
@@ -1064,10 +1077,9 @@ async def process_document(
     start_time = time.time()
 
     logger.debug(
-        "Processing %s_%s for %s (%s)",
+        "Processing %s_%s (%s)",
         doc_task.doc_type,
         doc_task.doc_id,
-        doc_task.user_id,
         doc_task.operation,
     )
 
@@ -1075,12 +1087,12 @@ async def process_document(
         "vector_sync.process_document",
         attributes={
             "vector_sync.operation": "process",
-            "vector_sync.user_id": doc_task.user_id,
             "vector_sync.doc_id": doc_task.doc_id,
             "vector_sync.doc_type": doc_task.doc_type,
             "vector_sync.doc_operation": doc_task.operation,
         },
     ):
+        failure_logged = False
         try:
             qdrant_client = await get_qdrant_client()
 
@@ -1100,10 +1112,9 @@ async def process_document(
                     # Fail closed without eviction, as for a Collectives page
                     # below. The next scan picks the file up.
                     logger.warning(
-                        "Skipping index of %s_%s for %s: %s",
+                        "Skipping index of %s_%s: %s",
                         doc_task.doc_type,
                         doc_task.doc_id,
-                        doc_task.user_id,
                         e,
                     )
                     # The scanner's own job may have been deduplicated against this
@@ -1125,10 +1136,9 @@ async def process_document(
                 allowed = await allowed_doc_types(nc_client, doc_task.user_id)
                 if not is_doc_type_allowed(doc_task.doc_type, allowed):
                     logger.info(
-                        "Skipping index of %s_%s for %s: doc_type disabled by admin",
+                        "Skipping index of %s_%s: doc_type disabled by admin",
                         doc_task.doc_type,
                         doc_task.doc_id,
-                        doc_task.user_id,
                     )
                     # Alertable counter so a flood of webhook events for a
                     # disabled source is observable (not silently swallowed).
@@ -1145,10 +1155,9 @@ async def process_document(
                 )
                 if collective_id is None:
                     logger.warning(
-                        "Dropping collective_page_%s for %s: collective not "
+                        "Dropping collective_page_%s: collective not "
                         "found; the scanner will index it",
                         doc_task.doc_id,
-                        doc_task.user_id,
                     )
                     record_ingest_dropped("collective_unresolved")
                     record_vector_sync_processing(time.time() - start_time, "skipped")
@@ -1175,10 +1184,9 @@ async def process_document(
                 if doc_task.doc_type == "file":
                     await clear_dead_letter(doc_task.doc_id, doc_task.doc_type)
                 logger.info(
-                    "Deleted %s_%s for %s",
+                    "Deleted %s_%s",
                     doc_task.doc_type,
                     doc_task.doc_id,
-                    doc_task.user_id,
                     extra={
                         "doc_id": doc_task.doc_id,
                         "doc_type": doc_task.doc_type,
@@ -1230,11 +1238,10 @@ async def process_document(
                         doc_task.doc_id, doc_task.doc_type
                     )
                     logger.info(
-                        "Skipping index of %s_%s for %s: denied by EXCLUDED_TAGS "
+                        "Skipping index of %s_%s: denied by EXCLUDED_TAGS "
                         "/ ALLOWED_TAGS",
                         doc_task.doc_type,
                         doc_task.doc_id,
-                        doc_task.user_id,
                     )
                     record_ingest_dropped("tag_policy_denied")
                     record_vector_sync_processing(time.time() - start_time, "skipped")
@@ -1243,10 +1250,9 @@ async def process_document(
                     # Fail closed without eviction: a lookup outage must not
                     # wipe the index. The next scan re-queues the page.
                     logger.warning(
-                        "Skipping index of %s_%s for %s: %s",
+                        "Skipping index of %s_%s: %s",
                         doc_task.doc_type,
                         doc_task.doc_id,
-                        doc_task.user_id,
                         e,
                     )
                     record_ingest_dropped("tag_policy_unavailable")
@@ -1280,22 +1286,32 @@ async def process_document(
                         retry_delay *= 2  # Exponential backoff
                     else:
                         reason = _drop_reason(e)
+                        error_class = _error_class(e)
+                        # The one failure line for this document (#2362): ids,
+                        # operation and error class, no name, path or user. It
+                        # is emitted inside the span so the trace id links it.
                         logger.error(
-                            "Failed to index %s_%s after %s retries (%s): %s",
+                            "Failed to index %s_%s (operation=%s) after %s retries "
+                            "(%s, error_class=%s): %s",
                             doc_task.doc_type,
                             doc_task.doc_id,
+                            doc_task.operation,
                             max_retries,
                             reason,
+                            error_class,
                             format_exception_group(e),
                             extra={
                                 "doc_id": doc_task.doc_id,
                                 "doc_type": doc_task.doc_type,
+                                "operation": doc_task.operation,
+                                "error_class": error_class,
                                 "attempt": max_retries,
                                 "max_retries": max_retries,
                                 "status": "error",
                                 "drop_reason": reason,
                             },
                         )
+                        failure_logged = True
                         # Count a failed Qdrant upsert ONLY when Qdrant was the
                         # failing component; an embed/connection failure exhausts
                         # retries before Qdrant is ever called, so attributing it
@@ -1353,6 +1369,26 @@ async def process_document(
             # re-poll deferral is not an event at all).
             if isinstance(e, control_flow_excs):
                 raise
+            if not failure_logged:
+                # A delete or setup failure (get_qdrant_client, the consent
+                # gate, ...) that the retry loop did not log: one line for it
+                # too, still inside the span.
+                error_class = _error_class(e)
+                logger.error(
+                    "Failed to process %s_%s (operation=%s, error_class=%s): %s",
+                    doc_task.doc_type,
+                    doc_task.doc_id,
+                    doc_task.operation,
+                    error_class,
+                    format_exception_group(e),
+                    extra={
+                        "doc_id": doc_task.doc_id,
+                        "doc_type": doc_task.doc_type,
+                        "operation": doc_task.operation,
+                        "error_class": error_class,
+                        "status": "error",
+                    },
+                )
             # Single processing-error call site: catches exhausted-retry
             # re-raises, delete failures, and setup errors (get_qdrant_client /
             # get_settings) — each counted exactly once. A failed delete is not
@@ -1449,11 +1485,10 @@ async def _index_document_inner(
             user_id=doc_task.user_id,
         )
         logger.info(
-            "%s %s already indexed at this version; claimed for user %s "
+            "%s %s already indexed at this version; claimed for this reader "
             "without reprocessing (no embedding/usage recorded)",
             doc_task.doc_type,
             doc_task.doc_id,
-            doc_task.user_id,
         )
         return None
 
@@ -1680,10 +1715,9 @@ async def _index_document_inner(
                     user_id=doc_task.user_id,
                 )
                 logger.info(
-                    "deck_card %s text unchanged; metadata updated for user %s "
+                    "deck_card %s text unchanged; metadata updated for this reader "
                     "without reprocessing (no embedding/usage recorded)",
                     doc_task.doc_id,
-                    doc_task.user_id,
                 )
                 return None
 
@@ -1740,11 +1774,10 @@ async def _index_document_inner(
                 # audit lands on the dedup path rather than reconstructing it
                 # from Qdrant claim logs.
                 logger.info(
-                    "Dedup hit for file %s (etag=%s); claimed for user %s "
+                    "Dedup hit for file %s (etag=%s); claimed for this reader "
                     "without reprocessing (no embedding/usage recorded)",
                     doc_task.doc_id,
                     doc_task.etag,
-                    doc_task.user_id,
                 )
                 return
 
@@ -1921,7 +1954,7 @@ async def _index_document_inner(
                 if image_scope:
                     assert source is not None
                     image_vector, image_skip = await embed_document_image(
-                        source, content_type, settings
+                        source, content_type, settings, file_id=doc_task.doc_id
                     )
                     if not result.success:
                         # The text side failed (e.g. OCR on a picture with no
@@ -1931,7 +1964,7 @@ async def _index_document_inner(
                             logger.info(
                                 "Text extraction failed for %s (%s); indexing "
                                 "its image only",
-                                file_path,
+                                describe_file(doc_task.doc_id, file_path),
                                 result.metadata.get("parse_failed_reason", "error"),
                             )
                             result = ProcessingResult(
@@ -2000,7 +2033,7 @@ async def _index_document_inner(
                         logger.info(
                             "Parse failure for %s at tier=%s (reason=%s); "
                             "escalating to %s",
-                            file_path,
+                            describe_file(doc_task.doc_id, file_path),
                             failing_tier,
                             reason,
                             next_avail,
@@ -2047,7 +2080,7 @@ async def _index_document_inner(
                             "Permanent parse failure for %s (reason=%s); "
                             "dead-lettered (terminal tier=%s, no escalation) and "
                             "skipping index",
-                            file_path,
+                            describe_file(doc_task.doc_id, file_path),
                             reason,
                             failing_tier,
                         )
@@ -2076,7 +2109,7 @@ async def _index_document_inner(
                         logger.warning(
                             "Permanent parse failure for %s (reason=%s); marking "
                             "failed and skipping index",
-                            file_path,
+                            describe_file(doc_task.doc_id, file_path),
                             reason,
                         )
                         try:
@@ -2113,7 +2146,7 @@ async def _index_document_inner(
                     page_boundaries = file_metadata["page_boundaries"]
                     logger.debug(
                         "Page boundaries for %s: %s pages, text length: %s",
-                        file_path,
+                        describe_file(doc_task.doc_id, file_path),
                         len(page_boundaries),
                         len(content),
                     )
@@ -2127,7 +2160,10 @@ async def _index_document_inner(
                                 last_boundary["end_offset"],
                             )
                 else:
-                    logger.debug("No page_boundaries in metadata for %s", file_path)
+                    logger.debug(
+                        "No page_boundaries in metadata for %s",
+                        describe_file(doc_task.doc_id, file_path),
+                    )
             except (EscalateError, BatchPending):
                 # Control-flow signals (per-tier path): re-raise untouched.
                 # EscalateError hops the job to the next tier; BatchPending defers
@@ -2136,7 +2172,11 @@ async def _index_document_inner(
                 # as one.
                 raise
             except Exception as e:
-                logger.error("Failed to process file %s: %s", file_path, e)
+                logger.error(
+                    "Failed to process file %s: %s",
+                    describe_file(doc_task.doc_id, file_path),
+                    format_exception_group(e),
+                )
                 raise
 
     # Tokenize and chunk (using configured chunk size and overlap). Paginated
@@ -2200,7 +2240,7 @@ async def _index_document_inner(
                 "Assigned page numbers to %s/%s chunks for %s",
                 assigned_count,
                 len(chunks),
-                file_path,
+                describe_file(doc_task.doc_id, file_path),
             )
 
             # Warning if NO page numbers were assigned
@@ -2634,7 +2674,7 @@ async def _index_document_inner(
             logger.debug(
                 "Folder-ancestor resolution failed for %s (%s); "
                 "search falls back to file_path for folder scope",
-                file_path,
+                describe_file(doc_task.doc_id, file_path),
                 exc,
             )
 
@@ -2648,10 +2688,9 @@ async def _index_document_inner(
         ]
         if missing_deck_fields:
             logger.warning(
-                "Indexing deck_card %s for user %s with missing metadata: %s; "
+                "Indexing deck_card %s with missing metadata: %s; "
                 "verification will fall back to legacy-data pass-through",
                 doc_task.doc_id,
-                doc_task.user_id,
                 missing_deck_fields,
             )
 
@@ -2943,10 +2982,9 @@ async def _index_document_inner(
     # "silent zero-points bug" named at the top of this module. len(points) makes
     # that visible in the log instead of only in the index.
     logger.info(
-        "Indexed %s_%s for %s (%s chunks)",
+        "Indexed %s_%s (%s chunks)",
         doc_task.doc_type,
         doc_task.doc_id,
-        doc_task.user_id,
         text_point_count,
         extra={
             "doc_id": doc_task.doc_id,

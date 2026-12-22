@@ -17,6 +17,7 @@ import math
 from functools import cache
 
 import anyio
+from nextcloud_client.log_safety import describe_file
 
 from nextcloud_mcp_server.config import Settings
 from nextcloud_mcp_server.document_source import DocumentSource
@@ -113,21 +114,27 @@ def _fit(data: bytes, mime_type: str, limits: ImageInputLimits) -> ImageInput:
 
 
 async def embed_document_image(
-    source: DocumentSource, content_type: str, settings: Settings
+    source: DocumentSource,
+    content_type: str,
+    settings: Settings,
+    *,
+    file_id: object = None,
 ) -> tuple[list[float] | None, str | None]:
     """``(vector, None)``, or ``(None, skip_reason)`` for a permanent skip.
 
     Anything else (timeouts, 5xx, 429) raises, so the job retries and nothing
     is written: a document's text and image points succeed or fail together.
+
+    ``file_id`` only labels the log lines: the file name never reaches them.
     """
     from PIL import Image  # noqa: PLC0415
 
-    name = source.filename
+    file_desc = describe_file(file_id, source.filename)
     if source.size > settings.image_embedding_max_source_bytes:
         logger.info(
             "Image %s is %s bytes, over IMAGE_EMBEDDING_MAX_SOURCE_BYTES=%s; "
             "skipping its image embedding",
-            name,
+            file_desc,
             source.size,
             settings.image_embedding_max_source_bytes,
         )
@@ -145,8 +152,8 @@ async def embed_document_image(
     except (OSError, ValueError, Image.DecompressionBombError) as exc:
         logger.warning(
             "Image %s could not be decoded (%s); skipping its image embedding",
-            name,
-            exc,
+            file_desc,
+            type(exc).__name__,
         )
         return None, SKIP_REJECTED
     try:
@@ -154,7 +161,7 @@ async def embed_document_image(
     except ImageInputRejected as exc:
         logger.warning(
             "Image %s rejected by %s (%s); skipping its image embedding",
-            name,
+            file_desc,
             settings.image_embedding_model,
             exc.reason,
         )

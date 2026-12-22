@@ -76,9 +76,10 @@ async def resolve_folder_ancestors(
                 fileid = await webdav.get_fileid(dir_path)
             except Exception as exc:  # noqa: BLE001 — best-effort; skip this folder
                 logger.debug(
-                    "Ancestor fileid resolve failed for %r (%s); skipping",
-                    dir_path,
-                    exc,
+                    "Ancestor fileid resolve failed for a folder at depth %d "
+                    "(%s); skipping",
+                    len(PurePosixPath(dir_path.strip("/")).parts),
+                    type(exc).__name__,
                 )
                 fileid = None
             cache[dir_path] = fileid
