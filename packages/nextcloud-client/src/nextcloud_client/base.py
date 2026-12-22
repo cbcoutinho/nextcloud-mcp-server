@@ -795,9 +795,12 @@ class BaseNextcloudClient(ABC):
                 raise too_large from status_error
             raise
         # Status and size only: the body can list file names (Deck card #2362).
-        logger.debug(
-            "Response [%s] body_bytes=%s", response.status_code, len(response.content)
-        )
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug(
+                "Response [%s] body_bytes=%s",
+                response.status_code,
+                len(response.content),
+            )
 
     @retry_on_429
     async def _make_request(
