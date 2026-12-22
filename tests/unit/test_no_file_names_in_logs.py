@@ -63,25 +63,6 @@ ALLOWLIST: dict[tuple[str, str], str] = {
         "packages/nextcloud-client/src/nextcloud_client/__init__.py",
         "log_response",
     ): "logs the Content-Length header value only",
-    # Inbound request paths: the telemetry layer of this stack records them
-    # by route template (C0.3) and removes these four entries; the stale-entry
-    # test below fails if they outlive it.
-    (
-        "nextcloud_mcp_server/api/management.py",
-        "authenticate",
-    ): "inbound route path; templated by inbound_path in the telemetry layer of this stack",
-    (
-        "nextcloud_mcp_server/api/management.py",
-        "search_scope_refusal",
-    ): "inbound route path; templated by inbound_path in the telemetry layer of this stack",
-    (
-        "nextcloud_mcp_server/app.py",
-        "log_client_user_agent",
-    ): "inbound route path; templated by inbound_path in the telemetry layer of this stack",
-    (
-        "nextcloud_mcp_server/observability/middleware.py",
-        "dispatch",
-    ): "inbound route path; templated by inbound_path in the telemetry layer of this stack",
     (
         "nextcloud_mcp_server/alembic/env.py",
         "get_database_url",
