@@ -799,9 +799,7 @@ class BaseNextcloudClient(ABC):
         # A non-bytes body (a test double) logs "unknown" instead of raising.
         if logger.isEnabledFor(logging.DEBUG):
             body = getattr(response, "content", None)
-            body_bytes = (
-                len(body) if isinstance(body, bytes | bytearray) else "unknown"
-            )
+            body_bytes = len(body) if isinstance(body, bytes | bytearray) else "unknown"
             logger.debug(
                 "Response [%s] body_bytes=%s", response.status_code, body_bytes
             )
