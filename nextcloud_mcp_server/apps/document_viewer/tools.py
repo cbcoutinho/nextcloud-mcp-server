@@ -521,14 +521,16 @@ def _inline_vendored_scripts(html: str) -> str:
         try:
             data = path.read_bytes()
         except FileNotFoundError:
-            logger.warning("%s missing; viewer keeps the cdnjs tag", path)
+            logger.warning("%s missing; viewer keeps the cdnjs tag", m["name"])
             return m[0]
         if sri_digest(m["alg"], data) != m["sri"]:
-            logger.error("%s does not match its pinned %s; not inlined", path, m["sri"])
+            logger.error(
+                "%s does not match its pinned %s; not inlined", m["name"], m["sri"]
+            )
             return m[0]
         if any(s in data.lower() for s in _UNINLINABLE):
             # They change how the HTML parser ends an inline <script>.
-            logger.error("%s contains '</script' or '<!--'; not inlined", path)
+            logger.error("%s contains '</script' or '<!--'; not inlined", m["name"])
             return m[0]
         module = ' type="module"' if 'type="module"' in m[0] else ""
         return f"<script{module}>/* {m['name']} (vendored, {m['sri']}) */\n{data.decode()}\n</script>"
@@ -559,12 +561,14 @@ def _embed_vendored_wasm(html: str) -> str:
             data = path.read_bytes()
         except OSError:
             logger.warning(
-                "%s unreadable; scanned pages may render blank", path, exc_info=True
+                "%s unreadable; scanned pages may render blank",
+                m["name"],
+                exc_info=True,
             )
             return m[0]
         if sri_digest(m["alg"], data) != m["sri"]:
             logger.error(
-                "%s does not match its pinned %s; not embedded", path, m["sri"]
+                "%s does not match its pinned %s; not embedded", m["name"], m["sri"]
             )
             return m[0]
         return m[0].replace(

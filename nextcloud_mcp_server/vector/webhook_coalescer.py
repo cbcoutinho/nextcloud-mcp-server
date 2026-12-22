@@ -119,10 +119,9 @@ class WebhookCoalescer:
             )
             return
         logger.info(
-            "Webhook flushed coalesced %s_%s for user %s",
+            "Webhook flushed coalesced %s_%s",
             held.task.doc_type,
             held.task.doc_id,
-            held.task.user_id,
         )
 
 

@@ -9,6 +9,7 @@ This module provides:
 """
 
 import logging
+import re
 import sys
 from collections.abc import Iterator
 from typing import Any
@@ -119,6 +120,164 @@ def install_expected_exception_filter() -> None:
         logger = logging.getLogger(name)
         if not any(isinstance(f, ExpectedExceptionFilter) for f in logger.filters):
             logger.addFilter(exc_filter)
+
+
+# --- Job-queue records: keep only the task arguments that identify a job ------
+#
+# procrastinate 3.11.0 interpolates the deferred task's arguments into its
+# records in two places (Deck card #2362):
+#
+# * the message: ``Job.call_string`` (``procrastinate/jobs.py:136-140``) is
+#   ``<task>[<id>](key=value, ...)`` with every task kwarg, and the worker puts
+#   it into its f-string messages (``procrastinate/worker.py:195``, ``:223``,
+#   ``:278``, ``:285``, ``:562``); the job outcome line, the one that reaches
+#   WARNING/ERROR, is logged by ``logger.log`` at ``worker.py:240``;
+# * ``extra``: ``Worker._log_extra`` (``worker.py:139-163``) adds
+#   ``job=Job.log_context()`` (``jobs.py:123-130``), which holds ``task_kwargs``
+#   and ``call_string``; ``JobDeferrer`` (``jobs.py:166-184``) adds ``jobs``, a
+#   list of the same.
+#
+# A DocumentTask's kwargs include the file path, the user and owner ids and the
+# metadata. The filter keeps only the keys below, everywhere.
+_KEPT_JOB_ARGS: tuple[str, ...] = ("doc_id", "doc_type", "operation")
+_JOB_ARG_LOGGERS: tuple[str, ...] = ("procrastinate.jobs", "procrastinate.worker")
+# ``<task>[<id>](...)``: a call string whose job context the record lacks.
+_CALL_STRING = re.compile(r"(?P<task>[\w.:]+)\[(?P<id>\w+)\]\((?P<args>.*)\)", re.S)
+_KEPT_ARG_IN_TEXT = re.compile(
+    r"\b(?P<key>" + "|".join(_KEPT_JOB_ARGS) + r")=(?P<value>'[^']*'|\"[^\"]*\"|\w+)"
+)
+
+
+def _kept_args(task_kwargs: Any) -> dict[str, Any]:
+    if not isinstance(task_kwargs, dict):
+        return {}
+    return {k: task_kwargs[k] for k in _KEPT_JOB_ARGS if k in task_kwargs}
+
+
+def _clean_call_string(job: dict[str, Any]) -> str:
+    kept = ", ".join(
+        f"{k}={v!r}" for k, v in _kept_args(job.get("task_kwargs")).items()
+    )
+    return f"{job.get('task_name')}[{job.get('id')}]({kept})"
+
+
+def _clean_job(job: Any) -> Any:
+    if not isinstance(job, dict):
+        return job
+    cleaned = dict(job)
+    if "task_kwargs" in cleaned:
+        cleaned["task_kwargs"] = _kept_args(cleaned["task_kwargs"])
+    if "call_string" in cleaned:
+        cleaned["call_string"] = _clean_call_string(job)
+    return cleaned
+
+
+def _removed_values(task_kwargs: Any) -> Iterator[str]:
+    """String forms of the dropped arguments, to check the message for them."""
+    if not isinstance(task_kwargs, dict):
+        return
+    stack = [v for k, v in task_kwargs.items() if k not in _KEPT_JOB_ARGS]
+    while stack:
+        value = stack.pop()
+        if isinstance(value, dict):
+            stack.extend(value.values())
+        elif isinstance(value, list | tuple):
+            stack.extend(value)
+        elif isinstance(value, bool) or value is None:
+            continue
+        elif isinstance(value, str | int | float) and str(value):
+            yield str(value)
+            if isinstance(value, str):
+                yield repr(value)
+
+
+def _holds_value(message: str, value: str) -> bool:
+    """Whether ``message`` holds ``value``: as a substring, or as a whole token.
+
+    Short values (a two-letter user id, a small number) are matched as a whole
+    token only, so they do not hit every word that contains them. A false
+    match is harmless: the message becomes the fixed text.
+    """
+    if len(value) >= 3:
+        return value in message
+    return re.search(rf"(?<![\w]){re.escape(value)}(?![\w])", message) is not None
+
+
+def _fixed_text(record: logging.LogRecord, task: Any, kept: dict[str, Any]) -> str:
+    outcome = "failed" if record.levelno >= logging.ERROR else "warning"
+    fields = " ".join(f"{k}={kept.get(k, 'none')}" for k in _KEPT_JOB_ARGS)
+    return f"job {outcome}: task={task or 'unknown'} {fields}"
+
+
+class JobArgsFilter(logging.Filter):
+    """Strip every deferred-task argument but doc_id/doc_type/operation.
+
+    Attached to ``procrastinate.jobs`` and ``procrastinate.worker`` and to the
+    handlers they write to: the worker logs most lines through a child logger
+    (``procrastinate.worker.<worker name>``, ``worker.py:87-90``), whose records
+    a parent's logger-level filter never sees. Records of other loggers pass
+    through untouched. It cleans
+    the record's ``job``/``jobs`` extra and the call string in the message. When
+    the message still holds a dropped value afterwards, or holds a call string
+    the record has no job context for, the message is replaced by a fixed text
+    naming the task and the kept keys. Never drops a record.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not record.name.startswith(_JOB_ARG_LOGGERS):
+            return True
+        jobs = []
+        job = getattr(record, "job", None)
+        if isinstance(job, dict):
+            jobs.append(job)
+            record.job = _clean_job(job)
+        many = getattr(record, "jobs", None)
+        if isinstance(many, list):
+            jobs.extend(j for j in many if isinstance(j, dict))
+            record.jobs = [_clean_job(j) for j in many]
+
+        try:
+            message = record.getMessage()
+        except Exception:  # a malformed record: keep nothing of it
+            message = None
+
+        if message is not None:
+            for j in jobs:
+                original = j.get("call_string")
+                if isinstance(original, str) and original:
+                    message = message.replace(original, _clean_call_string(j))
+        leaked = message is None or any(
+            _holds_value(message, value)
+            for j in jobs
+            for value in _removed_values(j.get("task_kwargs"))
+        )
+        stray = None if message is None or jobs else _CALL_STRING.search(message)
+        if leaked or stray:
+            if jobs:
+                task, kept = (
+                    jobs[0].get("task_name"),
+                    _kept_args(jobs[0].get("task_kwargs")),
+                )
+            elif stray:
+                task = stray.group("task")
+                kept = {
+                    m.group("key"): m.group("value").strip("'\"")
+                    for m in _KEPT_ARG_IN_TEXT.finditer(stray.group("args"))
+                }
+            else:
+                task, kept = None, {}
+            message = _fixed_text(record, task, kept)
+        record.msg, record.args = message, ()
+        return True
+
+
+def install_job_args_filter() -> None:
+    """Attach :class:`JobArgsFilter` to the procrastinate loggers (worker path)."""
+    job_filter = JobArgsFilter()
+    for name in _JOB_ARG_LOGGERS:
+        logger = logging.getLogger(name)
+        if not any(isinstance(f, JobArgsFilter) for f in logger.filters):
+            logger.addFilter(job_filter)
 
 
 class HealthCheckFilter(logging.Filter):
@@ -274,6 +433,8 @@ def setup_logging(
             )
 
     console_handler.setFormatter(formatter)
+    # On the handler too, for procrastinate's child loggers (JobArgsFilter).
+    console_handler.addFilter(JobArgsFilter())
     root_logger.addHandler(console_handler)
 
     # Configure specific logger levels
@@ -283,6 +444,8 @@ def setup_logging(
     # library loggers (e.g. procrastinate.worker). This is the worker path; the
     # uvicorn dictConfig wires the same filter declaratively.
     install_expected_exception_filter()
+    # Task arguments (file paths, user ids) out of the job-queue records.
+    install_job_args_filter()
 
     root_logger.info(
         "Logging configured: format=%s, level=%s, trace_context=%s",
@@ -324,6 +487,10 @@ def configure_component_loggers(default_level: str = "INFO") -> None:
         "mcp": "INFO",
         # OpenTelemetry (less verbose)
         "opentelemetry": "WARNING",
+        # Job queue: its INFO lines carry every task argument (Deck card
+        # #2362); the app logs job start and end itself.
+        "procrastinate.jobs": "WARNING",
+        "procrastinate.worker": "WARNING",
     }
 
     for logger_name, level in logger_levels.items():
@@ -397,6 +564,9 @@ def get_uvicorn_logging_config(
             "expected_exception_filter": {
                 "()": "nextcloud_mcp_server.observability.logging_config.ExpectedExceptionFilter",
             },
+            "job_args_filter": {
+                "()": "nextcloud_mcp_server.observability.logging_config.JobArgsFilter",
+            },
         },
         "handlers": {
             "default": {
@@ -410,6 +580,14 @@ def get_uvicorn_logging_config(
                 "stream": "ext://sys.stdout",
                 "filters": ["health_check_filter"],
             },
+            # The job-queue loggers' handler, so the keep-list filter also sees
+            # records of procrastinate's child loggers (JobArgsFilter).
+            "job_queue": {
+                "formatter": "default",
+                "class": "logging.StreamHandler",
+                "stream": "ext://sys.stdout",
+                "filters": ["job_args_filter"],
+            },
         },
         "loggers": {
             "": {
@@ -419,10 +597,20 @@ def get_uvicorn_logging_config(
             # procrastinate re-logs every propagated task exception (including our
             # tier-escalation control-flow signals and transient network blips)
             # with a full traceback; strip those, keeping genuine bugs' tracebacks.
+            #
+            # WARNING, and the keep-list filter: procrastinate's job records
+            # carry the task's arguments (file path, user ids). The app logs
+            # job start and end itself (vector/queue/procrastinate.py).
             "procrastinate.worker": {
-                "handlers": ["default"],
-                "level": "INFO",
-                "filters": ["expected_exception_filter"],
+                "handlers": ["job_queue"],
+                "level": "WARNING",
+                "filters": ["expected_exception_filter", "job_args_filter"],
+                "propagate": False,
+            },
+            "procrastinate.jobs": {
+                "handlers": ["job_queue"],
+                "level": "WARNING",
+                "filters": ["job_args_filter"],
                 "propagate": False,
             },
             # asyncio logs "Task exception was never retrieved" with a traceback

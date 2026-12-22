@@ -25,7 +25,7 @@ from .cookbook import CookbookClient
 from .deck import DeckClient
 from .groups import GroupsClient
 from .http import USER_AGENT, nextcloud_httpx_client, nextcloud_httpx_transport
-from .log_safety import sanitize_url
+from .log_safety import describe_file, sanitize_url
 from .lucarne import LucarneClient
 from .mail import MailClient
 from .news import NewsClient
@@ -360,10 +360,10 @@ class NextcloudClient:
             except Exception as e:
                 failed = True
                 logger.warning(
-                    "Tag-based directory walk failed for %r (tag %r, mime %s): "
-                    "%s. Files of that type under this folder will NOT be "
-                    "indexed until the walk succeeds.",
-                    dir_path,
+                    "Tag-based directory walk failed for folder %s (tag %r, "
+                    "mime %s): %s. Files of that type under this folder will "
+                    "NOT be indexed until the walk succeeds.",
+                    describe_file(None, dir_path),
                     tag_name,
                     mime_type,
                     e,
@@ -453,9 +453,9 @@ class NextcloudClient:
                     added += 1
 
                 logger.debug(
-                    "Tag %r: directory %r expanded to %d descendant %s file(s)",
+                    "Tag %r: directory %s expanded to %d descendant %s file(s)",
                     tag_name,
-                    dir_path,
+                    describe_file(dir_info.get("id"), dir_path),
                     added,
                     ", ".join(mime_types),
                 )

@@ -564,7 +564,7 @@ def retry_on_429(func):
                     continue
                 logger.warning(
                     "RequestError %s: %s, Number of attempts: %s",
-                    e.request.url,
+                    sanitize_url(e.request.url),
                     e,
                     retries,
                 )
@@ -795,11 +795,13 @@ class BaseNextcloudClient(ABC):
                 raise too_large from status_error
             raise
         # Status and size only: the body can list file names (Deck card #2362).
+        # The body is already read (bounded) above; only its size is logged.
+        # A non-bytes body (a test double) logs "unknown" instead of raising.
         if logger.isEnabledFor(logging.DEBUG):
+            body = getattr(response, "content", None)
+            body_bytes = len(body) if isinstance(body, bytes | bytearray) else "unknown"
             logger.debug(
-                "Response [%s] body_bytes=%s",
-                response.status_code,
-                len(response.content),
+                "Response [%s] body_bytes=%s", response.status_code, body_bytes
             )
 
     @retry_on_429

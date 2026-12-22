@@ -3,13 +3,13 @@ import logging
 from email.utils import parsedate_to_datetime
 from pathlib import PurePosixPath
 from typing import Annotated, Literal
-from urllib.parse import urlsplit
 
 from httpx2 import HTTPStatusError, RequestError
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.shared.exceptions import MCPError
 from mcp.types import ToolAnnotations
 from nextcloud_client import NextcloudClient
+from nextcloud_client.log_safety import sanitize_url_path
 from nextcloud_client.unified_search import UnifiedSearchError
 from nextcloud_client.webdav import OversizeDownload
 from pydantic import Field
@@ -321,7 +321,7 @@ async def nc_notes_search_notes(
         if note_id is None:
             logger.warning(
                 "Dropping a Notes search entry without a note id in its URL: %s",
-                _url_path(url),
+                sanitize_url_path(url),
             )
             continue
         title = entry.get("title")
@@ -330,16 +330,6 @@ async def nc_notes_search_notes(
         )
     results = found if limit is None else found[:limit]
     return SearchNotesResponse(results=results, query=query, total_found=len(found))
-
-
-def _url_path(url: object) -> str:
-    """The path of *url* only (no host, query or fragment), for logging."""
-    if not isinstance(url, str):
-        return "<no URL>"
-    try:
-        return urlsplit(url).path
-    except ValueError:
-        return "<unparseable>"
 
 
 @require_scopes("notes.read")
