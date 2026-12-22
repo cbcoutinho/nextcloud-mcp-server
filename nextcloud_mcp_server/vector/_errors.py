@@ -19,7 +19,12 @@ status, so the line names the endpoint that failed.
 Credentials are never logged: the URL is rebuilt from scheme/host/port/path
 rather than stringified, because ``str(httpx2.URL)`` renders inline userinfo in
 the clear (only ``repr`` obfuscates it) and the query string can carry tokens.
+Nor are file names or user ids (#2362): a WebDAV path is templated
+(``/remote.php/dav/files/{user}/{path}``), and the request URL that httpx puts in
+an ``HTTPStatusError`` message is replaced by its sanitised form.
 """
+
+from nextcloud_client.log_safety import sanitize_url, sanitize_url_path
 
 
 def format_exception_group(exc: BaseException) -> str:
@@ -57,14 +62,14 @@ def _endpoint(exc: BaseException) -> str | None:
         if not host:
             return None
         port = f":{url.port}" if url.port else ""
-        return f"{method} {host}{port}{url.path}"
+        return f"{method} {host}{port}{sanitize_url_path(url)}"
     except Exception:
         return None
 
 
 def _describe(exc: BaseException) -> str:
     """``repr(exc)`` plus the endpoint/status context httpx2 leaves out."""
-    parts = [repr(exc)]
+    parts = [_scrubbed_repr(exc)]
     endpoint = _endpoint(exc)
     if endpoint:
         parts.append(f"on {endpoint}")
@@ -72,6 +77,19 @@ def _describe(exc: BaseException) -> str:
     if isinstance(status, int):
         parts.append(f"(HTTP {status})")
     return " ".join(parts)
+
+
+def _scrubbed_repr(exc: BaseException) -> str:
+    """``repr(exc)`` with the request URL (and its file path) sanitised out."""
+    text = repr(exc)
+    try:
+        url = exc.request.url  # type: ignore[attr-defined]  # ty: ignore[missing-attribute]  # httpx2-only, guarded by the except
+    except Exception:
+        return text
+    raw = str(url)
+    if raw and raw in text:
+        text = text.replace(raw, sanitize_url(raw))
+    return text
 
 
 def _flatten(exc: BaseException) -> list[BaseException]:

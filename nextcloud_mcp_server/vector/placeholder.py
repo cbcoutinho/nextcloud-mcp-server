@@ -144,10 +144,9 @@ async def write_placeholder_point(
         )
 
         logger.debug(
-            "Wrote placeholder for %s_%s (user=%s, modified_at=%s)",
+            "Wrote placeholder for %s_%s (modified_at=%s)",
             doc_type,
             doc_id,
-            user_id,
             modified_at,
         )
 
@@ -310,9 +309,7 @@ async def delete_placeholder_point(
             ),
         )
 
-        logger.debug(
-            "Deleted placeholder for %s_%s (user=%s)", doc_type, doc_id, user_id
-        )
+        logger.debug("Deleted placeholder for %s_%s", doc_type, doc_id)
 
     except Exception as e:
         logger.error(
@@ -370,11 +367,10 @@ async def update_placeholder_status(
         )
 
         logger.debug(
-            "Updated placeholder status for %s_%s to '%s' (user=%s)",
+            "Updated placeholder status for %s_%s to '%s'",
             doc_type,
             doc_id,
             status,
-            user_id,
         )
 
     except Exception as e:

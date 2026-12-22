@@ -15,6 +15,7 @@ import anyio
 # pymupdf4llm.to_markdown() when page_chunks=True (returns str, not list[dict]).
 # See: https://github.com/pymupdf/pymupdf4llm/issues/323
 import pymupdf
+from nextcloud_client.log_safety import describe_file
 
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.document_source import (
@@ -32,7 +33,6 @@ logger = logging.getLogger(__name__)
 
 # Stand-in for the filename in log lines when the document came from bytes (a
 # note attachment, a deck card) and so has no path to name.
-_UNNAMED = "<bytes>"
 
 
 def _record_parse_mode(
@@ -294,7 +294,7 @@ class PyMuPDFProcessor(DocumentProcessor):
                 # fault and must remain retryable.
                 logger.warning(
                     "PDF %s is not a readable document (%s); failing as unreadable",
-                    filename or _UNNAMED,
+                    describe_file((options or {}).get("doc_id"), filename),
                     exc,
                     extra={
                         "processor": self.name,
@@ -346,7 +346,7 @@ class PyMuPDFProcessor(DocumentProcessor):
             except PdfParseFailed as exc:
                 logger.warning(
                     "Isolated PDF parse failed for %s (reason=%s): %s",
-                    filename or _UNNAMED,
+                    describe_file((options or {}).get("doc_id"), filename),
                     exc.reason,
                     exc,
                     extra={
@@ -391,7 +391,7 @@ class PyMuPDFProcessor(DocumentProcessor):
 
             logger.info(
                 "Successfully processed PDF %s: %s pages, %s chars, %s images",
-                filename or _UNNAMED,
+                describe_file((options or {}).get("doc_id"), filename),
                 metadata["page_count"],
                 len(md_text),
                 metadata.get("image_count", 0),

@@ -41,6 +41,9 @@ from nextcloud_mcp_server.observability.tracing import (
     trace_nextcloud_api_call,
     trace_operation,
 )
+from nextcloud_mcp_server.observability.tracing import (
+    sanitize_tool_args as _sanitize_tool_args,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -195,7 +198,7 @@ oauth_token_validations_total = Counter(
     # UnifiedTokenVerifier._OUR_FAULT_REASONS (which decides `result`) and
     # docs/observability.md (which carries the alert queries). Do not re-list
     # them in docstrings: a third copy drifted out of sync inside a single PR.
-    # method: jwt | introspect | userinfo | allowlist | unknown
+    # method: jwt | introspect | allowlist | unknown
     # result: valid | invalid (caller's token) | error (ours) — derived from
     #         reason in _reject(), never set independently
     # reason: none (valid) | expired | inactive | bad_signature | bad_issuer
@@ -958,6 +961,16 @@ dependency_health = Gauge(
     ["dependency"],  # dependency: nextcloud | keycloak | qdrant | unstructured
 )
 
+#: States of startup OIDC discovery (Deck card #2451). ``not_applicable`` is
+#: a mode without startup discovery (single-user BasicAuth).
+OIDC_DISCOVERY_STATES = ("pending", "ok", "error", "not_applicable")
+
+oidc_discovery_state = Gauge(
+    "mcp_oidc_discovery_state",
+    "Startup OIDC discovery state (1 on the current state, 0 on the others)",
+    ["state"],
+)
+
 dependency_check_duration_seconds = Histogram(
     "mcp_dependency_check_duration_seconds",
     "Dependency health check duration in seconds",
@@ -1248,85 +1261,6 @@ def record_elicitation(prompt: str, outcome: str, reason: str = "none") -> None:
     mcp_elicitation_total.labels(prompt=prompt, outcome=outcome, reason=reason).inc()
 
 
-# Redaction is by key *substring*, case-insensitively: the arguments reaching
-# the CallToolRequest handler are unvalidated client input (MCPServer registers it
-# with validate_input=False), so a caller can send "password" to a tool that
-# declares no such parameter, and a tool that does take one may call it
-# "access_token" or "clientSecret".
-_SENSITIVE_ARG_SUBSTRINGS = (
-    "password",
-    "token",
-    "secret",
-    "api_key",
-    "apikey",
-    "credential",
-    "authorization",
-    "cookie",
-)
-
-# Arguments that say nothing about how the tool is being used: the injected
-# MCPServer Context and the concurrency etag every update tool carries.
-_UNINTERESTING_ARGS = ("ctx", "etag")
-
-# Free-text bodies (note/file content, mail and Talk messages) are logged by
-# size only (#1644): logs often have other readers and retention than the
-# Nextcloud data they came from. Substring match, for the same reason as above.
-_BODY_ARG_SUBSTRINGS = (
-    "content",
-    "body",
-    "message",
-    "text",
-    "description",
-    "comment",
-    "instructions",
-    "ingredients",
-    "notes",
-    "value",
-)
-
-# Per value first, so one huge argument (a file body, a note) cannot fill the
-# whole budget and hide every other argument.
-_MAX_ARG_VALUE_CHARS = 200
-_MAX_ARGS_CHARS = 1000
-
-
-def _render_arg(key: str, value: Any) -> str:
-    """One argument value: redacted, size-only for a body, else a capped repr."""
-    lowered = key.lower()
-    if any(s in lowered for s in _SENSITIVE_ARG_SUBSTRINGS):
-        return repr("[redacted]")
-    # None and numbers pass through, so "message_id": 42 stays useful.
-    if any(s in lowered for s in _BODY_ARG_SUBSTRINGS) and not (
-        value is None or isinstance(value, int | float)
-    ):
-        size = len(value) if isinstance(value, str) else len(repr(value))
-        return f"<{size} chars>"
-    rendered = repr(value)
-    if len(rendered) > _MAX_ARG_VALUE_CHARS:
-        rendered = rendered[:_MAX_ARG_VALUE_CHARS] + "…"
-    return rendered
-
-
-def _sanitize_tool_args(arguments: Mapping[str, Any] | None) -> str | None:
-    """Render tool arguments for a log line or a span attribute.
-
-    Returns ``None`` when there is nothing worth recording, so callers omit the
-    field entirely — OTel rejects None-valued attributes, logging a warning and
-    dropping them.
-    """
-    if not arguments:
-        return None
-
-    parts = [
-        f"{key!r}: {_render_arg(key, value)}"
-        for key, value in arguments.items()
-        if key not in _UNINTERESTING_ARGS
-    ]
-    if not parts:
-        return None
-    return ("{" + ", ".join(parts) + "}")[:_MAX_ARGS_CHARS]
-
-
 def _log_tool_call(
     requested_name: str,
     arguments: Mapping[str, Any] | None,
@@ -1593,6 +1527,12 @@ def set_dependency_health(dependency: str, is_healthy: bool) -> None:
         is_healthy: True if dependency is healthy, False otherwise
     """
     dependency_health.labels(dependency=dependency).set(1 if is_healthy else 0)
+
+
+def set_oidc_discovery_state(state: str) -> None:
+    """Put 1 on ``state`` and 0 on every other OIDC discovery state."""
+    for name in OIDC_DISCOVERY_STATES:
+        oidc_discovery_state.labels(state=name).set(1 if name == state else 0)
 
 
 def record_dependency_check(dependency: str, duration: float) -> None:

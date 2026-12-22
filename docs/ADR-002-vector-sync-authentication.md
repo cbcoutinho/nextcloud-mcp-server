@@ -1,5 +1,12 @@
 # ADR-002: Vector Database Background Sync Authentication
 
+> **Note (2026-12-21):** the server-rendered `/app` web UI and the browser
+> login (`/oauth/login`, `/oauth/login-callback`, `/oauth/logout`) described
+> below were removed because Astrolabe is the UI. Besides MCP, the server now
+> offers only the `/api/v1` management API and the MCP App views; provisioning
+> goes through the MCP tools (`nc_auth_provision_access` / `nc_auth_check_status`
+> or Flow 2). The text below is kept as written.
+
 > **⚠️ DEPRECATED**: This ADR has been superseded by [ADR-004: MCP Server as OAuth Client for Offline Access](./ADR-004-mcp-application-oauth.md).
 >
 > **Reason for Deprecation**: This ADR fundamentally misunderstood the MCP protocol's authentication architecture. The MCP server receives tokens from clients but cannot initiate OAuth flows or store refresh tokens, making the proposed solutions ineffective for true offline access. ADR-004 provides the correct architectural pattern where the MCP server acts as its own OAuth client.

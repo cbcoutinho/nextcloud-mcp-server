@@ -151,7 +151,7 @@ For result *ordering* — turning the fused rank score into a calibrated relevan
 - **[Authentication](docs/authentication.md)** — Basic Auth, Login Flow v2
 - **[Running the Server](docs/running.md)** — Start, manage, troubleshoot
 - **[App Documentation](docs/)** — Per-app guides (Notes, Calendar, Contacts, WebDAV, Deck, Cookbook, Tables)
-- **[Semantic Search Architecture](docs/semantic-search-architecture.md)** + **[Vector Sync UI](docs/user-guide/vector-sync-ui.md)**
+- **[Semantic Search Architecture](docs/semantic-search-architecture.md)** + **[Vector Sync UI (Astrolabe)](docs/user-guide/vector-sync-ui.md)**
 - **[Reranking](docs/reranking.md)** — cross-encoder relevance scoring (Infinity, vLLM, Cohere); no embedding gateway required
 - **[Subject access requests](docs/subject-access-requests.md)** · **[Building a page for a plugin](docs/plugin-views.md)**
 - **[Login Flow v2](docs/login-flow-v2.md)** — recommended multi-user setup (architecture, env vars, scope reference, troubleshooting)

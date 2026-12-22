@@ -240,18 +240,13 @@ async def _rerank_pool(
 
 
 def _log_top_results(verified_results: list[SearchResult]) -> None:
-    """Log the top few results, titles included.
-
-    Safe only *after* verify-on-read: the caller is confirmed to have access to
-    these. Unverified titles are never logged — see the search algorithms.
-    """
+    """Log the top few results by type, id and score -- never their titles."""
     if not verified_results:
         return
     logger.debug(
         "Top verified results: %s",
         ", ".join(
-            f"{r.doc_type}_{r.id} (score={r.score:.3f}, title='{r.title}')"
-            for r in verified_results[:5]
+            f"{r.doc_type}_{r.id} (score={r.score:.3f})" for r in verified_results[:5]
         ),
     )
 

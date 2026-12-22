@@ -555,7 +555,7 @@ async def resolve_prefix_folder_ids(
     folders = normalize_path_prefixes(path_prefix, path_prefixes)
     resolved: list[str] = []
     missing: list[str] = []
-    for folder in folders:
+    for index, folder in enumerate(folders, start=1):
         try:
             fileid = await webdav.get_fileid(folder)
         except HTTPStatusError as exc:  # get_fileid already maps 404 to None
@@ -563,7 +563,12 @@ async def resolve_prefix_folder_ids(
                 folder, f"Nextcloud returned HTTP {exc.response.status_code}"
             ) from exc
         except RequestError as exc:
-            logger.warning("Folder lookup failed for %r", folder, exc_info=True)
+            logger.warning(
+                "Folder lookup failed for path prefix %d of %d",
+                index,
+                len(folders),
+                exc_info=True,
+            )
             raise FolderLookupError(folder, "network error, try again") from exc
         if fileid:
             resolved.append(fileid)

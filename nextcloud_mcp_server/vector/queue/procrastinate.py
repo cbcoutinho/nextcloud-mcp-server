@@ -34,13 +34,16 @@ Design notes:
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 import warnings
 from dataclasses import asdict, fields
 from datetime import datetime, timedelta, timezone
 from types import TracebackType
 from typing import TYPE_CHECKING, Any
 
+from nextcloud_client.log_safety import describe_file
 from procrastinate import (
     App,
     BaseRetryStrategy,
@@ -185,16 +188,75 @@ async def process_document_task(context: JobContext, **task_kwargs: Any) -> None
 
     known = {f.name for f in fields(DocumentTask)}
     task = DocumentTask(**{k: v for k, v in task_kwargs.items() if k in known})
-    user_id, doc_type, doc_id = task.user_id, task.doc_type, task.doc_id
+    # procrastinate's own job lines are raised to WARNING (they carry every
+    # task argument), so the start and end of a job are logged here, with the
+    # job's identity and the file placeholder only (Deck card #2362).
+    fields_ = _job_log_fields(task)
+    started = time.monotonic()
+    logger.info("ingest.job_start %s", fields_["text"], extra=fields_["extra"])
     try:
-        nc_client = await _resolve_client(user_id)
-    except NotProvisionedError:
+        await _run_document_task(task, tier, process_document, NotProvisionedError)
+    except BaseException as exc:
+        error_class = type(exc).__name__
+        # A tier hop or a batch-OCR re-poll ends this attempt, not the job.
+        # Cancellation (a worker shutdown) is not a document failure.
+        cancelled = isinstance(exc, asyncio.CancelledError)
+        deferred = error_class in _DEFERRING_EXCEPTIONS
+        outcome = "cancelled" if cancelled else "deferred" if deferred else "failure"
+        logger.log(
+            logging.INFO if deferred or cancelled else logging.WARNING,
+            "ingest.job_end outcome=%s error_class=%s duration_ms=%d %s",
+            outcome,
+            error_class,
+            int((time.monotonic() - started) * 1000),
+            fields_["text"],
+            extra={**fields_["extra"], "outcome": outcome, "error_class": error_class},
+        )
+        raise
+    logger.info(
+        "ingest.job_end outcome=success duration_ms=%d %s",
+        int((time.monotonic() - started) * 1000),
+        fields_["text"],
+        extra={**fields_["extra"], "outcome": "success"},
+    )
+
+
+# Control-flow signals of the tiered pipeline (document_processors.escalation),
+# matched by name: that module is not importable on the API pod.
+_DEFERRING_EXCEPTIONS = frozenset({"EscalateError", "BatchPending"})
+
+
+def _job_log_fields(task: DocumentTask) -> dict[str, Any]:
+    """Message text and ``extra`` for a job line: ids, never names or users."""
+    file = describe_file(task.doc_id, task.file_path)
+    text = (
+        f"doc_id={task.doc_id} doc_type={task.doc_type} "
+        f"operation={task.operation} {file}"
+    )
+    extra = {
+        "doc_id": task.doc_id,
+        "doc_type": task.doc_type,
+        "operation": task.operation,
+        **file.extra,
+    }
+    return {"text": text, "extra": extra}
+
+
+async def _run_document_task(
+    task: DocumentTask,
+    tier: str | None,
+    process_document: Any,
+    not_provisioned: type[Exception],
+) -> None:
+    try:
+        nc_client = await _resolve_client(task.user_id)
+    except not_provisioned:
         # A deprovisioned user must not pin a worker slot retrying forever.
         # Finish the job as a no-op; the next scan re-enqueues once the user
         # re-provisions an app password. Other errors (transient DB/network)
         # propagate so procrastinate's retry strategy handles them.
         logger.warning(
-            "ingest.skip_no_credentials user=%s doc=%s:%s", user_id, doc_type, doc_id
+            "ingest.skip_no_credentials doc=%s:%s", task.doc_type, task.doc_id
         )
         return
 

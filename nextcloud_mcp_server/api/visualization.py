@@ -370,15 +370,12 @@ async def _search_with_acl(
             results, dropped = await verify_search_results(nc_client, results)
             record_search_stage("http", "verify", anyio.current_time() - verify_start)
 
-    # Safe to log titles now: provisioned callers passed verify-on-read;
-    # non-provisioned ran self-only (unverified titles are never logged — see
-    # the search algorithms).
+    # Ids and scores only: titles are tenant data and never logged.
     if results:
         logger.debug(
             "Top verified results: %s",
             ", ".join(
-                f"{r.doc_type}_{r.id} (score={r.score:.3f}, title='{r.title}')"
-                for r in results[:5]
+                f"{r.doc_type}_{r.id} (score={r.score:.3f})" for r in results[:5]
             ),
         )
     return results, dropped

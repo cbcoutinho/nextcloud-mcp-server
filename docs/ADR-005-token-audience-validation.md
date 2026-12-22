@@ -859,7 +859,7 @@ the Astrolabe client id in `ALLOWED_MCP_CLIENTS`?".
 | Surface | Verification entry point | Client allowlist |
 |---|---|---|
 | `/oauth/authorize`, `/oauth/register` (AS proxy, ADR-023) | `ClientRegistry.validate_client` (`auth/client_registry.py:158`), called from `auth/oauth_routes.py:260`. The DCR proxy consults the same registry by other methods — `find_client_for_redirect_uris` (`:1360`) and `register_proxy_client` (`:1440`) | **`ALLOWED_MCP_CLIENTS`**, fail-closed (empty ⇒ every client rejected) |
-| `/api/v1/*` (management API, ADR-018) | `UnifiedTokenVerifier.verify_token_for_management_api` (`auth/unified_verifier.py:169`) | **`ALLOWED_MGMT_CLIENT`**, fail-closed, checked against the token's `client_id` claim at `:275` — relaxed *only* for opaque tokens validated via the userinfo fallback, which carry no verifiable `client_id` |
+| `/api/v1/*` (management API, ADR-018) | `UnifiedTokenVerifier.verify_token_for_management_api` (`auth/unified_verifier.py:169`) | **`ALLOWED_MGMT_CLIENT`**, fail-closed, checked against the token's `client_id` claim at `:275` |
 | `/mcp` | `UnifiedTokenVerifier.verify_token` → `_verify_mcp_audience` (`auth/unified_verifier.py:144`, `:284`) | **none** |
 
 `ALLOWED_MCP_CLIENTS` is an **authorization-server** gate, not a resource-server gate.
@@ -918,13 +918,14 @@ the audience and the issuer check — so half the integration looks healthy.
 
 ### `/mcp` requires a JWT
 
-The opaque-token escape hatches are management-only. `_verify_without_audience_check`
-(`:356`) falls back from introspection to the userinfo endpoint (`:641`) precisely to
-accept opaque tokens minted for a *different* OIDC client, which our own introspection
-reports `active=false` cross-client. `_verify_mcp_audience` has no such fallback: an
-opaque cross-client token is rejected at `/mcp`. Deployments driving `/mcp` from a
-Nextcloud-app-minted token therefore depend on the `oidc` app issuing **JWT** access
-tokens.
+Our introspection reports an opaque token minted for a *different* OIDC client
+`active=false`, so such a token is rejected at `/mcp`. Deployments driving `/mcp`
+from a Nextcloud-app-minted token therefore depend on the `oidc` app issuing **JWT**
+access tokens.
+
+The same holds for `/api/v1/*`. It used to fall back to the userinfo endpoint for
+these tokens, but userinfo does not name the client a token was issued to, so the
+fallback skipped `ALLOWED_MGMT_CLIENT`. It was removed.
 
 ### The trust boundary this implies
 

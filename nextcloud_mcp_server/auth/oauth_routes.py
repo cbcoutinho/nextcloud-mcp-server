@@ -35,7 +35,6 @@ import httpx2
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 
-from nextcloud_mcp_server.auth.browser_oauth_routes import oauth_login_callback
 from nextcloud_mcp_server.auth.cimd import (
     cimd_enabled,
     is_cimd_client_id,
@@ -450,6 +449,141 @@ def _cleanup_expired_proxy_codes() -> None:
         del _as_proxy_sessions[k]
 
 
+@dataclass(frozen=True)
+class AuthorizationRequest:
+    """The validated parameters of an ``/oauth/authorize`` request."""
+
+    client_id: str
+    redirect_uri: str
+    state: str
+    code_challenge: str
+    code_challenge_method: str
+
+
+def _bad_authorization_request(error: str, description: str) -> JSONResponse:
+    return JSONResponse(
+        {"error": error, "error_description": description}, status_code=400
+    )
+
+
+def _authorization_params(
+    request: Request,
+) -> AuthorizationRequest | JSONResponse:
+    """The required ``/oauth/authorize`` parameters, or the 400 for the first
+    one that is missing or unacceptable. The client itself is checked by the
+    caller."""
+    response_type = request.query_params.get("response_type")
+    client_id = request.query_params.get("client_id")
+    redirect_uri = request.query_params.get("redirect_uri")
+    state = request.query_params.get("state")
+    code_challenge = request.query_params.get("code_challenge")
+    code_challenge_method = request.query_params.get("code_challenge_method", "S256")
+
+    if response_type != "code":
+        return _bad_authorization_request(
+            "unsupported_response_type", "Only 'code' response_type is supported"
+        )
+    if not redirect_uri:
+        return _bad_authorization_request("invalid_request", "redirect_uri is required")
+    # Validate redirect_uri scheme security (OAuth 2.1):
+    # - Localhost: HTTP allowed (RFC 8252 loopback exception for native clients)
+    # - Remote hosts: HTTPS required (cloud clients like Claude AI)
+    parsed_redirect = parse_url(redirect_uri)
+    is_loopback = parsed_redirect.hostname in ("localhost", "127.0.0.1")
+    if not (is_loopback or parsed_redirect.scheme == "https"):
+        return _bad_authorization_request(
+            "invalid_request", "redirect_uri must use HTTPS for non-localhost URIs"
+        )
+    if not state:
+        return _bad_authorization_request(
+            "invalid_request", "state parameter is required for CSRF protection"
+        )
+    if not code_challenge:
+        return _bad_authorization_request(
+            "invalid_request", "code_challenge is required (PKCE)"
+        )
+    if code_challenge_method != "S256":
+        return _bad_authorization_request(
+            "invalid_request", "code_challenge_method must be S256"
+        )
+    if not client_id:
+        return _bad_authorization_request("invalid_request", "client_id is required")
+    return AuthorizationRequest(
+        client_id=client_id,
+        redirect_uri=redirect_uri,
+        state=state,
+        code_challenge=code_challenge,
+        code_challenge_method=code_challenge_method,
+    )
+
+
+async def validate_authorization_request(
+    request: Request,
+) -> AuthorizationRequest | JSONResponse:
+    """Validate an authorization request up to and including the client.
+
+    Split out of ``oauth_authorize`` so another authorization endpoint can
+    reuse it (the stateless facade, ADR-045). Checks ``response_type``, ``redirect_uri`` (HTTPS
+    unless loopback), ``state``, PKCE S256, and that the client is in
+    ``ALLOWED_MCP_CLIENTS`` / DCR or resolves through CIMD with this exact
+    redirect URI. Until the client and redirect URI are validated every error
+    is a JSON response to the browser, never a redirect (no open redirect).
+    ``resource`` is left to the caller, which redirects that error to the
+    now-validated client.
+    """
+    params = _authorization_params(request)
+    if isinstance(params, JSONResponse):
+        return params
+
+    # Validate client: a URL client_id names its own metadata document (CIMD,
+    # GH #1470); anything else must be in the registry. A client that is
+    # already registered wins even when its client_id happens to be an HTTPS
+    # URL — an explicit ALLOWED_MCP_CLIENTS entry or a DCR registration is a
+    # stronger statement of intent than the shape of the identifier, and
+    # routing it through a document fetch would break it.
+    registry = get_client_registry()
+    if (
+        is_cimd_client_id(params.client_id)
+        and registry.get_client(params.client_id) is None
+    ):
+        # Resolving the document is an outbound request this caller triggers,
+        # so it gets the same per-IP cap as the DCR proxy.
+        if _rate_limit_exceeded(
+            _cimd_rate_limit, request, _CIMD_RATE_LIMIT_MAX, _CIMD_RATE_LIMIT_WINDOW
+        ):
+            logger.warning("CIMD rate limit exceeded for %s", _client_ip(request))
+            return JSONResponse(
+                {
+                    "error": "too_many_requests",
+                    "error_description": "Rate limit exceeded for client metadata resolution",
+                },
+                status_code=429,
+                headers={"Retry-After": str(_CIMD_RATE_LIMIT_WINDOW)},
+            )
+        error_msg = await validate_cimd_client(params.client_id, params.redirect_uri)
+        is_valid = error_msg is None
+    else:
+        is_valid, error_msg = registry.validate_client(
+            client_id=params.client_id,
+            redirect_uri=params.redirect_uri,
+            scopes=request.query_params.get("scope", "").split()
+            if request.query_params.get("scope")
+            else None,
+        )
+
+    if not is_valid:
+        logger.warning("Client validation failed: %s", error_msg)
+        return JSONResponse(
+            {
+                "error": "unauthorized_client",
+                "error_description": error_msg,
+            },
+            status_code=401,
+        )
+
+    return params
+
+
 async def oauth_authorize(request: Request) -> RedirectResponse | JSONResponse:
     """
     OAuth authorization endpoint — AS Proxy intermediary (ADR-023).
@@ -481,126 +615,14 @@ async def oauth_authorize(request: Request) -> RedirectResponse | JSONResponse:
     # Clean up expired entries periodically
     _cleanup_expired_proxy_codes()
 
-    # Extract parameters
-    response_type = request.query_params.get("response_type")
-    client_id = request.query_params.get("client_id")
-    redirect_uri = request.query_params.get("redirect_uri")
-    state = request.query_params.get("state")
-    code_challenge = request.query_params.get("code_challenge")
-    code_challenge_method = request.query_params.get("code_challenge_method", "S256")
-
-    # Validate required parameters
-    if response_type != "code":
-        return JSONResponse(
-            {
-                "error": "unsupported_response_type",
-                "error_description": "Only 'code' response_type is supported",
-            },
-            status_code=400,
-        )
-
-    if not redirect_uri:
-        return JSONResponse(
-            {
-                "error": "invalid_request",
-                "error_description": "redirect_uri is required",
-            },
-            status_code=400,
-        )
-
-    # Validate redirect_uri scheme security (OAuth 2.1):
-    # - Localhost: HTTP allowed (RFC 8252 loopback exception for native clients)
-    # - Remote hosts: HTTPS required (cloud clients like Claude AI)
-    parsed_redirect = parse_url(redirect_uri)
-    is_loopback = parsed_redirect.hostname in ("localhost", "127.0.0.1")
-    if not (is_loopback or parsed_redirect.scheme == "https"):
-        return JSONResponse(
-            {
-                "error": "invalid_request",
-                "error_description": "redirect_uri must use HTTPS for non-localhost URIs",
-            },
-            status_code=400,
-        )
-
-    if not state:
-        return JSONResponse(
-            {
-                "error": "invalid_request",
-                "error_description": "state parameter is required for CSRF protection",
-            },
-            status_code=400,
-        )
-
-    if not code_challenge:
-        return JSONResponse(
-            {
-                "error": "invalid_request",
-                "error_description": "code_challenge is required (PKCE)",
-            },
-            status_code=400,
-        )
-
-    if code_challenge_method != "S256":
-        return JSONResponse(
-            {
-                "error": "invalid_request",
-                "error_description": "code_challenge_method must be S256",
-            },
-            status_code=400,
-        )
-
-    # Validate client_id (required)
-    if not client_id:
-        return JSONResponse(
-            {
-                "error": "invalid_request",
-                "error_description": "client_id is required",
-            },
-            status_code=400,
-        )
-
-    # Validate client: a URL client_id names its own metadata document (CIMD,
-    # GH #1470); anything else must be in the registry. A client that is
-    # already registered wins even when its client_id happens to be an HTTPS
-    # URL — an explicit ALLOWED_MCP_CLIENTS entry or a DCR registration is a
-    # stronger statement of intent than the shape of the identifier, and
-    # routing it through a document fetch would break it.
-    registry = get_client_registry()
-    if is_cimd_client_id(client_id) and registry.get_client(client_id) is None:
-        # Resolving the document is an outbound request this caller triggers,
-        # so it gets the same per-IP cap as the DCR proxy.
-        if _rate_limit_exceeded(
-            _cimd_rate_limit, request, _CIMD_RATE_LIMIT_MAX, _CIMD_RATE_LIMIT_WINDOW
-        ):
-            logger.warning("CIMD rate limit exceeded for %s", _client_ip(request))
-            return JSONResponse(
-                {
-                    "error": "too_many_requests",
-                    "error_description": "Rate limit exceeded for client metadata resolution",
-                },
-                status_code=429,
-                headers={"Retry-After": str(_CIMD_RATE_LIMIT_WINDOW)},
-            )
-        error_msg = await validate_cimd_client(client_id, redirect_uri)
-        is_valid = error_msg is None
-    else:
-        is_valid, error_msg = registry.validate_client(
-            client_id=client_id,
-            redirect_uri=redirect_uri,
-            scopes=request.query_params.get("scope", "").split()
-            if request.query_params.get("scope")
-            else None,
-        )
-
-    if not is_valid:
-        logger.warning("Client validation failed: %s", error_msg)
-        return JSONResponse(
-            {
-                "error": "unauthorized_client",
-                "error_description": error_msg,
-            },
-            status_code=401,
-        )
+    validated = await validate_authorization_request(request)
+    if isinstance(validated, JSONResponse):
+        return validated
+    client_id = validated.client_id
+    redirect_uri = validated.redirect_uri
+    state = validated.state
+    code_challenge = validated.code_challenge
+    code_challenge_method = validated.code_challenge_method
 
     # Get OAuth context from app state
     oauth_ctx = request.app.state.oauth_context
@@ -941,8 +963,6 @@ async def oauth_callback_nextcloud(request: Request):
     logger.info("Retrieved code_verifier for Flow 2 callback (state=%s…)", state[:16])
     # One-time-use session: delete eagerly so the stored code_verifier
     # can't be replayed for the remainder of the oauth_sessions TTL.
-    # Mirrors browser_oauth_routes.oauth_login_callback (PR #758
-    # follow-up review).
     await storage.delete_oauth_session(state)
 
     # Exchange code for tokens
@@ -1141,10 +1161,7 @@ async def oauth_callback(request: Request):
     storage = oauth_ctx["storage"]
     oauth_session = await storage.get_oauth_session(state)
 
-    # Determine flow type from session, default to "browser" for backwards compatibility
-    flow_type = (
-        oauth_session.get("flow_type", "browser") if oauth_session else "browser"
-    )
+    flow_type = oauth_session.get("flow_type") if oauth_session else None
 
     logger.info("Unified callback: flow_type=%s (from session lookup)", flow_type)
 
@@ -1153,21 +1170,17 @@ async def oauth_callback(request: Request):
         logger.info("Routing to Flow 2 (resource provisioning)")
         return await oauth_callback_nextcloud(request)
 
-    elif flow_type == "browser":
-        # Browser UI Login - establish browser session for /user/page access
-        logger.info("Routing to browser login flow")
-        return await oauth_login_callback(request)
-
-    else:
-        # Unknown flow type
-        logger.warning("Unknown flow_type in OAuth session: %s", flow_type)
-        return JSONResponse(
-            {
-                "error": "invalid_request",
-                "error_description": f"Unknown flow type: {flow_type}",
-            },
-            status_code=400,
-        )
+    # No AS-proxy session and no Flow 2 session for this state.
+    logger.warning(
+        "Unified callback: no matching OAuth session (flow_type=%s)", flow_type
+    )
+    return JSONResponse(
+        {
+            "error": "invalid_request",
+            "error_description": "Unknown or expired OAuth state",
+        },
+        status_code=400,
+    )
 
 
 # ---------------------------------------------------------------------------

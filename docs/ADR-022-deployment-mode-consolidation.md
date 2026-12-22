@@ -1,5 +1,12 @@
 # ADR-022: Deployment Mode Consolidation via Login Flow v2
 
+> **Note (2026-12-21):** the server-rendered `/app` web UI and the browser
+> login (`/oauth/login`, `/oauth/login-callback`, `/oauth/logout`) described
+> below were removed because Astrolabe is the UI. Besides MCP, the server now
+> offers only the `/api/v1` management API and the MCP App views; provisioning
+> goes through the MCP tools (`nc_auth_provision_access` / `nc_auth_check_status`
+> or Flow 2). The text below is kept as written.
+
 **Status:** Accepted — implemented. The rename shipped, and the dead-code pruning that was listed as a follow-up is done: `config_validators.AuthMode` now has three modes (`single_user_basic`, `multi_user_basic`, `login_flow`), and the only trace of the retired names is the friendly migration error at `config_validators.py:203-208`. `MCP_DEPLOYMENT_MODE` is the single source of truth — the `ENABLE_MULTI_USER_BASIC_AUTH` / `ENABLE_LOGIN_FLOW` aliases now raise at startup (`config.py:1606-1622`).
 **Date:** 2026-02-01 (accepted 2026-05-12)
 **Deciders:** Development Team

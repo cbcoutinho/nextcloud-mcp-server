@@ -15,6 +15,7 @@ import anyio
 from anyio.abc import TaskStatus
 from httpx2 import HTTPStatusError
 from nextcloud_client import NextcloudClient
+from nextcloud_client.log_safety import describe_file
 from nextcloud_client.models.deck import DeckCard
 from nextcloud_client.news import NewsItemType
 from qdrant_client import AsyncQdrantClient
@@ -709,7 +710,7 @@ async def get_last_indexed_timestamp(user_id: str) -> int | None:
             if len(timestamps_sample) < 3:
                 timestamps_sample.append(indexed_at)
 
-        logger.info("Found %s indexed notes in Qdrant for user %s", num_points, user_id)
+        logger.info("Found %s indexed notes in Qdrant", num_points)
 
         if num_points:
             logger.info(
@@ -719,7 +720,7 @@ async def get_last_indexed_timestamp(user_id: str) -> int | None:
             )
             return int(max_timestamp) if max_timestamp > 0 else None
 
-        logger.info("No indexed notes found for user %s", user_id)
+        logger.info("No indexed notes found")
         return None
     except Exception as e:
         logger.warning("Failed to get last indexed timestamp: %s", e)
@@ -748,7 +749,7 @@ async def scanner_task(
         user_id: User to scan
         task_status: Status object for signaling task readiness
     """
-    logger.info("Scanner task started for user: %s", user_id)
+    logger.info("Scanner task started")
     settings = get_settings()
 
     # Signal that the task has started and is ready
@@ -794,9 +795,8 @@ async def _get_enabled_apps_or_none(
         return await nc_client.get_enabled_apps()
     except Exception as e:
         logger.warning(
-            "[SCAN-%s] Could not determine enabled apps for %s (%s); scanning all apps",
+            "[SCAN-%s] Could not determine enabled apps (%s); scanning all apps",
             scan_id,
-            user_id,
             e,
         )
         return None
@@ -872,10 +872,9 @@ async def _log_scan_skip(
     """
     if not _app_enabled(app_id, enabled_apps):
         logger.debug(
-            "[SCAN-%s] %s app not enabled for %s; skipping %s",
+            "[SCAN-%s] %s app not enabled; skipping %s",
             scan_id,
             app_id,
-            user_id,
             doc_type,
         )
         return
@@ -890,11 +889,9 @@ async def _log_scan_skip(
     else:
         reason = "the source is disabled by the admin or by the user"
     logger.info(
-        "[SCAN-%s] %s excluded by the Astrolabe consent allow-set for %s; "
-        "skipping %s: %s",
+        "[SCAN-%s] %s excluded by the Astrolabe consent allow-set; skipping %s: %s",
         scan_id,
         doc_type,
-        user_id,
         app_id,
         reason,
     )
@@ -965,10 +962,9 @@ async def _backstop_delete_doc_type(
     )
     if doc_ids:
         logger.info(
-            "[SCAN-%s] %s disabled by admin for %s; enqueueing %d delete(s) (backstop)",
+            "[SCAN-%s] %s disabled by admin; enqueueing %d delete(s) (backstop)",
             scan_id,
             doc_type,
-            user_id,
             len(doc_ids),
         )
     for doc_id in doc_ids:
@@ -1103,9 +1099,8 @@ async def scan_user_documents(
 
     scan_id = 1000 + secrets.randbelow(9000)
     logger.info(
-        "[SCAN-%s] Starting scan for user: %s, initial_sync=%s",
+        "[SCAN-%s] Starting scan, initial_sync=%s",
         scan_id,
-        user_id,
         initial_sync,
     )
 
@@ -1113,7 +1108,6 @@ async def scan_user_documents(
         "vector_sync.scan_user_documents",
         attributes={
             "vector_sync.operation": "scan",
-            "vector_sync.user_id": user_id,
             "vector_sync.initial_sync": initial_sync,
             "vector_sync.scan_id": scan_id,
         },
@@ -1204,14 +1198,13 @@ async def scan_user_documents(
             except HTTPStatusError as e:
                 if e.response.status_code == 404:
                     logger.info(
-                        "[SCAN-%s] Notes app unavailable for %s (HTTP 404); skipping notes",
+                        "[SCAN-%s] Notes app unavailable (HTTP 404); skipping notes",
                         scan_id,
-                        user_id,
                     )
                 else:
-                    logger.warning("Failed to scan notes for %s: %s", user_id, e)
+                    logger.warning("Failed to scan notes: %s", e)
             except Exception as e:
-                logger.warning("Failed to scan notes for %s: %s", user_id, e)
+                logger.warning("Failed to scan notes: %s", e)
         else:
             await _log_scan_skip(
                 app_id="notes",
@@ -1224,7 +1217,7 @@ async def scan_user_documents(
             )
 
         if initial_sync:
-            logger.info("Sent %s documents for initial sync: %s", queued, user_id)
+            logger.info("Sent %s documents for initial sync", queued)
             return
 
         # Scan tagged files (after notes)
@@ -1291,9 +1284,8 @@ async def scan_user_documents(
                 # later than text types, which get immediate one-shot backstop
                 # deletes via _enqueue_deletes_for_disabled_types.
                 logger.debug(
-                    "[SCAN-%s] Files disabled by admin for %s; skipping tagged-file discovery",
+                    "[SCAN-%s] Files disabled by admin; skipping tagged-file discovery",
                     scan_id,
-                    user_id,
                 )
                 tagged_files = []
 
@@ -1401,10 +1393,9 @@ async def scan_user_documents(
                     )
                 except Exception as exc:  # noqa: BLE001 — display-only; next scan retries
                     logger.debug(
-                        "Per-user path upsert failed for file %s (ID: %s) (%s); "
+                        "Per-user path upsert failed for file %s (%s); "
                         "next scan retries",
-                        file_path,
-                        file_id,
+                        describe_file(file_id, file_path),
                         exc,
                     )
 
@@ -1422,11 +1413,9 @@ async def scan_user_documents(
                 ):
                     _potentially_deleted.pop((user_id, file_id, "file"), None)
                     logger.debug(
-                        "Dedup: file %s (ID: %s) already indexed in tenant; "
-                        "granted access to %s without reprocessing",
-                        file_path,
-                        file_id,
-                        user_id,
+                        "Dedup: file %s already indexed in tenant; "
+                        "granted access without reprocessing",
+                        describe_file(file_id, file_path),
                     )
                     continue
 
@@ -1443,10 +1432,8 @@ async def scan_user_documents(
                 ):
                     _potentially_deleted.pop((user_id, file_id, "file"), None)
                     logger.debug(
-                        "Skipping dead-lettered file %s (ID: %s) until content/"
-                        "tier change",
-                        file_path,
-                        file_id,
+                        "Skipping dead-lettered file %s until content/tier change",
+                        describe_file(file_id, file_path),
                     )
                     continue
 
@@ -1482,9 +1469,8 @@ async def scan_user_documents(
                     file_key = (user_id, file_id, "file")
                     if file_key in _potentially_deleted:
                         logger.debug(
-                            "File %s (ID: %s) reappeared, removing from deletion grace period",
-                            file_path,
-                            file_id,
+                            "File %s reappeared, removing from deletion grace period",
+                            describe_file(file_id, file_path),
                         )
                         del _potentially_deleted[file_key]
 
@@ -1517,25 +1503,22 @@ async def scan_user_documents(
                             # again -- the modified_at branch above still retries
                             # it once the file actually changes.
                             logger.debug(
-                                "Skipping file %s (ID: %s): previous parse failed permanently",
-                                file_path,
-                                file_id,
+                                "Skipping file %s: previous parse failed permanently",
+                                describe_file(file_id, file_path),
                             )
                         elif placeholder_age > stale_threshold:
                             # Only requeue if placeholder is older than 5x scan
                             # interval (large PDFs can take minutes to process).
                             logger.debug(
-                                "Found stale placeholder for file %s (ID: %s) (age=%ss), requeuing",
-                                file_path,
-                                file_id,
+                                "Found stale placeholder for file %s (age=%ss), requeuing",
+                                describe_file(file_id, file_path),
                                 format(placeholder_age, ".1f"),
                             )
                             needs_indexing = True
                         else:
                             logger.debug(
-                                "Skipping file %s (ID: %s) with recent placeholder (age=%ss < %ss)",
-                                file_path,
-                                file_id,
+                                "Skipping file %s with recent placeholder (age=%ss < %ss)",
+                                describe_file(file_id, file_path),
                                 format(placeholder_age, ".1f"),
                                 format(stale_threshold, ".1f"),
                             )
@@ -1564,9 +1547,8 @@ async def scan_user_documents(
                         # downgrade is absorbed by the dedup no-downgrade rule and
                         # never reaches here.)
                         logger.info(
-                            "File %s (ID: %s) index mode changed to %s; reindexing",
-                            file_path,
-                            file_id,
+                            "File %s index mode changed to %s; reindexing",
+                            describe_file(file_id, file_path),
                             index_mode,
                         )
                         needs_indexing = True
@@ -1627,16 +1609,13 @@ async def scan_user_documents(
                             )
                         except Exception as exc:  # noqa: BLE001 — non-fatal
                             logger.warning(
-                                "Path reconcile failed for file %s (ID: %s) (%s); "
+                                "Path reconcile failed for file %s (%s); "
                                 "next scan retries",
-                                file_path,
-                                file_id,
+                                describe_file(file_id, file_path),
                                 exc,
                             )
 
-            logger.info(
-                "[SCAN-%s] Found %s tagged files for %s", scan_id, file_count, user_id
-            )
+            logger.info("[SCAN-%s] Found %s tagged files", scan_id, file_count)
             record_vector_sync_scan(file_count)
 
             # Check for deleted files (not initial sync). Fail-safe: an empty
@@ -1701,7 +1680,7 @@ async def scan_user_documents(
                 )
 
         except Exception as e:
-            logger.warning("Failed to scan tagged files for %s: %s", user_id, e)
+            logger.warning("Failed to scan tagged files: %s", e)
 
         queued += file_queued
 
@@ -1718,7 +1697,7 @@ async def scan_user_documents(
                 )
                 queued += news_queued
             except Exception as e:
-                logger.warning("Failed to scan news items for %s: %s", user_id, e)
+                logger.warning("Failed to scan news items: %s", e)
         else:
             await _log_scan_skip(
                 app_id="news",
@@ -1743,7 +1722,7 @@ async def scan_user_documents(
                 )
                 queued += deck_queued
             except Exception as e:
-                logger.warning("Failed to scan deck cards for %s: %s", user_id, e)
+                logger.warning("Failed to scan deck cards: %s", e)
         else:
             await _log_scan_skip(
                 app_id="deck",
@@ -1769,8 +1748,7 @@ async def scan_user_documents(
                 queued += collectives_queued
             except Exception as e:
                 logger.warning(
-                    "Failed to scan collectives pages for %s: %s",
-                    user_id,
+                    "Failed to scan collectives pages: %s",
                     e,
                     exc_info=True,
                 )
@@ -1798,7 +1776,7 @@ async def scan_user_documents(
                 )
                 queued += mail_queued
             except Exception as e:
-                logger.warning("Failed to scan mail messages for %s: %s", user_id, e)
+                logger.warning("Failed to scan mail messages: %s", e)
         else:
             await _log_scan_skip(
                 app_id="mail",
@@ -1813,17 +1791,16 @@ async def scan_user_documents(
         if queued > 0:
             logger.info(
                 "Sent %s documents (%s files, %s news items, %s deck cards, "
-                "%s collectives pages, %s mail messages) for incremental sync: %s",
+                "%s collectives pages, %s mail messages) for incremental sync",
                 queued,
                 file_queued,
                 news_queued,
                 deck_queued,
                 collectives_queued,
                 mail_queued,
-                user_id,
             )
         else:
-            logger.debug("No changes detected for %s", user_id)
+            logger.debug("No changes detected")
 
 
 async def _shared_text_needs_indexing(
@@ -1858,10 +1835,9 @@ async def _shared_text_needs_indexing(
     )
     if outcome == VERSION_CLAIMED:
         logger.debug(
-            "%s %s already indexed in tenant; access recorded for %s",
+            "%s %s already indexed in tenant; access recorded for this reader",
             doc_type,
             doc_id,
-            user_id,
         )
     return outcome == VERSION_NEEDS_INDEX
 
@@ -1929,7 +1905,7 @@ async def scan_notes(
         queued += 1
 
     # Log and record metrics after streaming
-    logger.info("[SCAN-%s] Found %s notes for %s", scan_id, note_count, user_id)
+    logger.info("[SCAN-%s] Found %s notes", scan_id, note_count)
     record_vector_sync_scan(note_count)
 
     if initial_sync:
@@ -2117,10 +2093,9 @@ async def scan_news_items(
                 queued += 1
 
     logger.info(
-        "[SCAN-%s] Found %s news items (starred+unread) for %s",
+        "[SCAN-%s] Found %s news items (starred+unread)",
         scan_id,
         item_count,
-        user_id,
     )
     record_vector_sync_scan(item_count)
 
@@ -2239,10 +2214,9 @@ async def scan_collective_pages(
         except Exception as e:
             listing_complete = False
             logger.warning(
-                "[SCAN-%s] Could not list pages of collective %s for %s: %s",
+                "[SCAN-%s] Could not list pages of collective %s: %s",
                 scan_id,
                 collective_id,
-                user_id,
                 e,
                 exc_info=True,
             )
@@ -2330,11 +2304,10 @@ async def scan_collective_pages(
             queued += 1
 
     logger.info(
-        "[SCAN-%s] Found %s collectives pages in %s collectives for %s",
+        "[SCAN-%s] Found %s collectives pages in %s collectives",
         scan_id,
         page_count,
         len(collectives),
-        user_id,
     )
     record_vector_sync_scan(page_count)
     if denied:
@@ -2664,10 +2637,9 @@ async def scan_mail_messages(
                         queued += 1
 
     logger.info(
-        "[SCAN-%s] Found %s mail messages for %s",
+        "[SCAN-%s] Found %s mail messages",
         scan_id,
         message_count,
-        user_id,
     )
     record_vector_sync_scan(message_count)
 
@@ -2690,11 +2662,10 @@ async def scan_mail_messages(
     # and evicts them on any search that would surface them.
     if indexed_message_ids and (message_count == 0 or listing_failed):
         logger.warning(
-            "[SCAN-%s] Mail listing was incomplete for %s (%s messages seen, "
+            "[SCAN-%s] Mail listing was incomplete (%s messages seen, "
             "listing_failed=%s) while %s are indexed; skipping the deletion "
             "pass this cycle",
             scan_id,
-            user_id,
             message_count,
             listing_failed,
             len(indexed_message_ids),
@@ -2864,10 +2835,9 @@ async def scan_deck_cards(
                 queued += 1
 
     logger.info(
-        "[SCAN-%s] Found %s deck cards (non-archived) for %s",
+        "[SCAN-%s] Found %s deck cards (non-archived)",
         scan_id,
         card_count,
-        user_id,
     )
     record_vector_sync_scan(card_count)
 

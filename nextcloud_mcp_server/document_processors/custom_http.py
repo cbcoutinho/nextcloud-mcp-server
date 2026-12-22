@@ -5,6 +5,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any, Optional
 
 import httpx2
+from nextcloud_client.log_safety import sanitize_url
 
 from nextcloud_mcp_server.user_agent import service_httpx_client
 
@@ -57,7 +58,9 @@ class CustomHTTPProcessor(DocumentProcessor):
         self._name = name
         self._supported_types = supported_types or set()
 
-        logger.info("Initialized CustomHTTPProcessor: %s -> %s", name, api_url)
+        logger.info(
+            "Initialized CustomHTTPProcessor: %s -> %s", name, sanitize_url(api_url)
+        )
 
     @property
     def name(self) -> str:

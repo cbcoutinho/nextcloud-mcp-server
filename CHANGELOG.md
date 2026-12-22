@@ -5,6 +5,80 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.278.0 (2026-12-22)
+
+### BREAKING CHANGE
+
+- the management API no longer accepts opaque access tokens that
+token introspection reports inactive or cannot check. If Astrolabe's OIDC client
+issues opaque tokens, set its access token type to JWT. The userinfo_uri setting
+is removed.
+
+### Fix
+
+- **auth**: require introspection for opaque management API tokens
+- **search**: withhold other users' documents when access cannot be checked
+
+## v0.277.0 (2026-12-22)
+
+### Feat
+
+- **observability**: template inbound paths in management log lines; C6 in instrument_tool tests
+- **observability**: record user-id management routes by their template (C0.3)
+- **observability**: C6 tool-arg rendering and templated URLs in spans
+- **logging**: keep task arguments out of job-queue records
+- **logging**: add URL sanitiser and file descriptor; strip bodies from client DEBUG hooks
+
+### Fix
+
+- **logging**: catch short and numeric job arguments in procrastinate messages
+- **client**: keep the response-size debug line safe for non-bytes bodies
+- **vector**: keep file names and user ids out of pipeline logs and spans
+- **logging**: log documents by id and extension in processors and tools
+- **client**: log files by id and extension, URLs by template
+- **client**: guard the buffered response size DEBUG line
+
+## v0.276.0 (2026-12-21)
+
+### BREAKING CHANGE
+
+- the /app route and everything under it (/app/,
+/app/revoke, /app/vector-sync/status, /app/provision,
+/app/provision/status, /app/static) and the /oauth/login,
+/oauth/login-callback and /oauth/logout routes are removed, and migration
+015 drops the browser_sessions table. Users who gave offline access only
+through the browser login keep working until their stored token expires;
+they must then provision again through the MCP tools.
+
+### Feat
+
+- remove the /app web UI and the browser login
+
+## v0.275.0 (2026-12-21)
+
+### Feat
+
+- **auth**: start while OIDC discovery fails, finish setup in the background
+
+## v0.274.8 (2026-12-21)
+
+### Refactor
+
+- **auth**: use params fields directly in validate_authorization_request
+- **auth**: return AuthorizationRequest from _authorization_params
+
+## v0.274.7 (2026-12-21)
+
+### Refactor
+
+- **auth**: share credential cache, authorize validation and auth= (no behaviour change)
+
+## v0.274.6 (2026-12-21)
+
+### Fix
+
+- **capabilities**: query capabilities once per tools/list
+
 ## v0.274.5 (2026-12-21)
 
 ### Fix

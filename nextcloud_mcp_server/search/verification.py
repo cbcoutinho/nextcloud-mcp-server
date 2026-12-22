@@ -26,11 +26,14 @@ Failure policy (notes / deck_card / news_item — the per-access verifiers):
 
 - Definitive 403/404 from Nextcloud → drop the result and schedule eviction.
 - Transient errors (5xx, network blips, unexpected exceptions) → keep the
-  result and log a warning. We never silently shrink result sets due to
-  flakes; the next query will re-verify.
-- Unsupported doc_type (no registered verifier) → keep the result and log a
-  warning. Verification is opt-in per type; a missing verifier is a soft
-  failure, not a search failure.
+  caller's own results and log a warning; withhold everyone else's, without
+  eviction. The index alone does not prove access to another user's document.
+  The next query will re-verify.
+- Unsupported doc_type (no registered verifier), or a result that cannot be
+  looked up (malformed id, missing metadata) → same as a transient error.
+
+Verifiers report these cases with ``_keep_unverified``;
+``verify_search_results`` then applies the ownership rule in one place.
 
 The ``file`` verifier is the exception to the first rule: it gates on current
 index-tag membership (direct or via a tagged folder), so a file is
@@ -114,8 +117,20 @@ def _is_definitive_404_or_403(exc: BaseException) -> bool:
     return False
 
 
+def _keep_unverified(*results: SearchResult) -> set[str]:
+    """Mark results whose access could not be checked; return their doc_ids.
+
+    The ids go in the verifier's accessible set, so nothing is evicted for a
+    failed check. ``verify_search_results`` then withholds the marked results
+    that are not the caller's own.
+    """
+    for r in results:
+        r.unverified = True
+    return {r.id for r in results}
+
+
 async def _note_reachable_via_files(
-    client: NextcloudClientProtocol, note_id: int
+    client: NextcloudClientProtocol, result: SearchResult, note_id: int
 ) -> bool:
     """Whether a note the Notes API 404s on is still in the user's Files tree.
 
@@ -124,8 +139,8 @@ async def _note_reachable_via_files(
     Plain accessibility suffices here, unlike ``nc_notes_get_note``'s fallback:
     an indexed ``note`` point was indexed from its owner's Notes folder, so the
     file is a note by construction. (The two disagree only for an owner's custom
-    note suffix, which the read path cannot recognise.) Errors fail open, like
-    every other transient error in this verifier.
+    note suffix, which the read path cannot recognise.) An error leaves the
+    result unverified, like every other transient error in this verifier.
     """
     try:
         return await client.webdav.file_accessible_by_id(note_id)
@@ -136,6 +151,7 @@ async def _note_reachable_via_files(
             e,
             exc_info=True,
         )
+        _keep_unverified(result)
         return True
 
 
@@ -162,7 +178,7 @@ async def _verify_notes(
                 doc_id,
                 e,
             )
-            accessible.add(doc_id)
+            accessible.update(_keep_unverified(result))
             return
 
         async with semaphore:
@@ -174,7 +190,7 @@ async def _verify_notes(
                     # Only a 404 can mean "mounted outside the Notes folder";
                     # a 403 drops, matching nc_notes_get_note's fallback.
                     if e.response.status_code == 404 and (
-                        await _note_reachable_via_files(client, note_id_int)
+                        await _note_reachable_via_files(client, result, note_id_int)
                     ):
                         accessible.add(doc_id)
                     return
@@ -184,14 +200,14 @@ async def _verify_notes(
                     e.response.status_code,
                     e,
                 )
-                accessible.add(doc_id)
+                accessible.update(_keep_unverified(result))
             except Exception as e:
                 logger.warning(
                     "Unexpected error verifying note %s: %s; keeping result",
                     doc_id,
                     e,
                 )
-                accessible.add(doc_id)
+                accessible.update(_keep_unverified(result))
 
     async with anyio.create_task_group() as tg:
         for r in results:
@@ -287,12 +303,11 @@ async def _verify_files(
     search — tens of seconds on a large tenant, and past Astrolabe's timeout.)
 
     Failure policy mirrors ``_verify_news_items``: if a tag or file lookup
-    fails we keep every file result (fail-open, the next query re-verifies);
+    fails every file result is unverified (the next query re-verifies);
     a failed ``EXCLUDED_TAGS`` or Collectives tag lookup falls back to the
     exclusion that did resolve (none, or the system tags only),
-    and malformed/non-numeric doc_ids are kept (defense-in-depth — producer-
-    side validation is the real boundary, so false-positive is preferred over
-    false-negative).
+    and malformed/non-numeric doc_ids are unverified. Unverified results are
+    kept for their owner only (see ``_keep_unverified``).
     """
     # Lazy import to break an import cycle: ``server/__init__`` imports
     # ``server.semantic`` which imports this module, so importing
@@ -308,7 +323,7 @@ async def _verify_files(
     settings = get_settings()
     valid_ids = {r.id for r in results if is_valid_nextcloud_doc_id(r.id)}
     # Malformed ids cannot be looked up by fileid; keep them (see docstring).
-    accessible = {r.id for r in results} - valid_ids
+    accessible = _keep_unverified(*(r for r in results if r.id not in valid_ids))
     for doc_id in accessible:
         logger.warning(
             "Malformed file doc_id %r in verifier; keeping to avoid dropping a "
@@ -352,7 +367,7 @@ async def _verify_files(
                 "all file results",
                 e,
             )
-            return {r.id for r in results}
+            return _keep_unverified(*results)
 
         # Exclusion wins: a tagged file under an EXCLUDED_TAGS folder must not
         # surface, matching the scanner's defense-in-depth filter. A failure
@@ -438,7 +453,7 @@ async def _verify_deck_cards(
                 board_id,
                 stack_id,
             )
-            accessible.add(doc_id)
+            accessible.update(_keep_unverified(result))
             return
 
         # Parse defensively before the network call so a malformed payload
@@ -458,7 +473,7 @@ async def _verify_deck_cards(
                 stack_id,
                 e,
             )
-            accessible.add(doc_id)
+            accessible.update(_keep_unverified(result))
             return
 
         async with semaphore:
@@ -478,14 +493,14 @@ async def _verify_deck_cards(
                     e.response.status_code,
                     e,
                 )
-                accessible.add(doc_id)
+                accessible.update(_keep_unverified(result))
             except Exception as e:
                 logger.warning(
                     "Unexpected error verifying deck card %s: %s; keeping result",
                     doc_id,
                     e,
                 )
-                accessible.add(doc_id)
+                accessible.update(_keep_unverified(result))
 
     async with anyio.create_task_group() as tg:
         for r in results:
@@ -565,13 +580,13 @@ async def _verify_news_items(
                 e.response.status_code,
                 e,
             )
-            return set(doc_ids)
+            return _keep_unverified(*results)
         except Exception as e:
             logger.warning(
                 "Unexpected error fetching news items for verification: %s; keeping all results",
                 e,
             )
-            return set(doc_ids)
+            return _keep_unverified(*results)
 
     # Build present_ids from the API response. Granularity is intentionally
     # asymmetric with the per-item loop below:
@@ -595,14 +610,15 @@ async def _verify_news_items(
             items[:3] if items else items,
             e,
         )
-        return set(doc_ids)
+        return _keep_unverified(*results)
 
     # Per-item check: a single non-numeric *stored* doc_id is fail-open
     # for THAT item only — not the whole batch. Mirrors the per-item
     # shape of the notes/files/deck verifiers. See the granularity note
     # above for why this is narrower than the API-response failure path.
     accessible: set[str] = set()
-    for d in doc_ids:
+    for r in results:
+        d = r.id
         # SearchResult.id is always str (Qdrant payload doc_id is keyword-
         # indexed; producers stringify on write). Pass through verbatim.
         if not is_valid_nextcloud_doc_id(d):
@@ -620,14 +636,14 @@ async def _verify_news_items(
                 "of truth — false-positive preferred over false-negative)",
                 d,
             )
-            accessible.add(d)
+            accessible.update(_keep_unverified(r))
             continue
         try:
             if int(d) in present_ids:
                 accessible.add(d)
         except (TypeError, ValueError):
             logger.debug("Non-numeric news doc_id %r; keeping (cannot verify)", d)
-            accessible.add(d)
+            accessible.update(_keep_unverified(r))
     return accessible
 
 
@@ -689,12 +705,14 @@ async def _verify_collective_pages(
     # One tag-list fetch per collective, for the pages that carry tags.
     tag_names = CollectiveTagNames(client)
 
-    def keep_unchecked(doc_ids: list[str]) -> None:
+    def keep_unchecked(unchecked: list[SearchResult]) -> None:
         # Kept unverified without the policy; withheld when it is set.
-        (accessible if policy is None else outcome.withheld).update(doc_ids)
+        (accessible if policy is None else outcome.withheld).update(
+            _keep_unverified(*unchecked)
+        )
 
     accessible: set[str] = set()
-    by_collective: dict[int, list[str]] = {}
+    by_collective: dict[int, list[SearchResult]] = {}
     for r in results:
         raw = (r.metadata or {}).get("collective_id")
         if not is_valid_nextcloud_doc_id(r.id) or not is_valid_nextcloud_doc_id(
@@ -706,11 +724,11 @@ async def _verify_collective_pages(
                 r.id,
                 raw,
             )
-            keep_unchecked([r.id])
+            keep_unchecked([r])
             continue
-        by_collective.setdefault(int(str(raw)), []).append(r.id)
+        by_collective.setdefault(int(str(raw)), []).append(r)
 
-    async def check(collective_id: int, doc_ids: list[str]) -> None:
+    async def check(collective_id: int, hits: list[SearchResult]) -> None:
         async with semaphore:
             try:
                 pages = await client.collectives.get_pages(collective_id)
@@ -721,7 +739,7 @@ async def _verify_collective_pages(
                         collective_id,
                         e.response.status_code,
                         client.username,
-                        len(doc_ids),
+                        len(hits),
                     )
                     return
                 logger.warning(
@@ -730,7 +748,7 @@ async def _verify_collective_pages(
                     collective_id,
                     e,
                 )
-                keep_unchecked(doc_ids)
+                keep_unchecked(hits)
                 return
             except Exception as e:
                 logger.warning(
@@ -740,14 +758,14 @@ async def _verify_collective_pages(
                     e,
                     exc_info=True,
                 )
-                keep_unchecked(doc_ids)
+                keep_unchecked(hits)
                 return
         live = {
             str(p.get("id")): p
             for p in pages
             if isinstance(p, dict) and not p.get("trashTimestamp")
         }
-        for d in doc_ids:
+        for d in (r.id for r in hits):
             if d not in live:
                 continue  # deleted or trashed: dropped and released as before
             if policy is None:
@@ -772,8 +790,8 @@ async def _verify_collective_pages(
     # Distinct keys per task, and anyio tasks only interleave at awaits, so the
     # shared set needs no lock.
     async with anyio.create_task_group() as tg:
-        for collective_id, doc_ids in by_collective.items():
-            tg.start_soon(check, collective_id, doc_ids)
+        for collective_id, hits in by_collective.items():
+            tg.start_soon(check, collective_id, hits)
     return accessible
 
 
@@ -817,7 +835,7 @@ async def _verify_mail_messages(
                 "skipped)",
                 r.id,
             )
-            accessible.add(r.id)
+            accessible.update(_keep_unverified(r))
             continue
         try:
             mailbox_int = int(mailbox_id)
@@ -828,7 +846,7 @@ async def _verify_mail_messages(
                 r.id,
                 mailbox_id,
             )
-            accessible.add(r.id)
+            accessible.update(_keep_unverified(r))
             continue
         by_mailbox.setdefault(mailbox_int, []).append(r)
 
@@ -846,7 +864,7 @@ async def _verify_mail_messages(
             e,
             len(results),
         )
-        return {r.id for r in results}
+        return _keep_unverified(*results)
 
     async def check_mailbox(mailbox_id: int, mb_results: list[SearchResult]) -> None:
         async with semaphore:
@@ -866,8 +884,7 @@ async def _verify_mail_messages(
                     e,
                     len(mb_results),
                 )
-                for r in mb_results:
-                    accessible.add(r.id)
+                accessible.update(_keep_unverified(*mb_results))
                 return
             except Exception as e:
                 logger.warning(
@@ -877,8 +894,7 @@ async def _verify_mail_messages(
                     e,
                     len(mb_results),
                 )
-                for r in mb_results:
-                    accessible.add(r.id)
+                accessible.update(_keep_unverified(*mb_results))
                 return
 
         present_ids = {
@@ -897,7 +913,7 @@ async def _verify_mail_messages(
                     "Malformed mail_message doc_id %r in verifier; keeping",
                     r.id,
                 )
-                accessible.add(r.id)
+                accessible.update(_keep_unverified(r))
             # else: genuinely absent (deleted or aged out) -> drop + evict.
 
     async with anyio.create_task_group() as tg:
@@ -1107,7 +1123,7 @@ async def verify_search_results(
                 doc_type,
                 len(unique_results),
             )
-            accessible_by_type[doc_type] = {r.id for r in unique_results}
+            accessible_by_type[doc_type] = _keep_unverified(*unique_results)
             return
         try:
             if verifier is _verify_collective_pages:
@@ -1119,14 +1135,14 @@ async def verify_search_results(
                     client, unique_results, semaphore
                 )
         except Exception as e:
-            # Verifier itself blew up (not per-id) — fail open.
+            # Verifier itself blew up (not per-id): nothing was checked.
             logger.error(
                 "Verifier for doc_type=%s raised: %s; keeping all %d result(s) unverified",
                 doc_type,
                 e,
                 len(unique_results),
             )
-            accessible_by_type[doc_type] = {r.id for r in unique_results}
+            accessible_by_type[doc_type] = _keep_unverified(*unique_results)
 
     async with anyio.create_task_group() as tg:
         for doc_type, id_to_result in by_type.items():
@@ -1161,6 +1177,30 @@ async def verify_search_results(
     policy_denied = {(d, "collective_page") for d in page_outcome.denied}
     policy_withheld = {(d, "collective_page") for d in page_outcome.withheld}
     released = inaccessible - policy_denied - policy_withheld
+
+    # Access that could not be checked: keep only the caller's own documents.
+    # Like ALLOWED_TAGS below, nothing is evicted: a Nextcloud outage must not
+    # cost a reader their place in the index.
+    unverified = {
+        (r.id, doc_type)
+        for doc_type, id_to_result in by_type.items()
+        for r in id_to_result.values()
+        if r.unverified
+    }
+    if unverified:
+        checked = [
+            r
+            for r in kept
+            if (r.id, r.doc_type) not in unverified
+            or user_id in (r.user_id, r.owner_id)
+        ]
+        if len(checked) < len(kept):
+            logger.warning(
+                "Withheld %d unverified search result(s) that are not the "
+                "caller's own; access could not be checked",
+                len(kept) - len(checked),
+            )
+        kept = checked
 
     # ALLOWED_TAGS: withhold file results outside the allowlist. Not added to
     # ``inaccessible``, so nothing is evicted for it: a lookup failure must not

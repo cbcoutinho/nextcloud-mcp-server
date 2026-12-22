@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import base64
-import hashlib
 import importlib
 import json
 import logging
@@ -11,7 +10,7 @@ import traceback
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlparse
 
 import anyio
@@ -24,25 +23,18 @@ from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from nextcloud_client import NextcloudClient
-from opentelemetry.instrumentation.httpx import (
-    HTTPX2ClientInstrumentor,
-    HTTPXClientInstrumentor,
-)
 from pydantic import AnyHttpUrl
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
-from starlette.middleware.authentication import AuthenticationMiddleware
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.responses import (
     FileResponse,
     JSONResponse,
-    RedirectResponse,
     Response,
 )
 from starlette.routing import BaseRoute, Mount, Route
-from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Receive, Send
 from starlette.types import Scope as StarletteScope
 
@@ -67,12 +59,8 @@ from nextcloud_mcp_server.auth import (
     has_required_scopes,
     is_jwt_token,
 )
-from nextcloud_mcp_server.auth.browser_oauth_routes import (
-    oauth_login,
-    oauth_login_callback,
-    oauth_logout,
-)
 from nextcloud_mcp_server.auth.client_registration import ensure_oauth_client
+from nextcloud_mcp_server.auth.credential_cache import ValidatedCredentialCache
 from nextcloud_mcp_server.auth.oauth_routes import (
     oauth_as_metadata,
     oauth_authorize,
@@ -82,19 +70,18 @@ from nextcloud_mcp_server.auth.oauth_routes import (
     oauth_register_proxy,
     oauth_token_endpoint,
 )
-from nextcloud_mcp_server.auth.provision_routes import (
-    provision_page,
-    provision_status,
+from nextcloud_mcp_server.auth.oidc_setup import (
+    DeferredTokenVerifier,
+    OidcSetup,
+    OidcSetupPendingMiddleware,
+    path_needs_setup,
+    report_not_applicable,
+    run_oidc_setup_attempts,
+    run_oidc_setup_in_background,
 )
-from nextcloud_mcp_server.auth.session_backend import SessionAuthBackend
 from nextcloud_mcp_server.auth.storage import RefreshTokenStorage, get_shared_storage
 from nextcloud_mcp_server.auth.token_broker import TokenBrokerService
 from nextcloud_mcp_server.auth.unified_verifier import UnifiedTokenVerifier
-from nextcloud_mcp_server.auth.userinfo_routes import (
-    revoke_session,
-    user_info_html,
-    vector_sync_status_fragment,
-)
 from nextcloud_mcp_server.config import (
     Settings,
     get_document_processor_config,
@@ -115,11 +102,13 @@ from nextcloud_mcp_server.observability import (
     setup_profiling,
     setup_tracing,
 )
+from nextcloud_mcp_server.observability.http_client_hooks import instrument_http_clients
 from nextcloud_mcp_server.observability.metrics import (
     instrument_call_tool_outcomes,
     record_dependency_check,
     set_dependency_health,
 )
+from nextcloud_mcp_server.observability.middleware import log_client_user_agent
 from nextcloud_mcp_server.observability.readiness import ReadinessCache
 from nextcloud_mcp_server.plugins import (
     check_plugins,
@@ -157,8 +146,9 @@ if TYPE_CHECKING:
     from nextcloud_mcp_server.vector.queue import IngestTransport, TaskProducer
 
 logger = logging.getLogger(__name__)
-HTTPX2ClientInstrumentor().instrument()  # our clients, mcp, openai, mistralai
-HTTPXClientInstrumentor().instrument()  # qdrant-client and huggingface-hub still use httpx
+# httpx2: our clients, mcp, openai, mistralai; httpx: qdrant-client and
+# huggingface-hub. The hooks template the client spans' URLs (Deck card #2362).
+instrument_http_clients()
 
 
 def build_dcr_scopes(
@@ -458,10 +448,9 @@ def _wire_vector_sync_state(
 ) -> None:
     """Publish the ingest transport + sync events to every state surface.
 
-    Both lifespan paths (single-user and multi-user) previously duplicated these
-    writes three times each: ``app.state``, the module singleton
-    ``_vector_sync_state`` (read by MCPServer session lifespans), and the mounted
-    ``/app`` browser sub-app. ``document_send_stream``/``document_receive_stream``
+    Both lifespan paths (single-user and multi-user) write these to two
+    surfaces: ``app.state`` and the module singleton ``_vector_sync_state``
+    (read by MCPServer session lifespans). ``document_send_stream``/``document_receive_stream``
     come from the transport — ``None`` in postgres mode (no in-process stream) —
     and ``task_producer`` is the transport's producer in both modes (Deck #183,
     ADR-028).
@@ -472,7 +461,7 @@ def _wire_vector_sync_state(
     ``provision_signal`` is likewise excluded on purpose — only ``user_manager_task``
     consumes it (request handlers reach it via ``notify_user_provisioned``), so the
     multi-user lifespan sets it on the singleton directly rather than fanning it out
-    to ``app.state``/the browser sub-app.
+    to ``app.state``.
     """
     send_stream = transport.send_stream
     receive_stream = transport.receive_stream
@@ -489,14 +478,6 @@ def _wire_vector_sync_state(
     _apply(app.state)
     _apply(_vector_sync_state)
     logger.info("Vector sync state published (app.state + module singleton)")
-
-    # Also share with the mounted /app browser sub-app, if present.
-    for route in app.routes:
-        if isinstance(route, Mount) and route.path == "/app":
-            browser_app = cast(Starlette, route.app)
-            _apply(browser_app.state)
-            logger.info("Vector sync state shared with browser_app for /app")
-            break
 
 
 def _clear_vector_sync_state() -> None:
@@ -779,6 +760,14 @@ async def _readiness_refresh_loop(*, task_status=anyio.TASK_STATUS_IGNORED) -> N
             await anyio.sleep(interval)
 
 
+async def _noop_background_sync(tg: TaskGroup) -> None:
+    """No background sync tasks for this mode."""
+
+
+async def _noop_background_sync_teardown() -> None:
+    """No mode-owned resources to release."""
+
+
 @dataclass
 class AppContext:
     """Application context for BasicAuth mode."""
@@ -860,29 +849,26 @@ class BasicAuthMiddleware:
     fail closed.
 
     The credentials are NOT stored persistently. A successful check is
-    remembered for ``_VALID_TTL`` seconds, keyed by a hash of the header, so
-    each request doesn't cost a Nextcloud round-trip. Failures are not cached:
+    remembered for the cache TTL (``ValidatedCredentialCache``, 60 s), keyed
+    by a hash of the header, so each request doesn't cost a Nextcloud
+    round-trip. Failures are not cached:
     a negative cache only dedupes an identical bad header, not varied guesses,
     and before this check every bad tool call already reached Nextcloud, whose
     brute-force protection remains the throttle.
     """
 
-    # ponytail: a revoked password stays accepted for up to this long; lower it
-    # if revocation latency matters more than one OCS call per request.
-    _VALID_TTL = 60.0
-    _PRUNE_AT = 256
-
     def __init__(self, app: ASGIApp):
         self.app = app
-        self._validated: dict[bytes, float] = {}
+        # ponytail: a revoked password stays accepted for up to the cache TTL;
+        # lower it if revocation latency matters more than one OCS call per
+        # request.
+        self._cache = ValidatedCredentialCache()
 
     async def _verify(
         self, auth_header: bytes, username: str, password: str
     ) -> JSONResponse | None:
         """Return ``None`` if the credential is valid, else the error response."""
-        key = hashlib.sha256(auth_header).digest()
-        now = time.monotonic()
-        if self._validated.get(key, 0.0) > now:
+        if self._cache.is_fresh(auth_header):
             return None
 
         _, error = await _validate_nextcloud_credentials(
@@ -894,10 +880,7 @@ class BasicAuthMiddleware:
         if error is not None:
             return error
 
-        # Drop expired entries so the map is bounded by recently-active users.
-        if len(self._validated) >= self._PRUNE_AT:
-            self._validated = {k: t for k, t in self._validated.items() if t > now}
-        self._validated[key] = now + self._VALID_TTL
+        self._cache.remember(auth_header)
         return None
 
     async def __call__(
@@ -1155,11 +1138,6 @@ async def _perform_oidc_discovery(
     longer budget here so it keeps its original per-attempt timeout while also
     gaining the retries.
     """
-    # Pass timeout through only when set — httpx2 treats an explicit
-    # timeout=None as "disable timeout" rather than "use the default".
-    client_kwargs: dict[str, Any] = {"follow_redirects": True}
-    if timeout is not None:
-        client_kwargs["timeout"] = timeout
 
     # Backoff bounds are clamped by the helper (max_retries) and below (the
     # delays): Settings can be constructed directly in tests, bypassing the
@@ -1176,17 +1154,69 @@ async def _perform_oidc_discovery(
         jitter=True,
     )
     async def _attempt() -> dict:
-        async with nextcloud_httpx_client(**client_kwargs) as client:
-            response = await client.get(discovery_url)
-            response.raise_for_status()
-            return response.json()
+        return await _fetch_oidc_discovery(discovery_url, timeout)
 
     return await _attempt()
 
 
-async def setup_oauth_config():
+async def _fetch_oidc_discovery(
+    discovery_url: str, timeout: float | None = None
+) -> dict[str, Any]:
+    """One OIDC discovery request, no retries; raises on a non-2xx status."""
+    # Pass timeout through only when set — httpx2 treats an explicit
+    # timeout=None as "disable timeout" rather than "use the default".
+    client_kwargs: dict[str, Any] = {"follow_redirects": True}
+    if timeout is not None:
+        client_kwargs["timeout"] = timeout
+    async with nextcloud_httpx_client(**client_kwargs) as client:
+        response = await client.get(discovery_url)
+        response.raise_for_status()
+        return response.json()
+
+
+def _run_oidc_setup_burst(
+    setup: OidcSetup,
+    attempt: Callable[[], Awaitable[None]],
+    settings: Settings,
+    *,
+    fatal: bool,
+) -> None:
+    """The foreground burst of startup OIDC setup, run before uvicorn starts.
+
+    Bounded by OIDC_DISCOVERY_MAX_ATTEMPTS. When it fails transiently,
+    ``setup`` stays pending and the lifespan continues it in the background
+    (Deck card #2451). With ``fatal`` a 4xx or a configuration error raises.
     """
-    Setup OAuth configuration by performing OIDC discovery and client registration.
+
+    async def _burst() -> None:
+        await run_oidc_setup_attempts(
+            setup,
+            attempt,
+            backoff_base=settings.oidc_discovery_backoff_base,
+            backoff_max=settings.oidc_discovery_backoff_max,
+            max_attempts=settings.oidc_discovery_max_attempts,
+            fatal_errors=fatal,
+        )
+
+    anyio.run(_burst)
+
+
+def _discovery_target(settings: Settings) -> tuple[str, str]:
+    """``(nextcloud_host, discovery_url)``; raises if NEXTCLOUD_HOST is unset."""
+    nextcloud_host = settings.nextcloud_host
+    if not nextcloud_host:
+        raise ValueError("NEXTCLOUD_HOST environment variable is required")
+    nextcloud_host = nextcloud_host.rstrip("/")
+    discovery_url = (
+        settings.oidc_discovery_url
+        or f"{nextcloud_host}/.well-known/openid-configuration"
+    )
+    return nextcloud_host, discovery_url
+
+
+async def setup_oauth_config(discovery: dict[str, Any], discovery_url: str):
+    """
+    Setup OAuth configuration from a discovery document, with client registration.
 
     Auto-detects OAuth provider mode:
     - Integrated mode: OIDC_DISCOVERY_URL points to NEXTCLOUD_HOST (or not set)
@@ -1199,8 +1229,10 @@ async def setup_oauth_config():
     - NEXTCLOUD_OIDC_CLIENT_ID / NEXTCLOUD_OIDC_CLIENT_SECRET: Static credentials (optional, uses DCR if not provided)
     - NEXTCLOUD_OIDC_SCOPES: Requested OAuth scopes
 
-    This is done synchronously before MCPServer initialization because MCPServer
-    requires token_verifier at construction time.
+    Runs once per successful discovery: in the foreground burst at startup, or
+    later from the background loop when Nextcloud/the IdP was down at startup
+    (Deck card #2451). get_app() hands the results to objects built before it
+    ran through stable holders (DeferredTokenVerifier, the lifespan contexts).
 
     Returns:
         Tuple of (nextcloud_host, token_verifier, auth_settings, refresh_token_storage, oauth_client, oauth_provider, client_id, client_secret)
@@ -1208,24 +1240,7 @@ async def setup_oauth_config():
     # Get settings for enable_offline_access check (handles both ENABLE_BACKGROUND_OPERATIONS
     # and ENABLE_OFFLINE_ACCESS environment variables)
     settings = get_settings()
-
-    nextcloud_host = settings.nextcloud_host
-    if not nextcloud_host:
-        raise ValueError(
-            "NEXTCLOUD_HOST environment variable is required for OAuth mode"
-        )
-
-    nextcloud_host = nextcloud_host.rstrip("/")
-
-    # Get OIDC discovery URL (defaults to Nextcloud integrated mode)
-    discovery_url = (
-        settings.oidc_discovery_url
-        or f"{nextcloud_host}/.well-known/openid-configuration"
-    )
-    logger.info("Performing OIDC discovery: %s", discovery_url)
-
-    # Perform OIDC discovery (retries transient failures — see helper docstring)
-    discovery = await _perform_oidc_discovery(discovery_url, settings)
+    nextcloud_host, _ = _discovery_target(settings)
 
     logger.info("✓ OIDC discovery successful")
 
@@ -1234,14 +1249,12 @@ async def setup_oauth_config():
 
     # Extract OIDC endpoints
     issuer = discovery["issuer"]
-    userinfo_uri = discovery["userinfo_endpoint"]
     jwks_uri = discovery.get("jwks_uri")
     introspection_uri = discovery.get("introspection_endpoint")
     registration_endpoint = discovery.get("registration_endpoint")
 
     logger.info("OIDC endpoints discovered:")
     logger.info("  Issuer: %s", issuer)
-    logger.info("  Userinfo: %s", userinfo_uri)
     if jwks_uri:
         logger.info("  JWKS: %s", jwks_uri)
     if introspection_uri:
@@ -1361,8 +1374,6 @@ async def setup_oauth_config():
         settings.jwks_uri = jwks_uri
     if not settings.introspection_uri:
         settings.introspection_uri = introspection_uri
-    if not settings.userinfo_uri:
-        settings.userinfo_uri = userinfo_uri
     if not settings.oidc_issuer:
         # Use client_issuer which handles public URL override
         settings.oidc_issuer = client_issuer
@@ -1506,17 +1517,32 @@ async def setup_oauth_config_for_multi_user_basic(
             "The endpoint did not return valid OIDC configuration."
         ) from e
 
+    return await _complete_multi_user_basic_setup(
+        discovery, settings, client_id, client_secret
+    )
+
+
+async def _complete_multi_user_basic_setup(
+    discovery: dict[str, Any],
+    settings: Settings,
+    client_id: str,
+    client_secret: str,
+) -> tuple[UnifiedTokenVerifier, RefreshTokenStorage | None, str, str]:
+    """Everything the hybrid setup builds on a discovery document.
+
+    Split from setup_oauth_config_for_multi_user_basic so the background loop
+    of a deferred setup can run it after its own discovery attempt.
+    """
+    nextcloud_host, _ = _discovery_target(settings)
     logger.info("✓ OIDC discovery successful (multi-user BasicAuth)")
 
     # Extract OIDC endpoints from discovery
     issuer = discovery["issuer"]
-    userinfo_uri = discovery["userinfo_endpoint"]
     jwks_uri = discovery.get("jwks_uri")
     introspection_uri = discovery.get("introspection_endpoint")
 
     logger.info("OIDC endpoints configured for management API:")
     logger.info("  Issuer: %s", issuer)
-    logger.info("  Userinfo: %s", userinfo_uri)
     logger.info("  JWKS: %s", jwks_uri)
     logger.info("  Introspection: %s", introspection_uri)
 
@@ -1538,8 +1564,6 @@ async def setup_oauth_config_for_multi_user_basic(
         settings.jwks_uri = jwks_uri
     if not settings.introspection_uri:
         settings.introspection_uri = introspection_uri
-    if not settings.userinfo_uri:
-        settings.userinfo_uri = userinfo_uri
     if not settings.oidc_issuer:
         settings.oidc_issuer = client_issuer
     if not settings.nextcloud_mcp_server_url:
@@ -1830,8 +1854,32 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
     # This must happen BEFORE uvicorn starts (same lifecycle point as OAuth modes)
     # to avoid async context issues
     multi_user_basic_oauth_creds: tuple[str, str] | None = None
-    multi_user_token_verifier: UnifiedTokenVerifier | None = None
-    multi_user_refresh_storage: RefreshTokenStorage | None = None
+
+    # Startup OIDC setup (Deck card #2451): LOGIN_FLOW and the multi-user
+    # BasicAuth hybrid run a foreground burst here; when it fails transiently
+    # the server starts anyway and the lifespan retries `oidc_attempt` in the
+    # background. None in modes without startup discovery.
+    oidc_setup: OidcSetup | None = None
+    oidc_attempt: Callable[[], Awaitable[None]] | None = None
+    # What a completed hybrid setup produced, read by the lifespan and routes.
+    hybrid_oauth: dict[str, Any] = {
+        "token_verifier": None,
+        "refresh_storage": None,
+        "oauth_context": None,
+    }
+    hybrid_verifier = DeferredTokenVerifier(lambda: hybrid_oauth["token_verifier"])
+    # What a completed LOGIN_FLOW setup produced (see _login_flow_attempt).
+    login_flow: dict[str, Any] = {
+        "token_verifier": None,
+        "refresh_token_storage": None,
+        "oauth_client": None,
+        "oauth_provider": "nextcloud",
+        "client_id": None,
+        "client_secret": None,
+    }
+    login_flow_verifier = DeferredTokenVerifier(lambda: login_flow["token_verifier"])
+    # Lifespan contexts yielded before setup completed, updated when it does.
+    login_flow_contexts: list[OAuthAppContext] = []
 
     if (
         mode == AuthMode.MULTI_USER_BASIC
@@ -1909,91 +1957,134 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
                 "Setting up OAuth infrastructure for management APIs (hybrid mode)..."
             )
 
-            try:
-                (
-                    multi_user_token_verifier,
-                    multi_user_refresh_storage,
-                    _,
-                    _,
-                ) = anyio.run(
-                    setup_oauth_config_for_multi_user_basic,
-                    settings,
-                    sync_client_id,
-                    sync_client_secret,
+            _, hybrid_discovery_url = _discovery_target(settings)
+            oidc_setup = OidcSetup(hybrid_discovery_url)
+            logger.info(
+                "Performing OIDC discovery for multi-user BasicAuth hybrid mode: %s",
+                hybrid_discovery_url,
+            )
+
+            async def _hybrid_attempt() -> None:
+                # 30 s per attempt, as this path always had.
+                discovery = await _fetch_oidc_discovery(
+                    hybrid_discovery_url, timeout=30.0
                 )
+                verifier, storage, _, _ = await _complete_multi_user_basic_setup(
+                    discovery, settings, sync_client_id, sync_client_secret
+                )
+                hybrid_oauth["refresh_storage"] = storage
+                context = hybrid_oauth["oauth_context"]
+                if context is not None and storage is not None:
+                    context["storage"] = storage
+                # Last: setting the verifier is what makes the API usable.
+                hybrid_oauth["token_verifier"] = verifier
+
+            oidc_attempt = _hybrid_attempt
+            # Never fatal on this path, a 4xx included: BasicAuth MCP operations
+            # do not need discovery, so the server starts and the management
+            # API answers 503 until the background loop completes the setup.
+            _run_oidc_setup_burst(oidc_setup, oidc_attempt, settings, fatal=False)
+            if oidc_setup.ready:
                 logger.info(
                     "✓ OAuth infrastructure setup complete for multi-user BasicAuth hybrid mode"
                 )
-            except (httpx2.HTTPError, ValueError, KeyError) as e:
-                # Expected errors during OAuth infrastructure setup:
-                # - httpx2.HTTPError: Network issues, OIDC discovery failures
-                # - ValueError: Missing required configuration (NEXTCLOUD_HOST)
-                # - KeyError: Missing required fields in OIDC discovery response
-                logger.error("Failed to setup OAuth infrastructure: %s", e)
-                logger.debug("Full traceback:\\n%s", traceback.format_exc())
+            else:
                 logger.warning(
-                    "Management API will be unavailable. "
-                    "The Astrolabe admin UI will not be able to reach it."
+                    "Management API answers 503 until OIDC setup completes in "
+                    "the background; BasicAuth MCP operations are served meanwhile."
                 )
-                # Set to None to indicate failure
-                multi_user_token_verifier = None
-                multi_user_refresh_storage = None
-            except Exception as e:
-                # Unexpected error - this is a programming error, re-raise it
-                logger.error(
-                    "Unexpected error during OAuth infrastructure setup: %s. This is likely a programming error that should be fixed.",
-                    e,
-                )
-                raise
 
     # Create MCP server based on detected mode
     if mode == AuthMode.LOGIN_FLOW:
         logger.info("Configuring MCP server for %s mode", mode.value)
-        # Asynchronously get the OAuth configuration
 
-        (
-            nextcloud_host,
-            token_verifier,
-            auth_settings,
-            refresh_token_storage,
-            oauth_client,
-            oauth_provider,
-            client_id,
-            client_secret,
-        ) = anyio.run(setup_oauth_config)
+        nextcloud_host, login_flow_discovery_url = _discovery_target(settings)
+        oidc_setup = OidcSetup(login_flow_discovery_url)
+        # Built before discovery, so the issuer is a placeholder until setup
+        # completes (the PRM routes that would read it are this app's own,
+        # and answer 503 while setup is pending). resource_server_url needs
+        # no discovery.
+        auth_settings = AuthSettings(
+            issuer_url=AnyHttpUrl(
+                settings.nextcloud_public_issuer_url or nextcloud_host
+            ),
+            resource_server_url=AnyHttpUrl(
+                settings.nextcloud_mcp_server_url or _default_mcp_server_url()
+            ),
+        )
+
+        async def _login_flow_attempt() -> None:
+            discovery = await _fetch_oidc_discovery(login_flow_discovery_url)
+            (
+                _,
+                verifier,
+                completed_auth_settings,
+                storage,
+                oauth_client,
+                oauth_provider,
+                client_id,
+                client_secret,
+            ) = await setup_oauth_config(discovery, login_flow_discovery_url)
+            auth_settings.issuer_url = completed_auth_settings.issuer_url
+            login_flow.update(
+                refresh_token_storage=storage,
+                oauth_client=oauth_client,
+                oauth_provider=oauth_provider,
+                client_id=client_id,
+                client_secret=client_secret,
+            )
+            for context in login_flow_contexts:
+                context.refresh_token_storage = storage
+                context.oauth_client = oauth_client
+                context.oauth_provider = oauth_provider
+                context.server_client_id = client_id
+            # Last: setting the verifier is what lets tokens through.
+            login_flow["token_verifier"] = verifier
+
+        oidc_attempt = _login_flow_attempt
+        logger.info("Performing OIDC discovery: %s", login_flow_discovery_url)
+        # A 4xx or a configuration error in this burst still ends startup.
+        _run_oidc_setup_burst(oidc_setup, oidc_attempt, settings, fatal=True)
 
         # Create lifespan function with captured OAuth context (closure)
         @asynccontextmanager
         async def oauth_lifespan(server: MCPServer) -> AsyncGenerator[OAuthAppContext]:
             """
             Lifespan context for OAuth mode - captures OAuth configuration from outer scope.
+
+            When OIDC setup is still pending, the yielded context is updated in
+            place once it completes (MCP requests answer 503 until then).
             """
             logger.info("Starting MCP server in OAuth mode")
-            logger.info("Using OAuth provider: %s", oauth_provider)
-            if refresh_token_storage:
+            logger.info("Using OAuth provider: %s", login_flow["oauth_provider"])
+            if login_flow["refresh_token_storage"]:
                 logger.info("Refresh token storage is available")
-            if oauth_client:
+            if login_flow["oauth_client"]:
                 logger.info("OAuth client is available for token refresh")
 
             # Initialize document processors
             initialize_document_processors()
 
+            context = OAuthAppContext(
+                nextcloud_host=nextcloud_host,
+                token_verifier=login_flow_verifier,
+                refresh_token_storage=login_flow["refresh_token_storage"],
+                oauth_client=login_flow["oauth_client"],
+                oauth_provider=login_flow["oauth_provider"],
+                server_client_id=login_flow["client_id"],
+                document_send_stream=_vector_sync_state.document_send_stream,
+                document_receive_stream=_vector_sync_state.document_receive_stream,
+                shutdown_event=_vector_sync_state.shutdown_event,
+                scanner_wake_event=_vector_sync_state.scanner_wake_event,
+                # task_producer and eviction_task_group are exposed via
+                # @property (read _vector_sync_state at access time).
+            )
+            login_flow_contexts.append(context)
             try:
-                yield OAuthAppContext(
-                    nextcloud_host=nextcloud_host,
-                    token_verifier=token_verifier,
-                    refresh_token_storage=refresh_token_storage,
-                    oauth_client=oauth_client,
-                    oauth_provider=oauth_provider,
-                    server_client_id=client_id,
-                    document_send_stream=_vector_sync_state.document_send_stream,
-                    document_receive_stream=_vector_sync_state.document_receive_stream,
-                    shutdown_event=_vector_sync_state.shutdown_event,
-                    scanner_wake_event=_vector_sync_state.scanner_wake_event,
-                    # task_producer and eviction_task_group are exposed via
-                    # @property (read _vector_sync_state at access time).
-                )
+                yield context
             finally:
+                login_flow_contexts.remove(context)
+                oauth_client: Any = context.oauth_client
                 logger.info("Shutting down MCP server")
                 # NOTE: refresh_token_storage is deliberately NOT closed here.
                 # mcp 2.x enters this lifespan once, at session-manager startup,
@@ -2024,7 +2115,7 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
         mcp = NextcloudMCPServer(
             "Nextcloud MCP",
             lifespan=oauth_lifespan,
-            token_verifier=token_verifier,
+            token_verifier=login_flow_verifier,
             auth=auth_settings,
             extensions=_app_extensions(settings),
         )
@@ -2165,9 +2256,6 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
         from nextcloud_mcp_server.auth.oauth_routes import (  # noqa: PLC0415
             _cleanup_expired_proxy_codes,
         )
-        from nextcloud_mcp_server.auth.provision_routes import (  # noqa: PLC0415
-            _cleanup_expired_sessions as _cleanup_expired_provision_sessions,
-        )
 
         while True:
             try:
@@ -2175,44 +2263,20 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
                 count = await storage.delete_expired_login_flow_sessions()
                 if count:
                     logger.info("Cleaned up %s expired login flow sessions", count)
-                # Browser session rows are otherwise only cleaned up lazily
-                # when a user revisits — PR #758 finding 6.
-                await storage.cleanup_expired_browser_sessions()
                 # Also clean up expired AS proxy codes/sessions
                 _cleanup_expired_proxy_codes()
-                # Clean up expired web provision sessions
-                _cleanup_expired_provision_sessions()
             except Exception as e:
                 logger.warning("Login flow cleanup error: %s", e)
             await anyio.sleep(3600)  # Every hour
 
     @asynccontextmanager
     async def _maybe_login_flow_cleanup(app: Starlette):
-        """Start Login Flow cleanup task and provision poll task group.
-
-        The task group is always created (even when Login Flow cleanup is
-        disabled) because provision routes use it to spawn background poll
-        tasks via ``browser_app.state.poll_task_group``.
-        """
+        """Start the hourly Login Flow cleanup task when Login Flow is enabled."""
+        if not settings.enable_login_flow:
+            yield
+            return
         async with anyio.create_task_group() as tg:
-            if settings.enable_login_flow:
-                tg.start_soon(_login_flow_cleanup_loop)
-            # Share task group with provision routes for background polling
-            browser_app = next(
-                (
-                    cast(Starlette, route.app)
-                    for route in app.routes
-                    if isinstance(route, Mount) and route.path == "/app"
-                ),
-                None,
-            )
-            if browser_app is None:
-                logger.warning(
-                    "Could not find /app mount to share poll task group; "
-                    "web provisioning will return 500"
-                )
-            else:
-                browser_app.state.poll_task_group = tg
+            tg.start_soon(_login_flow_cleanup_loop)
             yield
             tg.cancel_scope.cancel()
 
@@ -2258,146 +2322,67 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
         except Exception as exc:
             logger.error("vector_sync.orphan_sweep_failed: %s", exc)
 
-    @asynccontextmanager
-    async def starlette_lifespan(app: Starlette):
-        # Set OAuth context for OAuth login routes (ADR-004)
-        if oauth_enabled:
-            # Prepare OAuth config from setup_oauth_config closure variables
-            # Get nextcloud_host from settings (it was validated as required)
-            nextcloud_host_for_context = settings.nextcloud_host
-            if not nextcloud_host_for_context:
-                raise ValueError("NEXTCLOUD_HOST is required for OAuth mode")
+    async def _install_login_flow_oauth_context(app: Starlette) -> None:
+        """Publish the OAuth context the login routes read (ADR-004).
 
-            mcp_server_url = (
-                settings.nextcloud_mcp_server_url or _default_mcp_server_url()
-            )
-            nextcloud_resource_uri = (
-                settings.nextcloud_resource_uri or nextcloud_host_for_context
-            )
-            discovery_url = (
-                settings.oidc_discovery_url
-                or f"{nextcloud_host_for_context}/.well-known/openid-configuration"
-            )
-            scopes = settings.oidc_scopes
+        Runs at lifespan start, or once deferred OIDC setup completes when
+        Nextcloud/the IdP was down at startup (Deck card #2451).
+        """
+        # Prepare OAuth config from setup_oauth_config closure variables
+        # Get nextcloud_host from settings (it was validated as required)
+        nextcloud_host_for_context = settings.nextcloud_host
+        if not nextcloud_host_for_context:
+            raise ValueError("NEXTCLOUD_HOST is required for OAuth mode")
 
-            oauth_context_dict = {
-                # login_flow needs storage for browser sessions + app passwords
-                # regardless of offline access. refresh_token_storage is only
-                # created when offline access is enabled (default off), so fall
-                # back to the always-initialized process-wide singleton — the
-                # same instance the MCP tools use — so browser/provisioning
-                # routes never dereference None (GH #1068).
-                "storage": refresh_token_storage or await get_shared_storage(),
-                "oauth_client": oauth_client,
-                "token_verifier": token_verifier,  # For querying IdP userinfo endpoint
-                "config": {
-                    "mcp_server_url": mcp_server_url,
-                    "discovery_url": discovery_url,
-                    "client_id": client_id,  # From setup_oauth_config (DCR or static)
-                    "client_secret": client_secret,  # From setup_oauth_config (DCR or static)
-                    "scopes": scopes,
-                    "nextcloud_host": nextcloud_host_for_context,
-                    "nextcloud_resource_uri": nextcloud_resource_uri,
-                    "oauth_provider": oauth_provider,
-                },
-            }
-            app.state.oauth_context = oauth_context_dict
+        mcp_server_url = settings.nextcloud_mcp_server_url or _default_mcp_server_url()
+        nextcloud_resource_uri = (
+            settings.nextcloud_resource_uri or nextcloud_host_for_context
+        )
+        discovery_url = (
+            settings.oidc_discovery_url
+            or f"{nextcloud_host_for_context}/.well-known/openid-configuration"
+        )
+        scopes = settings.oidc_scopes
+        client_id: str = login_flow["client_id"]
 
-            # Also set oauth_context on browser_app for session authentication
-            # browser_app is in the same function scope (defined later in create_app)
-            # We need to find it in the mounted routes
-            for route in app.routes:
-                if isinstance(route, Mount) and route.path == "/app":
-                    browser_app = cast(Starlette, route.app)
-                    browser_app.state.oauth_context = oauth_context_dict
-                    logger.info(
-                        "OAuth context shared with browser_app for session auth"
-                    )
-                    break
+        oauth_context_dict = {
+            # login_flow needs storage for browser sessions + app passwords
+            # regardless of offline access. refresh_token_storage is only
+            # created when offline access is enabled (default off), so fall
+            # back to the always-initialized process-wide singleton — the
+            # same instance the MCP tools use — so browser/provisioning
+            # routes never dereference None (GH #1068).
+            "storage": login_flow["refresh_token_storage"]
+            or await get_shared_storage(),
+            "oauth_client": login_flow["oauth_client"],
+            "token_verifier": login_flow_verifier,
+            "config": {
+                "mcp_server_url": mcp_server_url,
+                "discovery_url": discovery_url,
+                # From setup_oauth_config (DCR or static)
+                "client_id": client_id,
+                "client_secret": login_flow["client_secret"],
+                "scopes": scopes,
+                "nextcloud_host": nextcloud_host_for_context,
+                "nextcloud_resource_uri": nextcloud_resource_uri,
+                "oauth_provider": login_flow["oauth_provider"],
+            },
+        }
+        app.state.oauth_context = oauth_context_dict
 
-            logger.info(
-                "OAuth context initialized for login routes (client_id=%s...)",
-                client_id[:16],
-            )
-        else:
-            # BasicAuth mode - initialize storage for the management APIs
-            basic_auth_storage = RefreshTokenStorage.from_env()
-            await basic_auth_storage.initialize()
-            logger.info("Initialized refresh token storage for management APIs")
+        logger.info(
+            "OAuth context initialized (client_id=%s...)",
+            client_id[:16],
+        )
 
-            app.state.storage = basic_auth_storage
+    async def _select_background_sync(
+        app: Starlette,
+    ) -> tuple[Callable[[TaskGroup], Awaitable[None]], Callable[[], Awaitable[None]]]:
+        """This mode's background-sync work, as a (start, teardown) pair.
 
-            # For multi-user BasicAuth with offline access, create oauth_context for management APIs
-            # This allows Astrolabe to use management APIs with OAuth bearer tokens
-            if settings.enable_multi_user_basic_auth and settings.enable_offline_access:
-                # Check if we have OAuth credentials AND infrastructure from setup
-                if (
-                    multi_user_basic_oauth_creds
-                    and multi_user_token_verifier is not None
-                ):
-                    sync_client_id, sync_client_secret = multi_user_basic_oauth_creds
-
-                    # Create oauth_context for management API authentication
-                    nextcloud_host_for_context = settings.nextcloud_host
-                    mcp_server_url = (
-                        settings.nextcloud_mcp_server_url or _default_mcp_server_url()
-                    )
-                    discovery_url = (
-                        settings.oidc_discovery_url
-                        or f"{nextcloud_host_for_context}/.well-known/openid-configuration"
-                    )
-
-                    oauth_context_dict = {
-                        # Use OAuth refresh token storage if available, fallback to basic_auth_storage
-                        "storage": multi_user_refresh_storage or basic_auth_storage,
-                        "oauth_client": None,  # Not needed for management APIs
-                        "token_verifier": multi_user_token_verifier,  # FIXED: Now has real verifier!
-                        "config": {
-                            "mcp_server_url": mcp_server_url,
-                            "discovery_url": discovery_url,
-                            "client_id": sync_client_id,
-                            "client_secret": sync_client_secret,
-                            "scopes": "",  # Background sync only
-                            "nextcloud_host": nextcloud_host_for_context,
-                            "nextcloud_resource_uri": nextcloud_host_for_context,
-                            "oauth_provider": "nextcloud",  # Always Nextcloud for multi-user BasicAuth
-                        },
-                    }
-                    app.state.oauth_context = oauth_context_dict
-                    logger.info(
-                        "✓ OAuth context initialized for management APIs (hybrid mode, client_id=%s...)",
-                        sync_client_id[:16],
-                    )
-                elif multi_user_basic_oauth_creds and multi_user_token_verifier is None:
-                    logger.warning(
-                        "OAuth infrastructure setup failed - management API will be unavailable. "
-                        "This is expected if OIDC discovery failed or token verifier creation failed. "
-                        "The Astrolabe admin UI will not be able to reach them."
-                    )
-                else:
-                    logger.warning(
-                        "OAuth credentials not available - management API will be unavailable. "
-                        "This is expected if DCR failed or static credentials were not provided. "
-                        "The Astrolabe admin UI will not be able to reach it."
-                    )
-
-            # Also share with browser_app for its session-authenticated routes
-            for route in app.routes:
-                if isinstance(route, Mount) and route.path == "/app":
-                    browser_app = cast(Starlette, route.app)
-                    browser_app.state.storage = basic_auth_storage
-                    if (
-                        settings.enable_multi_user_basic_auth
-                        and settings.enable_offline_access
-                        and hasattr(app.state, "oauth_context")
-                    ):
-                        browser_app.state.oauth_context = app.state.oauth_context
-                        logger.info(
-                            "OAuth context shared with browser_app for management APIs"
-                        )
-                    logger.info("Storage shared with browser_app")
-                    break
-
+        In LOGIN_FLOW mode it needs the client credentials and storage of a
+        completed OIDC setup, so a deferred setup calls it once that is done.
+        """
         # Start background vector sync tasks (ADR-007)
         # Scanner runs at server-level (once), not per-session
 
@@ -2410,13 +2395,7 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
         # work alongside the readiness health-refresh loop and yields once
         # through the MCP session manager — collapsing four near-identical
         # task-group + session + yield + teardown skeletons into one.
-        async def _noop_start(tg: TaskGroup) -> None:
-            """No background sync tasks for this mode."""
-
-        async def _noop_teardown() -> None:
-            """No mode-owned resources to release."""
-
-        start, teardown = _noop_start, _noop_teardown
+        start, teardown = _noop_background_sync, _noop_background_sync_teardown
 
         # Multi-user BasicAuth uses OAuth-style background sync (with app
         # passwords); single-user BasicAuth sync is skipped in multi-user mode.
@@ -2623,7 +2602,9 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
                 # OAuth mode: refresh_token_storage (from setup_oauth_config)
                 # Multi-user BasicAuth: app.state.storage (basic_auth_storage)
                 token_storage = (
-                    refresh_token_storage if oauth_enabled else app.state.storage
+                    login_flow["refresh_token_storage"]
+                    if oauth_enabled
+                    else app.state.storage
                 )
 
                 # Create token broker for background operations
@@ -2835,7 +2816,7 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
                         "Vector sync enabled but ENABLE_OFFLINE_ACCESS=false - "
                         "vector sync requires offline access in OAuth mode"
                     )
-                elif oauth_enabled and not refresh_token_storage:
+                elif oauth_enabled and not login_flow["refresh_token_storage"]:
                     logger.warning(
                         "Vector sync enabled but refresh token storage not available"
                     )
@@ -2844,24 +2825,145 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
                         "Vector sync enabled but TOKEN_ENCRYPTION_KEY not set"
                     )
             # start/teardown stay no-op; the shared runner yields below.
+        return start, teardown
+
+    @asynccontextmanager
+    async def starlette_lifespan(app: Starlette):
+        # Set OAuth context for OAuth login routes (ADR-004)
+        if oauth_enabled:
+            if oidc_setup is not None and oidc_setup.ready:
+                await _install_login_flow_oauth_context(app)
+            # Otherwise the deferred OIDC setup task installs it on completion.
+        else:
+            # BasicAuth mode - initialize storage for the management APIs
+            basic_auth_storage = RefreshTokenStorage.from_env()
+            await basic_auth_storage.initialize()
+            logger.info("Initialized refresh token storage for management APIs")
+
+            app.state.storage = basic_auth_storage
+
+            # For multi-user BasicAuth with offline access, create oauth_context for management APIs
+            # This allows Astrolabe to use management APIs with OAuth bearer tokens
+            if settings.enable_multi_user_basic_auth and settings.enable_offline_access:
+                # Check if we have OAuth credentials, so OIDC setup was attempted.
+                # While it is still pending, the bearer routes answer 503 and
+                # the deferred setup fills in the verifier (Deck card #2451).
+                if multi_user_basic_oauth_creds and oidc_setup is not None:
+                    sync_client_id, sync_client_secret = multi_user_basic_oauth_creds
+
+                    # Create oauth_context for management API authentication
+                    nextcloud_host_for_context = settings.nextcloud_host
+                    mcp_server_url = (
+                        settings.nextcloud_mcp_server_url or _default_mcp_server_url()
+                    )
+                    discovery_url = (
+                        settings.oidc_discovery_url
+                        or f"{nextcloud_host_for_context}/.well-known/openid-configuration"
+                    )
+
+                    oauth_context_dict = {
+                        # Use OAuth refresh token storage if available, fallback to basic_auth_storage
+                        "storage": hybrid_oauth["refresh_storage"]
+                        or basic_auth_storage,
+                        "oauth_client": None,  # Not needed for management APIs
+                        # Delegates to the verifier OIDC setup builds.
+                        "token_verifier": hybrid_verifier,
+                        "config": {
+                            "mcp_server_url": mcp_server_url,
+                            "discovery_url": discovery_url,
+                            "client_id": sync_client_id,
+                            "client_secret": sync_client_secret,
+                            "scopes": "",  # Background sync only
+                            "nextcloud_host": nextcloud_host_for_context,
+                            "nextcloud_resource_uri": nextcloud_host_for_context,
+                            "oauth_provider": "nextcloud",  # Always Nextcloud for multi-user BasicAuth
+                        },
+                    }
+                    app.state.oauth_context = oauth_context_dict
+                    # A deferred setup swaps in its refresh storage here.
+                    hybrid_oauth["oauth_context"] = oauth_context_dict
+                    logger.info(
+                        "✓ OAuth context initialized for management APIs (hybrid mode, client_id=%s...)",
+                        sync_client_id[:16],
+                    )
+                else:
+                    logger.warning(
+                        "OAuth credentials not available - management API will be unavailable. "
+                        "This is expected if DCR failed or static credentials were not provided. "
+                        "The Astrolabe admin UI will not be able to reach it."
+                    )
+
+        if oauth_enabled and oidc_setup is not None and not oidc_setup.ready:
+            # LOGIN_FLOW background sync needs the completed setup; the
+            # deferred OIDC setup task selects and starts it (Deck card #2451).
+            start, teardown = _noop_background_sync, _noop_background_sync_teardown
+        else:
+            start, teardown = await _select_background_sync(app)
 
         # One shared task group runs this mode's background tasks plus the
         # readiness health-refresh loop, then yields through the MCP session
         # manager. The group is exposed for request-path background work
         # (ADR-019 verify-on-read eviction) and cancels every task on exit.
+        # Teardowns of background sync a deferred OIDC setup started.
+        deferred_teardowns: list[Callable[[], Awaitable[None]]] = []
+
+        async def _deferred_oidc_setup(
+            tg: TaskGroup,
+            setup: OidcSetup,
+            attempt: Callable[[], Awaitable[None]],
+            *,
+            task_status=anyio.TASK_STATUS_IGNORED,
+        ) -> None:
+            """Finish OIDC setup the foreground burst could not (Deck card #2451).
+
+            Retries without a limit, then runs what LOGIN_FLOW deferred: the
+            login routes' OAuth context and the background sync. Reports its
+            own CancelScope so shutdown can stop it mid-backoff.
+            """
+            with anyio.CancelScope() as scope:
+                task_status.started(scope)
+                await run_oidc_setup_in_background(
+                    setup,
+                    attempt,
+                    backoff_base=settings.oidc_discovery_backoff_base,
+                    backoff_max=settings.oidc_discovery_backoff_max,
+                )
+                if oauth_enabled:
+                    await _install_login_flow_oauth_context(app)
+                    deferred_start, deferred_teardown = await _select_background_sync(
+                        app
+                    )
+                    deferred_teardowns.append(deferred_teardown)
+                    await deferred_start(tg)
+
         async with anyio.create_task_group() as tg:
             await start(tg)
             # Capture the loop's own CancelScope so shutdown stops just the loop.
             readiness_scope = await tg.start(_readiness_refresh_loop)
+            oidc_setup_scope: anyio.CancelScope | None = None
+            if (
+                oidc_setup is not None
+                and oidc_attempt is not None
+                and not oidc_setup.ready
+            ):
+                oidc_setup_scope = await tg.start(
+                    _deferred_oidc_setup, tg, oidc_setup, oidc_attempt
+                )
             _vector_sync_state.eviction_task_group = tg
             async with _mcp_session_with_login_flow(app):
                 try:
                     yield
                 finally:
                     logger.info("Shutting down background tasks")
+                    # Stop a still-retrying OIDC setup at once, not after its
+                    # backoff, and before tearing down what it may start.
+                    if oidc_setup_scope is not None:
+                        oidc_setup_scope.cancel()
                     # Request path must not spawn into a cancelling group.
                     _vector_sync_state.eviction_task_group = None
                     await teardown()
+                    for deferred_teardown in deferred_teardowns:
+                        await deferred_teardown()
             # The readiness loop runs forever with no shutdown_event to observe,
             # and anyio waits for (not cancels) child tasks on normal exit — so
             # without this the lifespan shutdown would hang until uvicorn's
@@ -2921,6 +3023,14 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
             else:
                 checks["auth_configured"] = "error: credentials not set"
                 is_ready = False
+
+        # Startup OIDC discovery: reported, NON-gating (Deck card #2451). The
+        # state is in memory, so this does no I/O either.
+        checks["oidc_discovery"] = (
+            oidc_setup.readiness_detail()
+            if oidc_setup is not None
+            else "not_applicable"
+        )
 
         # --- External dependencies: reported, NON-gating ----------------------
         # Read the background-refreshed snapshot; never do I/O on the probe path.
@@ -3133,7 +3243,9 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
     oauth_provisioning_available = oauth_enabled or (
         mode == AuthMode.MULTI_USER_BASIC
         and settings.enable_offline_access
-        and multi_user_token_verifier is not None  # Ensure OAuth setup succeeded
+        # OIDC setup was attempted; while it is pending these routes answer
+        # 503 (OidcSetupPendingMiddleware) instead of staying unregistered.
+        and oidc_setup is not None
     )
 
     if oauth_provisioning_available:
@@ -3205,7 +3317,7 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
         # Add unified OAuth callback endpoint supporting both flows
         routes.append(Route("/oauth/callback", oauth_callback, methods=["GET"]))
         logger.info(
-            "OAuth unified callback enabled: /oauth/callback?flow={browser|provisioning}"
+            "OAuth unified callback enabled: /oauth/callback (AS proxy + Flow 2)"
         )
 
         # Add OAuth resource provisioning routes (ADR-004 Progressive Consent Flow 2)
@@ -3248,81 +3360,12 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
             "/oauth/register, /.well-known/oauth-authorization-server (ADR-023)"
         )
 
-    # Add browser OAuth login routes for Management API access
-    # Available in OAuth modes AND multi-user BasicAuth with offline access
-    # (hybrid mode). Separate from MCP tool auth - Management API uses OAuth
-    if oauth_provisioning_available:
-        routes.append(
-            Route("/oauth/login", oauth_login, methods=["GET"], name="oauth_login")
+    if mode == AuthMode.SINGLE_USER_BASIC:
+        logger.warning(
+            "Single-user BasicAuth mode: this server does not authenticate its MCP "
+            "or API clients. Only expose it to trusted clients, for example on "
+            "loopback or a private network."
         )
-        # Keep old callback endpoint as backwards-compatible alias
-        routes.append(
-            Route(
-                "/oauth/login-callback",
-                oauth_login_callback,
-                methods=["GET"],
-                name="oauth_login_callback",
-            )
-        )
-        # POST-only: defends against passive CSRF (e.g. <img src="…/logout">)
-        # — see PR #758 finding 5.
-        routes.append(
-            Route("/oauth/logout", oauth_logout, methods=["POST"], name="oauth_logout")
-        )
-        logger.info(
-            "Browser OAuth routes enabled: /oauth/login, /oauth/login-callback (legacy), /oauth/logout"
-        )
-
-    # Add user info routes (available in both BasicAuth and OAuth modes)
-    # Create a separate Starlette app for browser routes that need session auth
-    # This prevents SessionAuthBackend from interfering with MCPServer's OAuth
-    browser_routes = [
-        Route("/", user_info_html, methods=["GET"]),  # /app → user info with all tabs
-        Route(
-            "/revoke",
-            revoke_session,
-            methods=["POST"],
-            name="revoke_session_endpoint",
-        ),  # /app/revoke → revoke_session
-        # Vector sync status fragment (htmx polling)
-        Route(
-            "/vector-sync/status",
-            vector_sync_status_fragment,
-            methods=["GET"],
-        ),  # /app/vector-sync/status
-    ]
-
-    # Login Flow v2 web provisioning (only when Login Flow is enabled)
-    if settings.enable_login_flow:
-        browser_routes += [
-            Route("/provision", provision_page, methods=["GET"]),  # /app/provision
-            Route(
-                "/provision/status", provision_status, methods=["GET"]
-            ),  # /app/provision/status
-        ]
-
-    # Add static files mount if directory exists
-    static_dir = os.path.join(os.path.dirname(__file__), "auth", "static")
-    if os.path.isdir(static_dir):
-        browser_routes.append(
-            Mount("/static", StaticFiles(directory=static_dir), name="static")
-        )
-        logger.info("Mounted static files from %s", static_dir)
-
-    browser_app = Starlette(routes=browser_routes)
-    browser_app.add_middleware(
-        AuthenticationMiddleware,  # type: ignore[invalid-argument-type]
-        backend=SessionAuthBackend(oauth_enabled=oauth_enabled),
-    )
-
-    # Add redirect from /app to /app/ (Starlette requires trailing slash for mounted apps)
-    routes.append(
-        Route("/app", lambda request: RedirectResponse("/app/", status_code=307))
-    )
-
-    # Mount browser app at /app (webapp and admin routes)
-    routes.append(Mount("/app", app=browser_app))
-    logger.info("App routes with session auth: /app, /app/revoke")
 
     # Favicon for connector directory discovery (Google favicon service)
     favicon_path = os.path.join(
@@ -3340,9 +3383,7 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
     routes.append(Mount("/", app=mcp_app))
 
     app = Starlette(routes=routes, lifespan=starlette_lifespan)
-    logger.info(
-        "Routes: /user/* with SessionAuth, /mcp with MCPServer OAuth Bearer tokens"
-    )
+    logger.info("Routes: /mcp (MCPServer), /api/v1 management API")
 
     # Store supported scopes on app.state for AS metadata endpoint (ADR-023)
     if oauth_enabled:
@@ -3411,28 +3452,21 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
     app.add_middleware(BaseHTTPMiddleware, dispatch=log_auth_headers)  # type: ignore[invalid-argument-type]
 
     # Log the inbound User-Agent on management API and webhook receiver routes
-    # so we can tell which Astrolabe (or other PHP-side client) build is
-    # talking to the backend. Astrolabe sends ``Nextcloud-Astrolabe/<version>``.
-    _UA_LOGGED_PATH_PREFIXES = ("/api/v1/", "/webhooks/nextcloud")
-
-    async def log_client_user_agent(request, call_next):
-        path = request.url.path
-        if path.startswith(_UA_LOGGED_PATH_PREFIXES):
-            ua = request.headers.get("user-agent") or "(none)"
-            logger.info(
-                "%s %s from %s",
-                request.method,
-                path,
-                ua,
-                extra={
-                    "user_agent": ua,
-                    "http_method": request.method,
-                    "http_path": path,
-                },
-            )
-        return await call_next(request)
-
+    # (user-id routes as their template, Deck card #2362).
     app.add_middleware(BaseHTTPMiddleware, dispatch=log_client_user_agent)  # type: ignore[invalid-argument-type]
+
+    # While startup OIDC setup is pending, the routes that need it answer 503
+    # with Retry-After instead of failing (Deck card #2451). The MCP endpoint
+    # needs it only in LOGIN_FLOW; the hybrid serves BasicAuth MCP meanwhile.
+    if oidc_setup is not None:
+        guard_mcp = oauth_enabled
+        app.add_middleware(
+            OidcSetupPendingMiddleware,  # type: ignore[invalid-argument-type]
+            setup=oidc_setup,
+            needs_setup=lambda path: path_needs_setup(path, guard_mcp=guard_mcp),
+        )
+    else:
+        report_not_applicable()
 
     app.add_middleware(OriginCheckMiddleware, allowed_origins=_browser_origins())  # type: ignore[invalid-argument-type]
 

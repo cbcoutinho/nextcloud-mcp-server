@@ -138,7 +138,6 @@ _DEFAULTS: dict[str, Any] = {
     "oidc_issuer": None,
     "jwks_uri": None,
     "introspection_uri": None,
-    "userinfo_uri": None,
     "oidc_resource_server_id": None,
     # M2M / DCR / management — these MUST be declared here (lowercase) so dynaconf
     # reads the matching UPPERCASE env var; with ignore_unknown_envvars=True an
@@ -1335,7 +1334,6 @@ class Settings:
     # Token verification endpoints
     jwks_uri: str | None = None
     introspection_uri: str | None = None
-    userinfo_uri: str | None = None
 
     # Progressive Consent settings (always enabled - no flag needed)
     enable_offline_access: bool = False

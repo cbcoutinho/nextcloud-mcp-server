@@ -1,5 +1,12 @@
 # ADR-006: Progressive Consent via URL Elicitation (SEP-1036)
 
+> **Note (2026-12-21):** the server-rendered `/app` web UI and the browser
+> login (`/oauth/login`, `/oauth/login-callback`, `/oauth/logout`) described
+> below were removed because Astrolabe is the UI. Besides MCP, the server now
+> offers only the `/api/v1` management API and the MCP App views; provisioning
+> goes through the MCP tools (`nc_auth_provision_access` / `nc_auth_check_status`
+> or Flow 2). The text below is kept as written.
+
 **Status**: Partially Implemented (Interim Workaround)
 **Date**: 2025-01-05 (Updated: 2025-01-07)
 **Related**: [SEP-1036](https://github.com/modelcontextprotocol/specification/pull/887), ADR-004

@@ -232,7 +232,12 @@ class _NoTokens:
         return None
 
 
-async def _offline_oauth_config():
+async def _offline_discovery(discovery_url, timeout=None):
+    """Stand-in for the OIDC discovery request, which would dial Nextcloud."""
+    return {}
+
+
+async def _offline_oauth_config(discovery, discovery_url):
     """Stand-in for OIDC discovery/registration, which would dial Nextcloud."""
     return (
         "http://nextcloud.invalid",
@@ -256,6 +261,7 @@ def test_oauth_scope_filter_keeps_disabled_tool_hidden(env, monkeypatch):
         MCP_DISABLED_TOOLS="nc_webdav_delete_resource",
     )
     monkeypatch.setattr(app_module, "setup_oauth_config", _offline_oauth_config)
+    monkeypatch.setattr(app_module, "_fetch_oidc_discovery", _offline_discovery)
     seen = _capture_mcp(monkeypatch, app_module)
 
     app_module.get_app()
