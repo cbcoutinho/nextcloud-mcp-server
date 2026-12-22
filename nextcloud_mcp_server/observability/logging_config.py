@@ -183,9 +183,24 @@ def _removed_values(task_kwargs: Any) -> Iterator[str]:
             stack.extend(value.values())
         elif isinstance(value, list | tuple):
             stack.extend(value)
-        elif isinstance(value, str) and len(value) >= 3:
-            yield value
-            yield repr(value)
+        elif isinstance(value, bool) or value is None:
+            continue
+        elif isinstance(value, str | int | float) and str(value):
+            yield str(value)
+            if isinstance(value, str):
+                yield repr(value)
+
+
+def _holds_value(message: str, value: str) -> bool:
+    """Whether ``message`` holds ``value``: as a substring, or as a whole token.
+
+    Short values (a two-letter user id, a small number) are matched as a whole
+    token only, so they do not hit every word that contains them. A false
+    match is harmless: the message becomes the fixed text.
+    """
+    if len(value) >= 3:
+        return value in message
+    return re.search(rf"(?<![\w]){re.escape(value)}(?![\w])", message) is not None
 
 
 def _fixed_text(record: logging.LogRecord, task: Any, kept: dict[str, Any]) -> str:
@@ -232,7 +247,7 @@ class JobArgsFilter(logging.Filter):
                 if isinstance(original, str) and original:
                     message = message.replace(original, _clean_call_string(j))
         leaked = message is None or any(
-            value in message
+            _holds_value(message, value)
             for j in jobs
             for value in _removed_values(j.get("task_kwargs"))
         )

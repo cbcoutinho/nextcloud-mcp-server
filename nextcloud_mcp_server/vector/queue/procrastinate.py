@@ -34,6 +34,7 @@ Design notes:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import warnings
@@ -198,10 +199,12 @@ async def process_document_task(context: JobContext, **task_kwargs: Any) -> None
     except BaseException as exc:
         error_class = type(exc).__name__
         # A tier hop or a batch-OCR re-poll ends this attempt, not the job.
+        # Cancellation (a worker shutdown) is not a document failure.
+        cancelled = isinstance(exc, asyncio.CancelledError)
         deferred = error_class in _DEFERRING_EXCEPTIONS
-        outcome = "deferred" if deferred else "failure"
+        outcome = "cancelled" if cancelled else "deferred" if deferred else "failure"
         logger.log(
-            logging.INFO if deferred else logging.WARNING,
+            logging.INFO if deferred or cancelled else logging.WARNING,
             "ingest.job_end outcome=%s error_class=%s duration_ms=%d %s",
             outcome,
             error_class,

@@ -288,3 +288,55 @@ async def test_job_logs_start_and_failure(monkeypatch, caplog):
     assert "error_class=ValueError" in end.getMessage()
     for record in (start, end):
         _assert_job_line(record)
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("user_id", "al"), ("owner_id", "7"), ("modified_at", 42)],
+    ids=["short_user", "short_owner", "number"],
+)
+def test_short_and_numeric_dropped_values_are_caught(capture, field, value):
+    worker = _worker()
+    context = _context(worker)
+    context.job.task_kwargs[field] = value
+    worker.logger.error(
+        "Job failed for %s",
+        value,
+        extra=worker._log_extra(action="job_error", context=context, job_result=None),
+    )
+
+    (record,) = capture.records
+    assert record.getMessage() == (
+        "job failed: task=process_document doc_id=4711 doc_type=file operation=index"
+    )
+
+
+def test_short_dropped_value_inside_a_word_is_not_a_leak(capture):
+    worker = _worker()
+    context = _context(worker)
+    context.job.task_kwargs["user_id"] = "al"
+    worker.logger.warning(
+        "Worker stalled",
+        extra=worker._log_extra(action="job_error", context=context, job_result=None),
+    )
+
+    (record,) = capture.records
+    assert record.getMessage() == "Worker stalled"
+
+
+async def test_cancelled_job_is_not_logged_as_a_failure(monkeypatch, caplog):
+    import asyncio
+
+    monkeypatch.setattr(pq, "_resolve_client", AsyncMock(return_value=AsyncMock()))
+    monkeypatch.setattr(
+        "nextcloud_mcp_server.vector.processor.process_document",
+        AsyncMock(side_effect=asyncio.CancelledError()),
+    )
+    with caplog.at_level(logging.INFO, logger=pq.__name__):
+        with pytest.raises(asyncio.CancelledError):
+            await pq.process_document_task(_ctx(), **asdict(_task()))
+
+    _, end = _job_lines(caplog)
+    assert end.levelno == logging.INFO
+    assert end.outcome == "cancelled"
+    _assert_job_line(end)
