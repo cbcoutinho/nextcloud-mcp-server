@@ -794,22 +794,36 @@ async def revoke_user_access(request: Request) -> JSONResponse:
 
         # CRITICAL: Invalidate all cached tokens for this user
         await token_broker.cache.invalidate(token_user_id)
-
-        logger.info(
-            "Revoked background access for user %s (cache and storage cleared)",
-            token_user_id,
-        )
-
-        return JSONResponse(
-            {
-                "success": True,
-                "message": f"Background access revoked for {token_user_id}",
-            }
-        )
-
     except Exception as e:
         error_msg = _sanitize_error_for_client(e, "revoke_user_access")
         return JSONResponse(
             {"success": False, "error": error_msg},
             status_code=500,
         )
+
+    # Drop the verifier's cached verification results for this user, so an
+    # opaque token revoked at the IdP is introspected again on its next use.
+    # Its own try: the refresh token is already deleted, so a failure here
+    # must not turn the revoke into an error.
+    token_verifier = oauth_context.get("token_verifier")
+    if token_verifier is not None:
+        try:
+            token_verifier.invalidate_user(token_user_id)
+        except Exception:
+            logger.warning(
+                "Could not clear the token verifier cache for user %s",
+                token_user_id,
+                exc_info=True,
+            )
+
+    logger.info(
+        "Revoked background access for user %s (cache and storage cleared)",
+        token_user_id,
+    )
+
+    return JSONResponse(
+        {
+            "success": True,
+            "message": f"Background access revoked for {token_user_id}",
+        }
+    )

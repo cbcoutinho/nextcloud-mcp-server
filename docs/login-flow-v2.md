@@ -504,6 +504,15 @@ JWTs are preferred for production because validation is local and stateless. Opa
 php occ config:app:set oidc default_token_type --value='jwt'
 ```
 
+### How long a revoked token stays accepted
+
+The server caches each successful token verification in memory, for both `/mcp` and `/api/v1/*`. The cache holds at most 4096 entries and evicts the least-recently-used one first.
+
+- A cached verification result is trusted until the token's `exp`. When Nextcloud could not confirm the user's canonical UID, it is trusted for 5 minutes at most.
+- **JWT:** a JWT revoked at the identity provider stays valid until its `exp`, because the server verifies it locally against the JWKS. Clearing the cache does not change that, since the next request verifies the JWT locally again and accepts it. Keep JWT lifetimes short if this matters to you.
+- **Opaque token:** an opaque token revoked at the identity provider stays accepted until its `exp`, unless its cache entry goes first. That happens when `POST /api/v1/users/{user_id}/revoke` is called for its user, or when the entry is evicted. The next request then introspects the token again and is refused.
+- The cache belongs to one process. With several replicas, a revoke clears only the cache of the replica that served the request. The other replicas keep their entries until `exp` or eviction.
+
 ## Troubleshooting
 
 ### "Access forbidden" after the connection worked for a while
