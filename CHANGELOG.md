@@ -5,6 +5,25 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.277.0 (2026-12-22)
+
+### Feat
+
+- **observability**: template inbound paths in management log lines; C6 in instrument_tool tests
+- **observability**: record user-id management routes by their template (C0.3)
+- **observability**: C6 tool-arg rendering and templated URLs in spans
+- **logging**: keep task arguments out of job-queue records
+- **logging**: add URL sanitiser and file descriptor; strip bodies from client DEBUG hooks
+
+### Fix
+
+- **logging**: catch short and numeric job arguments in procrastinate messages
+- **client**: keep the response-size debug line safe for non-bytes bodies
+- **vector**: keep file names and user ids out of pipeline logs and spans
+- **logging**: log documents by id and extension in processors and tools
+- **client**: log files by id and extension, URLs by template
+- **client**: guard the buffered response size DEBUG line
+
 ## v0.276.0 (2026-12-21)
 
 ### BREAKING CHANGE
