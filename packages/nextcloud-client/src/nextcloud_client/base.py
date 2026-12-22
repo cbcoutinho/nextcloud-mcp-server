@@ -29,13 +29,15 @@ from httpx2 import (
 from . import instrumentation
 from .dav_errors import enrich_dav_error
 from .dav_urls import is_valid_principal_id
+from .log_safety import sanitize_url
 
 #: Marks a request whose body the caller intends to consume incrementally.
 #:
 #: httpx2 runs response event hooks BEFORE the body is fetched, so a hook that
 #: calls ``aread()`` pulls the whole body into memory and leaves nothing for the
 #: caller's ``aiter_bytes()`` loop -- silently turning a streamed download into a
-#: buffered one. ``log_response`` checks for this marker and skips reading.
+#: buffered one. ``log_response`` no longer reads any body, but the marker stays
+#: so a hook added later can tell a streamed request apart.
 STREAMING_REQUEST_EXTENSION = "nextcloud_mcp_streaming"
 
 logger = logging.getLogger(__name__)
@@ -702,12 +704,10 @@ class BaseNextcloudClient(ABC):
         transport error it already is.
         """
         url = self._resolve_url(url)
-        logger.debug("Making streaming %s request to %s", method, url)
+        logger.debug("Making streaming %s request to %s", method, sanitize_url(url))
 
-        # Tell the response event hook to keep its hands off this body. Without
-        # it, log_response's aread() consumes the whole document before the
-        # caller's aiter_bytes() loop runs -- the download is then buffered, not
-        # streamed, and peak memory scales with file size again.
+        # Mark the body as the caller's: a response event hook that read it would
+        # consume the whole document before the caller's aiter_bytes() loop runs.
         stream_extensions = {
             **kwargs.pop("extensions", {}),
             STREAMING_REQUEST_EXTENSION: True,
@@ -794,8 +794,13 @@ class BaseNextcloudClient(ABC):
             except HTTPStatusError as status_error:
                 raise too_large from status_error
             raise
+        # Status and size only: the body can list file names (Deck card #2362).
         if logger.isEnabledFor(logging.DEBUG):
-            logger.debug("Response [%s] %s", response.status_code, response.text)
+            logger.debug(
+                "Response [%s] body_bytes=%s",
+                response.status_code,
+                len(response.content),
+            )
 
     @retry_on_429
     async def _make_request(
@@ -851,7 +856,7 @@ class BaseNextcloudClient(ABC):
             ResponseTooLarge: The body exceeded the limit.
         """
         url = self._resolve_url(url)
-        logger.debug("Making %s request to %s", method, url)
+        logger.debug("Making %s request to %s", method, sanitize_url(url))
         limit = (
             MAX_BUFFERED_RESPONSE_BYTES
             if max_response_bytes is _DEFAULT_LIMIT
@@ -863,8 +868,8 @@ class BaseNextcloudClient(ABC):
             for name in ("auth", "follow_redirects")
             if name in kwargs
         }
-        # The body is read below under the limit. Without the marker,
-        # log_response would aread() it first at DEBUG level, unbounded.
+        # The body is read below under the limit; the marker tells any response
+        # event hook not to read it first.
         extensions = {
             **(kwargs.pop("extensions", None) or {}),
             STREAMING_REQUEST_EXTENSION: True,
