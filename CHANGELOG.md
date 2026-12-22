@@ -5,6 +5,20 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.278.0 (2026-12-22)
+
+### BREAKING CHANGE
+
+- the management API no longer accepts opaque access tokens that
+token introspection reports inactive or cannot check. If Astrolabe's OIDC client
+issues opaque tokens, set its access token type to JWT. The userinfo_uri setting
+is removed.
+
+### Fix
+
+- **auth**: require introspection for opaque management API tokens
+- **search**: withhold other users' documents when access cannot be checked
+
 ## v0.277.0 (2026-12-22)
 
 ### Feat
