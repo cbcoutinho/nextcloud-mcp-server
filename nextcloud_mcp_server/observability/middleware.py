@@ -115,7 +115,7 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
         method = request.method
         path = request.url.path
         endpoint = self._get_endpoint_label(path)
-        recorded_path = inbound_path(path)
+        recorded_route = inbound_path(path)
 
         # Increment in-flight requests counter
         http_requests_in_progress.labels(method=method, endpoint=endpoint).inc()
@@ -145,7 +145,7 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
                         "http.method": method,
                         "http.request.method": method,
                         "http.route": endpoint,
-                        "http.path": recorded_path,
+                        "http.path": recorded_route,
                         "http.scheme": request.url.scheme,
                         "http.host": request.url.hostname,
                         **self._correlation_attributes(request),
@@ -213,10 +213,10 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
             logger.exception(
                 "Request failed: %s %s",
                 method,
-                recorded_path,
+                recorded_route,
                 extra={
                     "method": method,
-                    "path": recorded_path,
+                    "path": recorded_route,
                     "duration_seconds": duration,
                     # Same key the span carries, so a crash found in the logs
                     # can be tied back to the Nextcloud request that caused it

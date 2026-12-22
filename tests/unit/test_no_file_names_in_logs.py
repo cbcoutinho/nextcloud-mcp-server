@@ -54,7 +54,144 @@ _SAFE_WRAPPERS = frozenset(
 
 # (repo-relative file, enclosing function) -> reason. Keep each entry narrow
 # and say why the value logged is not tenant data.
-ALLOWLIST: dict[tuple[str, str], str] = {}
+ALLOWLIST: dict[tuple[str, str], str] = {
+    (
+        "packages/nextcloud-client/src/nextcloud_client/__init__.py",
+        "log_request",
+    ): "logs header names only (request.headers.keys()), never values",
+    (
+        "packages/nextcloud-client/src/nextcloud_client/__init__.py",
+        "log_response",
+    ): "logs the Content-Length header value only",
+    (
+        "nextcloud_mcp_server/alembic/env.py",
+        "get_database_url",
+    ): "operator configuration (a service endpoint or a database location), not tenant data",
+    (
+        "nextcloud_mcp_server/migrations.py",
+        "get_alembic_config",
+    ): "operator configuration (a service endpoint or a database location), not tenant data; the password is masked",
+    (
+        "nextcloud_mcp_server/migrations.py",
+        "get_current_revision",
+    ): "operator configuration (a service endpoint or a database location), not tenant data",
+    (
+        "nextcloud_mcp_server/api/management.py",
+        "get_user_session",
+    ): "auth/token module, out of scope for this check (owner decision); the user id of a refused cross-user request is a security audit fact",
+    (
+        "nextcloud_mcp_server/api/management.py",
+        "revoke_user_access",
+    ): "auth/token module, out of scope for this check (owner decision); the user id of a refused cross-user request is a security audit fact",
+    (
+        "nextcloud_mcp_server/api/passwords.py",
+        "_extract_basic_auth",
+    ): "auth/token module, out of scope for this check (owner decision); the path user id of a refused credential is a security audit fact",
+    (
+        "nextcloud_mcp_server/api/passwords.py",
+        "_authenticate_request",
+    ): "auth/token module, out of scope for this check (owner decision); the user id of a rate-limited credential guess is a security audit fact",
+    (
+        "nextcloud_mcp_server/app.py",
+        "setup_oauth_config",
+    ): "operator configuration (a service endpoint or a database location), not tenant data (the server's public URL)",
+    (
+        "nextcloud_mcp_server/app.py",
+        "setup_oauth_config_for_multi_user_basic",
+    ): "operator configuration (a service endpoint or a database location), not tenant data (the OIDC discovery URL)",
+    (
+        "nextcloud_mcp_server/app.py",
+        "get_app",
+    ): "operator configuration (a service endpoint or a database location), not tenant data (the OIDC discovery URL)",
+    (
+        "nextcloud_mcp_server/auth/astrolabe_client.py",
+        "get_access_token",
+    ): "auth/token module, out of scope for this check (owner decision); logs the configured discovery URL",
+    (
+        "nextcloud_mcp_server/auth/client_registration.py",
+        "register_client",
+    ): "auth/token module, out of scope for this check (owner decision); logs the identity provider's error answer",
+    (
+        "nextcloud_mcp_server/auth/client_registration.py",
+        "delete_client",
+    ): "auth/token module, out of scope for this check (owner decision); logs the identity provider's error answer",
+    (
+        "nextcloud_mcp_server/auth/client_registration.py",
+        "ensure_oauth_client",
+    ): "auth/token module, out of scope for this check (owner decision); logs the configured resource URL",
+    (
+        "nextcloud_mcp_server/auth/login_flow.py",
+        "initiate",
+    ): "auth/token module, out of scope for this check (owner decision); logs the Login Flow URL Nextcloud returned",
+    (
+        "nextcloud_mcp_server/auth/login_flow.py",
+        "_rewrite_to_nextcloud_host",
+    ): "auth/token module, out of scope for this check (owner decision); logs a Login Flow URL being rewritten to the public host",
+    (
+        "nextcloud_mcp_server/auth/oauth_routes.py",
+        "oauth_authorize",
+    ): "auth/token module, out of scope for this check (owner decision); logs the identity provider's authorize URL",
+    (
+        "nextcloud_mcp_server/auth/oauth_routes.py",
+        "_oauth_callback_as_proxy",
+    ): "auth/token module, out of scope for this check (owner decision); logs the identity provider's error answer",
+    (
+        "nextcloud_mcp_server/auth/oauth_routes.py",
+        "_token_refresh",
+    ): "auth/token module, out of scope for this check (owner decision); logs the identity provider's error answer",
+    (
+        "nextcloud_mcp_server/auth/oauth_routes.py",
+        "oauth_register_proxy",
+    ): "auth/token module, out of scope for this check (owner decision); logs the identity provider's error answer",
+    (
+        "nextcloud_mcp_server/auth/oidc_setup.py",
+        "run_oidc_setup_in_background",
+    ): "auth/token module, out of scope for this check (owner decision); logs the configured discovery URL",
+    (
+        "nextcloud_mcp_server/auth/storage.py",
+        "from_env",
+    ): "auth/token module, out of scope for this check (owner decision); logs the token database location, password masked",
+    (
+        "nextcloud_mcp_server/auth/storage.py",
+        "initialize",
+    ): "auth/token module, out of scope for this check (owner decision); logs the token database location, password masked",
+    (
+        "nextcloud_mcp_server/auth/token_broker.py",
+        "_refresh_access_token",
+    ): "auth/token module, out of scope for this check (owner decision); logs the identity provider's error answer",
+    (
+        "nextcloud_mcp_server/auth/token_broker.py",
+        "_refresh_access_token_with_scopes",
+    ): "auth/token module, out of scope for this check (owner decision); logs the identity provider's error answer",
+    (
+        "nextcloud_mcp_server/auth/unified_verifier.py",
+        "__init__",
+    ): "auth/token module, out of scope for this check (owner decision); logs the server's configured public URL",
+    (
+        "nextcloud_mcp_server/providers/gateway.py",
+        "get_token",
+    ): "operator configuration (a service endpoint or a database location), not tenant data (the mounted token file)",
+    (
+        "nextcloud_mcp_server/providers/gateway.py",
+        "__init__",
+    ): "operator configuration (a service endpoint or a database location), not tenant data",
+    (
+        "nextcloud_mcp_server/providers/mistral.py",
+        "__init__",
+    ): "operator configuration (a service endpoint or a database location), not tenant data",
+    (
+        "nextcloud_mcp_server/providers/ollama.py",
+        "__init__",
+    ): "operator configuration (a service endpoint or a database location), not tenant data",
+    (
+        "nextcloud_mcp_server/providers/openai.py",
+        "__init__",
+    ): "operator configuration (a service endpoint or a database location), not tenant data",
+    (
+        "nextcloud_mcp_server/providers/registry.py",
+        "create_provider",
+    ): "operator configuration (a service endpoint or a database location), not tenant data",
+}
 
 
 @dataclass(frozen=True)
@@ -114,9 +251,7 @@ def _offending(expr: ast.expr) -> Iterator[str]:
                 stack.append(node.func.value)
             continue
         if isinstance(node, ast.Attribute):
-            if node.attr in _BODY_ATTRS and _HTTP_OBJECT.search(
-                _leaf_name(node.value)
-            ):
+            if node.attr in _BODY_ATTRS and _HTTP_OBJECT.search(_leaf_name(node.value)):
                 yield _dotted(node)
                 continue
             if _SENSITIVE_NAME.search(node.attr):
@@ -189,7 +324,7 @@ def test_allowlist_entries_have_reasons():
 
 # --- self-test on planted source -------------------------------------------
 
-_PLANTED = '''
+_PLANTED = """
 import logging
 logger = logging.getLogger(__name__)
 
@@ -213,7 +348,7 @@ def safe(file_id, file_path, url, response):
     logger.debug("GET %s", sanitize_url(url))
     logger.debug("%d bytes", len(response.content))
     logger.info("count %d", 3, exc_info=True)
-'''
+"""
 
 
 def test_self_test_catches_planted_calls():
