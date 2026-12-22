@@ -36,6 +36,7 @@ from .availability import (
 from .dav_errors import DavPreconditionFailed, dav_error_from_response
 from .dav_urls import encode_dav_url, is_valid_principal_id
 from .http import USER_AGENT
+from .log_safety import sanitize_url
 
 logger = logging.getLogger(__name__)
 
@@ -1460,7 +1461,7 @@ class CalendarClient:
             # An ETag is an optimisation for the caller, not a precondition for
             # returning the object they asked for. Failing the read because the
             # concurrency token could not be fetched would be a worse trade.
-            logger.debug("Could not fetch etag for %s: %s", obj.url, e)
+            logger.debug("Could not fetch etag for %s: %s", sanitize_url(obj.url), e)
             return ""
 
         return props.get(dav.GetEtag.tag) or ""
@@ -1493,7 +1494,11 @@ class CalendarClient:
                 if (etag := props.get(dav.GetEtag.tag))
             }
         except Exception as e:
-            logger.debug("Collection etag PROPFIND failed for %s: %s", calendar.url, e)
+            logger.debug(
+                "Collection etag PROPFIND failed for %s: %s",
+                sanitize_url(calendar.url),
+                e,
+            )
             return {}
 
     async def _conditional_put(

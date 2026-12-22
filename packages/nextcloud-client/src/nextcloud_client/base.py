@@ -564,7 +564,7 @@ def retry_on_429(func):
                     continue
                 logger.warning(
                     "RequestError %s: %s, Number of attempts: %s",
-                    e.request.url,
+                    sanitize_url(e.request.url),
                     e,
                     retries,
                 )
