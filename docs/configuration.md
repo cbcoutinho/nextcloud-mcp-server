@@ -2602,6 +2602,12 @@ It is **off by default**: MCP SDK 1.23+ auto-enables localhost-only host
 checking, and that breaks Kubernetes/Docker service DNS names (see
 `docs/MCP-1.23-DNS-REBINDING-FIX.md`).
 
+The `Origin` check above already refuses browser POSTs to `/mcp`, so this is an
+extra layer. Consider turning it on when the server runs on a workstation or a
+LAN in single-user BasicAuth mode, where `/mcp` has no client authentication.
+Behind a reverse proxy or ingress that only routes known hostnames, it adds
+little.
+
 | Variable | Default | Meaning |
 |---|---|---|
 | `MCP_DNS_REBINDING_PROTECTION` | `false` | Enable `Host` validation |

@@ -73,18 +73,14 @@ DNS rebinding protection defends against attacks where:
 
 Clients that send no `Origin` (CLI and server-side MCP clients, Astrolabe's PHP backend) are unaffected. See `docs/configuration.md` → *Transport security*.
 
-If DNS rebinding protection is needed for specific deployments, it can be re-enabled with a custom allowed hosts list:
+To turn Host checking on for a deployment, use the settings. No source change is needed:
 
-```python
-transport_security = TransportSecuritySettings(
-    enable_dns_rebinding_protection=True,
-    allowed_hosts=[
-        "nextcloud-mcp-server.default.svc.cluster.local:*",
-        "mcp.example.com:*",
-        # Add all your expected Host header values
-    ],
-)
+```bash
+MCP_DNS_REBINDING_PROTECTION=true
+MCP_ALLOWED_HOSTS=mcp.example.com,nextcloud-mcp-server.default.svc.cluster.local:*
 ```
+
+`docs/configuration.md` → *Host check (opt-in)* says when this is worth doing.
 
 ## Testing
 
