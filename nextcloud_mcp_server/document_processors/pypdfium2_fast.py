@@ -20,6 +20,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 import anyio
+from nextcloud_client.log_safety import describe_file
 
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.document_source import DocumentSource, resolve_path
@@ -206,7 +207,9 @@ class Pypdfium2FastProcessor(DocumentProcessor):
             # crashing the pipeline. pypdfium2 has no O(n^2) bomb, so this is a
             # genuinely malformed PDF, not a resource blowup.
             logger.warning(
-                "pypdfium2 fast extract failed for %s: %s", filename or "<bytes>", e
+                "pypdfium2 fast extract failed for %s: %s",
+                describe_file(None, filename),
+                e,
             )
             return ProcessingResult(
                 text="",

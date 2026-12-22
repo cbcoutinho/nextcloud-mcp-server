@@ -32,6 +32,7 @@ from typing import Any
 
 import anyio
 import httpx2
+from nextcloud_client.log_safety import sanitize_url
 
 from nextcloud_mcp_server.user_agent import service_httpx_client
 
@@ -240,7 +241,7 @@ class DoclingProcessor(DocumentProcessor):
         self.progress_interval = progress_interval
         logger.info(
             "Initialized DoclingProcessor: %s, pipeline=%s, ocr_lang=%s, do_ocr=%s",
-            api_url,
+            sanitize_url(api_url),
             pipeline,
             self.ocr_lang,
             do_ocr,

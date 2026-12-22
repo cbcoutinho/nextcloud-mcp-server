@@ -16,6 +16,7 @@ from nextcloud_client.comments import (
     is_blank_comment,
     measured_length,
 )
+from nextcloud_client.log_safety import describe_file
 from nextcloud_client.webdav import (
     OversizeDownload,
     VersionLabelRejected,
@@ -559,7 +560,11 @@ async def _read_revision(
                     if e.response.status_code == 404:
                         # Resolved a moment ago, gone now: deleted or moved
                         # between the PROPFIND and the download.
-                        logger.debug("Current revision of %s vanished: %s", path, e)
+                        logger.debug(
+                            "Current revision of %s vanished (HTTP %s)",
+                            describe_file(file_id, path),
+                            e.response.status_code,
+                        )
                         return None, None, "changed_during_read"
                     raise
                 # As in nc_webdav_read_version: newer bytes under the listed
@@ -578,10 +583,10 @@ async def _read_revision(
                 except HTTPStatusError as e:
                     if e.response.status_code == 404:
                         logger.debug(
-                            "Version %s of %s has no stored content: %s",
+                            "Version %s of %s has no stored content (HTTP %s)",
                             match["version_id"],
-                            path,
-                            e,
+                            describe_file(file_id, path),
+                            e.response.status_code,
                         )
                         return None, None, "content_missing"
                     raise
@@ -839,11 +844,17 @@ def configure_webdav_tools(mcp: MCPServer):
         # with a far better error than this lookup could.
         browser_base = astrolabe_browser_base()
         url = None
+        file_id: str | None = None
         if browser_base:
             try:
-                url = file_url(browser_base, await client.webdav.get_fileid(path))
+                file_id = await client.webdav.get_fileid(path)
+                url = file_url(browser_base, file_id)
             except Exception as e:
-                logger.debug("No file link for %r: fileid lookup failed: %s", path, e)
+                logger.debug(
+                    "No file link for %s: fileid lookup failed (%s)",
+                    describe_file(file_id, path),
+                    type(e).__name__,
+                )
 
         # Imported lazily so server startup never loads the document-parsing
         # stack (document_processors -> pymupdf -> _isolation). That stack is an
@@ -1001,9 +1012,8 @@ def configure_webdav_tools(mcp: MCPServer):
                     )
                     try:
                         logger.info(
-                            "Parsing document %r of type %r (mode=%s)",
-                            path,
-                            content_type,
+                            "Parsing document %s (mode=%s)",
+                            describe_file(file_id, path, content_type=content_type),
                             parse_document,
                         )
                         with cap_ctx:
@@ -1025,10 +1035,18 @@ def configure_webdav_tools(mcp: MCPServer):
                             else f"Parsing timed out ({e}); the raw file is returned "
                             f"instead."
                         )
-                        logger.warning("Parsing document %r timed out: %s", path, e)
+                        logger.warning(
+                            "Parsing document %s timed out (%s)",
+                            describe_file(file_id, path),
+                            type(e).__name__,
+                        )
                         return await _parse_failed([note])
                     except Exception as e:
-                        logger.warning("Failed to parse document %r: %s", path, e)
+                        logger.warning(
+                            "Failed to parse document %s (%s)",
+                            describe_file(file_id, path),
+                            type(e).__name__,
+                        )
                         return await _parse_failed(
                             [
                                 f"Parsing failed ({type(e).__name__}: {e}); the "

@@ -42,6 +42,7 @@ import anyio
 from httpx2 import HTTPStatusError
 from mcp.server.mcpserver.exceptions import ToolError
 from nextcloud_client.collectives import CollectivesClient, OCSError
+from nextcloud_client.log_safety import describe_file
 from nextcloud_client.webdav import WebDAVClient
 
 from nextcloud_mcp_server.config import get_settings
@@ -121,8 +122,8 @@ async def _resolve_one_tag(
         paths.add(path)
         if f.get("is_directory"):
             logger.debug(
-                "Excluding directory %r (tag %r) — descendants will be hidden",
-                path,
+                "Excluding directory %s (tag %r) — descendants will be hidden",
+                describe_file(f.get("id"), None),
                 tag_name,
             )
     results.append(paths)

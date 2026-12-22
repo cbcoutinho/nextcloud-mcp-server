@@ -797,9 +797,8 @@ class PDFHighlighter:
                     shutil.rmtree(temp_pdf_path.parent)
                 except Exception as e:
                     logger.warning(
-                        "Failed to delete temp directory %s: %s",
-                        temp_pdf_path.parent,
-                        e,
+                        "Failed to delete the highlight temp directory: %s",
+                        type(e).__name__,
                     )
 
     @staticmethod
