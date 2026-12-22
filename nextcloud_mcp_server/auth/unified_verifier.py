@@ -17,6 +17,7 @@ import hashlib
 import json
 import logging
 import time
+from collections import OrderedDict
 from collections.abc import Mapping
 from typing import Any
 
@@ -36,6 +37,10 @@ from ..http import nextcloud_httpx_client
 from .grant_ownership import ocs_whoami
 
 logger = logging.getLogger(__name__)
+
+# Hard bound on the verified-token cache, shared by the /mcp and management
+# paths. Least-recently-used entries are evicted first.
+_TOKEN_CACHE_MAXSIZE = 4096
 
 
 class UnifiedTokenVerifier(TokenVerifier):
@@ -90,8 +95,11 @@ class UnifiedTokenVerifier(TokenVerifier):
             if host not in self.valid_issuers:
                 self.valid_issuers.append(host)
 
-        # Token cache: token_hash -> (userinfo, expiry_timestamp)
-        self._token_cache: dict[str, tuple[dict[str, Any], float]] = {}
+        # Token cache: token_hash -> (userinfo, expiry_timestamp), LRU-ordered
+        # and bounded by _TOKEN_CACHE_MAXSIZE.
+        self._token_cache: OrderedDict[str, tuple[dict[str, Any], float]] = (
+            OrderedDict()
+        )
         self.cache_ttl = 3600  # 1 hour default
         # How long to trust an identity when Nextcloud could not confirm the UID.
         self.unresolved_uid_cache_ttl = 300  # 5 minutes
@@ -199,6 +207,7 @@ class UnifiedTokenVerifier(TokenVerifier):
             userinfo, expiry = self._token_cache[cache_key]
             if time.time() < expiry:
                 logger.debug("Management API token found in cache")
+                self._token_cache.move_to_end(cache_key)
                 oauth_token_cache_hits_total.labels(hit="true").inc()
                 username = userinfo.get("sub") or userinfo.get("preferred_username")
                 scope_string = userinfo.get("scope", "")
@@ -995,7 +1004,7 @@ class UnifiedTokenVerifier(TokenVerifier):
             if uid_resolved
             else min(exp, int(time.time()) + self.unresolved_uid_cache_ttl)
         )
-        self._token_cache[cache_key] = (userinfo, cache_exp)
+        self._cache_put(cache_key, (userinfo, cache_exp))
 
         return AccessToken(
             token=token,
@@ -1027,6 +1036,8 @@ class UnifiedTokenVerifier(TokenVerifier):
             del self._token_cache[token_hash]
             return None
 
+        self._token_cache.move_to_end(token_hash)
+
         # Return cached AccessToken
         username = userinfo.get("sub") or userinfo.get("preferred_username")
         scope_string = userinfo.get("scope", "")
@@ -1039,6 +1050,34 @@ class UnifiedTokenVerifier(TokenVerifier):
             expires_at=int(expiry),
             resource=username,
         )
+
+    def _cache_put(self, cache_key: str, entry: tuple[dict[str, Any], float]) -> None:
+        """Store an entry as most-recently-used and evict past the size bound."""
+        self._token_cache[cache_key] = entry
+        # __setitem__ keeps an existing key's position; move it to the end.
+        self._token_cache.move_to_end(cache_key)
+        while len(self._token_cache) > _TOKEN_CACHE_MAXSIZE:
+            self._token_cache.popitem(last=False)  # evict least-recently-used
+
+    def invalidate_user(self, uid: str) -> int:
+        """Drop every cached entry (``/mcp`` and ``mgmt:``) for one user.
+
+        Matches on the stored ``userinfo["sub"]``, which is the canonical
+        Nextcloud UID when it could be resolved. Other users' entries stay.
+
+        Returns:
+            The number of entries removed.
+        """
+        keys = [
+            key
+            for key, (userinfo, _expiry) in self._token_cache.items()
+            if userinfo.get("sub") == uid
+        ]
+        for key in keys:
+            del self._token_cache[key]
+        if keys:
+            logger.debug("Dropped %d cached token(s) for a revoked user", len(keys))
+        return len(keys)
 
     def clear_cache(self):
         """Clear the token cache."""

@@ -1854,3 +1854,97 @@ async def test_introspection_sends_client_credentials_in_the_body(base_settings)
         "client_secret": "test-client-secret",
     }
     assert "auth" not in kwargs
+
+
+def _seed(verifier: UnifiedTokenVerifier, token: str, sub: str, *, mgmt: bool):
+    """Write a cache entry the way a successful verification does."""
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    key = f"mgmt:{digest}" if mgmt else digest
+    verifier._cache_put(
+        key,
+        ({"sub": sub, "scope": "openid", "client_id": "astrolabe"}, time.time() + 3600),
+    )
+    return key
+
+
+class TestTokenCacheBound:
+    """The verified-token cache is a bounded LRU shared by both paths."""
+
+    def test_default_bound_is_4096(self):
+        from nextcloud_mcp_server.auth import unified_verifier
+
+        assert unified_verifier._TOKEN_CACHE_MAXSIZE == 4096
+
+    async def test_evicts_least_recently_used_and_keeps_recent_reads(
+        self, monkeypatch, base_settings
+    ):
+        monkeypatch.setattr(
+            "nextcloud_mcp_server.auth.unified_verifier._TOKEN_CACHE_MAXSIZE", 3
+        )
+        monkeypatch.setenv("ALLOWED_MGMT_CLIENT", "astrolabe")
+        _reload_config()
+        verifier = UnifiedTokenVerifier(base_settings)
+
+        mcp_key = _seed(verifier, "tok-mcp", "user-a", mgmt=False)
+        mgmt_key = _seed(verifier, "tok-mgmt", "user-a", mgmt=True)
+        oldest_unread = _seed(verifier, "tok-idle", "user-b", mgmt=False)
+
+        # Read the two older entries, one on each path, so "tok-idle" becomes
+        # the least-recently-used one.
+        assert verifier._get_cached_token("tok-mcp") is not None
+        assert await verifier.verify_token_for_management_api("tok-mgmt") is not None
+
+        new_key = _seed(verifier, "tok-new", "user-b", mgmt=False)
+
+        assert len(verifier._token_cache) == 3
+        assert oldest_unread not in verifier._token_cache
+        assert set(verifier._token_cache) == {mcp_key, mgmt_key, new_key}
+
+        # One more write evicts the oldest remaining entry, the /mcp one.
+        _seed(verifier, "tok-newer", "user-b", mgmt=True)
+        assert len(verifier._token_cache) == 3
+        assert mcp_key not in verifier._token_cache
+        assert mgmt_key in verifier._token_cache
+
+    def test_rewrite_of_existing_key_refreshes_its_position(
+        self, monkeypatch, base_settings
+    ):
+        monkeypatch.setattr(
+            "nextcloud_mcp_server.auth.unified_verifier._TOKEN_CACHE_MAXSIZE", 2
+        )
+        verifier = UnifiedTokenVerifier(base_settings)
+        first = _seed(verifier, "tok-1", "user-a", mgmt=False)
+        second = _seed(verifier, "tok-2", "user-a", mgmt=False)
+        _seed(verifier, "tok-1", "user-a", mgmt=False)
+        _seed(verifier, "tok-3", "user-a", mgmt=False)
+
+        assert first in verifier._token_cache
+        assert second not in verifier._token_cache
+
+
+class TestInvalidateUser:
+    def test_drops_only_that_users_entries_on_both_paths(self, base_settings):
+        verifier = UnifiedTokenVerifier(base_settings)
+        a_keys = {
+            _seed(verifier, "a-mcp", "user-a", mgmt=False),
+            _seed(verifier, "a-mgmt", "user-a", mgmt=True),
+            _seed(verifier, "a-mcp-2", "user-a", mgmt=False),
+        }
+        b_keys = {
+            _seed(verifier, "b-mcp", "user-b", mgmt=False),
+            _seed(verifier, "b-mgmt", "user-b", mgmt=True),
+        }
+
+        assert verifier.invalidate_user("user-a") == 3
+
+        assert set(verifier._token_cache) == b_keys
+        assert not a_keys & set(verifier._token_cache)
+        assert verifier._get_cached_token("a-mcp") is None
+        assert verifier._get_cached_token("b-mcp") is not None
+
+    def test_unknown_user_removes_nothing(self, base_settings):
+        verifier = UnifiedTokenVerifier(base_settings)
+        _seed(verifier, "b-mcp", "user-b", mgmt=False)
+
+        assert verifier.invalidate_user("user-a") == 0
+        assert len(verifier._token_cache) == 1
