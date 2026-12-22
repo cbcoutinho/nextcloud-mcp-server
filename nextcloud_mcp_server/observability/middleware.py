@@ -9,6 +9,7 @@ HTTP requests with:
 """
 
 import logging
+import re
 import time
 from typing import Callable
 
@@ -32,6 +33,56 @@ logger = logging.getLogger(__name__)
 # Nextcloud's reqId is 20 chars; the cap is slack for other callers, not a
 # format assumption. Bounds what an untrusted header can put on every span.
 _MAX_REQUEST_ID_LEN = 128
+
+# The management API routes whose path holds a raw user id (app.py registers
+# them as ``/api/v1/users/{user_id}/<suffix>``). On these, the path is replaced
+# by the route template (C0.3, Deck card #2362) wherever it is recorded: the
+# span's http.path, http.route and name, the metric's endpoint label and the
+# user-agent log line. No other route holds a user id or a file name; a path
+# that matches no route is recorded as sent.
+_USER_ROUTE_SUFFIXES = ("session", "revoke", "app-password", "access", "scopes")
+_USER_ROUTE = re.compile(
+    r"^/api/v1/users/[^/]+/(" + "|".join(map(re.escape, _USER_ROUTE_SUFFIXES)) + r")$"
+)
+
+
+def inbound_path(path: str) -> str:
+    """The path as recorded in telemetry: a template on the user-id routes."""
+    match = _USER_ROUTE.match(path)
+    if match:
+        return f"/api/v1/users/{{user_id}}/{match.group(1)}"
+    return path
+
+
+# The user-agent line keeps the logger it had while it lived in app.py.
+_ua_logger = logging.getLogger("nextcloud_mcp_server.app")
+
+# Management API and webhook receiver routes, where the caller's build matters.
+UA_LOGGED_PATH_PREFIXES = ("/api/v1/", "/webhooks/nextcloud")
+
+
+async def log_client_user_agent(request: Request, call_next: Callable) -> Response:
+    """Log the inbound User-Agent on the management API and webhook routes.
+
+    Tells which Astrolabe (or other PHP-side client) build is talking to the
+    backend; Astrolabe sends ``Nextcloud-Astrolabe/<version>``.
+    """
+    path = request.url.path
+    if path.startswith(UA_LOGGED_PATH_PREFIXES):
+        ua = request.headers.get("user-agent") or "(none)"
+        recorded = inbound_path(path)
+        _ua_logger.info(
+            "%s %s from %s",
+            request.method,
+            recorded,
+            ua,
+            extra={
+                "user_agent": ua,
+                "http_method": request.method,
+                "http_path": recorded,
+            },
+        )
+    return await call_next(request)
 
 
 class ObservabilityMiddleware(BaseHTTPMiddleware):
@@ -64,6 +115,7 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
         method = request.method
         path = request.url.path
         endpoint = self._get_endpoint_label(path)
+        recorded_route = inbound_path(path)
 
         # Increment in-flight requests counter
         http_requests_in_progress.labels(method=method, endpoint=endpoint).inc()
@@ -93,7 +145,7 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
                         "http.method": method,
                         "http.request.method": method,
                         "http.route": endpoint,
-                        "http.path": path,
+                        "http.path": recorded_route,
                         "http.scheme": request.url.scheme,
                         "http.host": request.url.hostname,
                         **self._correlation_attributes(request),
@@ -161,10 +213,10 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
             logger.exception(
                 "Request failed: %s %s",
                 method,
-                path,
+                recorded_route,
                 extra={
                     "method": method,
-                    "path": path,
+                    "path": recorded_route,
                     "duration_seconds": duration,
                     # Same key the span carries, so a crash found in the logs
                     # can be tied back to the Nextcloud request that caused it
@@ -237,8 +289,8 @@ class ObservabilityMiddleware(BaseHTTPMiddleware):
         if path.startswith("/oidc/"):
             return "/oidc/*"
 
-        # Catch-all for other paths
-        return path
+        # Catch-all for other paths; the user-id routes become their template.
+        return inbound_path(path)
 
     def _record_request_metrics(
         self,

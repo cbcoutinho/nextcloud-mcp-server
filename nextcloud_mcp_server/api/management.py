@@ -26,6 +26,7 @@ from nextcloud_mcp_server.auth.scope_authorization import _get_stored_scopes
 from nextcloud_mcp_server.config import Settings, get_settings
 from nextcloud_mcp_server.config_validators import AuthMode, detect_auth_mode
 from nextcloud_mcp_server.features import rerank_available
+from nextcloud_mcp_server.observability.middleware import inbound_path
 from nextcloud_mcp_server.plugins import load_plugins
 from nextcloud_mcp_server.user_agent import __version__
 
@@ -256,7 +257,9 @@ async def authenticate(request: Request, *scopes: str) -> str | JSONResponse:
     try:
         user_id, validated = await validate_token_and_get_user(request)
     except Exception as e:
-        logger.warning("Unauthorized access to %s: %s", request.url.path, e)
+        logger.warning(
+            "Unauthorized access to %s: %s", inbound_path(request.url.path), e
+        )
         return JSONResponse(
             {
                 "error": "Unauthorized",
@@ -306,7 +309,7 @@ async def search_scope_refusal(
         logger.info(
             "%s: the token of client %s lacks semantic.read; a later version "
             "will refuse it",
-            request.url.path,
+            inbound_path(request.url.path),
             validated.get("client_id"),
         )
     if not get_settings().enable_login_flow:

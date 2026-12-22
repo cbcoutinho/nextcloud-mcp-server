@@ -23,10 +23,6 @@ from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
 from nextcloud_client import NextcloudClient
-from opentelemetry.instrumentation.httpx import (
-    HTTPX2ClientInstrumentor,
-    HTTPXClientInstrumentor,
-)
 from pydantic import AnyHttpUrl
 from starlette.applications import Starlette
 from starlette.datastructures import Headers
@@ -106,11 +102,13 @@ from nextcloud_mcp_server.observability import (
     setup_profiling,
     setup_tracing,
 )
+from nextcloud_mcp_server.observability.http_client_hooks import instrument_http_clients
 from nextcloud_mcp_server.observability.metrics import (
     instrument_call_tool_outcomes,
     record_dependency_check,
     set_dependency_health,
 )
+from nextcloud_mcp_server.observability.middleware import log_client_user_agent
 from nextcloud_mcp_server.observability.readiness import ReadinessCache
 from nextcloud_mcp_server.plugins import (
     check_plugins,
@@ -148,8 +146,9 @@ if TYPE_CHECKING:
     from nextcloud_mcp_server.vector.queue import IngestTransport, TaskProducer
 
 logger = logging.getLogger(__name__)
-HTTPX2ClientInstrumentor().instrument()  # our clients, mcp, openai, mistralai
-HTTPXClientInstrumentor().instrument()  # qdrant-client and huggingface-hub still use httpx
+# httpx2: our clients, mcp, openai, mistralai; httpx: qdrant-client and
+# huggingface-hub. The hooks template the client spans' URLs (Deck card #2362).
+instrument_http_clients()
 
 
 def build_dcr_scopes(
@@ -3450,27 +3449,7 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
     app.add_middleware(BaseHTTPMiddleware, dispatch=log_auth_headers)  # type: ignore[invalid-argument-type]
 
     # Log the inbound User-Agent on management API and webhook receiver routes
-    # so we can tell which Astrolabe (or other PHP-side client) build is
-    # talking to the backend. Astrolabe sends ``Nextcloud-Astrolabe/<version>``.
-    _UA_LOGGED_PATH_PREFIXES = ("/api/v1/", "/webhooks/nextcloud")
-
-    async def log_client_user_agent(request, call_next):
-        path = request.url.path
-        if path.startswith(_UA_LOGGED_PATH_PREFIXES):
-            ua = request.headers.get("user-agent") or "(none)"
-            logger.info(
-                "%s %s from %s",
-                request.method,
-                path,
-                ua,
-                extra={
-                    "user_agent": ua,
-                    "http_method": request.method,
-                    "http_path": path,
-                },
-            )
-        return await call_next(request)
-
+    # (user-id routes as their template, Deck card #2362).
     app.add_middleware(BaseHTTPMiddleware, dispatch=log_client_user_agent)  # type: ignore[invalid-argument-type]
 
     # While startup OIDC setup is pending, the routes that need it answer 503
