@@ -1738,8 +1738,20 @@ async def _token_refresh(request: Request, form) -> JSONResponse:
     token_hash = _sha256(refresh_token)
     binding = await storage.get_refresh_token_client(token_hash)
     if binding is None:
-        # Issued before bindings were recorded. The first client to refresh it
-        # claims it, and from then on it is checked like any other.
+        # Issued before bindings were recorded, or never by this proxy.
+        if not await storage.accepts_unbound_refresh_tokens():
+            logger.warning(
+                "AS proxy refresh: refused refresh token %s for client %s: "
+                "no client recorded for it",
+                _fingerprint(refresh_token),
+                client_id,
+            )
+            return _invalid_grant("refresh_token is not recognized")
+        # Fail-open, deliberately, and only for a while after the upgrade:
+        # refusing at once would send every connected client back through the
+        # browser login. The IdP still has to accept the token. The first
+        # client to refresh it claims it, and from then on it is checked like
+        # any other.
         logger.warning(
             "AS proxy refresh: no client recorded for refresh token %s; "
             "claimed by %s if the IdP accepts it",

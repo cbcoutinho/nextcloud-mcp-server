@@ -345,6 +345,44 @@ async def test_failed_refresh_leaves_the_binding_alone(storage, idp):
     assert await storage.get_refresh_token_client(_sha256("rotated-refresh")) is None
 
 
+async def _end_unbound_window(storage) -> None:
+    async with storage.acquire() as db:
+        await db.execute("UPDATE refresh_grant_policy SET unbound_accepted_until = 1")
+        await db.commit()
+
+
+async def test_unbound_token_is_refused_after_the_window(storage, idp):
+    await _end_unbound_window(storage)
+
+    response = await _refresh(storage, "legacy-rt", client_id=_CLIENT)
+
+    assert response.status_code == 400
+    assert b"invalid_grant" in response.body
+    assert idp.calls == []
+
+
+async def test_bound_token_still_works_after_the_window(storage, idp):
+    await _end_unbound_window(storage)
+    await storage.bind_refresh_token_client(_sha256("rt"), _CLIENT, ttl_seconds=3600)
+
+    response = await _refresh(storage, "rt", client_id=_CLIENT)
+
+    assert response.status_code == 200
+    assert len(idp.calls) == 1
+
+
+async def test_unbound_token_the_idp_refuses_is_not_claimed(storage, idp):
+    """Otherwise anyone could fill the table with made-up tokens."""
+    idp.status_code = 400
+    idp.body = {"error": "invalid_grant"}
+
+    response = await _refresh(storage, "made-up", client_id=_CLIENT)
+
+    assert response.status_code == 400
+    assert len(idp.calls) == 1
+    assert await _client_of(storage, "made-up") is None
+
+
 async def test_unbound_token_is_claimed_by_its_first_client(storage, idp):
     """Tokens issued before the upgrade have no binding. They keep working,
     and the first refresh binds the rotated token to that client."""
