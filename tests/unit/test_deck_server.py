@@ -37,6 +37,7 @@ from nextcloud_mcp_server.server.deck import (
     _truncate_comment_message,
     _validate_positive_length,
     deck_get_boards,
+    deck_get_card,
 )
 
 pytestmark = pytest.mark.unit
@@ -808,3 +809,118 @@ async def test_deck_get_boards_summary_keeps_archived_and_deleted_markers(
     assert (by_id[1].archived, by_id[1].deletedAt) == (False, 0)
     assert (by_id[2].archived, by_id[2].deletedAt) == (True, 0)
     assert (by_id[3].archived, by_id[3].deletedAt) == (False, 1_700_000_000)
+
+
+# deck_get_card (optional stack_id) -----------------------------------------
+
+
+def _deck_get_card_schema() -> dict:
+    from nextcloud_mcp_server.errors import NextcloudMCPServer
+    from nextcloud_mcp_server.server.deck import configure_deck_tools
+
+    mcp = NextcloudMCPServer("deck-get-card-schema")
+    configure_deck_tools(mcp)
+    return mcp._tool_manager.get_tool("deck_get_card").parameters
+
+
+def test_deck_get_card_schema_makes_stack_id_optional():
+    schema = _deck_get_card_schema()
+
+    assert set(schema["required"]) == {"board_id", "card_id"}
+    assert "stack_id" in schema["properties"]
+
+
+def test_deck_get_card_description_explains_omitting_stack_id():
+    doc = deck_get_card.__doc__ or ""
+
+    assert "nc_semantic_search" in doc
+    assert "archived" in doc
+    assert "extra requests" in doc
+
+
+def _card_on_stack(card_id: int, stack_id: int, archived: bool = False) -> DeckCard:
+    card = _make_card(card_id, archived=archived)
+    card.stackId = stack_id
+    return card
+
+
+async def test_deck_get_card_with_stack_id_makes_one_request(boards_client):
+    card = _card_on_stack(42, 5)
+    boards_client.deck.get_card.return_value = card
+
+    result = await deck_get_card(ctx=_boards_ctx(), board_id=7, card_id=42, stack_id=5)
+
+    assert result is card
+    boards_client.deck.get_card.assert_awaited_once_with(7, 5, 42)
+    boards_client.deck.get_stacks.assert_not_called()
+    boards_client.deck.get_archived_stacks.assert_not_called()
+
+
+async def test_deck_get_card_without_stack_id_finds_active_card(boards_client):
+    card = _card_on_stack(42, 6)
+    boards_client.deck.get_stacks.return_value = [
+        _make_stack(5, cards=[_card_on_stack(41, 5)]),
+        _make_stack(6, cards=[_card_on_stack(42, 6)]),
+    ]
+    boards_client.deck.get_card.return_value = card
+
+    result = await deck_get_card(ctx=_boards_ctx(), board_id=7, card_id=42)
+
+    assert result is card
+    boards_client.deck.get_stacks.assert_awaited_once_with(7)
+    boards_client.deck.get_card.assert_awaited_once_with(7, 6, 42)
+    boards_client.deck.get_archived_stacks.assert_not_called()
+
+
+async def test_deck_get_card_without_stack_id_finds_archived_card(boards_client):
+    card = _card_on_stack(42, 8, archived=True)
+    boards_client.deck.get_stacks.return_value = [
+        _make_stack(5, cards=[_card_on_stack(41, 5)]),
+        _make_stack(8, cards=None),
+    ]
+    boards_client.deck.get_archived_stacks.return_value = [
+        _make_stack(5, cards=[]),
+        _make_stack(8, cards=[_card_on_stack(42, 8, archived=True)]),
+    ]
+    boards_client.deck.get_card.return_value = card
+
+    result = await deck_get_card(ctx=_boards_ctx(), board_id=7, card_id=42)
+
+    assert result is card
+    boards_client.deck.get_archived_stacks.assert_awaited_once_with(7)
+    boards_client.deck.get_card.assert_awaited_once_with(7, 8, 42)
+
+
+async def test_deck_get_card_without_stack_id_missing_card_raises(boards_client):
+    boards_client.deck.get_stacks.return_value = [
+        _make_stack(5, cards=[_card_on_stack(41, 5)])
+    ]
+    boards_client.deck.get_archived_stacks.return_value = [
+        _make_stack(5, cards=[_card_on_stack(43, 5, archived=True)])
+    ]
+
+    with pytest.raises(ToolError) as exc:
+        await deck_get_card(ctx=_boards_ctx(), board_id=7, card_id=4242)
+
+    message = str(exc.value)
+    assert "Card 4242" in message
+    assert "board 7" in message
+    assert "archived" in message
+    boards_client.deck.get_card.assert_not_called()
+
+
+async def test_deck_get_card_lookup_reads_only_the_given_board(boards_client):
+    boards_client.deck.get_stacks.return_value = []
+    boards_client.deck.get_archived_stacks.return_value = [
+        _make_stack(9, cards=[_card_on_stack(42, 9, archived=True)])
+    ]
+    boards_client.deck.get_card.return_value = _card_on_stack(42, 9, archived=True)
+
+    await deck_get_card(ctx=_boards_ctx(), board_id=7, card_id=42)
+
+    for call in boards_client.deck.mock_calls:
+        name, args, kwargs = call
+        assert name != "get_boards"
+        board_args = [*args[:1], kwargs.get("board_id")]
+        assert all(b in (7, None) for b in board_args), call
+    boards_client.deck.get_boards.assert_not_called()

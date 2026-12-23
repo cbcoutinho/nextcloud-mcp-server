@@ -586,6 +586,28 @@ async def _archived_cards_by_stack(
     }
 
 
+async def _find_card_stack_id(
+    client: NextcloudClient, board_id: int, card_id: int
+) -> int:
+    """Find the stack holding ``card_id`` on ``board_id``.
+
+    Looks in the board's active stacks first and only then in its archived
+    stacks (the active listing excludes archived cards). Reads this one board
+    only. Raises ``ToolError`` when the card is on neither.
+    """
+    for stack in await client.deck.get_stacks(board_id):
+        if any(card.id == card_id for card in stack.cards or []):
+            return stack.id
+    archived = await _archived_cards_by_stack(client, board_id)
+    for stack_id, cards in archived.items():
+        if any(card.id == card_id for card in cards):
+            return stack_id
+    raise ToolError(
+        f"Card {card_id} is not on board {board_id} "
+        "(active and archived cards searched); check the board id."
+    )
+
+
 def _append_archived_cards(stack: DeckStack, extra: list[DeckCard]) -> None:
     """Append archived cards onto a stack's existing card list, in place.
 
@@ -1152,12 +1174,27 @@ async def deck_get_board_overview(
 @with_links
 @instrument_tool
 async def deck_get_card(
-    ctx: Context, board_id: int, stack_id: int, card_id: int
+    ctx: Context, board_id: int, card_id: int, stack_id: int | None = None
 ) -> DeckCard:
-    """Get details of a specific Nextcloud Deck card"""
+    """Get details of a specific Nextcloud Deck card, attachments included.
+
+    ``stack_id`` may be left out when only the board and card ids are known,
+    for example from a ``nc_semantic_search`` ``deck_card`` result. The server
+    then finds the card's stack on that board, archived cards included, which
+    costs up to two extra requests (the board's active stacks, then its
+    archived stacks). Pass ``stack_id`` when you have it to save those
+    requests.
+
+    Args:
+        board_id: The ID of the board holding the card
+        card_id: The ID of the card
+        stack_id: The ID of the card's stack (optional, looked up on the board
+            when omitted)
+    """
     client = await get_client(ctx)
-    card = await client.deck.get_card(board_id, stack_id, card_id)
-    return card
+    if stack_id is None:
+        stack_id = await _find_card_stack_id(client, board_id, card_id)
+    return await client.deck.get_card(board_id, stack_id, card_id)
 
 
 @require_scopes("deck.read")

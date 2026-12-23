@@ -11,7 +11,7 @@
 | `deck_get_stack` | Get a single stack (cards as compact summaries by default) |
 | `deck_get_archived_stacks` | List archived stacks and their cards |
 | `deck_get_cards` | List cards in a stack (compact summaries by default) |
-| `deck_get_card` | Get a single card in full detail |
+| `deck_get_card` | Get a single card in full detail; `stack_id` is optional (looked up on the board when omitted, see below) |
 | `deck_get_labels` / `deck_get_label` | List / get board labels |
 | `deck_get_card_comments` | List card comments (compact, newest-first by default) |
 | `deck_create_card_comment` | Comment on a card; `overflow="split"` posts an over-length message as a numbered thread |
@@ -48,6 +48,21 @@ cards have file attachments breaks file access for every board member
 was also released as 1.16.9 and 1.17.8, but the gate uses a single minimum
 version, so the tool stays hidden on those older release lines too.
 `deck_update_board` and `deck_undo_delete_board` are not gated.
+
+**Opening a card without its stack id:** `deck_get_card` takes the card's
+`stack_id`, but it may be left out when only the board and card ids are known
+(for example from a `deck_card` result of `nc_semantic_search`):
+
+```json
+{"board_id": 7, "stack_id": 12, "card_id": 4242}
+{"board_id": 7, "card_id": 4242}
+```
+
+With the short form the server finds the card's stack on that board: it lists
+the board's active stacks, then (only if the card is not there) its archived
+stacks, and then fetches the card. That is up to two extra requests, so pass
+`stack_id` when you have it. Only the named board is searched; a card that is on
+neither its active nor its archived stacks is an error naming the card and board.
 
 ### Deck Resources
 | Resource | Description |
