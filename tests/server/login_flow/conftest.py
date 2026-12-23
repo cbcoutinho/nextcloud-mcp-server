@@ -405,6 +405,10 @@ async def nc_mcp_login_flow_client(
         """
         message = params.message
         logger.info("Elicitation received: %s...", message[:100])
+        schema = getattr(params, "requested_schema", None) or {}
+        if "confirm" in schema.get("properties", {}):
+            # A save prompt (sar_apply_changes): confirm, keeping the suggested name.
+            return ElicitResult(action="accept", content={"confirm": True})
 
         # Extract login URL from elicitation message
         for line in message.split("\n"):
@@ -1054,6 +1058,83 @@ async def nc_mcp_login_flow_ldap_alice_client(
         yield session
 
 
+async def _auth_code_access_token(
+    browser,
+    auth_states: dict[str, str],
+    *,
+    client_id: str,
+    client_secret: str,
+    callback_url: str,
+    token_endpoint: str,
+    authorization_endpoint: str,
+    username: str,
+    password: str,
+) -> str:
+    """Drive the browser auth-code flow for a static confidential client and
+    return the raw access_token. The authorize request carries no RFC 8707
+    ``resource`` parameter."""
+    state = secrets.token_urlsafe(32)
+    scopes_encoded = quote(DEFAULT_FULL_SCOPES, safe="")
+    auth_url = (
+        f"{authorization_endpoint}?"
+        f"response_type=code&"
+        f"client_id={client_id}&"
+        f"redirect_uri={quote(callback_url, safe='')}&"
+        f"state={state}&"
+        f"scope={scopes_encoded}"
+    )
+
+    context = await browser.new_context(ignore_https_errors=True)
+    page = await context.new_page()
+    try:
+        await page.goto(auth_url, wait_until="networkidle", timeout=60000)
+        if "/login" in page.url or "/index.php/login" in page.url:
+            await page.wait_for_selector('input[name="user"]', timeout=10000)
+            await page.fill('input[name="user"]', username)
+            await page.fill('input[name="password"]', password)
+            await page.click('button[type="submit"]')
+            await page.wait_for_load_state("networkidle", timeout=60000)
+
+        # After login the oidc app issues a JS-driven re-authorize chain
+        # (/apps/oidc/redirect → /apps/oidc/authorize → /apps/oidc/consent).
+        # networkidle can fire during the gap before consent renders, so
+        # poll for either the consent page or the callback hit before
+        # bailing.
+        start = time.time()
+        consent_handled = False
+        while state not in auth_states:
+            if time.time() - start > 60:
+                raise TimeoutError("Timeout waiting for OAuth callback")
+            if not consent_handled:
+                try:
+                    handled = await _handle_oauth_consent_screen(page, username)
+                    if handled:
+                        consent_handled = True
+                except Exception as e:
+                    logger.warning("Consent screen handling raised: %s", e)
+                    consent_handled = True  # don't retry indefinitely
+            await anyio.sleep(0.5)
+        auth_code = auth_states[state]
+    finally:
+        await context.close()
+
+    async with httpx2.AsyncClient(timeout=30.0) as http_client:
+        token_response = await http_client.post(
+            token_endpoint,
+            data={
+                "grant_type": "authorization_code",
+                "code": auth_code,
+                "redirect_uri": callback_url,
+                "client_id": client_id,
+                "client_secret": client_secret,
+            },
+        )
+        token_response.raise_for_status()
+        token_data = token_response.json()
+
+    return token_data["access_token"]
+
+
 # Static OIDC client used by the management API integration tests.
 # Matches the `mcp-login-flow` allowlist
 # (`ALLOWED_MGMT_CLIENT=astrolabeMcpClientOAuth00000000000`) — i.e. the same
@@ -1143,64 +1224,14 @@ async def login_flow_static_client_token(
     client_id, client_secret, callback_url, token_endpoint, authorization_endpoint = (
         login_flow_static_client_credentials
     )
-
-    state = secrets.token_urlsafe(32)
-    scopes_encoded = quote(DEFAULT_FULL_SCOPES, safe="")
-    auth_url = (
-        f"{authorization_endpoint}?"
-        f"response_type=code&"
-        f"client_id={client_id}&"
-        f"redirect_uri={quote(callback_url, safe='')}&"
-        f"state={state}&"
-        f"scope={scopes_encoded}"
+    return await _auth_code_access_token(
+        browser,
+        auth_states,
+        client_id=client_id,
+        client_secret=client_secret,
+        callback_url=callback_url,
+        token_endpoint=token_endpoint,
+        authorization_endpoint=authorization_endpoint,
+        username=username,
+        password=password,
     )
-
-    context = await browser.new_context(ignore_https_errors=True)
-    page = await context.new_page()
-    try:
-        await page.goto(auth_url, wait_until="networkidle", timeout=60000)
-        if "/login" in page.url or "/index.php/login" in page.url:
-            await page.wait_for_selector('input[name="user"]', timeout=10000)
-            await page.fill('input[name="user"]', username)
-            await page.fill('input[name="password"]', password)
-            await page.click('button[type="submit"]')
-            await page.wait_for_load_state("networkidle", timeout=60000)
-
-        # After login the oidc app issues a JS-driven re-authorize chain
-        # (/apps/oidc/redirect → /apps/oidc/authorize → /apps/oidc/consent).
-        # networkidle can fire during the gap before consent renders, so
-        # poll for either the consent page or the callback hit before
-        # bailing.
-        start = time.time()
-        consent_handled = False
-        while state not in auth_states:
-            if time.time() - start > 60:
-                raise TimeoutError("Timeout waiting for OAuth callback")
-            if not consent_handled:
-                try:
-                    handled = await _handle_oauth_consent_screen(page, username)
-                    if handled:
-                        consent_handled = True
-                except Exception as e:
-                    logger.warning("Consent screen handling raised: %s", e)
-                    consent_handled = True  # don't retry indefinitely
-            await anyio.sleep(0.5)
-        auth_code = auth_states[state]
-    finally:
-        await context.close()
-
-    async with httpx2.AsyncClient(timeout=30.0) as http_client:
-        token_response = await http_client.post(
-            token_endpoint,
-            data={
-                "grant_type": "authorization_code",
-                "code": auth_code,
-                "redirect_uri": callback_url,
-                "client_id": client_id,
-                "client_secret": client_secret,
-            },
-        )
-        token_response.raise_for_status()
-        token_data = token_response.json()
-
-    return token_data["access_token"]

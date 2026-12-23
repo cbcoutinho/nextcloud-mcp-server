@@ -120,6 +120,7 @@ body:
       label: How are you running the server?
       options:
         - uvx
+        - uv tool install
         - Docker / docker compose
         - Helm chart on Kubernetes
         - Local checkout (`uv run`)

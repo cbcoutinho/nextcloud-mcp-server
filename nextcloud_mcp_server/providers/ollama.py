@@ -6,6 +6,8 @@ from typing import Any
 
 import httpx2
 
+from nextcloud_mcp_server.user_agent import service_httpx_client
+
 from ..retry import retry_on_transient
 from .base import Provider
 
@@ -119,7 +121,7 @@ class OllamaProvider(Provider):
         if timeout is None:
             timeout = httpx2.Timeout(timeout=DEFAULT_TIMEOUT_SECONDS, connect=5)
 
-        self.client = httpx2.AsyncClient(verify=verify_ssl, timeout=timeout)
+        self.client = service_httpx_client(verify=verify_ssl, timeout=timeout)
         self._dimension: int | None = None  # Detected dynamically for embeddings
         self._requested_dimensions = embedding_dimensions
 

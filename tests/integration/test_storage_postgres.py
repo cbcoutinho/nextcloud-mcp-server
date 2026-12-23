@@ -188,24 +188,12 @@ async def test_cleanup_expired_roundtrip(storage: RefreshTokenStorage):
         ttl_seconds=-3600,  # expires_at = now - 1h
     )
 
-    # Insert one fresh + one expired browser session.
-    await storage.create_browser_session(
-        session_id="bs-fresh", user_id="alice", ttl_seconds=600
-    )
-    await storage.create_browser_session(
-        session_id="bs-stale", user_id="alice", ttl_seconds=-3600
-    )
-
     tokens_deleted = await storage.cleanup_expired_tokens()
     sessions_deleted = await storage.cleanup_expired_sessions()
-    browser_deleted = await storage.cleanup_expired_browser_sessions()
 
     assert tokens_deleted == 1, f"expected 1 expired token, got {tokens_deleted}"
     assert sessions_deleted == 1, (
         f"expected 1 expired oauth session, got {sessions_deleted}"
-    )
-    assert browser_deleted == 1, (
-        f"expected 1 expired browser session, got {browser_deleted}"
     )
 
     # Fresh rows survived.
@@ -213,29 +201,6 @@ async def test_cleanup_expired_roundtrip(storage: RefreshTokenStorage):
     assert await storage.get_refresh_token("expired-user") is None
     assert await storage.get_oauth_session("sess-fresh") is not None
     assert await storage.get_oauth_session("sess-stale") is None
-
-
-async def test_browser_session_delete_returning(storage: RefreshTokenStorage):
-    """Exercise the ``DELETE … RETURNING user_id`` path on Postgres.
-
-    ``delete_browser_session`` is the only RETURNING clause in the
-    storage layer and the most dialect-sensitive SQL in this PR — it
-    needed SQLite ≥ 3.35 specifically because of RETURNING. Bot review
-    on PR #798 round 2 flagged that the existing cleanup test didn't
-    actually exercise this path. Asserts both the present and absent
-    cases so the psycopg result-handling for RETURNING is covered.
-    """
-    await storage.create_browser_session(
-        session_id="bs-returning", user_id="alice", ttl_seconds=600
-    )
-    assert await storage.get_browser_session_user("bs-returning") == "alice"
-
-    assert await storage.delete_browser_session("bs-returning") is True
-    assert await storage.get_browser_session_user("bs-returning") is None
-
-    # Deleting a nonexistent session returns False (RETURNING yields no
-    # row → rowcount path).
-    assert await storage.delete_browser_session("never-existed") is False
 
 
 async def test_close_disposes_engine(postgres_url: str, reset_schema):

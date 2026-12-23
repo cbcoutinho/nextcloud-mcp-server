@@ -18,6 +18,7 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 import anyio
+from nextcloud_client import NextcloudClient
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -27,6 +28,7 @@ from nextcloud_mcp_server.api.management import (
     _parse_int_param,
     _sanitize_error_for_client,
     _validate_query_string,
+    search_scope_refusal,
     select_search_algorithm,
     supported_search_types,
     validate_token_and_get_user,
@@ -44,11 +46,17 @@ from nextcloud_mcp_server.search import (
 )
 from nextcloud_mcp_server.search.access_filter import (
     AccessibleScope,
+    FolderLookupError,
+    FolderNotFoundError,
     list_accessible_owners,
     list_accessible_scope,
     normalize_path_prefixes,
+    resolve_prefix_folder_ids,
 )
-from nextcloud_mcp_server.search.algorithms import QueryEmbeddingUnavailable
+from nextcloud_mcp_server.search.algorithms import (
+    QueryEmbeddingUnavailable,
+    SearchResult,
+)
 from nextcloud_mcp_server.search.context import (
     get_chunk_bbox_and_page_from_qdrant,
     get_chunk_with_context,
@@ -79,6 +87,8 @@ from nextcloud_mcp_server.utils.validation import (
     is_valid_nextcloud_doc_id,
     parse_modified_timestamp,
 )
+from nextcloud_mcp_server.vector.collective_content import COLLECTIVE_ID_KEY
+from nextcloud_mcp_server.vector.collective_resolver import resolve_collective_id
 from nextcloud_mcp_server.vector.oauth_sync import (
     NotProvisionedError,
     get_user_client_basic_auth,
@@ -88,6 +98,9 @@ from nextcloud_mcp_server.vector.visualization import compute_pca_coordinates
 logger = logging.getLogger(__name__)
 
 _NEXTCLOUD_HOST_NOT_CONFIGURED = "Nextcloud host not configured"
+
+# The doc types EXCLUDED_TAGS / ALLOWED_TAGS cover.
+_TAG_POLICY_DOC_TYPES = ("file", "collective_page")
 
 
 @functools.cache
@@ -108,6 +121,19 @@ def _search_algorithm_label(algorithm: str, fusion: str) -> str:
     ``search_algorithm_label``) so the two entrypoints stay comparable.
     """
     return search_algorithm_label(algorithm, fusion)
+
+
+def _folder_error_response(e: FolderNotFoundError | FolderLookupError) -> JSONResponse:
+    """400 for a missing ``path_prefixes`` folder, 503 for a failed lookup."""
+    if isinstance(e, FolderNotFoundError):
+        return JSONResponse(
+            {"error": "folder_not_found", "folders": e.folders}, status_code=400
+        )
+    # 503: Nextcloud could not answer the lookup, retrying may succeed. The
+    # message carries only the folder and a fixed reason, no upstream detail.
+    return JSONResponse(
+        {"error": "folder_lookup_failed", "message": str(e)}, status_code=503
+    )
 
 
 def _embedding_unavailable_response(e: QueryEmbeddingUnavailable) -> JSONResponse:
@@ -218,24 +244,6 @@ def _reranked_label(rerank: bool, outcome: str) -> str:
     return "false"
 
 
-def _rerank_sort_key(result: Any) -> tuple[bool, float]:
-    """Order reranked results, keeping unscored rows at the tail.
-
-    Rows the reranker did not score sort behind every scored row rather than
-    being compared against them. They are different scales — a cross-encoder
-    score spans [0, 1] while ``.score`` is a rank artifact (~2/k for RRF) or an
-    unbounded raw BM25 value — so ranking them against each other lets an
-    UNSCORED row outrank a genuinely reranked one purely by scale (a raw BM25
-    8.5 beats every possible rerank score). Unscored rows are exactly the ones
-    ``rerank_results`` appends in retrieval order to sit at the tail, so this
-    preserves that placement instead of shuffling them back into the middle.
-    """
-    return (
-        result.rerank_score is not None,
-        result.rerank_score if result.rerank_score is not None else result.score,
-    )
-
-
 def _build_search_algorithm(
     requested_algorithm: str | None,
     settings: Settings,
@@ -272,10 +280,16 @@ def _build_search_algorithm(
 async def _search_with_acl(
     request: Request,
     user_id: str,
-    execute: Callable[[AccessibleScope | None], Awaitable[list]],
+    execute: Callable[[AccessibleScope | None, list[str] | None], Awaitable[list]],
+    path_prefixes: list[str] | None = None,
 ) -> tuple[list, int]:
-    """Resolve the caller's Nextcloud client, run ``execute(scope)``, and
-    verify-on-read — shared by the /api/v1 search endpoints.
+    """Resolve the caller's Nextcloud client, run
+    ``execute(scope, folder_ids)``, and verify-on-read — shared by the /api/v1
+    search endpoints.
+
+    ``folder_ids`` are ``path_prefixes`` resolved to folder fileids, so the
+    folder scope is exact containment (GH #1982). A missing folder raises
+    ``FolderNotFoundError`` and a failed lookup ``FolderLookupError``.
 
     The OAuth bearer only authenticates Astrolabe → MCP Server; MCP Server →
     Nextcloud uses the provisioned app password. When the caller never
@@ -300,6 +314,11 @@ async def _search_with_acl(
     Raises:
         ValueError: If the Nextcloud host is not configured.
     """
+    # Lazy import: same import cycle as in search.verification.
+    from nextcloud_mcp_server.server.tag_exclusion import (  # noqa: PLC0415
+        tag_policy_configured,
+    )
+
     oauth_ctx = request.app.state.oauth_context
     nextcloud_host = oauth_ctx.get("config", {}).get("nextcloud_host", "")
     if not nextcloud_host:
@@ -314,15 +333,33 @@ async def _search_with_acl(
     except NotProvisionedError:
         logger.debug("User %s not provisioned; self-only unverified search", user_id)
         retrieve_start = anyio.current_time()
-        results = await execute(None)
+        # shortcut: no client to resolve folders with, so the folder scope stays
+        # the loose file_path text match; provisioning is the upgrade.
+        if path_prefixes:
+            logger.debug(
+                "User %s not provisioned; path_prefixes use the file_path text match",
+                user_id,
+            )
+        results = await execute(None, None)
         record_search_stage("http", "retrieve", anyio.current_time() - retrieve_start)
+        # No client to resolve EXCLUDED_TAGS / ALLOWED_TAGS with, so fail closed
+        # for the types they cover.
+        if tag_policy_configured():
+            results = [r for r in results if r.doc_type not in _TAG_POLICY_DOC_TYPES]
     else:
         async with nc_client:
             # Expand to owners who shared content with the caller (same as the
             # MCP tool path) so shared documents are searchable.
             scope = await list_accessible_scope(nc_client.sharing, user_id)
+            folder_ids = (
+                await resolve_prefix_folder_ids(
+                    nc_client.webdav, path_prefixes=path_prefixes
+                )
+                if path_prefixes
+                else []
+            )
             retrieve_start = anyio.current_time()
-            results = await execute(scope)
+            results = await execute(scope, folder_ids)
             record_search_stage(
                 "http", "retrieve", anyio.current_time() - retrieve_start
             )
@@ -333,15 +370,12 @@ async def _search_with_acl(
             results, dropped = await verify_search_results(nc_client, results)
             record_search_stage("http", "verify", anyio.current_time() - verify_start)
 
-    # Safe to log titles now: provisioned callers passed verify-on-read;
-    # non-provisioned ran self-only (unverified titles are never logged — see
-    # the search algorithms).
+    # Ids and scores only: titles are tenant data and never logged.
     if results:
         logger.debug(
             "Top verified results: %s",
             ", ".join(
-                f"{r.doc_type}_{r.id} (score={r.score:.3f}, title='{r.title}')"
-                for r in results[:5]
+                f"{r.doc_type}_{r.id} (score={r.score:.3f})" for r in results[:5]
             ),
         )
     return results, dropped
@@ -378,7 +412,8 @@ async def unified_search(request: Request) -> JSONResponse:
             "score": 0.85,
             "path": "/path/to/file.txt",  // for files
             "board_id": 1,  // for deck cards
-            "card_id": 42
+            "card_id": 42,
+            "collective_id": 9  // for Collectives pages
         }],
         "total_found": 150,
         "algorithm_used": "hybrid"
@@ -395,7 +430,7 @@ async def unified_search(request: Request) -> JSONResponse:
 
     # Validate OAuth token and extract user
     try:
-        user_id, _validated = await validate_token_and_get_user(request)
+        user_id, validated = await validate_token_and_get_user(request)
     except Exception as e:
         logger.warning("Unauthorized access to /api/v1/search: %s", e)
         return JSONResponse(
@@ -405,6 +440,8 @@ async def unified_search(request: Request) -> JSONResponse:
             },
             status_code=401,
         )
+    if refusal := await search_scope_refusal(request, user_id, validated):
+        return refusal
 
     # Bound before the try so the error-path metric can label the request even
     # when parsing is what failed. Reading them out of locals() in the handler
@@ -595,7 +632,9 @@ async def unified_search(request: Request) -> JSONResponse:
             else search_limit
         )
 
-        async def _execute(scope: AccessibleScope | None) -> list:
+        async def _execute(
+            scope: AccessibleScope | None, folder_ids: list[str] | None
+        ) -> list:
             """Run the search across requested doc_types with the given access
             scope (None ⇒ self-only)."""
             nonlocal exact_total, rerank_outcome
@@ -619,6 +658,7 @@ async def unified_search(request: Request) -> JSONResponse:
                                 modified_after=modified_after,
                                 modified_before=modified_before,
                                 path_prefixes=path_prefixes,
+                                path_prefix_folder_ids=folder_ids,
                             )
                         )
                 # Sort, then cap to a fixed over-fetch budget before the result
@@ -642,6 +682,7 @@ async def unified_search(request: Request) -> JSONResponse:
                     modified_after=modified_after,
                     modified_before=modified_before,
                     path_prefixes=path_prefixes,
+                    path_prefix_folder_ids=folder_ids,
                 )
             if exact:
                 # Every match, in a stable order so pages do not overlap. Cut
@@ -673,14 +714,19 @@ async def unified_search(request: Request) -> JSONResponse:
                 results = results[:unreranked_budget]
             return results
 
-        all_results, dropped_count = await _search_with_acl(request, user_id, _execute)
+        all_results, dropped_count = await _search_with_acl(
+            request, user_id, _execute, path_prefixes
+        )
 
-        # Sort by rerank score when present, retrieval score otherwise —
-        # without this the re-sort would silently undo the rerank ordering,
-        # since .score deliberately still holds the retrieval score. See
-        # _rerank_sort_key for why unscored rows are kept at the tail rather
-        # than compared against reranked ones.
-        sorted_results = sorted(all_results, key=_rerank_sort_key, reverse=True)
+        # A reranked pool is already in its final order (verify-on-read keeps
+        # order). Re-sorting it would undo that: .score still holds the
+        # retrieval score, and rerank_results keeps image hits in their
+        # retrieval slot, a placement no sort key can reproduce.
+        sorted_results = (
+            all_results
+            if rerank_outcome == RERANK_APPLIED
+            else sorted(all_results, key=lambda r: r.score, reverse=True)
+        )
 
         # Relevance cut, applied BEFORE pagination so a page fills with rows
         # that qualify rather than returning a short page of whatever survived.
@@ -766,6 +812,9 @@ async def unified_search(request: Request) -> JSONResponse:
                     result_data["board_id"] = result.metadata["board_id"]
                 if "card_id" in result.metadata:
                     result_data["card_id"] = result.metadata["card_id"]
+                # Collectives page navigation
+                if "collective_id" in result.metadata:
+                    result_data["collective_id"] = result.metadata["collective_id"]
 
                 # Calendar event metadata
                 if "calendar_id" in result.metadata:
@@ -855,6 +904,8 @@ async def unified_search(request: Request) -> JSONResponse:
 
         return JSONResponse(response_data)
 
+    except (FolderNotFoundError, FolderLookupError) as e:
+        return _folder_error_response(e)
     except QueryEmbeddingUnavailable as e:
         record_search_request(
             surface="http",
@@ -921,7 +972,7 @@ async def vector_search(request: Request) -> JSONResponse:
 
     # Validate OAuth token and extract user
     try:
-        user_id, _validated = await validate_token_and_get_user(request)
+        user_id, validated = await validate_token_and_get_user(request)
     except Exception as e:
         logger.warning("Unauthorized access to /api/v1/vector-viz/search: %s", e)
         return JSONResponse(
@@ -931,6 +982,8 @@ async def vector_search(request: Request) -> JSONResponse:
             },
             status_code=401,
         )
+    if refusal := await search_scope_refusal(request, user_id, validated):
+        return refusal
 
     # Bound before the try so the error-path metric can label the request even
     # when parsing is what failed — same reason as unified_search.
@@ -1053,7 +1106,9 @@ async def vector_search(request: Request) -> JSONResponse:
             else limit
         )
 
-        async def _execute(scope: AccessibleScope | None) -> list:
+        async def _execute(
+            scope: AccessibleScope | None, folder_ids: list[str] | None
+        ) -> list:
             """Run the search across requested doc_types with the given access
             scope (None ⇒ self-only)."""
             owners = scope.owners if scope else None
@@ -1076,6 +1131,7 @@ async def vector_search(request: Request) -> JSONResponse:
                                 modified_after=modified_after,
                                 modified_before=modified_before,
                                 path_prefixes=path_prefixes,
+                                path_prefix_folder_ids=folder_ids,
                             )
                         )
                 # Sort merged results by score and limit
@@ -1092,6 +1148,7 @@ async def vector_search(request: Request) -> JSONResponse:
                     modified_after=modified_after,
                     modified_before=modified_before,
                     path_prefixes=path_prefixes,
+                    path_prefix_folder_ids=folder_ids,
                 )
             # Rerank inside the closure, i.e. BEFORE verify-on-read runs in
             # _search_with_acl, and after the per-doc_type merge so one pass
@@ -1101,7 +1158,6 @@ async def vector_search(request: Request) -> JSONResponse:
                 results, rerank_outcome = await rerank_results(
                     results, query, settings=settings, surface="http_viz"
                 )
-                results = sorted(results, key=_rerank_sort_key, reverse=True)
             # Relevance cut before the trim, so a filtered request still fills
             # up to `limit` with qualifying rows instead of returning whatever
             # is left of the top `limit`. Runs with or without reranking.
@@ -1126,7 +1182,9 @@ async def vector_search(request: Request) -> JSONResponse:
                 results = results[:limit]
             return results
 
-        all_results, dropped_count = await _search_with_acl(request, user_id, _execute)
+        all_results, dropped_count = await _search_with_acl(
+            request, user_id, _execute, path_prefixes
+        )
 
         # Format results for PHP client
         formatted_results = []
@@ -1230,6 +1288,8 @@ async def vector_search(request: Request) -> JSONResponse:
 
         return JSONResponse(response_data)
 
+    except (FolderNotFoundError, FolderLookupError) as e:
+        return _folder_error_response(e)
     except QueryEmbeddingUnavailable as e:
         record_search_request(
             surface="http_viz",
@@ -1261,6 +1321,38 @@ async def vector_search(request: Request) -> JSONResponse:
         )
 
 
+async def _tag_policy_withholds(
+    nc_client: NextcloudClient, user_id: str, doc_type: str, doc_id: str
+) -> bool:
+    """Whether ``EXCLUDED_TAGS`` / ``ALLOWED_TAGS`` keep this text from the caller.
+
+    Chunk text comes from the index, which can still hold a document that was
+    tagged after it was indexed. Runs the check search results get, without
+    evicting anything, and only while a tag policy is set.
+    """
+    # Lazy import: same import cycle as in search.verification.
+    from nextcloud_mcp_server.server.tag_exclusion import (  # noqa: PLC0415
+        tag_policy_configured,
+    )
+
+    if doc_type not in _TAG_POLICY_DOC_TYPES or not tag_policy_configured():
+        return False
+    metadata = None
+    if doc_type == "collective_page":
+        collective_id = await resolve_collective_id(nc_client, user_id, doc_id, None)
+        metadata = {COLLECTIVE_ID_KEY: collective_id}
+    probe = SearchResult(
+        id=doc_id,
+        doc_type=doc_type,
+        title="",
+        excerpt="",
+        score=0.0,
+        metadata=metadata,
+    )
+    kept, _ = await verify_search_results(nc_client, [probe], evict_on_missing=False)
+    return not kept
+
+
 async def get_chunk_context(request: Request) -> JSONResponse:
     """GET /api/v1/chunk-context - Fetch chunk text with context.
 
@@ -1288,6 +1380,8 @@ async def get_chunk_context(request: Request) -> JSONResponse:
             },
             status_code=401,
         )
+    if refusal := await search_scope_refusal(request, user_id, validated):
+        return refusal
 
     try:
         # Get query parameters
@@ -1382,22 +1476,26 @@ async def get_chunk_context(request: Request) -> JSONResponse:
             )
 
         async with nc_client:
-            # Expand to owners who shared content with the caller so the cached
-            # chunk lookup can resolve cross-user SHARED FILES (gated per-file
-            # inside get_chunk_with_context). Same expansion as the search path.
-            accessible_owners = await list_accessible_owners(nc_client.sharing, user_id)
-            chunk_context = await get_chunk_with_context(
-                nc_client=nc_client,
-                user_id=user_id,
-                doc_id=doc_id,
-                doc_type=doc_type,
-                chunk_start=start,
-                chunk_end=end,
-                chunk_index=chunk_index,
-                total_chunks=total_chunks,
-                context_chars=context_chars,
-                accessible_owners=accessible_owners,
-            )
+            chunk_context = None
+            if not await _tag_policy_withholds(nc_client, user_id, doc_type, doc_id):
+                # Expand to owners who shared content with the caller so the cached
+                # chunk lookup can resolve cross-user SHARED FILES (gated per-file
+                # inside get_chunk_with_context). Same expansion as the search path.
+                accessible_owners = await list_accessible_owners(
+                    nc_client.sharing, user_id
+                )
+                chunk_context = await get_chunk_with_context(
+                    nc_client=nc_client,
+                    user_id=user_id,
+                    doc_id=doc_id,
+                    doc_type=doc_type,
+                    chunk_start=start,
+                    chunk_end=end,
+                    chunk_index=chunk_index,
+                    total_chunks=total_chunks,
+                    context_chars=context_chars,
+                    accessible_owners=accessible_owners,
+                )
 
         if chunk_context is None:
             return JSONResponse(

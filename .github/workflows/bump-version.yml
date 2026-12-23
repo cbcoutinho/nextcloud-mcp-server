@@ -37,7 +37,7 @@ jobs:
       # which piped an unverified script straight into a shell
       # (githubactions:S8482/S6506). Same action, same pin as pact.yml.
       - name: Install uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
 
       - name: Configure git
         run: |
@@ -92,10 +92,30 @@ jobs:
             echo "bumped=false" >> $GITHUB_OUTPUT
           fi
 
-      - name: Push tags
+      # The branch is pushed as the astrolabe-cloud-releaser GitHub App, the
+      # single release identity across repos. The default-branch ruleset lets that
+      # App push directly; GitHub Actions itself can't be a bypass actor on a
+      # personal account (homelab-terraform github-rulesets.tf, github-releaser.tf).
+      # Tags stay on GITHUB_TOKEN, so they don't fire the `push: tags` workflows:
+      # release/docker already run below via workflow_call.
+      - name: Mint release App token
         if: steps.bump.outputs.bumped == 'true'
+        id: app-token
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        with:
+          client-id: ${{ secrets.RELEASER_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASER_PRIVATE_KEY }}
+
+      - name: Push bump commit and tags
+        if: steps.bump.outputs.bumped == 'true'
+        env:
+          APP_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
-          git push
+          # The empty extraheader drops checkout's persisted GITHUB_TOKEN for this
+          # one push, so the App token in the URL is the credential that's used.
+          git -c http.https://github.com/.extraheader= \
+            push "https://x-access-token:${APP_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" HEAD:refs/heads/master
+          # If this fails, master has an untagged bump commit (a re-run skips as superseded): push the tag by hand.
           git push --tags
 
       - name: Summary

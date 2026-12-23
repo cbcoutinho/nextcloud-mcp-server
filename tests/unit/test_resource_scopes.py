@@ -58,7 +58,13 @@ def test_every_resource_requires_a_scope():
 
 @pytest.mark.parametrize(
     "uri",
-    ["notes://settings", "nc://Notes/1", "nc://Deck/boards", "cookbook://config"],
+    [
+        "notes://settings",
+        "nc://Notes/1",
+        "nc://Deck/boards",
+        "cookbook://config",
+        "nc://Files/1/abc123",
+    ],
 )
 async def test_resource_read_refused_without_app_scope(uri):
     """Static and template resources alike refuse an openid-only token."""
@@ -72,6 +78,7 @@ async def test_resource_read_refused_without_app_scope(uri):
             patch("nextcloud_mcp_server.server.notes.get_client", get_client),
             patch("nextcloud_mcp_server.server.deck.get_client", get_client),
             patch("nextcloud_mcp_server.server.cookbook.get_client", get_client),
+            patch("nextcloud_mcp_server.server.webdav_download.get_client", get_client),
         ):
             with pytest.raises(Exception) as exc_info:
                 await mcp.read_resource(uri)

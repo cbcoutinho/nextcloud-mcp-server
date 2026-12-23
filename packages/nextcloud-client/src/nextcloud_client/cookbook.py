@@ -7,6 +7,7 @@ from urllib.parse import quote
 from httpx2 import Timeout
 
 from .base import BaseNextcloudClient
+from .log_safety import sanitize_url
 
 logger = logging.getLogger(__name__)
 
@@ -130,7 +131,7 @@ class CookbookClient(BaseNextcloudClient):
         Returns:
             Full imported recipe data
         """
-        logger.info("Importing recipe from URL: %s", url)
+        logger.info("Importing recipe from URL: %s", sanitize_url(url))
         response = await self._make_request(
             "POST",
             "/apps/cookbook/api/v1/import",
@@ -153,6 +154,7 @@ class CookbookClient(BaseNextcloudClient):
             "GET",
             f"/apps/cookbook/api/v1/recipes/{recipe_id}/image",
             params={"size": size},
+            max_response_bytes=None,  # Image content, not a listing.
         )
         return response.content
 

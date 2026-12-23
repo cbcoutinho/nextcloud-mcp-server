@@ -1,7 +1,11 @@
 """Unit tests for the tier-1 pypdfium2 fast PDF extractor."""
 
+import functools
+
 import pymupdf
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 from nextcloud_mcp_server.document_processors.pypdfium2_fast import (
     Pypdfium2FastProcessor,
@@ -65,31 +69,47 @@ async def test_health_check():
 # bound peak RSS. Windowing must not change a single byte of the output, and the
 # page_boundaries offsets must keep indexing exactly into the joined text --
 # search/pdf_highlighter and PageAwareChunker both depend on that contract.
-@pytest.mark.parametrize("window", [0, 1, 2, 3, 7, 100])
-def test_page_window_output_is_identical(window: int):
-    content = _digital_pdf(pages=7)
+@functools.cache
+def _numbered_pdf(pages: int) -> bytes:
+    """A PDF whose page i says ``Page i``, so a page out of order shows."""
+    doc = pymupdf.open()
+    for i in range(pages):
+        doc.new_page(width=595, height=842).insert_text((50, 60), f"Page {i} body")
+    data: bytes = doc.tobytes()
+    doc.close()
+    return data
 
-    baseline_text, baseline_meta = _extract(content, 0)
-    text, meta = _extract(content, window)
 
-    assert text == baseline_text
-    assert meta["page_count"] == baseline_meta["page_count"] == 7
-    assert meta["page_boundaries"] == baseline_meta["page_boundaries"]
+@functools.cache  # shared across examples: callers must not mutate the result
+def _unwindowed(pages: int) -> tuple[str, dict]:
+    return _extract(_numbered_pdf(pages), 0)
 
 
-@pytest.mark.parametrize("window", [1, 2, 3, 7, 100])
-def test_page_window_boundaries_stay_contiguous(window: int):
-    # A window that does not divide the page count is the off-by-one risk.
-    content = _digital_pdf(pages=7)
+@st.composite
+def windowed_documents(draw) -> tuple[int, int]:
+    """A page count and a window: 0 (off), dividing it or not, or larger."""
+    pages = draw(st.integers(1, 9))
+    return pages, draw(st.integers(0, pages + 3))
 
-    text, meta = _extract(content, window)
 
+@given(windowed_documents())
+@example((7, 3))  # a window that does not divide the page count
+@example((7, 100))
+def test_page_window_output_is_identical(case):
+    """Windowing must not change a byte of the output, and each page's
+    boundaries must index exactly that page's text in order."""
+    pages, window = case
+    text, meta = _extract(_numbered_pdf(pages), window)
+
+    assert (text, meta) == _unwindowed(pages)
     boundaries = meta["page_boundaries"]
-    assert len(boundaries) == 7
+    assert meta["page_count"] == len(boundaries) == pages
     assert boundaries[0]["start_offset"] == 0
     assert boundaries[-1]["end_offset"] == len(text)
     for prev, nxt in zip(boundaries, boundaries[1:]):
         assert prev["end_offset"] == nxt["start_offset"]
+    for i, b in enumerate(boundaries):
+        assert text[b["start_offset"] : b["end_offset"]].startswith(f"Page {i} ")
 
 
 def test_page_window_handles_empty_document():
@@ -129,3 +149,113 @@ async def test_process_source_parses_from_a_path_not_bytes(tmp_path):
         from_path.metadata["page_boundaries"] == from_bytes.metadata["page_boundaries"]
     )
     assert from_path.metadata["file_size"] == len(content)
+
+
+# --- zero-width separators (U+200B) ------------------------------------------
+# Some born-digital PDFs separate words with U+200B instead of U+0020. The
+# base-14 fonts used by the fixtures above cannot carry U+200B, so these tests
+# stub pypdfium2 and feed the per-page text directly.
+
+
+class _FakeTextPage:
+    def __init__(self, text: str):
+        self._text = text
+
+    def get_text_bounded(self) -> str:
+        return self._text
+
+    def close(self) -> None:
+        pass
+
+
+class _FakePage:
+    def __init__(self, text: str):
+        self._text = text
+
+    def get_textpage(self) -> _FakeTextPage:
+        return _FakeTextPage(self._text)
+
+    def close(self) -> None:
+        pass
+
+
+class _FakePdfDocument:
+    """Stands in for ``pypdfium2.PdfDocument``; ``content`` is the page texts."""
+
+    def __init__(self, content):
+        self._pages = list(content)
+
+    def __len__(self) -> int:
+        return len(self._pages)
+
+    def __getitem__(self, i: int) -> _FakePage:
+        return _FakePage(self._pages[i])
+
+    def get_metadata_dict(self) -> dict:
+        return {}
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.fixture
+def fake_pdfium(monkeypatch):
+    import sys
+    import types
+
+    fake = types.ModuleType("pypdfium2")
+    monkeypatch.setattr(fake, "PdfDocument", _FakePdfDocument, raising=False)
+    monkeypatch.setitem(sys.modules, "pypdfium2", fake)
+
+
+_ZWSP_PAGES = [
+    "Quarterly\u200breport\u200bfor\u200bthe\u200bharbour\u200bproject.\n",
+    "The\u200bbudget\u200bwas\u200bapproved\u200bon\u200btime.",
+    "Next\u200bsteps\u200bfollow\u200bbelow.",
+]
+
+
+@pytest.mark.usefixtures("fake_pdfium")
+def test_extract_replaces_zero_width_space_with_space():
+    text, _ = _extract(_ZWSP_PAGES, page_window=2)  # ty: ignore[invalid-argument-type]
+
+    assert "\u200b" not in text
+    assert "Quarterly report for the harbour project." in text
+    assert "The budget was approved on time." in text
+
+
+@pytest.mark.usefixtures("fake_pdfium")
+def test_extract_zero_width_page_boundaries_match_space_separated():
+    spaced = [p.replace("\u200b", " ") for p in _ZWSP_PAGES]
+
+    zw_text, zw_meta = _extract(_ZWSP_PAGES, page_window=2)  # ty: ignore[invalid-argument-type]
+    sp_text, sp_meta = _extract(spaced, page_window=2)  # ty: ignore[invalid-argument-type]
+
+    assert zw_text == sp_text
+    assert zw_meta["page_boundaries"] == sp_meta["page_boundaries"]
+    # Exact offsets into the joined text (pdf_highlighter / chunker contract).
+    offset = 0
+    for n, (page, b) in enumerate(zip(spaced, zw_meta["page_boundaries"]), start=1):
+        assert b == {
+            "page": n,
+            "start_offset": offset,
+            "end_offset": offset + len(page),
+        }
+        assert zw_text[b["start_offset"] : b["end_offset"]] == page
+        offset += len(page)
+    assert offset == len(zw_text)
+
+
+@pytest.mark.usefixtures("fake_pdfium")
+async def test_zero_width_extract_chunks_into_separate_words():
+    from nextcloud_mcp_server.vector.document_chunker import PageAwareChunker
+
+    text, meta = _extract(_ZWSP_PAGES)  # ty: ignore[invalid-argument-type]
+    chunks = await PageAwareChunker(chunk_size=2048, overlap=0).chunk_text(
+        text, meta["page_boundaries"]
+    )
+
+    joined = " ".join(c.text for c in chunks)
+    assert "\u200b" not in joined
+    for word in ("Quarterly", "report", "harbour", "budget", "approved"):
+        assert word in joined.split()

@@ -20,6 +20,7 @@ from .config import (
     get_nextcloud_ssl_verify,
     get_settings,
 )
+from .user_agent import USER_AGENT
 
 logger = logging.getLogger(__name__)
 
@@ -27,10 +28,11 @@ logger = logging.getLogger(__name__)
 class NextcloudClientKwargs(TypedDict):
     verify: bool | ssl.SSLContext
     keepalive: bool
+    user_agent: str
 
 
 def nextcloud_client_kwargs() -> NextcloudClientKwargs:
-    """The configured TLS and keep-alive settings for a ``NextcloudClient``.
+    """The configured TLS and keep-alive settings and the UA for a ``NextcloudClient``.
 
     Every server-side ``NextcloudClient(...)`` / ``NextcloudClient.from_token(...)``
     splats this in. The client defaults to verifying TLS against the system CAs
@@ -39,19 +41,26 @@ def nextcloud_client_kwargs() -> NextcloudClientKwargs:
 
     Both settings are read eagerly. That is correct because a client builds its
     transport once per lifetime.
+
+    ``user_agent`` identifies the server in Nextcloud's access logs
+    (``user_agent.USER_AGENT``).
     """
     return {
         "verify": get_nextcloud_ssl_verify(),
         "keepalive": get_nextcloud_http_keepalive(),
+        "user_agent": USER_AGENT,
     }
 
 
 def nextcloud_httpx_client(**kwargs: Any) -> httpx2.AsyncClient:
     """``nextcloud_client.http.nextcloud_httpx_client`` with the configured TLS settings.
 
-    A caller-supplied ``verify`` kwarg takes precedence.
+    The client sends ``User-Agent: USER_AGENT`` by default. A caller-supplied
+    ``verify`` or ``user_agent`` kwarg takes precedence, and so does a
+    ``User-Agent`` in ``headers`` or on a single request.
     """
     kwargs.setdefault("verify", get_nextcloud_ssl_verify())
+    kwargs.setdefault("user_agent", USER_AGENT)
     return _nextcloud_httpx_client(**kwargs)
 
 

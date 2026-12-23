@@ -1,14 +1,17 @@
 """CIMD client_ids and RFC 9207 ``iss`` on the OAuth AS proxy (GH #1470)."""
 
+import ipaddress
 import json
+import string
 from unittest.mock import AsyncMock, MagicMock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import anyio
 import httpx2
 import pytest
-from hypothesis import example, given
+from hypothesis import event, example, given
 from hypothesis import strategies as st
+from starlette.datastructures import QueryParams
 
 import nextcloud_mcp_server.auth.client_registry as registry_mod
 import nextcloud_mcp_server.auth.oauth_routes as oauth_routes
@@ -21,6 +24,7 @@ from nextcloud_mcp_server.auth.oauth_routes import (
     oauth_authorize,
 )
 from nextcloud_mcp_server.config import _reload_config
+from tests.strategies import json_values
 
 pytestmark = pytest.mark.unit
 
@@ -48,44 +52,177 @@ def _config(monkeypatch):
     cimd._cache.clear()
 
 
-@pytest.mark.parametrize(
-    "client_id",
-    [
-        "https://client.example.com",  # no path
-        "https://client.example.com/",
-        "https://client.example.com/a/../metadata.json",
-        "https://client.example.com/a/%2e%2e/metadata.json",
-        "https://client.example.com/a/%2E/metadata.json",
-        "https://client.example.com/metadata.json#frag",
-        "https://user:pw@client.example.com/metadata.json",
-        "https://client.example.com:abc/metadata.json",
-        "https://untrusted.example.com/metadata.json",
-    ],
-)
-async def test_invalid_or_untrusted_client_id_url_is_rejected(client_id):
+_SEGMENTS = st.text(
+    alphabet=string.ascii_letters + string.digits + "-_~.", min_size=1, max_size=8
+).filter(lambda s: s not in (".", ".."))
+_DOTS = st.sampled_from([".", "%2e", "%2E"])  # a dot, raw or percent-encoded
+_MUTATIONS = ["scheme", "userinfo", "host", "port", "no_path", "dot_segment"]
+
+
+@st.composite
+def client_id_urls(draw):
+    """``(client_id, valid)``: a valid client_id URL, or one broken by one rule.
+
+    Host case and port vary in the valid URLs: both are legal and the host is
+    compared case-insensitively. A fragment has its own property below.
+
+    The values every mutation needs are drawn whichever one applies, so the
+    number of draws is fixed: Hypothesis's mutations never outgrow the example
+    and discard it.
+    """
+    host = "".join(c.upper() if draw(st.booleans()) else c for c in "client.example")
+    host += ".com"
+    port_number = draw(st.integers(1, 65535))
+    port = f":{port_number}" if draw(st.booleans()) else ""
+    n_segments = draw(st.integers(1, 4))
+    segments = [draw(_SEGMENTS) for _ in range(n_segments)]
+    path = "/" + "/".join(segments)
+
+    mutation = draw(st.sampled_from([None, *_MUTATIONS]))
+    event(f"mutation: {mutation}")
+    bad_scheme = draw(st.sampled_from(["http", "ftp"]))
+    userinfo = draw(st.sampled_from(["user@", "user:pw@", "@", ":@"]))
+    bad_host = draw(
+        st.sampled_from(
+            [
+                "untrusted.example.com",
+                "client.example.com.evil.example",
+                "evilclient.example.com",
+                "example.com",
+            ]
+        )
+    )
+    bad_port = draw(
+        st.text(string.ascii_letters, min_size=1, max_size=4)
+        | st.integers(65536, 10**6).map(str)
+    )
+    bare_path = draw(st.sampled_from(["", "/"]))
+    dots = [draw(_DOTS), draw(_DOTS)]
+    dot = "".join(dots[: draw(st.sampled_from([1, 2]))])
+    dot_at = draw(st.integers(0, len(segments)))
+
+    scheme = bad_scheme if mutation == "scheme" else "https"
+    if mutation != "userinfo":
+        userinfo = ""
+    if mutation == "host":
+        host = bad_host
+    elif mutation == "port":
+        port = ":" + bad_port
+    elif mutation == "no_path":
+        path = bare_path
+    elif mutation == "dot_segment":
+        segments.insert(dot_at, dot)
+        path = "/" + "/".join(segments)
+    return f"{scheme}://{userinfo}{host}{port}{path}", mutation is None
+
+
+@given(client_id_urls())
+@example(("https://client.example.com/a/%2e%2e/metadata.json", False))
+@example(("https://client.example.com/a/%2E/metadata.json", False))
+async def test_client_id_url_is_accepted_exactly_when_valid(case):
+    """Draft §3 plus the host allowlist; a rejection never reaches the network."""
+    client_id, valid = case
+    cimd._cache.clear()
+    document = {**DOCUMENT, "client_id": client_id}
+    fetch = AsyncMock(return_value=json.dumps(document).encode())
+    with patch.object(cimd, "_fetch", new=fetch):
+        if not valid:
+            with pytest.raises(cimd.CIMDError):
+                await cimd.get_client_metadata(client_id)
+            fetch.assert_not_called()
+            return
+        assert await cimd.get_client_metadata(client_id) == document
+    fetch.assert_awaited_once()
+
+
+@given(st.text(string.ascii_letters + string.digits, max_size=6))
+@example("frag")
+@example("")  # urlsplit drops an empty fragment, so it once slipped through
+async def test_a_client_id_with_a_fragment_is_rejected(fragment):
+    client_id = f"{CLIENT_ID}#{fragment}"
     with patch.object(cimd, "_fetch", new=AsyncMock()) as fetch:
         with pytest.raises(cimd.CIMDError):
             await cimd.get_client_metadata(client_id)
     fetch.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    "host",
-    [
-        "127.0.0.1",
-        "10.1.2.3",
-        "169.254.169.254",
-        "::1",
-        # NAT64 well-known prefix (RFC 6052) encoding 127.0.0.1 and 10.1.2.3.
-        # ipaddress calls the whole /96 global, but a DNS64/NAT64 path
-        # translates these straight back to the embedded IPv4 address.
-        "64:ff9b::7f00:1",
-        "64:ff9b::a01:203",
-    ],
+# Non-public ranges an SSRF would aim at: loopback, RFC 1918, link-local (cloud
+# metadata at 169.254.169.254), CGNAT, "this network", ULA.
+_NON_PUBLIC_NETWORKS = [
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "100.64.0.0/10",
+    "0.0.0.0/8",
+    "::1/128",
+    "fc00::/7",
+]
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")
+
+
+def _nat64(v4: ipaddress.IPv4Address) -> str:
+    return str(ipaddress.IPv6Address(int(_NAT64.network_address) | int(v4)))
+
+
+@given(
+    st.sampled_from(_NON_PUBLIC_NETWORKS).flatmap(
+        lambda net: st.ip_addresses(network=net)
+    ),
+    st.booleans(),
 )
-async def test_non_public_address_is_refused(host):
+@example(ipaddress.ip_address("169.254.169.254"), False)
+# The NAT64 well-known prefix (RFC 6052): ipaddress calls the whole /96 global,
+# but a DNS64/NAT64 path translates these straight back to the embedded IPv4.
+@example(ipaddress.ip_address("127.0.0.1"), True)
+@example(ipaddress.ip_address("10.1.2.3"), True)
+async def test_non_public_address_is_refused(address, via_nat64):
+    host = _nat64(address) if via_nat64 and address.version == 4 else str(address)
     with pytest.raises(cimd.CIMDError, match="not publicly routable"):
-        await cimd._resolve_public_address(host, 443)
+        await cimd._resolve_public_addresses(host, 443)
+
+
+@given(st.ip_addresses(v=4))
+def test_nat64_address_is_routable_exactly_when_its_ipv4_is(v4):
+    assert cimd._is_globally_routable(_nat64(v4)) == cimd._is_globally_routable(str(v4))
+
+
+@given(
+    st.binary()
+    | json_values.map(lambda v: json.dumps(v).encode())
+    | st.dictionaries(
+        st.sampled_from(
+            [
+                "client_id",
+                "redirect_uris",
+                "client_secret",
+                "token_endpoint_auth_method",
+            ]
+        ),
+        json_values | st.just(CLIENT_ID) | st.lists(st.text()),
+    ).map(lambda v: json.dumps(v).encode())
+    # Well-formed documents, so the accepting branch is reached too.
+    | st.fixed_dictionaries(
+        {
+            "client_id": st.just(CLIENT_ID),
+            "redirect_uris": st.lists(st.text(), min_size=1),
+        },
+        optional={"client_name": json_values, "token_endpoint_auth_method": st.text()},
+    ).map(lambda v: json.dumps(v).encode())
+)
+@example(b"\xff\xfe")  # not UTF-8
+def test_validate_document_raises_only_cimd_error(body):
+    """The document is attacker-controlled bytes: any failure is a CIMDError."""
+    try:
+        document = cimd._validate_document(CLIENT_ID, body)
+    except cimd.CIMDError:
+        event("rejected")
+        return
+    event("accepted")
+    assert document["client_id"] == CLIENT_ID
+    uris = document["redirect_uris"]
+    assert uris and all(isinstance(u, str) for u in uris)
 
 
 @pytest.mark.parametrize(
@@ -191,27 +328,105 @@ def test_a_registered_port_matches_exactly(port):
     )
 
 
+def _mock_dns(*addresses: str) -> AsyncMock:
+    return AsyncMock(return_value=[(0, 0, 0, "", (ip, 443)) for ip in addresses])
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        ("2606:4700:4700::1111", "8.8.8.8"),
+        ("8.8.8.8", "2606:4700:4700::1111"),
+        ("2606:4700:4700::1111", "2606:4700:4700::2222"),
+    ],
+)
+async def test_fetch_falls_back_to_another_pinned_address(first: str, second: str):
+    resolve = _mock_dns(first, first, second)
+    attempts = []
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        attempts.append(request.url.host)
+        assert request.headers["Host"] == "client.example.com"
+        assert request.extensions["sni_hostname"] == "client.example.com"
+        if request.url.host == first:
+            raise httpx2.ConnectError("Network is unreachable")
+        return httpx2.Response(200, json=DOCUMENT)
+
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    with (
+        patch.object(anyio, "getaddrinfo", resolve),
+        patch.object(cimd, "service_httpx_client", return_value=client),
+    ):
+        assert await cimd.get_client_metadata(CLIENT_ID) == DOCUMENT
+    resolve.assert_awaited_once()
+    assert attempts == [first, second]
+
+
+async def test_mixed_public_and_private_answers_block_all_attempts():
+    with (
+        patch.object(anyio, "getaddrinfo", _mock_dns("1.1.1.1", "::1")),
+        patch.object(cimd, "service_httpx_client") as client,
+        pytest.raises(cimd.CIMDError, match="not publicly routable"),
+    ):
+        await cimd.get_client_metadata(CLIENT_ID)
+    client.assert_not_called()
+
+
+@pytest.mark.parametrize(("count", "expected_timeout"), [(2, 2.5), (8, 1.0)])
+async def test_fetch_exhausts_addresses_on_connect_timeout(
+    count: int, expected_timeout: float
+):
+    resolve = _mock_dns(*(f"8.8.8.{i}" for i in range(1, count + 1)))
+    respond = MagicMock(side_effect=httpx2.ConnectTimeout("timed out"))
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    with (
+        patch.object(anyio, "getaddrinfo", resolve),
+        patch.object(cimd, "service_httpx_client", return_value=client) as factory,
+        pytest.raises(cimd.CIMDError, match="failed to fetch") as error,
+    ):
+        await cimd.get_client_metadata(CLIENT_ID)
+    assert isinstance(error.value.__cause__, httpx2.ConnectTimeout)
+    assert respond.call_count == count
+    assert factory.call_args.kwargs["timeout"].connect == expected_timeout
+
+
+async def test_fetch_stops_at_first_http_response():
+    respond = MagicMock(
+        return_value=httpx2.Response(302, headers={"Location": CLIENT_ID})
+    )
+    client = httpx2.AsyncClient(transport=httpx2.MockTransport(respond))
+    with (
+        patch.object(anyio, "getaddrinfo", _mock_dns("1.1.1.1", "8.8.8.8")),
+        patch.object(cimd, "service_httpx_client", return_value=client),
+        pytest.raises(cimd.CIMDError, match="HTTP 302"),
+    ):
+        await cimd.get_client_metadata(CLIENT_ID)
+    respond.assert_called_once()
+
+
 async def test_slow_fetch_is_bounded_by_one_overall_deadline(monkeypatch):
-    async def slow_resolve(host: str, port: int) -> str:
+    async def slow_resolve(host: str, port: int) -> list[str]:
         await anyio.sleep(10)
-        return "93.184.215.14"
+        return ["93.184.215.14"]
 
     monkeypatch.setattr(cimd, "_FETCH_TIMEOUT_SECONDS", 0.05)
-    monkeypatch.setattr(cimd, "_resolve_public_address", slow_resolve)
+    monkeypatch.setattr(cimd, "_resolve_public_addresses", slow_resolve)
     with pytest.raises(cimd.CIMDError, match="timed out"):
         await cimd.get_client_metadata(CLIENT_ID)
 
 
 def _authorize_request(client_id: str, redirect_uri: str) -> MagicMock:
     request = MagicMock()
-    request.query_params = {
-        "response_type": "code",
-        "client_id": client_id,
-        "redirect_uri": redirect_uri,
-        "state": "client-state",
-        "code_challenge": "challenge",
-        "code_challenge_method": "S256",
-    }
+    request.query_params = QueryParams(
+        {
+            "response_type": "code",
+            "client_id": client_id,
+            "redirect_uri": redirect_uri,
+            "state": "client-state",
+            "code_challenge": "challenge",
+            "code_challenge_method": "S256",
+        }
+    )
     request.app.state.oauth_context = {
         "config": {
             "discovery_url": "https://idp.example.com/.well-known/openid-configuration",
@@ -327,13 +542,19 @@ def _metadata_request(discovery_url: str | None) -> MagicMock:
 
 
 @pytest.mark.parametrize(
-    ("idp_registration", "static_clients", "advertised"),
-    [(None, "", False), ("https://idp/reg", "", True), (None, "claude-code", True)],
+    ("idp_registration", "static_clients", "enable_dcr", "advertised"),
+    [
+        (None, "", "true", False),
+        ("https://idp/reg", "", "true", True),
+        # The IdP offering DCR does not open enrollment the operator left off.
+        ("https://idp/reg", "", "false", False),
+        (None, "claude-code", "false", True),
+    ],
 )
 async def test_metadata_advertises_registration_only_when_it_can_work(
-    _config, idp_registration, static_clients, advertised
+    _config, idp_registration, static_clients, enable_dcr, advertised
 ):
-    _config(ALLOWED_MCP_CLIENTS=static_clients)
+    _config(ALLOWED_MCP_CLIENTS=static_clients, ENABLE_DCR=enable_dcr)
     discovery = {"registration_endpoint": idp_registration}
     with patch(
         "nextcloud_mcp_server.auth.oauth_routes.get_oidc_discovery",
@@ -351,7 +572,7 @@ async def test_metadata_advertises_registration_only_when_it_can_work(
 
 async def test_metadata_fails_open_when_discovery_is_unavailable(_config):
     """A discovery outage must not strip DCR from a deployment that has it."""
-    _config(ALLOWED_MCP_CLIENTS="")
+    _config(ALLOWED_MCP_CLIENTS="", ENABLE_DCR="true")
     with patch(
         "nextcloud_mcp_server.auth.oauth_routes.get_oidc_discovery",
         new=AsyncMock(side_effect=httpx2.ConnectError("idp unreachable")),

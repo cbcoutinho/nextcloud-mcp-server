@@ -18,6 +18,7 @@ from hypothesis import example, given
 from hypothesis import strategies as st
 
 from nextcloud_mcp_server.auth import oauth_routes
+from tests.strategies import json_values
 
 pytestmark = pytest.mark.unit
 
@@ -95,16 +96,11 @@ def _body(response) -> dict:
     return json.loads(bytes(response.body))
 
 
-_JSON = st.recursive(
-    st.none() | st.booleans() | st.integers() | st.floats() | st.text(),
-    lambda inner: st.lists(inner) | st.dictionaries(st.text(), inner),
-    max_leaves=5,
-)
-
-
 @given(
     st.one_of(
-        st.text(), st.text(st.characters(min_codepoint=0x20, max_codepoint=0x7E)), _JSON
+        st.text(),
+        st.text(st.characters(min_codepoint=0x20, max_codepoint=0x7E)),
+        json_values,
     )
 )
 @example("a" * 200)  # at the bound: kept
@@ -117,12 +113,17 @@ _JSON = st.recursive(
 @example("nul\x00")
 @example("")
 @example(42)
+@example(float("inf"))  # httpx2's json= encoder rejects these, so the
+@example(float("nan"))  # body is built with json.dumps (writes Infinity/NaN)
 def test_description_is_relayed_only_within_the_rfc_charset_and_bound(description):
     """RFC 6749 §5.2: %x20-21 / %x23-5B / %x5D-7E, i.e. printable ASCII minus
     `"` and `\\`. The bound keeps an IdP from relaying arbitrary payloads."""
+    body = {"error": "invalid_grant", "error_description": description}
     response = oauth_routes._refresh_error_response(
         httpx2.Response(
-            400, json={"error": "invalid_grant", "error_description": description}
+            400,
+            content=json.dumps(body).encode(),
+            headers={"Content-Type": "application/json"},
         )
     )
     allowed = (
@@ -361,6 +362,17 @@ class TestRegressionGuards:
         assert _body(response) == tokens
         assert seen["form"]["grant_type"] == "refresh_token"
         assert seen["form"]["refresh_token"] == _REFRESH_TOKEN
+
+    async def test_id_token_is_not_returned_to_the_client(self, idp):
+        """GH #1859: an id_token sent onward makes authlib clients look for a
+        jwks_uri we (an OAuth AS, not an OP) do not advertise."""
+        tokens = {"access_token": "a", "token_type": "Bearer", "id_token": "x.y.z"}
+
+        response = await _refresh(
+            idp, lambda request: httpx2.Response(200, json=tokens)
+        )
+        assert response.status_code == 200
+        assert _body(response) == {"access_token": "a", "token_type": "Bearer"}
 
     @pytest.mark.parametrize("status", [400, 401, 503])
     async def test_no_secret_reaches_the_client_or_the_log(self, idp, caplog, status):

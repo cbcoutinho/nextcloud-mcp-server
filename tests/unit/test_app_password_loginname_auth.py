@@ -139,25 +139,23 @@ async def test_basic_auth_builder_unprovisioned_raises(mocker):
         )
 
 
-async def test_login_flow_builder_uses_login_name_for_dav_path(mocker):
-    """Login Flow v2 per-request builder: loginName drives both DAV paths and
-    authentication.
+async def test_login_flow_builder_keys_identity_on_uid_not_login_name(mocker):
+    """The Login Flow v2 loginName is only the credential; the UID is the identity.
 
-    Nextcloud's Login Flow v2 ``loginName`` field is authoritative for the
-    Nextcloud username — it is set by Nextcloud itself during the flow.  When an
-    external OIDC provider (e.g. Keycloak) uses ``preferred_username`` as the
-    user identifier, the OIDC ``sub`` claim is a UUID that does NOT correspond
-    to any Nextcloud username, so using it as the DAV path segment produces a
-    404.  Using ``login_name`` (from ``app_data["username"]``) is always correct:
-    when NC is the OIDC IdP, loginName == sub == NC username (no change); when
-    an external IdP maps preferred_username, loginName is the actual NC username.
+    A user who logs in to Nextcloud with their email gets an app password whose
+    loginName is that email (montag64's report on #1326). Nextcloud
+    authenticates the app password against it, but search filters, share scope
+    and verify-on-read key on ``client.username``, and documents are indexed
+    under the UID. With the loginName as ``client.username``, search returned
+    nothing. DAV paths use principal discovery (#980), so they don't need the
+    loginName either.
     """
     mock_dav_client = mocker.patch("nextcloud_client.calendar.AsyncDAVClient")
     from nextcloud_mcp_server import context
 
     mocker.patch(
         "nextcloud_mcp_server.auth.token_utils.extract_user_id_from_token",
-        mocker.AsyncMock(return_value="Ada Lovelace"),  # token sub (OIDC identity)
+        mocker.AsyncMock(return_value="ada"),  # Nextcloud UID from the verifier
     )
     storage = mocker.MagicMock()
     storage.get_app_password_with_scopes = mocker.AsyncMock(
@@ -175,8 +173,11 @@ async def test_login_flow_builder_uses_login_name_for_dav_path(mocker):
         mocker.MagicMock(), "https://cloud.example.org"
     )
 
-    # Both DAV path identity and credential → loginName (not OIDC sub)
-    assert client.username == "ada@example.com"
+    assert client.username == "ada"
+    # Every app client keys on the same identity.
+    assert client.sharing.username == "ada"
+    assert client.webdav.username == "ada"
+    # The credential stays the loginName, on the httpx2 and CalDAV legs.
     assert client._client.auth._auth_header == _basic_auth_header(
         "ada@example.com", "app-pw-9999"
     )

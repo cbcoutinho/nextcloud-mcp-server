@@ -24,7 +24,7 @@ jobs:
       - name: Linting
         run: uv run --no-build --no-sync ruff check
       - name: Type check
-        run: uv run --no-build --no-sync ty check -- nextcloud_mcp_server packages/nextcloud-client/src
+        run: uv run --no-build --no-sync ty check -- nextcloud_mcp_server packages/nextcloud-client/src plugins/example/src plugins/sar/src
       # Fails if a module is imported at runtime but not declared in
       # [project.dependencies] (#1285). Config in pyproject.toml [tool.deptry].
       - name: Check for undeclared dependencies
@@ -45,8 +45,47 @@ jobs:
       # -n auto fans the (fully mocked) unit tests across the runner's cores.
       # -q instead of -v: with xdist, per-test progress lines are interleaved
       # noise, and failures still print in full.
+      # HYPOTHESIS_EXPERIMENTAL_OBSERVABILITY makes Hypothesis write one JSON
+      # line per generated example (arguments, status, gave_up reasons,
+      # timing, coverage) to .hypothesis/observed/*.jsonl, uploaded below so
+      # property-test behaviour can be analysed per run. It is set here only,
+      # so local runs are unchanged. Cost on the full unit suite: ~+30% wall
+      # time, ~27 MB raw / ~1.5 MB compressed. xdist workers append to the
+      # same daily file; lines do not interleave. The files are Python
+      # json.dumps output: lone-surrogate escapes (and NaN/Infinity) occur,
+      # and jq aborts a whole-file parse at the first one, so read
+      # line by line:
+      #   jq -nR '[inputs | try fromjson catch {status: "unparseable"}]' *_testcases.jsonl
+      #
+      # PYTHONPATH: Hypothesis drops coverage for any file under site-packages.
+      # uv-env installs the workspace --no-editable, so nextcloud_client (where
+      # most properties' code under test lives) would record no coverage at
+      # all. Importing it from the checkout instead matches a local editable
+      # run; the built wheel is still exercised by package-smoke.
       - name: Run unit tests
+        env:
+          HYPOTHESIS_EXPERIMENTAL_OBSERVABILITY: "1"
+          PYTHONPATH: packages/nextcloud-client/src
         run: uv run --no-build --no-sync pytest -q -m unit -n auto -o "addopts=-p no:asyncio"
+      # In-repo plugins (plugins/<name>, ADR-044 §6) are separate
+      # distributions, installed only with their `plugin-<name>` group, so
+      # their tests run after the core suite, with the plugins added.
+      - name: Run in-repo plugin tests
+        run: |
+          uv sync --frozen --no-build --no-editable --group plugin-example --group plugin-sar
+          uv run --no-build --no-sync pytest -q -m unit plugins/ -o "addopts=-p no:asyncio"
+      # Upload on red runs too (that is when the data matters most), but not on
+      # cancellation. include-hidden-files: upload-artifact skips dot-dirs such
+      # as .hypothesis/ by default, which would upload nothing.
+      - name: Upload Hypothesis observability data
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: hypothesis-observability-unit
+          path: .hypothesis/observed/
+          include-hidden-files: true
+          retention-days: 7
+          if-no-files-found: warn
 
   # Cross-platform install smoke test. Installs the package (and its full
   # dependency closure) into an isolated environment and runs the CLI
@@ -75,7 +114,7 @@ jobs:
       # "pyroscope-io==1.1.0 ... marked as --no-build but has no binary
       # distribution".
       - name: Install the latest version of uv
-        uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        uses: astral-sh/setup-uv@2a39bcff78b189a5800d31cfcf0205c7a3e8381e # v10.4.1
         with:
           enable-cache: true
       - name: Build the wheels
@@ -96,9 +135,12 @@ jobs:
         run: |
           wheel=$(ls dist/nextcloud_mcp_server-*.whl)
           req="nextcloud-mcp-server${EXTRA:+[$EXTRA]} @ ./$wheel"
-          # --find-links: the server pins the nextcloud-client of the same
-          # version, which is built alongside it and may not be on PyPI yet.
-          run() { uv run --isolated --no-project --no-build --find-links dist --with "$req" "$@"; }
+          # The server pins the nextcloud-client of the same version. Name the
+          # client wheel built here explicitly: --find-links alone lets uv pick
+          # the PyPI release of that version, which lacks this branch's client
+          # changes (seen on PR #1877).
+          client=$(ls dist/nextcloud_client-*.whl)
+          run() { uv run --isolated --no-project --no-build --with "./$client" --with "$req" "$@"; }
           run nextcloud-mcp-server --help
           # Each extra is either fully there or fully absent (semantic includes
           # documents), and without semantic, semantic search is refused at
@@ -132,9 +174,9 @@ jobs:
       fail-fast: false
       matrix:
         nextcloud_version:
-          - "32"
           - "33"
           - "34"
+          - "35"
         mode:
           - "single-user"
           - "multi-user-basic"
@@ -142,13 +184,18 @@ jobs:
           - "keycloak"
           - "ldap"
           - "login-flow-ldap"
+          - "subpath"
+        # The subfolder (/nextcloud) lane (GH #2100) runs on one version only.
+        exclude:
+          - nextcloud_version: "33"
+            mode: "subpath"
+          - nextcloud_version: "34"
+            mode: "subpath"
         include:
           # Version-specific image pins — Renovate updates these via customManagers in renovate.json
-          # Each entry is pinned to its major version (e.g., NC 32 only gets 32.x updates)
-          - nextcloud_version: "32"
-            nextcloud_image: "docker.io/library/nextcloud:32.0.15@sha256:68feaa8992524ac26b4c00194b81c1ae6dc8e9f412ac82de0c5f4d4a2ee4bbcd"
+          # Each entry is pinned to its major version (e.g., NC 33 only gets 33.x updates)
           - nextcloud_version: "33"
-            nextcloud_image: "docker.io/library/nextcloud:33.0.10@sha256:81cb09055a20142521a267cea2bc27e6a81a065871c70850d209f08803567dbc"
+            nextcloud_image: "docker.io/library/nextcloud:33.0.12@sha256:ad7c9d301382ed1c2f4624ee55a087959ed6617f33fc193602fa940ed8494bdd"
           # NOTE: the nc34 lanes are EXPECTED TO FAIL until Astrolabe publishes an
           # NC-34-compatible release to the app store. cbcoutinho/astrolabe#242
           # (max-version="34") is merged but not yet released, so
@@ -160,7 +207,9 @@ jobs:
           # A non-zero result means the release is live and these lanes should go
           # green on a re-run.
           - nextcloud_version: "34"
-            nextcloud_image: "docker.io/library/nextcloud:34.0.5@sha256:d8ad0b77c863611b9fab6e72a82a5d35fbcb218b660f9f20fec9941a50806281"
+            nextcloud_image: "docker.io/library/nextcloud:34.0.7@sha256:36d602920e7bea51b323869acfd1ea0293d9813b15496eab8ccbcb5ff21ae441"
+          - nextcloud_version: "35"
+            nextcloud_image: "docker.io/library/nextcloud:35.0.4@sha256:5595ae2387a168ecb18f68deb26bd6d18da38e10da689a1b229cc74a231a40cc"
 
           # Mode-specific properties
           - mode: single-user
@@ -172,8 +221,12 @@ jobs:
             # Also start GreenMail (SMTP/IMAP) so the Mail integration tests have
             # a real backend; the Mail account is provisioned in a step below.
             # And a Qdrant server, for tests of what only a server evaluates
-            # (test_exact_match_qdrant_server.py: the phrase text index).
-            extra-compose-profiles: "--profile mail --profile qdrant"
+            # (test_exact_match_qdrant_server.py: the phrase text index;
+            # test_bm25_languages_qdrant_server.py: BM25_LANGUAGES stemming).
+            # And Elasticsearch behind Nextcloud Full Text Search, for
+            # test_unified_search_fulltextsearch.py (apps set up by the
+            # post-installation hook 15-setup-fulltextsearch.sh).
+            extra-compose-profiles: "--profile mail --profile qdrant --profile fulltextsearch"
             # This is the long pole of the whole workflow (~15min of pytest),
             # and the only lane that can be fanned out: the other modes go
             # through the OAuth fixtures, whose callback server binds a fixed
@@ -238,6 +291,18 @@ jobs:
             needs-playwright: true
             extra-args: ""
 
+          # Nextcloud served from a subfolder (GH #2100): the `app` container
+          # also serves it at /nextcloud through an Apache Alias
+          # (tests/fixtures/apache-subpath.conf), and the `subpath` tests point
+          # a client there. NC 35 only (see `exclude`).
+          - mode: subpath
+            profile: single-user
+            markers: "subpath"
+            wait-port: 8000
+            mcp-internal-url: "http://mcp:8000"
+            needs-playwright: false
+            extra-args: ""
+
     name: integration (${{ matrix.mode }} / nc${{ matrix.nextcloud_version }})
 
     steps:
@@ -245,32 +310,31 @@ jobs:
         with:
           submodules: 'true'
 
+      # The submodule build is only used when docker-compose.yml mounts it
+      # (commented out by default: the stack then installs the published app
+      # from the app store). Skipping it saves ~2 min per lane.
+      - name: Detect Astrolabe submodule mount
+        id: astrolabe
+        run: |
+          if grep -qE '^\s*-\s*\./third_party(/astrolabe)?:' docker-compose.yml; then
+            echo "mounted=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Set up PHP 8.4
-        if: matrix.mode != 'single-user'
-        uses: shivammathur/setup-php@f3e473d116dcccaddc5834248c87452386958240 # 2.37.2
+        if: matrix.mode != 'single-user' && steps.astrolabe.outputs.mounted == 'true'
+        uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
         with:
           php-version: 8.4
           coverage: none
 
       - name: Set up Node.js
-        if: matrix.mode != 'single-user'
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        if: matrix.mode != 'single-user' && steps.astrolabe.outputs.mounted == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
 
-      # TEMPORARY: oidc is mounted from its submodule (group scope limits are
-      # unreleased). The post-installation hook only uses the mount once it is
-      # built; lanes that skip this step fall back to the app store.
-      - name: Build OIDC app
-        if: matrix.mode != 'single-user'
-        run: |
-          cd third_party/oidc
-          composer install --no-dev --optimize-autoloader
-          npm ci --ignore-scripts
-          npm run build
-
       - name: Build Astrolabe app
-        if: matrix.mode != 'single-user'
+        if: matrix.mode != 'single-user' && steps.astrolabe.outputs.mounted == 'true'
         run: |
           cd third_party/astrolabe
           composer install --no-dev --optimize-autoloader
@@ -303,7 +367,7 @@ jobs:
 
       # Start services with the appropriate profile
       - name: Run docker compose
-        uses: hoverkraft-tech/compose-action@b659c744ee9bed25aea2307c017ad849bd104433 # v3.2.0
+        uses: hoverkraft-tech/compose-action@a4b672ca720989a20a43ebbca654fda8a6aed0c7 # v3.2.4
         with:
           compose-file: "./docker-compose.yml"
           compose-flags: "--profile ${{ matrix.profile }} ${{ matrix.extra-compose-profiles }}"
@@ -319,20 +383,60 @@ jobs:
       - name: Set up the uv environment
         uses: ./.github/actions/uv-env
 
-      # The install (apt system deps + browser download) intermittently stalls
-      # with no progress; unbounded, a stall holds the job until GitHub's 6h
-      # limit. Each attempt is capped and a stalled or failed one is retried.
-      - name: Install Playwright
+      # Browsers come from a cache, or on a miss from the official Playwright
+      # image on mcr.microsoft.com, never from the Playwright CDN, whose download
+      # stalls with no progress (the same approach as astrolabe's e2e.yml). The
+      # image tag is the installed playwright version, so the browser build
+      # always matches. Only the OS libraries still come from apt (below).
+      - name: Get installed Playwright version
+        if: matrix.needs-playwright
+        id: playwright
+        run: echo "version=$(uv run --no-build --no-sync python -c 'import importlib.metadata as m; print(m.version("playwright"))')" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Playwright browsers
+        if: matrix.needs-playwright
+        id: playwright-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-playwright-chromium-${{ steps.playwright.outputs.version }}
+
+      - name: Provision Playwright browsers from official image
+        if: matrix.needs-playwright && steps.playwright-cache.outputs.cache-hit != 'true'
+        timeout-minutes: 10
+        env:
+          PLAYWRIGHT_VERSION: ${{ steps.playwright.outputs.version }}
+        run: |
+          image="mcr.microsoft.com/playwright/python:v${PLAYWRIGHT_VERSION}-noble"
+          docker pull "${image}"
+          cid=$(docker create "${image}")
+          mkdir -p ~/.cache/ms-playwright
+          docker cp "${cid}:/ms-playwright/." ~/.cache/ms-playwright/
+          docker rm "${cid}"
+          # Only chromium is used; keep firefox/webkit out of the cache.
+          find ~/.cache/ms-playwright -mindepth 1 -maxdepth 1 \
+            \( -name 'firefox-*' -o -name 'webkit-*' \) -exec rm -rf {} +
+          if ! ls -d ~/.cache/ms-playwright/chromium-* >/dev/null 2>&1; then
+            echo "::error::Chromium was not provisioned into ~/.cache/ms-playwright"
+            ls -la ~/.cache/ms-playwright
+            exit 1
+          fi
+          ls -d ~/.cache/ms-playwright/*
+
+      # apt intermittently stalls or hits the dpkg lock; unbounded, a stall
+      # holds the job until GitHub's 6h limit. Each attempt is capped and a
+      # stalled or failed one is retried.
+      - name: Install Playwright OS dependencies
         if: matrix.needs-playwright
         timeout-minutes: 20
         run: |
           # Wait for the dpkg lock rather than failing on it at once.
           echo 'DPkg::Lock::Timeout "120";' | sudo tee /etc/apt/apt.conf.d/99-ci-lock-timeout
           for attempt in 1 2 3; do
-            if timeout 300 uv run --no-build --no-sync playwright install chromium --with-deps; then
+            if timeout 300 uv run --no-build --no-sync playwright install-deps chromium; then
               exit 0
             fi
-            echo "::warning::Playwright install attempt ${attempt} failed or stalled; retrying"
+            echo "::warning::Playwright install-deps attempt ${attempt} failed or stalled; retrying"
             # `timeout` kills playwright but not the `sudo apt-get` it spawned,
             # which keeps the dpkg lock and fails every retry with "Could not
             # get lock". Kill it, then finish any install it interrupted.
@@ -340,7 +444,7 @@ jobs:
             sleep 10
             sudo dpkg --configure -a || true
           done
-          echo "::error::Playwright install failed after 3 attempts"
+          echo "::error::Playwright install-deps failed after 3 attempts"
           exit 1
 
       # Wait for Nextcloud to be healthy
@@ -455,7 +559,7 @@ jobs:
 
       - name: Upload debug artifacts
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: debug-${{ matrix.mode }}-nc${{ matrix.nextcloud_version }}
           path: |
@@ -487,7 +591,7 @@ jobs:
           echo "TOKEN_ENCRYPTION_KEY=${KEY}" >> "$GITHUB_ENV"
 
       - name: Run docker compose (single-user + docling)
-        uses: hoverkraft-tech/compose-action@b659c744ee9bed25aea2307c017ad849bd104433 # v3.2.0
+        uses: hoverkraft-tech/compose-action@a4b672ca720989a20a43ebbca654fda8a6aed0c7 # v3.2.4
         with:
           compose-file: "./docker-compose.yml"
           compose-flags: "--profile single-user --profile docling"
@@ -588,7 +692,7 @@ jobs:
 
       - name: Upload debug artifacts
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: debug-docling
           path: |
@@ -616,7 +720,7 @@ jobs:
           echo "TOKEN_ENCRYPTION_KEY=${KEY}" >> "$GITHUB_ENV"
 
       - name: Run docker compose (single-user + collabora)
-        uses: hoverkraft-tech/compose-action@b659c744ee9bed25aea2307c017ad849bd104433 # v3.2.0
+        uses: hoverkraft-tech/compose-action@a4b672ca720989a20a43ebbca654fda8a6aed0c7 # v3.2.4
         with:
           compose-file: "./docker-compose.yml"
           compose-flags: "--profile single-user --profile collabora"
@@ -704,7 +808,7 @@ jobs:
 
       - name: Upload debug artifacts
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: debug-collabora
           path: |

@@ -8,14 +8,15 @@
 | `nc_calendar_create_event` | Create a comprehensive calendar event with full feature support (recurring, reminders, attendees, etc.) |
 | `nc_calendar_list_events` | **Enhanced:** List events with advanced filtering (min attendees, duration, categories, status, search across all calendars). `calendar_name` is optional when `search_all_calendars=True`. Filters run before `limit`, the earliest matches are kept, and `truncated: true` means more matched than `limit` |
 | `nc_calendar_get_event` | Get detailed information about a specific event |
-| `nc_calendar_update_event` | Update any aspect of an existing event |
-| `nc_calendar_delete_event` | Delete a calendar event |
+| `nc_calendar_update_event` | Update any aspect of an existing event, or of one occurrence of a recurring event (`recurrence_id`) |
+| `nc_calendar_delete_event` | Delete a calendar event, or cancel one occurrence of a recurring event (`recurrence_id`) |
 | `nc_calendar_create_meeting` | Quick meeting creation with smart defaults |
 | `nc_calendar_get_upcoming_events` | Get upcoming events in the next N days |
 | `nc_calendar_find_availability` | Find free time slots for meetings, from your own calendars plus any attendees' free/busy |
 | `nc_calendar_bulk_operations` | **New:** Bulk update, delete, or move events matching filter criteria |
 | `nc_calendar_manage_calendar` | **New:** Create, delete, and manage calendar properties |
 | `nc_calendar_complete_todo` | **New:** Mark a todo complete, setting `STATUS`, `PERCENT-COMPLETE` and `COMPLETED` together |
+| `nc_calendar_move_todo` | Move a task to another calendar atomically, preserving its UID and complete iCalendar resource |
 
 ### Calendar Integration
 
@@ -117,6 +118,46 @@ new_calendar = await nc_calendar_manage_calendar(
 )
 ```
 
+## One occurrence of a recurring event
+
+A recurring event is one stored object: the series, plus an override for each
+occurrence that differs from it. Without `recurrence_id`,
+`nc_calendar_update_event` and `nc_calendar_delete_event` act on that whole
+object, so on every occurrence. Pass `recurrence_id` to act on one occurrence
+only. Its value is the occurrence's original start, exactly as
+`nc_calendar_list_events` reports it in `recurrence_id`; an instant in another
+UTC offset matches too.
+
+```python
+# The weekly lunch on 24 November moves to the Friday, nothing else changes.
+await nc_calendar_update_event(
+    calendar_name="personal",
+    event_uid="lunch-series-uid",
+    recurrence_id="2026-11-24T12:00:00-08:00",
+    start_datetime="2026-11-27T12:00:00",
+    end_datetime="2026-11-27T13:00:00",
+)
+
+# The one on 1 December is cancelled; the series keeps the rest.
+await nc_calendar_delete_event(
+    calendar_name="personal",
+    event_uid="lunch-series-uid",
+    recurrence_id="2026-12-01T12:00:00-08:00",
+)
+```
+
+- **Update** writes an RFC 5545 override (`RECURRENCE-ID`) that starts as a
+  copy of the occurrence, so fields you leave out keep their values. Updating
+  the same occurrence again edits that override. The series fields
+  (`recurring`, `recurrence_rule`, `recurrence_end_date`) are rejected with
+  `recurrence_id`.
+- **Delete** adds an `EXDATE` to the series, in the series' own value type and
+  zone, and removes any override for that occurrence.
+- A `recurrence_id` that names no occurrence (a typo, a cancelled one, a
+  non-recurring event) is an error. Nothing is written.
+- Series-wide updates and `nc_calendar_get_event` always use the series
+  itself, never one of its overrides, whatever order they are stored in.
+
 ## Finding availability
 
 `nc_calendar_find_availability` subtracts busy time from the windows you are
@@ -180,6 +221,53 @@ availability = await nc_calendar_find_availability(
 #     "attendees_checked": [],
 #     "business_hours_only": true}
 ```
+
+## Subtasks and parent links
+
+`nc_calendar_create_todo` accepts `parent_uid` to create a subtask. Only the
+child stores `RELATED-TO;RELTYPE=PARENT:<uid>`; creating or changing this link
+does not rewrite either parent. `nc_calendar_list_todos` and
+`nc_calendar_search_todos` return `parent_uid` (or `null` for a task with no
+parent).
+
+```python
+child = await nc_calendar_create_todo(
+    calendar_name="personal", summary="Collect documents", parent_uid="parent-uid"
+)
+await nc_calendar_update_todo(
+    calendar_name="personal", todo_uid=child["uid"], parent_uid="another-parent-uid"
+)
+await nc_calendar_update_todo(
+    calendar_name="personal", todo_uid=child["uid"], parent_uid=""
+)
+```
+
+On update, omitting `parent_uid` (or passing `None`) keeps the current parent;
+an empty string removes the parent relation. Other `RELATED-TO` relations
+are preserved. The parent UID is a reference; the tools do not validate the
+hierarchy or prevent cycles.
+
+## Moving a task between lists
+
+```python
+result = await nc_calendar_move_todo(
+    source_calendar_name="personal",
+    target_calendar_name="work",
+    todo_uid="task-uid",
+)
+# result contains success, timestamp, uid, calendar_name and the new href.
+```
+
+The destination calendar must already exist and differ from the source.
+CalDAV `MOVE` preserves the entire resource, including recurrence overrides,
+parent links and unknown properties, without reserializing it. The request
+uses `Overwrite: F` and the source ETag in `If-Match`: a destination conflict
+or a concurrent source edit refuses the move and leaves the source in place.
+Re-read the task before retrying after a concurrent edit.
+
+Moving a parent does **not** move its subtasks. They remain in their current
+list and continue pointing to the same parent UID, now in another calendar.
+Move each subtask separately if the whole hierarchy should share a list.
 
 ## Completing a todo
 
@@ -290,3 +378,25 @@ Two bounds worth knowing: the backlog is searched over the last three years, so
 `pending_count` is a lower bound for a long-abandoned series; and if the
 recurrence cannot be resolved at all (no `DTSTART` to anchor the rule, or an
 unexpandable rule) every field above is omitted rather than guessed.
+
+### Creating and changing a recurring todo
+
+`nc_calendar_create_todo` and `nc_calendar_update_todo` take the same
+`recurrence_rule` / `recurrence_end_date` pair as the event tools. A recurring
+todo needs a `dtstart`: RFC 5545 anchors the rule there, and the expansion above
+has nothing to resolve without it, so a rule without one is rejected.
+
+```python
+# Rent is due on the 1st of every month, until the end of the year
+await nc_calendar_create_todo(
+    calendar_name="Personal",
+    summary="Pay rent",
+    dtstart="2026-01-01",
+    due="2026-01-01",
+    recurrence_rule="FREQ=MONTHLY;BYMONTHDAY=1",
+    recurrence_end_date="2026-12-31",
+)
+```
+
+On update, `recurrence_rule=""` removes the series, and `recurrence_end_date`
+alone re-bounds the stored rule. A todo updated without either keeps its rule.

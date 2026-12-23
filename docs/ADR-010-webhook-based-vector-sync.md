@@ -13,6 +13,13 @@
 > [webhook-management-guide.md](webhook-management-guide.md). Sections below
 > that describe registering listeners in Nextcloud core are retained as the
 > historical record of the original decision.
+>
+> **Markdown (2026-12):** Markdown outside a user's `Notes/` folder stays with
+> the polling scanner, since editors save it on every few keystrokes. The
+> exception is Collectives pages: events Astrolabe's `collectives_sync` preset
+> marks with `event.collective` become `collective_page` tasks, and the ingress
+> coalesces a burst of saves to one page (`VECTOR_SYNC_WEBHOOK_COALESCE_SECONDS`).
+> See the preset table in the management guide.
 
 ## Context
 

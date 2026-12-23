@@ -150,22 +150,18 @@ async def _remove_stale_credential(user_id: str, status_code: int) -> None:
         storage = await _get_initialized_basic_auth_storage()
         if await storage.delete_app_password(user_id):
             logger.info(
-                "[BasicAuth] Removed stale app password for %s after HTTP %s",
-                user_id,
+                "[BasicAuth] Removed stale app password after HTTP %s",
                 status_code,
             )
         else:
             # Row already gone — raced with the periodic sweep or another
             # scanner exit. Harmless; logged for diagnostics.
             logger.debug(
-                "[BasicAuth] No stale app password to remove for %s (HTTP %s)",
-                user_id,
+                "[BasicAuth] No stale app password to remove (HTTP %s)",
                 status_code,
             )
     except Exception as e:
-        logger.warning(
-            "[BasicAuth] Failed to remove stale app password for %s: %s", user_id, e
-        )
+        logger.warning("[BasicAuth] Failed to remove stale app password: %s", e)
 
 
 async def get_user_client_basic_auth(
@@ -212,7 +208,7 @@ async def get_user_client_basic_auth(
     app_password = app_data["app_password"]
     login_name = app_data.get("username") or user_id
 
-    logger.info("Using app password for background sync: %s", user_id)
+    logger.info("Using app password for background sync")
     return NextcloudClient(
         base_url=nextcloud_host,
         username=user_id,
@@ -268,7 +264,7 @@ async def user_scanner_task(
         nextcloud_host: Nextcloud base URL
         task_status: Status object for signaling task readiness
     """
-    logger.info("[BasicAuth] Scanner started for user: %s", user_id)
+    logger.info("[BasicAuth] Scanner started for user")
     settings = get_settings()
     max_consecutive_errors = 5
 
@@ -279,13 +275,12 @@ async def user_scanner_task(
         nc_client = await get_user_client_basic_auth(user_id, nextcloud_host)
         try:
             await nc_client.capabilities()  # Lightweight OCS call to validate creds
-            logger.info("[BasicAuth] Credentials validated for %s", user_id)
+            logger.info("[BasicAuth] Credentials validated")
         except HTTPStatusError as e:
             if e.response.status_code in (401, 403):
                 logger.warning(
-                    "[BasicAuth] Credential validation failed for %s (HTTP %s), "
+                    "[BasicAuth] Credential validation failed (HTTP %s), "
                     "removing stale credential and not starting scan loop",
-                    user_id,
                     e.response.status_code,
                 )
                 await _remove_stale_credential(user_id, e.response.status_code)
@@ -294,14 +289,11 @@ async def user_scanner_task(
         finally:
             await nc_client.close()
     except NotProvisionedError:
-        logger.warning(
-            "[BasicAuth] User %s not provisioned, not starting scan loop", user_id
-        )
+        logger.warning("[BasicAuth] User not provisioned, not starting scan loop")
         return
     except Exception as e:
         logger.warning(
-            "[BasicAuth] Pre-validation failed for %s: %s. Proceeding to scan loop (has its own error handling).",
-            user_id,
+            "[BasicAuth] Pre-validation failed: %s. Proceeding to scan loop (has its own error handling).",
             e,
         )
 
@@ -323,18 +315,15 @@ async def user_scanner_task(
             consecutive_errors = 0  # Reset on success
 
         except NotProvisionedError:
-            logger.warning(
-                "[BasicAuth] User %s no longer provisioned, stopping scanner", user_id
-            )
+            logger.warning("[BasicAuth] User no longer provisioned, stopping scanner")
             break
 
         except HTTPStatusError as e:
             status_code = e.response.status_code
             if status_code in (401, 403):
                 logger.warning(
-                    "[BasicAuth] Scanner auth failed for %s (HTTP %s), removing stale "
+                    "[BasicAuth] Scanner auth failed (HTTP %s), removing stale "
                     "credential and stopping scanner. User must re-provision to resume sync.",
-                    user_id,
                     status_code,
                 )
                 await _remove_stale_credential(user_id, status_code)
@@ -345,8 +334,7 @@ async def user_scanner_task(
                     300,
                 )
                 logger.warning(
-                    "[BasicAuth] Scanner rate-limited for %s, backing off %ss",
-                    user_id,
+                    "[BasicAuth] Scanner rate-limited, backing off %ss",
                     retry_after,
                 )
                 # Cancellation (e.g. from task group teardown) is deliberately
@@ -361,8 +349,7 @@ async def user_scanner_task(
             else:
                 consecutive_errors += 1
                 logger.error(
-                    "[BasicAuth] Scanner HTTP error for %s: %s (%s/%s)",
-                    user_id,
+                    "[BasicAuth] Scanner HTTP error: %s (%s/%s)",
                     e,
                     consecutive_errors,
                     max_consecutive_errors,
@@ -371,8 +358,7 @@ async def user_scanner_task(
         except Exception as e:
             consecutive_errors += 1
             logger.error(
-                "[BasicAuth] Scanner error for %s: %s (%s/%s)",
-                user_id,
+                "[BasicAuth] Scanner error: %s (%s/%s)",
                 format_exception_group(e),
                 consecutive_errors,
                 max_consecutive_errors,
@@ -384,8 +370,7 @@ async def user_scanner_task(
 
         if consecutive_errors >= max_consecutive_errors:
             logger.error(
-                "[BasicAuth] Scanner for %s hit %s consecutive errors, stopping scanner",
-                user_id,
+                "[BasicAuth] Scanner hit %s consecutive errors, stopping scanner",
                 max_consecutive_errors,
             )
             break
@@ -397,7 +382,7 @@ async def user_scanner_task(
         with anyio.move_on_after(settings.vector_sync_scan_interval):
             await wake_event.wait()
 
-    logger.info("[BasicAuth] Scanner stopped for user: %s", user_id)
+    logger.info("[BasicAuth] Scanner stopped for user")
 
 
 async def multi_user_processor_task(
@@ -448,8 +433,7 @@ async def multi_user_processor_task(
         except NotProvisionedError:
             if doc_task is not None:
                 logger.warning(
-                    "[BasicAuth] User %s not provisioned, skipping %s_%s",
-                    doc_task.user_id,
+                    "[BasicAuth] User not provisioned, skipping %s_%s",
                     doc_task.doc_type,
                     doc_task.doc_id,
                 )
@@ -649,8 +633,7 @@ async def user_manager_task(
             new_users = provisioned_users - active_users
             for user_id in new_users:
                 logger.info(
-                    "[BasicAuth] Starting scanner for newly provisioned user: %s",
-                    user_id,
+                    "[BasicAuth] Starting scanner for newly provisioned user",
                 )
                 cancel_scope = anyio.CancelScope()
                 user_states[user_id] = UserSyncState(
@@ -673,9 +656,7 @@ async def user_manager_task(
             # Cancel scanners for revoked users
             revoked_users = active_users - provisioned_users
             for user_id in revoked_users:
-                logger.info(
-                    "[BasicAuth] Stopping scanner for revoked user: %s", user_id
-                )
+                logger.info("[BasicAuth] Stopping scanner for revoked user")
                 state = user_states.get(user_id)
                 if state:
                     state.cancel_scope.cancel()

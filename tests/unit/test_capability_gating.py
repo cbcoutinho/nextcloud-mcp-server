@@ -253,6 +253,30 @@ async def test_list_tools_fails_open_when_capabilities_error(mocker):
     assert "deck_assign_dependent_card" in names
 
 
+async def test_list_tools_asks_once_when_capabilities_error(mocker):
+    """A rejected credential must not cost one failed OCS login per gated tool.
+
+    Failures are not cached, so the gate used to re-ask for every gated tool;
+    with a revoked app password that is a burst of failed logins, which feeds
+    Nextcloud's brute-force throttle and stalls ``tools/list``.
+    """
+    mcp = NextcloudMCPServer("test")
+    for i in range(5):
+
+        @mcp.tool(name=f"gated_{i}")
+        @require_capability("deck", min_version="1.18.0")
+        async def gated() -> str:
+            return "ok"
+
+    client = _client(raises=RuntimeError("401 Unauthorized"))
+    _patch_gate_client(mocker, client)
+
+    names = {tool.name for tool in await mcp.list_tools()}
+
+    assert len(names) == 5
+    assert client.capabilities.await_count == 1
+
+
 async def test_list_tools_fails_open_when_no_client_is_available(mocker):
     mcp, client = _server(_payload(deck={"version": "1.17.2"}))
     mocker.patch.object(

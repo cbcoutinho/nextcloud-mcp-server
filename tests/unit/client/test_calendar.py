@@ -8,9 +8,13 @@ caldav build whichever auth its backend needs.
 """
 
 import logging
+import string
 from datetime import timedelta
+from typing import Any
 
 import pytest
+from hypothesis import event, example, given
+from hypothesis import strategies as st
 
 pytestmark = pytest.mark.unit
 
@@ -155,18 +159,23 @@ def test_webcal_caching_header_enabled_on_client(mocker):
 # --- a UID containing a space must not reach caldav unencoded ---
 
 
-def test_calendar_url_is_encoded_for_a_uid_with_a_space():
+async def test_calendar_url_is_encoded_for_a_uid_with_a_space(mocker: Any) -> None:
     """``DAVObject.__init__`` rejects any URL containing a space."""
     # Unmocked: the guard under test is caldav's own.
     from nextcloud_client.calendar import CalendarClient
 
     client = CalendarClient("https://cloud.example.org", "Ada Lovelace")
+    mocker.patch.object(
+        client,
+        "list_calendars",
+        mocker.AsyncMock(return_value=[{"name": "personal"}]),
+    )
 
     assert (
         client._get_calendar_url("personal")
         == "https://cloud.example.org/remote.php/dav/calendars/Ada%20Lovelace/personal/"
     )
-    assert client._get_calendar("personal") is not None
+    assert await client._get_calendar("personal") is not None
 
 
 def test_home_url_is_normalised_before_storage(mocker):
@@ -198,7 +207,7 @@ def test_home_url_is_normalised_before_storage(mocker):
     )
 
 
-async def test_event_objects_from_a_report_re_encode_their_href(mocker):
+async def test_event_objects_from_a_report_re_encode_their_href(mocker: Any) -> None:
     """caldav decodes the hrefs it parses, so events built from one need re-encoding."""
     import datetime as dt
 
@@ -221,7 +230,12 @@ async def test_event_objects_from_a_report_re_encode_their_href(mocker):
 </d:multistatus>""".encode()
 
     client = CalendarClient("https://cloud.example.org", "Ada Lovelace")
-    calendar = client._get_calendar("personal")
+    mocker.patch.object(
+        client,
+        "list_calendars",
+        mocker.AsyncMock(return_value=[{"name": "personal"}]),
+    )
+    calendar = await client._get_calendar("personal")
     mocker.patch.object(
         calendar.client,
         "report",
@@ -262,27 +276,13 @@ def test_a_calendar_name_containing_a_hash_is_not_truncated():
     )
 
 
-@pytest.mark.parametrize(
-    "decoded, encoded",
-    [
-        ("personal_shared_by_Ada Lovelace", "personal_shared_by_Ada%20Lovelace"),
-        ("Müller", "M%C3%BCller"),
-    ],
-)
-def test_a_percent_encoded_calendar_name_is_not_encoded_twice(decoded, encoded):
-    """Names are passed as they appear in hrefs; ``%20`` must not become ``%2520``,
-    which silently REPORTs an empty calendar instead of failing."""
-    from nextcloud_client.calendar import CalendarClient
-
-    client = CalendarClient("https://cloud.example.org", "alice")
-
-    url = client._get_calendar_url(decoded)
-    assert client._get_calendar_url(encoded) == url
-    assert url.endswith(f"/alice/{encoded}/")
-    assert "%25" not in url
+# The two forms a calendar name arrives in (decoded / href-encoded) are
+# covered in test_calendar_name_resolution.py.
 
 
-async def test_event_objects_from_a_report_keep_a_hash_in_their_href(mocker):
+async def test_event_objects_from_a_report_keep_a_hash_in_their_href(
+    mocker: Any,
+) -> None:
     """An event whose UID contains '#' must not have its URL truncated.
 
     Nextcloud names the object after the client-supplied UID, and caldav
@@ -310,7 +310,12 @@ async def test_event_objects_from_a_report_keep_a_hash_in_their_href(mocker):
 </d:multistatus>""".encode()
 
     client = CalendarClient("https://cloud.example.org", "alice")
-    calendar = client._get_calendar("personal")
+    mocker.patch.object(
+        client,
+        "list_calendars",
+        mocker.AsyncMock(return_value=[{"name": "personal"}]),
+    )
+    calendar = await client._get_calendar("personal")
     mocker.patch.object(
         calendar.client,
         "report",
@@ -1209,6 +1214,154 @@ def test_todo_reminders_round_trip():
     ]
 
 
+def test_todo_parent_round_trip_and_clear():
+    client = _pure_client()
+    created = client._create_ical_todo(
+        {"summary": "Child", "parent_uid": "parent-uid"}, "child-uid"
+    )
+    parsed = client._parse_ical_todo(created)
+    assert parsed["parent_uid"] == "parent-uid"
+
+    updated = client._merge_ical_todo_properties(created, {"parent_uid": ""})
+    assert "parent_uid" not in client._parse_ical_todo(updated)
+
+
+def test_todo_parent_change_preserves_non_parent_related_to():
+    client = _pure_client()
+    from icalendar import Calendar, vText
+
+    created = client._create_ical_todo(
+        {"summary": "Child", "parent_uid": "old-parent"}, "child-uid"
+    )
+    cal = Calendar.from_ical(created)
+    todo = next(c for c in cal.walk() if c.name == "VTODO")
+    related = vText("related-task")
+    related.params["RELTYPE"] = "SIBLING"
+    todo.add("RELATED-TO", related)
+
+    updated = client._merge_ical_todo_properties(
+        cal.to_ical().decode(), {"parent_uid": "new-parent"}
+    )
+    parsed = Calendar.from_ical(updated)
+    component = next(c for c in parsed.walk() if c.name == "VTODO")
+    raw_relations = component.get("RELATED-TO")
+    relations = raw_relations if isinstance(raw_relations, list) else [raw_relations]
+    assert {
+        (str(value), value.params.get("RELTYPE", "PARENT")) for value in relations
+    } == {
+        ("new-parent", "PARENT"),
+        ("related-task", "SIBLING"),
+    }
+    assert client._parse_ical_todo(updated)["parent_uid"] == "new-parent"
+
+
+@pytest.mark.anyio
+async def test_move_todo_uses_atomic_conditional_move(mocker):
+    from nextcloud_client.calendar import CalendarClient
+
+    client = CalendarClient("https://cloud.example.org", "alice")
+    raw_ical = b"BEGIN:VCALENDAR\r\nBEGIN:VTODO\r\nUID:stable-uid\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+    source_todo = mocker.Mock(data=raw_ical, etag='"source-etag"')
+    source_todo.load = mocker.AsyncMock()
+    source_todo.url = "https://cloud.example.org/source/stable-uid.ics"
+    source = mocker.Mock()
+    source.url = "https://cloud.example.org/remote.php/dav/calendars/alice/source/"
+    target = mocker.Mock()
+    target.url = "https://cloud.example.org/remote.php/dav/calendars/alice/target/"
+    response = mocker.Mock(status=201, headers={})
+    move = mocker.patch.object(
+        client._dav_client, "request", mocker.AsyncMock(return_value=response)
+    )
+    mocker.patch.object(client, "_ensure_calendar_home", mocker.AsyncMock())
+    mocker.patch.object(
+        client, "_get_calendar", mocker.AsyncMock(side_effect=[source, target])
+    )
+    mocker.patch.object(
+        client,
+        "_async_object_by_uid",
+        mocker.AsyncMock(return_value=source_todo),
+    )
+
+    result = await client.move_todo("source", "target", "stable-uid")
+
+    move.assert_awaited_once_with(
+        source_todo.url,
+        "MOVE",
+        "",
+        {
+            "Destination": target.url + "stable-uid.ics",
+            "Overwrite": "F",
+            "If-Match": '"source-etag"',
+        },
+    )
+    assert result == {
+        "uid": "stable-uid",
+        "href": target.url + "stable-uid.ics",
+        "calendar_name": "target",
+    }
+
+
+@pytest.mark.anyio
+async def test_move_todo_refuses_to_move_without_source_etag(mocker):
+    from nextcloud_client.calendar import CalendarClient
+
+    client = CalendarClient("https://cloud.example.org", "alice")
+    source_todo = mocker.Mock(
+        data=b"raw calendar", url="https://cloud.example.org/source/task.ics"
+    )
+    source_todo.load = mocker.AsyncMock()
+    source = mocker.Mock()
+    target = mocker.Mock()
+    mocker.patch.object(client, "_ensure_calendar_home", mocker.AsyncMock())
+    mocker.patch.object(
+        client, "_get_calendar", mocker.AsyncMock(side_effect=[source, target])
+    )
+    mocker.patch.object(
+        client, "_async_object_by_uid", mocker.AsyncMock(return_value=source_todo)
+    )
+    mocker.patch.object(client, "_object_etag", mocker.AsyncMock(return_value=""))
+    move = mocker.patch.object(client._dav_client, "request", mocker.AsyncMock())
+
+    with pytest.raises(ValueError, match="without its source ETag"):
+        await client.move_todo("source", "target", "stable-uid")
+
+    move.assert_not_awaited()
+
+
+@pytest.mark.anyio
+async def test_create_todo_puts_child_without_calendar_save_hook(mocker):
+    from nextcloud_client.calendar import CalendarClient
+
+    client = CalendarClient("https://cloud.example.org", "alice")
+    calendar = mocker.Mock(url="https://cloud.example.org/calendar/target/")
+    mocker.patch.object(client, "_ensure_calendar_home", mocker.AsyncMock())
+    mocker.patch.object(
+        client, "_get_calendar", mocker.AsyncMock(return_value=calendar)
+    )
+    mocker.patch("nextcloud_client.calendar.uuid.uuid4", return_value="child-uid")
+    response = mocker.Mock(status=201, headers={"etag": '"child-etag"'})
+    put = mocker.patch.object(
+        client._dav_client, "put", mocker.AsyncMock(return_value=response)
+    )
+    ical = "raw task bytes\r\n"
+    mocker.patch.object(client, "_create_ical_todo", return_value=ical)
+
+    result = await client.create_todo("target", {"summary": "Child"})
+
+    put.assert_awaited_once_with(
+        calendar.url + "child-uid.ics",
+        ical,
+        {"Content-Type": "text/calendar; charset=utf-8"},
+    )
+    calendar.save_todo.assert_not_called()
+    assert result == {
+        "uid": "child-uid",
+        "href": calendar.url + "child-uid.ics",
+        "etag": '"child-etag"',
+        "status_code": 201,
+    }
+
+
 def test_todo_reminder_without_a_description_says_todo():
     """The per-component default has to reach the explicit reminders branch.
 
@@ -1278,38 +1431,76 @@ def _todo_with_alarm(alarm_body: str) -> str:
     )
 
 
-@pytest.mark.parametrize(
-    "alarm_body",
-    [
-        "ACTION:PROCEDURE\nTRIGGER:-PT30M\nDESCRIPTION:Legacy",
-        "ACTION:X-CUSTOM-THING\nTRIGGER:-PT30M",
-        "ACTION:DISPLAY\nTRIGGER;RELATED=PARENT:-PT30M",
-        "ACTION:DISPLAY\nDESCRIPTION:No trigger at all",
-        "ACTION:DISPLAY",
-    ],
-    ids=[
-        "legacy-procedure-action",
-        "x-prefixed-action",
-        "foreign-related-param",
-        "missing-trigger",
-        "bare-action-only",
-    ],
+# Built from texts rather than ``st.from_regex``: a regex draws per character,
+# so Hypothesis's mutations often outgrew the example and discarded it.
+#: ``(X-)?[A-Za-z][A-Za-z0-9-]{0,10}``
+_ical_token = st.builds(
+    "{}{}{}".format,
+    st.sampled_from(["", "X-"]),
+    st.text(string.ascii_letters, min_size=1, max_size=1),
+    st.text(string.ascii_letters + string.digits + "-", max_size=10),
 )
-def test_no_stored_alarm_shape_can_break_a_listing(alarm_body):
+#: ``[A-Za-z0-9 ]{0,12}``
+_ical_text = st.text(string.ascii_letters + string.digits + " ", max_size=12)
+
+
+@st.composite
+def stored_alarms(draw) -> tuple[str, bool]:
+    """A VALARM body any CalDAV client might have stored, and whether it has a
+    TRIGGER (without one there is nothing to report).
+
+    Every line's values are drawn whether the line is kept or not, and the
+    order is a permutation of all four line slots, so the number of draws is
+    fixed: Hypothesis's mutations never outgrow the example and discard it.
+    """
+    lines = [None] * 4  # ACTION, TRIGGER, DESCRIPTION, SUMMARY
+    action = draw(st.sampled_from(["DISPLAY", "EMAIL", "AUDIO"]) | _ical_token)
+    if draw(st.booleans()):
+        lines[0] = f"ACTION:{action}"
+    trigger = draw(st.sampled_from(["none", "relative", "absolute"]))
+    event(f"trigger: {trigger}")
+    sign = draw(st.sampled_from(["", "+", "-"]))
+    amount = draw(st.integers(0, 10_000))
+    unit = draw(st.sampled_from(["TS", "TM", "TH", "D", "W"]))
+    related = draw(st.sampled_from(["START", "END", "start"]) | _ical_token)
+    with_related = draw(st.booleans())
+    if trigger == "relative":
+        duration = f"{sign}P{'T' if unit.startswith('T') else ''}{amount}{unit[-1]}"
+        params = f";RELATED={related}" if with_related else ""
+        lines[1] = f"TRIGGER{params}:{duration}"
+    elif trigger == "absolute":
+        lines[1] = "TRIGGER;VALUE=DATE-TIME:20260101T090000Z"
+    for slot, name in ((2, "DESCRIPTION"), (3, "SUMMARY")):
+        text = draw(_ical_text)
+        if draw(st.booleans()):
+            lines[slot] = f"{name}:{text}"
+    order = draw(st.permutations(range(4)))
+    kept = [lines[i] for i in order if lines[i] is not None]
+    return "\n".join(kept) or "ACTION:DISPLAY", trigger != "none"
+
+
+@given(stored_alarms())
+@example(("ACTION:PROCEDURE\nTRIGGER:-PT30M\nDESCRIPTION:Legacy", True))
+@example(("ACTION:X-CUSTOM-THING\nTRIGGER:-PT30M", True))
+@example(("ACTION:DISPLAY\nTRIGGER;RELATED=PARENT:-PT30M", True))
+@example(("ACTION:DISPLAY\nDESCRIPTION:No trigger at all", False))
+@example(("ACTION:DISPLAY", False))
+def test_no_stored_alarm_shape_can_break_a_listing(case):
     """Whatever another CalDAV client wrote, one alarm costs at most itself.
 
     ``Todo(**todo_data)`` is built in a plain list comprehension, so a
     ValidationError from any nested Reminder fails the entire
     ``nc_calendar_list_todos`` call rather than the single item. Every field the
     model constrains — the action Literal, the related Literal, the exactly-one
-    trigger rule — is therefore normalised or dropped on the way out of the iCal,
-    and this covers each of those shapes rather than the one that was reported.
+    trigger rule — is therefore normalised or dropped on the way out of the iCal.
     """
     from nextcloud_mcp_server.models.calendar import Todo
 
+    alarm_body, has_trigger = case
     todo_data = _pure_client()._parse_ical_todo(_todo_with_alarm(alarm_body))
 
     todo = Todo(**todo_data)
+    assert len(todo.reminders) == has_trigger
     for reminder in todo.reminders:
         assert reminder.action in ("DISPLAY", "EMAIL", "AUDIO")
         assert reminder.related in (None, "START", "END")
@@ -1940,3 +2131,85 @@ async def test_get_calendar_events_filters_before_limit(mocker):
     # Unfiltered, the cut keeps the earliest events, not the first returned.
     earliest = await client.get_calendar_events("personal", *window, limit=3)
     assert [e["uid"] for e in earliest] == ["n3", "n4", "n5"]
+
+
+def test_empty_due_removes_the_stored_due_date():
+    """An explicit "" clears DUE instead of being silently ignored."""
+    client = _pure_client()
+    stored = client._create_ical_todo(
+        {"summary": "No deadline", "due": "2026-12-04"}, "uid-todo-clear-due"
+    )
+
+    merged = client._merge_ical_todo_properties(stored, {"due": ""})
+
+    parsed = client._parse_ical_todo(merged)
+    assert parsed.get("due") is None
+    assert parsed["summary"] == "No deadline"
+
+
+def test_empty_dtstart_removes_start_and_keeps_due():
+    client = _pure_client()
+    stored = client._create_ical_todo(
+        {"summary": "Window", "due": "2026-08-08", "dtstart": "2026-08-01"},
+        "uid-todo-clear-start",
+    )
+
+    merged = client._merge_ical_todo_properties(stored, {"dtstart": ""})
+
+    parsed = client._parse_ical_todo(merged)
+    assert parsed.get("dtstart") is None
+    assert parsed["due"] == "2026-08-08"
+
+
+def test_clearing_dtstart_of_a_recurring_todo_is_rejected():
+    client = _pure_client()
+    stored = client._create_ical_todo(
+        {
+            "summary": "Monthly",
+            "due": "2026-08-01",
+            "dtstart": "2026-08-01",
+            "recurrence_rule": "FREQ=MONTHLY",
+        },
+        "uid-todo-clear-recurring",
+    )
+
+    with pytest.raises(ValueError, match="cannot remove dtstart"):
+        client._merge_ical_todo_properties(stored, {"dtstart": ""})
+
+
+def test_clearing_dtstart_and_recurrence_together_works():
+    client = _pure_client()
+    stored = client._create_ical_todo(
+        {
+            "summary": "Monthly",
+            "due": "2026-08-01",
+            "dtstart": "2026-08-01",
+            "recurrence_rule": "FREQ=MONTHLY",
+        },
+        "uid-todo-clear-series",
+    )
+
+    merged = client._merge_ical_todo_properties(
+        stored, {"dtstart": "", "recurrence_rule": ""}
+    )
+
+    assert "RRULE" not in merged
+    assert "DTSTART" not in merged
+    assert client._parse_ical_todo(merged)["due"] == "2026-08-01"
+
+
+def test_unrelated_update_of_rrule_todo_without_dtstart_still_works():
+    """Other clients store recurring todos with RRULE + DUE but no DTSTART."""
+    client = _pure_client()
+    stored = (
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+        "BEGIN:VTODO\r\nUID:uid-todo-rrule-no-start\r\nDTSTAMP:20260801T000000Z\r\n"
+        "SUMMARY:Water plants\r\nDUE;VALUE=DATE:20260801\r\nRRULE:FREQ=WEEKLY\r\n"
+        "END:VTODO\r\nEND:VCALENDAR\r\n"
+    )
+
+    merged = client._merge_ical_todo_properties(stored, {"status": "COMPLETED"})
+    assert "STATUS:COMPLETED" in merged
+
+    merged = client._merge_ical_todo_properties(stored, {"summary": "x"})
+    assert "SUMMARY:x" in merged

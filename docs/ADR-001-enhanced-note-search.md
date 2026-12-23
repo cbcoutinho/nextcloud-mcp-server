@@ -1,7 +1,10 @@
 # ADR-001: Enhanced Note Search with Token-Based Relevance Ranking
 
 ## Status
-Proposed
+Superseded (Deck card #2305). `nc_notes_search_notes` no longer scores tokens in
+Python: it runs the Notes app's Unified Search provider (every term must
+appear as a case-insensitive substring; newest first, no score). See
+`docs/notes.md` → *Keyword search*.
 
 ## Context
 The current search implementation in the Nextcloud MCP server performs simple substring matching without relevance ranking. The existing method:

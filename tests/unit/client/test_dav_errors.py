@@ -21,6 +21,8 @@ from nextcloud_client.dav_errors import (
     parse_dav_error_body,
 )
 
+from tests._request_mock import route_send_to_request
+
 pytestmark = pytest.mark.unit
 
 
@@ -190,7 +192,7 @@ async def test_make_request_raises_the_enriched_type(mocker):
         content=_dav_body("Sabre\\DAV\\Exception\\Locked", "File is write locked"),
         request=request,
     )
-    http_client = mocker.AsyncMock(spec=httpx2.AsyncClient)
+    http_client = route_send_to_request(mocker.AsyncMock(spec=httpx2.AsyncClient))
     http_client.request = mocker.AsyncMock(return_value=response)
 
     client = _Client(http_client, "alice")
@@ -211,7 +213,7 @@ async def test_make_request_leaves_a_non_dav_failure_unwrapped(mocker):
     response = httpx2.Response(
         400, content=b'{"ocs":{"meta":{"statuscode":400}}}', request=request
     )
-    http_client = mocker.AsyncMock(spec=httpx2.AsyncClient)
+    http_client = route_send_to_request(mocker.AsyncMock(spec=httpx2.AsyncClient))
     http_client.request = mocker.AsyncMock(return_value=response)
 
     client = _Client(http_client, "alice")
@@ -234,7 +236,7 @@ async def test_stream_request_raises_the_enriched_type(mocker):
     request = httpx2.Request("GET", "https://nc.example.com/remote.php/dav/files/u/a")
     response = httpx2.Response(507, request=request, stream=httpx2.ByteStream(b""))
 
-    http_client = mocker.AsyncMock(spec=httpx2.AsyncClient)
+    http_client = route_send_to_request(mocker.AsyncMock(spec=httpx2.AsyncClient))
     http_client.stream = mocker.MagicMock()
     http_client.stream.return_value.__aenter__ = mocker.AsyncMock(return_value=response)
     http_client.stream.return_value.__aexit__ = mocker.AsyncMock(return_value=False)

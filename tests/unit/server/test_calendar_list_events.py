@@ -262,7 +262,6 @@ async def test_mcp_schema_exposes_optional_timezone_and_typed_output(listing) ->
     tool = next(t for t in tools if t.name == "nc_calendar_list_events")
     assert tool.input_schema["properties"]["timezone"] == {
         "default": "UTC",
-        "title": "Timezone",
         "type": "string",
     }
     assert "timezone" not in tool.input_schema.get("required", [])

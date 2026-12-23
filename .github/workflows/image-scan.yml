@@ -1,0 +1,100 @@
+name: Image scan
+
+# Trivy scan of the published image -- the same scanner Harbor runs on push --
+# so a fixable Critical/High fails the PR that introduces it instead of
+# surfacing in Harbor after release.
+#
+#   - pull_request      -> build + scan when an image input changes.
+#   - schedule          -> weekly scan of master: new CVEs land without any
+#                          code change.
+#   - workflow_dispatch -> scan on demand.
+#
+# --ignore-unfixed: a CVE with no published fix has nothing a PR can do about
+# it, and would fail every build. Accepted risks go in .trivyignore with a
+# reason and an `exp:` date.
+
+on:
+  pull_request:
+    paths:
+      - 'Dockerfile'
+      - '.dockerignore'
+      - 'pyproject.toml'
+      - 'uv.lock'
+      - 'README.md'
+      - 'nextcloud_mcp_server/**'
+      - 'packages/**'
+      - 'plugins/**'
+      - '.trivyignore'
+      - '.github/workflows/image-scan.yml'
+  schedule:
+    - cron: '0 6 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: trivy (nextcloud-mcp-server${{ matrix.plugins && format(', PLUGINS={0}', matrix.plugins) || '' }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # "" is the published core image; the others add in-repo plugins
+        # through the PLUGINS build argument (ADR-044 §6).
+        plugins: ["", "example", "sar"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build
+        env:
+          PLUGINS: ${{ matrix.plugins }}
+        run: docker build --build-arg PLUGINS="$PLUGINS" -t nextcloud-mcp-server:scan .
+
+      # The image installs exactly the plugins it was built with, and an
+      # installed plugin stays off until its own setting turns it on.
+      - name: Check installed plugins
+        env:
+          PLUGINS: ${{ matrix.plugins }}
+          # Run twice, as plugins read their settings once per process: with
+          # no switch set every plugin is off, and with its own switch (and
+          # settings that satisfy what it needs) each one is on.
+          CHECK: |
+            import os
+            from types import SimpleNamespace
+            from nextcloud_mcp_server.plugins import load_plugins
+            settings = SimpleNamespace(vector_sync_enabled=True, embedding_gateway_url="http://gw")
+            got = {p.name: p for p in load_plugins()}
+            want = set(os.environ["PLUGINS"].split())
+            assert set(got) == want, (sorted(got), sorted(want))
+            on = os.environ.get("EXPECT_ON") == "1"
+            assert all(got[n].available(settings) is on for n in want), on
+            print("plugins:", sorted(got), "on" if on else "off")
+        run: |
+          run() { docker run --rm -e PLUGINS="$PLUGINS" "$@" --entrypoint python nextcloud-mcp-server:scan -c "$CHECK"; }
+          run
+          run -e EXPECT_ON=1 -e EXAMPLE_PLUGIN_ENABLED=true -e SAR_ENABLED=true
+
+      - name: Scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: nextcloud-mcp-server:scan
+          # renovate: datasource=github-releases depName=aquasecurity/trivy
+          version: v0.77.0
+          scanners: vuln
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: '1'
+          format: table
+          output: trivy.txt
+          trivyignores: .trivyignore
+
+      - name: Report
+        if: always()
+        run: |
+          if [ ! -f trivy.txt ]; then
+            echo "No trivy.txt: the build or scanner failed before writing a report (see the step above)." | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          cat trivy.txt
+          { echo '```'; cat trivy.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"

@@ -201,6 +201,31 @@ class DeckCardSummary(BaseModel):
     url: str | None = Field(default=None, description=CARD_URL_DESCRIPTION)
 
 
+class DeckBoardSummary(BaseModel):
+    """Compact projection of a :class:`DeckBoard` for the board list.
+
+    Keeps what is needed to pick a board — its id, title, color and whether
+    it is archived or soft-deleted — and drops the nested ``owner``/``acl``/
+    ``users``/``permissions``/``labels``/``settings`` objects and the
+    ``etag``/``lastModified`` bookkeeping fields. Fetch a single board with
+    ``deck_get_board`` (or call ``deck_get_boards`` with ``detail="full"``)
+    when the full object is needed.
+    """
+
+    id: int
+    title: str
+    color: str | None = Field(default=None, description="Board color (bare hex)")
+    archived: bool = False
+    deletedAt: int = Field(
+        default=0,
+        description=(
+            "Soft-deletion timestamp. 0 means the board is not deleted; a value "
+            "above 0 marks a deleted board that has not been purged yet."
+        ),
+    )
+    url: str | None = Field(default=None, description=BOARD_URL_DESCRIPTION)
+
+
 class DeckStack(BaseModel):
     id: int
     title: str

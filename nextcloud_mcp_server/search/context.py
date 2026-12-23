@@ -6,7 +6,7 @@ position markers for better visualization and understanding of search results.
 
 import logging
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
 from httpx2 import HTTPStatusError
 from nextcloud_client import NextcloudClient
@@ -16,12 +16,69 @@ from qdrant_client.models import FieldCondition, Filter, MatchValue
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.search.access_filter import build_ownership_filter
 from nextcloud_mcp_server.utils.validation import is_valid_nextcloud_doc_id
+from nextcloud_mcp_server.vector.collective_content import (
+    COLLECTIVE_ID_KEY,
+    CollectivePageDenied,
+    CollectivePagePolicyUnavailable,
+    fetch_collective_page,
+)
 from nextcloud_mcp_server.vector.html_processor import html_to_markdown
 from nextcloud_mcp_server.vector.mail_content import build_mail_content
-from nextcloud_mcp_server.vector.placeholder import get_placeholder_filter
+from nextcloud_mcp_server.vector.placeholder import (
+    exclude_image_points,
+    get_placeholder_filter,
+)
 from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
 
 logger = logging.getLogger(__name__)
+
+_SCROLL_PAGE = 256
+
+
+async def indexed_chunks(
+    user_id: str,
+    owners: list[str] | None,
+    doc_id: str,
+    doc_type: str,
+    fields: list[str],
+) -> list[dict[str, Any]]:
+    """Every indexed chunk of one document visible to ``user_id``, one payload
+    (restricted to ``fields``) per chunk index, in no particular order.
+
+    ``owners`` widens the lookup to documents shared with the user, as
+    :func:`~nextcloud_mcp_server.search.access_filter.list_accessible_owners`
+    returns them; ``None`` means the user's own documents only. Empty when the
+    document is not in the index.
+    """
+    qdrant = await get_qdrant_client()
+    scroll_filter = Filter(
+        must=[
+            exclude_image_points(),
+            build_ownership_filter(user_id, owners),
+            FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
+            FieldCondition(key="doc_type", match=MatchValue(value=doc_type)),
+            get_placeholder_filter(),
+        ]
+    )
+    payloads: dict[int, dict[str, Any]] = {}
+    offset = None
+    while True:
+        points, offset = await qdrant.scroll(
+            collection_name=get_settings().get_collection_name(),
+            scroll_filter=scroll_filter,
+            limit=_SCROLL_PAGE,
+            offset=offset,
+            with_payload=[*fields, "chunk_index"],
+            with_vectors=False,
+        )
+        for point in points:
+            payload = point.payload or {}
+            # One chunk per index: a shared file can be indexed under more
+            # than one owner.
+            payloads.setdefault(int(payload.get("chunk_index", 0)), payload)
+        if offset is None:
+            break
+    return list(payloads.values())
 
 
 async def _get_chunk_from_qdrant(
@@ -60,6 +117,7 @@ async def _get_chunk_from_qdrant(
             collection_name=settings.get_collection_name(),
             scroll_filter=Filter(
                 must=[
+                    exclude_image_points(),
                     build_ownership_filter(user_id, accessible_owners),
                     FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
                     FieldCondition(key="doc_type", match=MatchValue(value=doc_type)),
@@ -137,6 +195,7 @@ async def _get_chunk_by_index_from_qdrant(
             collection_name=settings.get_collection_name(),
             scroll_filter=Filter(
                 must=[
+                    exclude_image_points(),
                     build_ownership_filter(user_id, accessible_owners),
                     FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
                     FieldCondition(key="doc_type", match=MatchValue(value=doc_type)),
@@ -203,6 +262,7 @@ async def _get_deck_metadata_from_qdrant(
             collection_name=settings.get_collection_name(),
             scroll_filter=Filter(
                 must=[
+                    exclude_image_points(),
                     FieldCondition(key="user_id", match=MatchValue(value=user_id)),
                     FieldCondition(key="doc_id", match=MatchValue(value=card_id)),
                     FieldCondition(key="doc_type", match=MatchValue(value="deck_card")),
@@ -236,6 +296,43 @@ async def _get_deck_metadata_from_qdrant(
     except Exception as e:
         logger.debug("Error querying Qdrant for deck metadata: %s", e)
         return None
+
+
+async def _get_collective_id_from_qdrant(page_id: str) -> int | None:
+    """The collective a page was indexed under, from any of its points.
+
+    Not filtered by user: a page's points are shared by every member, so the
+    indexer stamp may be another member. The id only addresses the page; the
+    fetch that follows runs with the caller's credentials, which is the access
+    check.
+    """
+    try:
+        qdrant_client = await get_qdrant_client()
+        points, _ = await qdrant_client.scroll(
+            collection_name=get_settings().get_collection_name(),
+            scroll_filter=Filter(
+                must=[
+                    exclude_image_points(),
+                    FieldCondition(key="doc_id", match=MatchValue(value=page_id)),
+                    FieldCondition(
+                        key="doc_type", match=MatchValue(value="collective_page")
+                    ),
+                ]
+            ),
+            limit=1,
+            with_payload=[COLLECTIVE_ID_KEY],
+            with_vectors=False,
+        )
+    except Exception as e:
+        logger.warning(
+            "Error querying Qdrant for collective of page %s: %s",
+            page_id,
+            e,
+            exc_info=True,
+        )
+        return None
+    raw = (points[0].payload or {}).get(COLLECTIVE_ID_KEY) if points else None
+    return int(raw) if raw is not None else None
 
 
 async def get_chunk_bbox_and_page_from_qdrant(
@@ -282,6 +379,7 @@ async def get_chunk_bbox_and_page_from_qdrant(
                 collection_name=settings.get_collection_name(),
                 scroll_filter=Filter(
                     must=[
+                        exclude_image_points(),
                         get_placeholder_filter(),
                         FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
                         build_ownership_filter(user_id, accessible_owners),
@@ -299,6 +397,7 @@ async def get_chunk_bbox_and_page_from_qdrant(
                 collection_name=settings.get_collection_name(),
                 scroll_filter=Filter(
                     must=[
+                        exclude_image_points(),
                         get_placeholder_filter(),
                         FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
                         build_ownership_filter(user_id, accessible_owners),
@@ -602,7 +701,7 @@ async def get_chunk_with_context(
     )
 
     # Fetch full document text (notes, deck cards, news items, etc.)
-    full_text = await _fetch_document_text(nc_client, doc_id, doc_type, user_id)
+    full_text = await fetch_document_text(nc_client, doc_id, doc_type, user_id)
     if full_text is None:
         logger.warning(
             "Could not fetch document text for %s %s, skipping context expansion",
@@ -665,7 +764,7 @@ async def get_chunk_with_context(
     )
 
 
-async def _fetch_document_text(
+async def fetch_document_text(
     nc_client: NextcloudClient, doc_id: str, doc_type: str, user_id: str
 ) -> str | None:
     """Fetch full text content of a document.
@@ -830,6 +929,28 @@ async def _fetch_document_text(
             if card.description:
                 content_parts.append(card.description)
             return "\n\n".join(content_parts)
+        elif doc_type == "collective_page":
+            if not is_valid_nextcloud_doc_id(doc_id):
+                logger.warning(
+                    "Expected numeric collective_page doc_id, got %r — skipping "
+                    "document fetch",
+                    doc_id,
+                )
+                return None
+            collective_id = await _get_collective_id_from_qdrant(doc_id)
+            if collective_id is None:
+                logger.debug("No collective_id indexed for page %s", doc_id)
+                return None
+            # Same helper as the processor, so chunk offsets line up. It applies
+            # EXCLUDED_TAGS / ALLOWED_TAGS before reading the page file.
+            try:
+                _, text = await fetch_collective_page(
+                    nc_client, collective_id, int(doc_id)
+                )
+            except (CollectivePageDenied, CollectivePagePolicyUnavailable) as e:
+                logger.info("No context for collective_page %s: %s", doc_id, e)
+                return None
+            return text
         elif doc_type == "mail_message":
             # Mail message IDs are positive ASCII integers (MySQL AUTO_INCREMENT).
             if not is_valid_nextcloud_doc_id(doc_id):

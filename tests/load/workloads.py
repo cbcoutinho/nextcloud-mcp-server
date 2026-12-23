@@ -55,7 +55,7 @@ class WorkloadOperations:
         """List all notes (read operation)."""
         start = time.time()
         try:
-            await self.session.call_tool("nc_notes_search_notes", {"query": ""})
+            await self.session.call_tool("nc_notes_list_notes", {})
             duration = time.time() - start
             return OperationResult("list_notes", True, duration)
         except Exception as e:

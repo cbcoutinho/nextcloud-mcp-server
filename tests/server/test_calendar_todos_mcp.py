@@ -6,6 +6,7 @@ import uuid
 from datetime import datetime, timedelta
 
 import pytest
+from caldav.elements import cdav
 from mcp import ClientSession
 from nextcloud_client import NextcloudClient
 
@@ -259,8 +260,11 @@ async def test_mcp_search_todos_across_calendars(
         found_uids = {t["uid"] for t in data["todos"]}
         assert result1["uid"] in found_uids
         assert result2["uid"] in found_uids
-        # Every calendar was readable, so nothing was silently skipped
-        assert data["errors"] == []
+        # Our calendars were readable. Others may not be: parallel Deck tests
+        # delete boards (exposed as calendars) mid-search, which is reported.
+        failed = {e["calendar_name"] for e in data["errors"]}
+        assert cal1_name not in failed
+        assert cal2_name not in failed
 
         # A percent-encoded calendar name (as it appears in hrefs) resolves to
         # the same calendar instead of being encoded a second time.
@@ -509,7 +513,7 @@ async def test_mcp_todo_href_mismatch(
 
     try:
         # PUT the todo with a filename that differs from the UID
-        calendar = nc_client.calendar._get_calendar(calendar_name)
+        calendar = await nc_client.calendar._get_calendar(calendar_name)
         put_url = f"{calendar.url}{different_filename}.ics"
         await calendar.client.put(
             put_url,
@@ -710,3 +714,301 @@ async def test_stale_etag_refuses_the_write_end_to_end(
     finally:
         if todo_uid:
             await nc_client.calendar.delete_todo(calendar_name, todo_uid)
+
+
+async def _stored_todo(nc_client: NextcloudClient, calendar_name: str, uid: str):
+    todos = await nc_client.calendar.list_todos(calendar_name)
+    return next(t for t in todos if t["uid"] == uid)
+
+
+async def test_empty_due_clears_the_stored_due_date(
+    nc_mcp_client: ClientSession, nc_client: NextcloudClient, temporary_calendar: str
+):
+    """GH #2153: due="" removes DUE on the server instead of being ignored."""
+    created = await nc_client.calendar.create_todo(
+        temporary_calendar, {"summary": "Clear my due", "due": "2026-12-04"}
+    )
+
+    result = await nc_mcp_client.call_tool(
+        "nc_calendar_update_todo",
+        {"calendar_name": temporary_calendar, "todo_uid": created["uid"], "due": ""},
+    )
+
+    assert result.is_error is False
+    stored = await _stored_todo(nc_client, temporary_calendar, created["uid"])
+    assert "due" not in stored
+    assert stored["summary"] == "Clear my due"
+
+
+async def test_empty_dtstart_clears_the_start_and_keeps_due(
+    nc_mcp_client: ClientSession, nc_client: NextcloudClient, temporary_calendar: str
+):
+    created = await nc_client.calendar.create_todo(
+        temporary_calendar,
+        {"summary": "Window", "dtstart": "2026-08-01", "due": "2026-08-08"},
+    )
+
+    result = await nc_mcp_client.call_tool(
+        "nc_calendar_update_todo",
+        {
+            "calendar_name": temporary_calendar,
+            "todo_uid": created["uid"],
+            "dtstart": "",
+        },
+    )
+
+    assert result.is_error is False
+    stored = await _stored_todo(nc_client, temporary_calendar, created["uid"])
+    assert "dtstart" not in stored
+    assert stored["due"] == "2026-08-08"
+
+
+async def test_empty_dtstart_on_a_recurring_todo_is_refused(
+    nc_mcp_client: ClientSession, nc_client: NextcloudClient, temporary_calendar: str
+):
+    created = await nc_client.calendar.create_todo(
+        temporary_calendar,
+        {
+            "summary": "Monthly",
+            "dtstart": "2026-08-01",
+            "due": "2026-08-01",
+            "recurrence_rule": "FREQ=MONTHLY",
+        },
+    )
+
+    result = await nc_mcp_client.call_tool(
+        "nc_calendar_update_todo",
+        {
+            "calendar_name": temporary_calendar,
+            "todo_uid": created["uid"],
+            "dtstart": "",
+        },
+    )
+
+    assert result.is_error is True
+    assert "cannot remove dtstart" in result.content[0].text
+    stored = await _stored_todo(nc_client, temporary_calendar, created["uid"])
+    assert stored["dtstart"] == "2026-08-01"
+    assert stored["recurrence_rule"] == "FREQ=MONTHLY"
+
+
+async def test_mcp_move_todo_returns_typed_success_and_moves_server_resource(
+    nc_mcp_client: ClientSession,
+    nc_client: NextcloudClient,
+    temporary_calendar: str,
+    shared_calendar_2: str,
+):
+    """The move tool exposes its typed success envelope and the real target href."""
+    source_name, target_name = temporary_calendar, shared_calendar_2
+    created = await nc_client.calendar.create_todo(
+        source_name,
+        {
+            "summary": "MCP move",
+            "dtstart": "2026-12-01T09:00:00",
+            "due": "2026-12-01T10:00:00",
+            "recurrence_rule": "FREQ=WEEKLY",
+        },
+    )
+    uid = created["uid"]
+    try:
+        source_raw, _ = await _raw_calendar_todo(nc_client, source_name, uid)
+        target_url = str((await nc_client.calendar._get_calendar(target_name)).url)
+        collision = await nc_client.calendar._dav_client.put(
+            f"{target_url}{uid}.ics",
+            source_raw,
+            {"Content-Type": "text/calendar; charset=utf-8"},
+        )
+        assert collision.status in (201, 204)
+        target_raw, _ = await _raw_calendar_todo(nc_client, target_name, uid)
+        refused = await nc_mcp_client.call_tool(
+            "nc_calendar_move_todo",
+            {
+                "source_calendar_name": source_name,
+                "target_calendar_name": target_name,
+                "todo_uid": uid,
+            },
+        )
+        assert refused.is_error is True
+        assert (await _raw_calendar_todo(nc_client, source_name, uid))[0] == source_raw
+        assert (await _raw_calendar_todo(nc_client, target_name, uid))[0] == target_raw
+        await nc_client.calendar.delete_todo(target_name, uid)
+
+        source_data = next(
+            todo
+            for todo in await nc_client.calendar.list_todos(source_name)
+            if todo["uid"] == uid
+        )
+        result = await nc_mcp_client.call_tool(
+            "nc_calendar_move_todo",
+            {
+                "source_calendar_name": source_name,
+                "target_calendar_name": target_name,
+                "todo_uid": uid,
+            },
+        )
+        assert result.is_error is False, result.content[0].text
+        payload = json.loads(result.content[0].text)
+        assert payload["success"] is True
+        assert payload["timestamp"]
+        assert payload["uid"] == uid
+        assert payload["calendar_name"] == target_name
+        assert payload["href"].endswith(f"/{uid}.ics")
+
+        target_todos = await nc_client.calendar.list_todos(target_name)
+        moved = next(todo for todo in target_todos if todo["uid"] == uid)
+        assert moved["summary"] == source_data["summary"]
+        assert moved["recurrence_rule"] == source_data["recurrence_rule"]
+        assert not any(
+            todo["uid"] == uid
+            for todo in await nc_client.calendar.list_todos(source_name)
+        )
+    finally:
+        try:
+            await nc_client.calendar.delete_todo(target_name, uid)
+        except Exception:
+            try:
+                await nc_client.calendar.delete_todo(source_name, uid)
+            except Exception:
+                logger.exception("Could not clean up moved todo %s", uid)
+
+
+async def _raw_calendar_todo(
+    nc_client: NextcloudClient, calendar_name: str, uid: str
+) -> tuple[bytes, str]:
+    """Return exact HTTP response bytes and ETag for a VTODO resource."""
+    await nc_client.calendar._ensure_calendar_home()
+    calendar = await nc_client.calendar._get_calendar(calendar_name)
+    todo = await nc_client.calendar._async_object_by_uid(
+        calendar, uid, cdav.CompFilter("VTODO")
+    )
+    await todo.load()
+    response = await nc_client.calendar._dav_client.request(str(todo.url), "GET")
+    return response._raw_body, await nc_client.calendar._object_etag(todo)
+
+
+async def test_mcp_subtask_parent_lifecycle_does_not_change_parent_resources(
+    nc_mcp_client: ClientSession,
+    nc_client: NextcloudClient,
+    temporary_calendar: str,
+):
+    """MCP create, reparent, and clear keep parent bytes and ETags unchanged."""
+    calendar = temporary_calendar
+    uids: list[str] = []
+    try:
+        parent_uids = []
+        for summary in ("MCP Parent A", "MCP Parent B"):
+            result = await nc_mcp_client.call_tool(
+                "nc_calendar_create_todo",
+                {"calendar_name": calendar, "summary": summary},
+            )
+            assert result.is_error is False, result.content[0].text
+            parent_uid = json.loads(result.content[0].text)["uid"]
+            parent_uids.append(parent_uid)
+            uids.append(parent_uid)
+        original = {
+            uid: await _raw_calendar_todo(nc_client, calendar, uid)
+            for uid in parent_uids
+        }
+
+        created = await nc_mcp_client.call_tool(
+            "nc_calendar_create_todo",
+            {
+                "calendar_name": calendar,
+                "summary": "MCP child",
+                "parent_uid": parent_uids[0],
+            },
+        )
+        assert created.is_error is False, created.content[0].text
+        child_uid = json.loads(created.content[0].text)["uid"]
+        uids.append(child_uid)
+        listed = await nc_mcp_client.call_tool(
+            "nc_calendar_list_todos", {"calendar_name": calendar}
+        )
+        assert listed.is_error is False, listed.content[0].text
+        child = next(
+            item
+            for item in json.loads(listed.content[0].text)["todos"]
+            if item["uid"] == child_uid
+        )
+        assert child["parent_uid"] == parent_uids[0]
+        assert (
+            await _raw_calendar_todo(nc_client, calendar, parent_uids[0])
+            == original[parent_uids[0]]
+        )
+        assert (
+            await _raw_calendar_todo(nc_client, calendar, parent_uids[1])
+            == original[parent_uids[1]]
+        )
+
+        for parent_uid in (parent_uids[1], ""):
+            changed = await nc_mcp_client.call_tool(
+                "nc_calendar_update_todo",
+                {
+                    "calendar_name": calendar,
+                    "todo_uid": child_uid,
+                    "parent_uid": parent_uid,
+                },
+            )
+            assert changed.is_error is False, changed.content[0].text
+            listed = await nc_mcp_client.call_tool(
+                "nc_calendar_list_todos", {"calendar_name": calendar}
+            )
+            assert listed.is_error is False, listed.content[0].text
+            child = next(
+                item
+                for item in json.loads(listed.content[0].text)["todos"]
+                if item["uid"] == child_uid
+            )
+            assert child["parent_uid"] == (parent_uid or None)
+            for original_uid in parent_uids:
+                assert (
+                    await _raw_calendar_todo(nc_client, calendar, original_uid)
+                    == original[original_uid]
+                )
+
+        accepted = await nc_mcp_client.call_tool(
+            "nc_calendar_update_todo",
+            {
+                "calendar_name": calendar,
+                "todo_uid": parent_uids[0],
+                "summary": "MCP Parent A updated",
+                "etag": original[parent_uids[0]][1],
+            },
+        )
+        assert accepted.is_error is False, accepted.content[0].text
+    finally:
+        for uid in reversed(uids):
+            try:
+                await nc_client.calendar.delete_todo(calendar, uid)
+            except Exception:
+                logger.exception("Could not clean up todo %s", uid)
+
+
+async def test_empty_dtstart_with_empty_recurrence_rule_removes_both(
+    nc_mcp_client: ClientSession, nc_client: NextcloudClient, temporary_calendar: str
+):
+    created = await nc_client.calendar.create_todo(
+        temporary_calendar,
+        {
+            "summary": "Monthly",
+            "dtstart": "2026-08-01",
+            "due": "2026-08-01",
+            "recurrence_rule": "FREQ=MONTHLY",
+        },
+    )
+
+    result = await nc_mcp_client.call_tool(
+        "nc_calendar_update_todo",
+        {
+            "calendar_name": temporary_calendar,
+            "todo_uid": created["uid"],
+            "dtstart": "",
+            "recurrence_rule": "",
+        },
+    )
+
+    assert result.is_error is False
+    stored = await _stored_todo(nc_client, temporary_calendar, created["uid"])
+    assert "dtstart" not in stored
+    assert "recurrence_rule" not in stored
+    assert stored["due"] == "2026-08-01"

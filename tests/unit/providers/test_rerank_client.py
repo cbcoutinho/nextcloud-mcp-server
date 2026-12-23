@@ -10,7 +10,7 @@ import math
 
 import httpx2
 import pytest
-from hypothesis import given
+from hypothesis import event, example, given
 from hypothesis import strategies as st
 
 from nextcloud_mcp_server.providers.rerank import (
@@ -18,6 +18,7 @@ from nextcloud_mcp_server.providers.rerank import (
     RerankError,
     _parse_entry,
 )
+from tests.strategies import dictionaries_with_optional_keys, json_values
 
 pytestmark = pytest.mark.unit
 
@@ -217,6 +218,14 @@ class TestTimeoutBudget:
         assert seen[0].read == 30.0
 
 
+@st.composite
+def _seen_sets(draw) -> set[int]:
+    """Any subset of -2..7. One in/out flag per value rather than ``st.sets``,
+    so the number of draws is fixed and Hypothesis's mutations never outgrow
+    the example."""
+    return {i for i in range(-2, 8) if draw(st.booleans())}
+
+
 class TestResponseParsing:
     """`_parse` is the contract boundary — everything downstream trusts it."""
 
@@ -284,10 +293,10 @@ class TestResponseParsing:
 
     @given(
         st.integers(0, 5),
-        st.sets(st.integers(-2, 7)),
-        st.fixed_dictionaries(
+        _seen_sets(),
+        dictionaries_with_optional_keys(
             {},
-            optional={
+            {
                 "index": st.integers(-2, 7) | st.booleans() | st.text(max_size=2),
                 "relevance_score": st.floats()
                 | st.integers()
@@ -326,15 +335,37 @@ class TestResponseParsing:
                 math.isnan(score) and math.isnan(entry.score)
             )
 
-    @pytest.mark.parametrize(
-        "body",
-        [
-            {"results": "nope"},
-            {},
-            [],
-            "not-an-object",
-        ],
+    @given(
+        json_values
+        | st.fixed_dictionaries(
+            {
+                "results": st.lists(
+                    st.fixed_dictionaries(
+                        {
+                            "index": st.integers(-1, 6) | st.booleans(),
+                            "relevance_score": st.floats() | st.integers(),
+                        }
+                    )
+                    | json_values,
+                    max_size=6,
+                )
+            }
+        ),
+        st.integers(1, 5),
     )
-    def test_unusable_bodies_raise(self, body):
-        with pytest.raises(RerankError):
-            RerankClient._parse(body, 2)
+    @example({"results": "nope"}, 2)
+    @example({}, 2)
+    @example([], 2)
+    @example("not-an-object", 2)
+    def test_parse_raises_only_rerank_error(self, body, sent):
+        """Any body: a RerankError, or a non-empty ranking of valid, unique indices."""
+        try:
+            ranked = RerankClient._parse(body, sent)
+        except RerankError:
+            event("rejected")
+            return
+        event("ranked")
+        indices = [r.index for r in ranked]
+        assert indices
+        assert len(set(indices)) == len(indices)
+        assert all(0 <= i < sent for i in indices)

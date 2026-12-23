@@ -128,7 +128,11 @@ async def test_bulk_forwards_normalized_bounds(
         filters = calendar.bulk_update_events.call_args.args[0]
         assert filters == {
             key: value
-            for key, value in (("start_date", start), ("end_date", end))
+            for key, value in (
+                ("start_date", start),
+                ("end_date", end),
+                ("calendar_name", calendar_name),
+            )
             if value is not None
         }
 

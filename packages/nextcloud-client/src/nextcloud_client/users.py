@@ -91,6 +91,14 @@ class UsersClient(BaseNextcloudClient):
         )
         return UserDetails(**response.json()["ocs"]["data"])
 
+    async def get_current_user_groups(self) -> list[str]:
+        """The ids of the groups the authenticated user is in (OCS ``/cloud/user``,
+        as for the timezone below)."""
+        response = await self._make_request(
+            "GET", "/ocs/v2.php/cloud/user", headers=self._get_user_headers()
+        )
+        return list(response.json()["ocs"]["data"].get("groups") or [])
+
     async def get_current_user_timezone(self) -> str:
         """The authenticated user's ``core/timezone`` preference, or ``""``.
 

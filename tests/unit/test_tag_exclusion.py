@@ -12,13 +12,40 @@ from unittest.mock import AsyncMock, patch
 
 import anyio
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
+from mcp.server.mcpserver.exceptions import ToolError
 
 from nextcloud_mcp_server.config import _reload_config
 from nextcloud_mcp_server.server.tag_exclusion import (
+    FileAccessPolicy,
     _normalise_path,
+    configured_page_access_policy,
+    file_access_policy,
     get_excluded_file_paths,
     get_excluded_tag_names,
+    get_file_access_policy,
     is_path_excluded,
+)
+from tests.unit._collectives_policy_fakes import (
+    AI_OK_TAG,
+    COLLECTIVE_ID,
+    COLLECTIVE_PATH,
+    HOLIDAY_PLAN,
+    NO_AI_TAG,
+    ONBOARDING,
+    PROJECTS_DIR,
+    PROJECTS_README,
+    ROADMAP,
+    TE,
+    holiday_plan,
+    install_collectives,
+    no_system_tags,
+    not_found,
+    onboarding,
+    page,
+    projects,
+    set_tag_settings,
 )
 
 
@@ -34,6 +61,82 @@ class TestNormalisePath:
     @pytest.mark.unit
     def test_empty_string(self):
         assert _normalise_path("") == ""
+
+    @pytest.mark.unit
+    def test_keeps_dotdot_and_dot_prefixed_names(self):
+        # `..` is left for _reject_path_traversal; names that merely start
+        # with dots are ordinary names.
+        assert _normalise_path("a/../b") == "a/../b"
+        assert _normalise_path("./.hidden/..x/a..b") == ".hidden/..x/a..b"
+
+
+# Path segments as Nextcloud stores them: no slashes/backslashes, and not
+# the `.`/`..` special segments.
+_segment = st.text(
+    alphabet=st.characters(blacklist_characters="/\\", blacklist_categories=["Cs"]),
+    min_size=1,
+    max_size=8,
+).filter(lambda s: s not in (".", ".."))
+
+# Separators the URL layer collapses to a single `/` between segments.
+_separator = st.sampled_from(["/", "//", "\\", "/./", "\\.\\", "/.//", "\\/"])
+_prefix = st.sampled_from(["", "/", "./", ".\\", "\\", "//", "/./"])
+_suffix = st.sampled_from(["", "/", "//", "\\", "/."])
+
+
+@st.composite
+def _spellings(draw) -> tuple[str, str]:
+    """``(non_canonical_spelling, canonical_path)`` of the same file."""
+    n = draw(st.integers(min_value=1, max_value=5))
+    segments = [draw(_segment) for _ in range(n)]
+    canonical = "/".join(segments)
+    spelling = draw(_prefix)
+    for i, seg in enumerate(segments):
+        if i:
+            spelling += draw(_separator)
+        spelling += seg
+    spelling += draw(_suffix)
+    return spelling, canonical
+
+
+class TestNonCanonicalSpellings:
+    """GHSA-xg6j-v24f-jv8q: every spelling of an excluded path is excluded."""
+
+    @pytest.mark.unit
+    @given(_spellings())
+    @example(("./Private/x.txt", "Private/x.txt"))
+    @example((".//Private/x.txt", "Private/x.txt"))
+    @example(("/./Private/x.txt", "Private/x.txt"))
+    @example(("Public/./secret.txt", "Public/secret.txt"))
+    @example(("Public//secret.txt", "Public/secret.txt"))
+    @example(("\\Private\\x.txt", "Private/x.txt"))
+    @example((".\\Private\\x.txt", "Private/x.txt"))
+    def test_normalises_to_canonical(self, pair):
+        spelling, canonical = pair
+        assert _normalise_path(spelling) == canonical
+
+    @pytest.mark.unit
+    @given(_spellings())
+    def test_idempotent(self, pair):
+        once = _normalise_path(pair[0])
+        assert _normalise_path(once) == once
+
+    @pytest.mark.unit
+    @given(_spellings())
+    def test_excluded_file_spelling_is_excluded(self, pair):
+        spelling, canonical = pair
+        assert is_path_excluded(spelling, {canonical}) is True
+
+    @pytest.mark.unit
+    @given(_spellings(), _segment)
+    def test_descendant_spelling_of_excluded_dir_is_excluded(self, pair, child):
+        spelling, canonical = pair
+        assert is_path_excluded(f"{spelling}/./{child}", {canonical}) is True
+
+    @pytest.mark.unit
+    @pytest.mark.parametrize("name", [".hidden", "..hidden", "a..b"])
+    def test_dot_prefixed_names_not_falsely_excluded(self, name):
+        assert is_path_excluded(name, {"Private", "Public/secret.txt"}) is False
 
 
 class TestIsPathExcluded:
@@ -113,26 +216,47 @@ class TestGetExcludedFilePaths:
         webdav.get_tag_by_name.assert_not_called()
 
     @pytest.mark.unit
-    async def test_skips_unknown_tag(self, mocker):
+    async def test_skips_unknown_tag(self, mocker, caplog):
+        """A tag that cannot be found adds no paths, and logs a warning that
+        its files are not hidden, naming both causes: the tag does not
+        exist, or it is invisible to the non-admin account."""
         mocker.patch(
             "nextcloud_mcp_server.server.tag_exclusion.get_excluded_tag_names",
-            return_value=["does-not-exist"],
+            return_value=["no-such-tag"],
         )
         webdav = AsyncMock()
         webdav.get_tag_by_name = AsyncMock(return_value=None)
 
+        caplog.set_level(
+            logging.WARNING, logger="nextcloud_mcp_server.server.tag_exclusion"
+        )
         result = await get_excluded_file_paths(webdav)
 
         assert result == set()
-        webdav.get_tag_by_name.assert_awaited_once_with("does-not-exist")
+        webdav.get_tag_by_name.assert_awaited_once_with("no-such-tag")
         webdav.get_files_by_tag.assert_not_called()
 
+        records = [
+            r
+            for r in caplog.records
+            if r.name == "nextcloud_mcp_server.server.tag_exclusion"
+            and r.levelno == logging.WARNING
+        ]
+        assert len(records) == 1
+        message = records[0].getMessage()
+        assert "'no-such-tag'" in message
+        assert "not hidden" in message
+        assert "does not exist" in message
+        assert "typo" in message
+        assert "invisible" in message
+
     @pytest.mark.unit
-    async def test_skips_tag_with_missing_id(self, mocker):
+    async def test_skips_tag_with_missing_id(self, mocker, caplog):
         """If get_tag_by_name returns a dict with id=None (malformed
         PROPFIND response — <oc:systemtag> entry without <oc:id/>), skip
         the tag rather than dispatching <oc:systemtag>None</oc:systemtag>
-        to get_files_by_tag (PR #764 review round 4)."""
+        to get_files_by_tag (PR #764 review round 4), and warn that its
+        files are not hidden."""
         mocker.patch(
             "nextcloud_mcp_server.server.tag_exclusion.get_excluded_tag_names",
             return_value=["malformed"],
@@ -147,11 +271,53 @@ class TestGetExcludedFilePaths:
             }
         )
 
+        caplog.set_level(
+            logging.WARNING, logger="nextcloud_mcp_server.server.tag_exclusion"
+        )
         result = await get_excluded_file_paths(webdav)
 
         assert result == set()
         webdav.get_tag_by_name.assert_awaited_once_with("malformed")
         webdav.get_files_by_tag.assert_not_called()
+
+        records = [
+            r
+            for r in caplog.records
+            if r.name == "nextcloud_mcp_server.server.tag_exclusion"
+            and r.levelno == logging.WARNING
+        ]
+        assert len(records) == 1
+        message = records[0].getMessage()
+        assert "'malformed'" in message
+        assert "not hidden" in message
+
+    @pytest.mark.unit
+    async def test_unresolved_tag_does_not_block_valid_tag(self, mocker, caplog):
+        """One tag that cannot be found and one valid tag: the valid tag's
+        paths are still returned, and only the missing tag is warned about."""
+        mocker.patch(
+            "nextcloud_mcp_server.server.tag_exclusion.get_excluded_tag_names",
+            return_value=["no-such-tag", "secret"],
+        )
+        webdav = AsyncMock()
+        webdav.get_tag_by_name = AsyncMock(
+            side_effect=lambda name: (
+                None if name == "no-such-tag" else {"id": 11, "name": name}
+            )
+        )
+        webdav.get_files_by_tag = AsyncMock(
+            return_value=[{"path": "/Private/plan.txt", "is_directory": False}]
+        )
+
+        caplog.set_level(
+            logging.WARNING, logger="nextcloud_mcp_server.server.tag_exclusion"
+        )
+        result = await get_excluded_file_paths(webdav)
+
+        assert result == {"Private/plan.txt"}
+        webdav.get_files_by_tag.assert_awaited_once_with(11)
+        assert "'no-such-tag'" in caplog.text
+        assert "'secret'" not in caplog.text
 
     @pytest.mark.unit
     async def test_fail_open_when_tag_lookup_raises(self, mocker, caplog):
@@ -324,3 +490,196 @@ class TestGetExcludedFilePaths:
         }
         assert "Tag exclusion lookup failed" in caplog.text
         assert "broken" in caplog.text
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("allowed", [None, {"AI"}])
+@pytest.mark.parametrize(
+    ("path", "refused"),
+    [
+        ("AI/Proj", True),
+        ("./AI//Proj/", True),
+        ("AI", True),
+        ("/", True),
+        ("", True),
+        ("AI/Proj/Private", False),  # the excluded folder itself: check() refuses it
+        ("AI/Proj/Private/x.txt", False),
+        ("AI/Proj/notes.txt", False),
+        ("AI/Projects", False),
+    ],
+)
+def test_check_contents_refuses_only_folders_above_an_excluded_entry(
+    allowed, path, refused
+):
+    """With or without ALLOWED_TAGS, only a path strictly above an excluded
+    entry is refused, in any spelling."""
+    policy = FileAccessPolicy(excluded={"AI/Proj/Private"}, allowed=allowed)
+    if refused:
+        with pytest.raises(ToolError, match="contains a path tagged"):
+            policy.check_contents(path)
+    else:
+        policy.check_contents(path)
+
+
+# ── Collectives tags in the path policy (GHSA-595j-6r48-4344) ───────────
+
+
+class TestCollectivesTagsInPathPolicy:
+    """``file_access_policy`` adds the paths of Collectives-tagged pages.
+
+    A page is also a file under ``.Collectives/<collective>/``, so a page whose
+    Collectives tag has an excluded name must be refused by the path checks
+    the WebDAV tools use, not only by the Collectives tools.
+    """
+
+    pytestmark = pytest.mark.unit
+
+    async def test_excluded_collectives_tag_denies_the_page_file(self, mocker):
+        set_tag_settings(mocker, excluded="no-ai")
+        install_collectives(mocker, [onboarding([NO_AI_TAG]), holiday_plan([])])
+
+        policy = await get_file_access_policy(no_system_tags())
+
+        assert not policy.permits(ONBOARDING)
+        assert not policy.is_navigable(ONBOARDING)
+        with pytest.raises(ToolError, match="excluded tag"):
+            policy.check(ONBOARDING)
+        assert policy.permits(HOLIDAY_PLAN)
+        assert policy.is_navigable(HOLIDAY_PLAN)
+        policy.check(HOLIDAY_PLAN)
+
+    async def test_page_with_subpages_hides_its_folder(self, mocker):
+        set_tag_settings(mocker, excluded="no-ai")
+        install_collectives(mocker, [projects([NO_AI_TAG]), holiday_plan([])])
+
+        policy = await get_file_access_policy(no_system_tags())
+
+        assert PROJECTS_DIR in policy.excluded
+        assert not policy.permits(PROJECTS_README)
+        assert not policy.permits(ROADMAP)
+        assert policy.permits(HOLIDAY_PLAN)
+        with pytest.raises(ToolError, match="contains a path tagged"):
+            policy.check_contents(COLLECTIVE_PATH)
+
+    async def test_landing_page_covers_only_its_file(self, mocker):
+        set_tag_settings(mocker, excluded="no-ai")
+        landing = page(1, "Team Handbook", [NO_AI_TAG], file_name="Readme.md")
+        install_collectives(mocker, [landing, holiday_plan([])])
+
+        policy = await get_file_access_policy(no_system_tags())
+
+        assert not policy.permits(f"{COLLECTIVE_PATH}/Readme.md")
+        assert policy.permits(HOLIDAY_PLAN)
+
+    async def test_allowed_collectives_tag_admits_and_exclusion_wins(self, mocker):
+        set_tag_settings(mocker, excluded="no-ai", allowed="ai-ok")
+        install_collectives(
+            mocker,
+            [onboarding([AI_OK_TAG]), holiday_plan([AI_OK_TAG, NO_AI_TAG])],
+        )
+
+        policy = await get_file_access_policy(no_system_tags())
+
+        assert not policy.deny_all
+        assert policy.permits(ONBOARDING)
+        assert policy.is_navigable(COLLECTIVE_PATH)
+        assert not policy.permits(HOLIDAY_PLAN)
+        assert not policy.permits(f"{COLLECTIVE_PATH}/Untagged.md")
+
+    async def test_allowed_page_with_subpages_admits_its_folder(self, mocker):
+        set_tag_settings(mocker, allowed="ai-ok")
+        install_collectives(mocker, [projects([AI_OK_TAG])])
+
+        policy = await get_file_access_policy(no_system_tags())
+
+        assert policy.permits(ROADMAP)
+
+    async def test_no_setting_makes_no_collectives_request(self, mocker):
+        set_tag_settings(mocker)
+        fake = install_collectives(mocker, [onboarding([NO_AI_TAG])])
+        build = mocker.patch(f"{TE}._collectives_client", return_value=fake)
+        webdav = no_system_tags()
+
+        policy = await file_access_policy(webdav, set())
+
+        assert not policy.active
+        build.assert_not_called()
+        assert fake.mock_calls == []
+        assert webdav.mock_calls == []
+
+    async def test_page_builder_skips_the_enumeration(self, mocker):
+        set_tag_settings(mocker, excluded="no-ai")
+        fake = install_collectives(mocker, [onboarding([NO_AI_TAG])])
+
+        policy = await configured_page_access_policy(no_system_tags())
+
+        assert policy is not None and policy.permits(ONBOARDING)
+        assert fake.mock_calls == []
+
+    async def test_tag_list_fetched_only_for_tagged_pages(self, mocker):
+        set_tag_settings(mocker, excluded="no-ai")
+        fake = install_collectives(mocker, [holiday_plan([]), projects([])])
+
+        await get_file_access_policy(no_system_tags())
+
+        fake.get_pages.assert_awaited_once_with(COLLECTIVE_ID)
+        fake.get_tags.assert_not_called()
+
+    async def test_tag_list_fetched_once_per_collective(self, mocker):
+        set_tag_settings(mocker, excluded="no-ai")
+        fake = install_collectives(
+            mocker, [onboarding([NO_AI_TAG]), holiday_plan([AI_OK_TAG])]
+        )
+
+        policy = await get_file_access_policy(no_system_tags())
+
+        fake.get_tags.assert_awaited_once_with(COLLECTIVE_ID)
+        assert not policy.permits(ONBOARDING)
+        assert policy.permits(HOLIDAY_PLAN)
+
+    @pytest.mark.parametrize("failing", ["get_collectives", "get_pages", "get_tags"])
+    async def test_exclusion_only_lookup_failure_fails_open(
+        self, mocker, caplog, failing
+    ):
+        set_tag_settings(mocker, excluded="no-ai")
+        fake = install_collectives(mocker, [onboarding([NO_AI_TAG])])
+        getattr(fake, failing).side_effect = RuntimeError("boom")
+
+        with caplog.at_level(logging.WARNING, logger=TE):
+            policy = await get_file_access_policy(no_system_tags())
+
+        assert policy.permits(ONBOARDING)
+        assert not policy.deny_all
+        assert "will be visible" in caplog.text
+
+    @pytest.mark.parametrize("failing", ["get_collectives", "get_pages", "get_tags"])
+    async def test_allowlist_lookup_failure_denies_all(self, mocker, caplog, failing):
+        set_tag_settings(mocker, allowed="ai-ok")
+        fake = install_collectives(mocker, [onboarding([AI_OK_TAG])])
+        getattr(fake, failing).side_effect = RuntimeError("boom")
+
+        with caplog.at_level(logging.WARNING, logger=TE):
+            policy = await get_file_access_policy(no_system_tags())
+
+        assert policy.deny_all
+        assert not policy.permits(ONBOARDING)
+        assert "denying all file access" in caplog.text
+
+    @pytest.mark.parametrize(
+        ("excluded", "allowed"), [("no-ai", ""), ("no-ai", "ai-ok")]
+    )
+    async def test_missing_collectives_app_changes_nothing(
+        self, mocker, caplog, excluded, allowed
+    ):
+        set_tag_settings(mocker, excluded=excluded, allowed=allowed)
+        fake = install_collectives(mocker, [])
+        fake.get_collectives.side_effect = not_found()
+        webdav = no_system_tags()
+
+        with caplog.at_level(logging.WARNING, logger=TE):
+            policy = await get_file_access_policy(webdav)
+
+        assert not policy.deny_all
+        assert policy.excluded == set()
+        assert policy.allowed == (set() if allowed else None)
+        assert "collectives" not in caplog.text.lower()

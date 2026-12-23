@@ -1,11 +1,21 @@
 import logging
 import re
-from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, Final, List, Optional
 
 from httpx2 import HTTPStatusError, RequestError
 
-from .base import BaseNextcloudClient
+from .base import (
+    BaseNextcloudClient,
+    ServerErrorRetryBudget,
+    is_ambiguous_failure,
+)
+from .comments import (
+    COMMENT_MAX_LENGTH,
+    is_blank_comment,
+    measured_length,
+    split_message,
+)
 from .models.deck import (
     DeckACL,
     DeckAttachment,
@@ -20,6 +30,119 @@ from .models.deck import (
 from .ocs import OCS_REQUEST_HEADERS
 
 logger = logging.getLogger(__name__)
+
+
+# Ceiling on split comments. Ten comments is already a wall of text on a card;
+# past that the content wants to be a note or a file attachment, not an
+# activity-log entry.
+MAX_SPLIT_COMMENT_PARTS: Final[int] = 10
+
+# How many of the newest comments ``create_comment`` reads to check whether a
+# POST that failed ambiguously (500/502/504, read timeout, ...) was stored.
+COMMENT_LANDED_CHECK_LIMIT: Final[int] = 10
+
+# Allowance for clock skew between this process and Nextcloud when deciding
+# whether a matching comment is new enough to be the one just posted.
+COMMENT_LANDED_CLOCK_SKEW: Final[timedelta] = timedelta(seconds=60)
+
+
+class CommentTooLongToSplitError(ValueError):
+    """A comment would need more than ``MAX_SPLIT_COMMENT_PARTS`` parts.
+
+    Raised before anything is posted. ``parts_needed`` is the exact part count
+    when ``exact`` is true, otherwise a lower bound: a message whose size alone
+    rules a split out is never run through the splitter.
+    """
+
+    def __init__(self, length: int, parts_needed: int, *, exact: bool):
+        self.length = length
+        self.parts_needed = parts_needed
+        self.exact = exact
+        needed = str(parts_needed) if exact else f"at least {parts_needed}"
+        super().__init__(
+            f"Comment is {length} characters; splitting it into "
+            f"{COMMENT_MAX_LENGTH}-character comments would need {needed} parts, "
+            f"more than the {MAX_SPLIT_COMMENT_PARTS}-part limit"
+        )
+
+
+class PartialSplitCommentError(Exception):
+    """A split comment failed partway through; the earlier parts stay posted.
+
+    Each part's ``create_comment`` already retries transient failures in place
+    (503, connect errors, and -- after checking the comment did not land --
+    500/502/504 and timeouts), so this is raised only once that budget is
+    spent or the failure is not retryable.
+
+    No rollback is attempted: deleting the posted parts is itself a write that
+    can fail, and would destroy content someone may already have read. Resume
+    with ``DeckClient.create_split_comment(card_id, message,
+    resume_from=error.posted)``: it splits the same message again, skips the
+    posted parts and posts the rest as replies to ``posted[0]``, never
+    re-sending the whole message. On a resumed run ``posted`` lists every
+    posted part, the earlier ones included, and ``failed_part`` is the 1-based
+    number within the whole message. The HTTP error is chained as
+    ``__cause__``.
+    """
+
+    def __init__(
+        self,
+        *,
+        card_id: int,
+        posted: list[DeckComment],
+        failed_part: int,
+        total_parts: int,
+    ):
+        self.card_id = card_id
+        self.posted = posted
+        self.failed_part = failed_part
+        self.total_parts = total_parts
+        super().__init__(
+            f"Split comment on card {card_id} failed at part "
+            f"{failed_part}/{total_parts}; already posted comment ids: "
+            f"{[comment.id for comment in posted]}"
+        )
+
+
+def _reply_to_id(reply_to: Any) -> Optional[int]:
+    """The parent comment id from a ``DeckComment.replyTo`` value, if any."""
+    if reply_to is None:
+        return None
+    if isinstance(reply_to, dict):
+        reply_to = reply_to.get("id")
+    try:
+        return int(reply_to) if reply_to is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def split_comment(message: str) -> list[str]:
+    """Split a comment into the parts ``DeckClient.create_split_comment`` posts.
+
+    A message within ``COMMENT_MAX_LENGTH`` comes back unchanged (untrimmed;
+    Nextcloud trims it) as one part.
+    A longer one is cut on markdown heading, paragraph, line, sentence and word
+    boundaries (never inside an @-mention), and each part is prefixed
+    ``"(i/N) "``. Every part fits ``COMMENT_MAX_LENGTH`` as Nextcloud measures
+    it (see ``comments.measured_length``).
+
+    Raises:
+        ValueError: The message is blank.
+        CommentTooLongToSplitError: It needs more than
+            ``MAX_SPLIT_COMMENT_PARTS`` parts.
+    """
+    if is_blank_comment(message):
+        raise ValueError("Comment message must not be empty or whitespace-only")
+    length = measured_length(message)
+    # Ignoring boundaries and prefixes gives a lower bound on the part count,
+    # so an enormous paste is rejected without running the splitter over it.
+    min_parts = -(-length // COMMENT_MAX_LENGTH)
+    if min_parts > MAX_SPLIT_COMMENT_PARTS:
+        raise CommentTooLongToSplitError(length, min_parts, exact=False)
+    parts = split_message(message, max_length=COMMENT_MAX_LENGTH)
+    if len(parts) > MAX_SPLIT_COMMENT_PARTS:
+        raise CommentTooLongToSplitError(length, len(parts), exact=True)
+    return parts
 
 
 def _normalize_duedate(duedate: Optional[str]) -> Optional[str]:
@@ -138,13 +261,28 @@ class DeckClient(BaseNextcloudClient):
         color: Optional[str] = None,
         archived: Optional[bool] = None,
     ) -> None:
-        json_data = {}
-        if title is not None:
-            json_data["title"] = title
-        if color is not None:
-            json_data["color"] = color
-        if archived is not None:
-            json_data["archived"] = archived
+        """Update a board's title, colour and/or archived state.
+
+        Deck's board update replaces the whole board: ``title`` and ``color``
+        are required and ``archived`` defaults to ``false``. Fields left as
+        ``None`` are therefore read from the current board (one extra GET) so
+        that archiving keeps the title and colour, and renaming an archived
+        board keeps it archived. ``archived`` is always sent as a JSON boolean.
+
+        Raises:
+            ValueError: If ``title``, ``color`` and ``archived`` are all
+                ``None``. No request is sent in that case.
+        """
+        if title is None and color is None and archived is None:
+            raise ValueError(
+                "update_board needs at least one of title, color or archived"
+            )
+        if title is None or color is None or archived is None:
+            current = await self.get_board(board_id)
+            title = current.title if title is None else title
+            color = current.color if color is None else color
+            archived = current.archived if archived is None else archived
+        json_data = {"title": title, "color": color, "archived": bool(archived)}
         headers = self._get_deck_headers()
         await self._make_request(
             "PUT",
@@ -761,6 +899,7 @@ class DeckClient(BaseNextcloudClient):
             "GET",
             f"/apps/deck/api/v1.0/boards/{board_id}/stacks/{stack_id}/cards/{card_id}/attachments/{attachment_id}",
             params={"type": file_type},
+            max_response_bytes=None,  # Raw file content, not a listing.
         )
         return response.content
 
@@ -871,16 +1010,160 @@ class DeckClient(BaseNextcloudClient):
     async def create_comment(
         self, card_id: int, message: str, parent_id: Optional[int] = None
     ) -> DeckComment:
-        json_data = {"message": message}
+        """Post one comment, retrying transient failures without duplicating it.
+
+        A 503 or a connect error is retried like any other request. A failure
+        after which the comment may have been stored (500/502/504, a read or
+        write timeout, a protocol error) is not re-sent blindly: the newest
+        ``COMMENT_LANDED_CHECK_LIMIT`` comments are read first, and a comment
+        with the same trimmed message and parent, by the current user, created
+        since the first attempt (less ``COMMENT_LANDED_CLOCK_SKEW``) is returned
+        as the result. Otherwise the POST is sent again, within the same
+        attempt and deadline budget. If that check fails, the original error
+        is raised and nothing more is posted.
+        """
+        path = f"/ocs/v2.php/apps/deck/api/v1.0/cards/{card_id}/comments"
+        json_data: Dict[str, Any] = {"message": message}
         if parent_id is not None:
             json_data["parentId"] = parent_id
-        response = await self._make_request(
-            "POST",
-            f"/ocs/v2.php/apps/deck/api/v1.0/cards/{card_id}/comments",
-            json=json_data,
-            headers=self._OCS_HEADERS,
+        budget = ServerErrorRetryBudget(
+            operation=f"POST {self._resolve_url(path)}", app=self.app_name
         )
-        return DeckComment(**response.json()["ocs"]["data"])
+        started = datetime.now(timezone.utc)
+        while True:
+            try:
+                response = await self._make_request(
+                    "POST",
+                    path,
+                    json=json_data,
+                    headers=self._OCS_HEADERS,
+                    retry_budget=budget,
+                )
+            except (HTTPStatusError, RequestError) as e:
+                if not is_ambiguous_failure(e):
+                    raise
+                try:
+                    landed = await self._find_landed_comment(
+                        card_id, message, parent_id, started
+                    )
+                except (HTTPStatusError, RequestError) as check_error:
+                    logger.warning(
+                        "Could not check whether a failed comment POST on card "
+                        "%s was stored: %s",
+                        card_id,
+                        check_error,
+                    )
+                    raise e
+                if landed is not None:
+                    logger.info(
+                        "Comment POST on card %s failed but was stored as %s",
+                        card_id,
+                        landed.id,
+                    )
+                    return landed
+                await budget.wait_or_raise(e)
+                continue
+            return DeckComment(**response.json()["ocs"]["data"])
+
+    async def _find_landed_comment(
+        self,
+        card_id: int,
+        message: str,
+        parent_id: Optional[int],
+        started: datetime,
+    ) -> Optional[DeckComment]:
+        """The newest comment matching a POST that may have been stored, if any."""
+        comments = await self.get_comments(card_id, limit=COMMENT_LANDED_CHECK_LIMIT)
+        actors = {self.username, self._principal_or_username()}
+        not_before = started - COMMENT_LANDED_CLOCK_SKEW
+        expected = message.strip()
+        for comment in comments:
+            created = comment.creationDateTime
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            if (
+                comment.message.strip() == expected
+                and _reply_to_id(comment.replyTo) == parent_id
+                and comment.actorId in actors
+                and created >= not_before
+            ):
+                return comment
+        return None
+
+    async def create_split_comment(
+        self,
+        card_id: int,
+        message: str,
+        parent_id: Optional[int] = None,
+        *,
+        resume_from: Optional[list[DeckComment]] = None,
+    ) -> list[DeckComment]:
+        """Post ``message`` as one comment, or as a thread if it is too long.
+
+        The parts come from ``split_comment``. Part 1 replies to ``parent_id``
+        (if given) and parts 2..N reply to part 1, so the card shows one thread.
+        Everything checkable is checked before the first write.
+
+        Each part goes through ``create_comment``, which retries a transient
+        failure in place (see there), so a part that fails once is re-posted
+        without re-posting the earlier parts, and later parts still reply to
+        part 1.
+
+        ``resume_from`` continues a run that raised ``PartialSplitCommentError``
+        (pass its ``posted``): the message is split again (deterministically),
+        the first ``len(resume_from)`` parts are skipped, and the rest are
+        posted as replies to ``resume_from[0]``. ``parent_id`` is then unused.
+
+        Returns:
+            The posted comments in order; ``[0]`` is part 1. With
+            ``resume_from``, it is followed by the newly posted parts.
+
+        Raises:
+            ValueError: The message is blank, or ``resume_from`` is empty or
+                holds as many parts as the message has, or more. Nothing was
+                posted.
+            CommentTooLongToSplitError: It needs more than
+                ``MAX_SPLIT_COMMENT_PARTS`` parts. Nothing was posted.
+            PartialSplitCommentError: A part failed with an HTTP or transport
+                error once its retries were spent. Its ``posted`` lists every
+                part that was posted, earlier resumed ones included (empty if
+                part 1 failed), and ``failed_part`` counts from 1 within the
+                whole message. Any other error (e.g. an unparseable
+                response) propagates as-is: the failing part may then have been
+                created, so it cannot honestly be reported as not posted.
+        """
+        parts = split_comment(message)
+        if resume_from is not None:
+            if not resume_from:
+                raise ValueError("resume_from is empty; omit it to post from part 1")
+            if len(resume_from) >= len(parts):
+                raise ValueError(
+                    f"resume_from holds {len(resume_from)} part(s) but the message "
+                    f"splits into {len(parts)}; nothing is left to post"
+                )
+        posted: list[DeckComment] = list(resume_from or [])
+        start = len(posted)
+        for index, part in enumerate(parts[start:], start + 1):
+            reply_to = parent_id if index == 1 else posted[0].id
+            try:
+                posted.append(
+                    await self.create_comment(card_id, part, parent_id=reply_to)
+                )
+            except (HTTPStatusError, RequestError) as e:
+                raise PartialSplitCommentError(
+                    card_id=card_id,
+                    posted=list(posted),
+                    failed_part=index,
+                    total_parts=len(parts),
+                ) from e
+        if len(posted) > 1:
+            logger.info(
+                "Split a %d-character comment into %d parts on card %s",
+                measured_length(message),
+                len(posted),
+                card_id,
+            )
+        return posted
 
     async def update_comment(
         self, card_id: int, comment_id: int, message: str

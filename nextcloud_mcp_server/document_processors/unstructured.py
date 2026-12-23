@@ -8,6 +8,9 @@ from typing import Any, Optional
 
 import anyio
 import httpx2
+from nextcloud_client.log_safety import sanitize_url
+
+from nextcloud_mcp_server.user_agent import service_httpx_client
 
 from .base import DocumentProcessor, ProcessingResult, ProcessorError
 
@@ -69,7 +72,7 @@ class UnstructuredProcessor(DocumentProcessor):
 
         logger.info(
             "Initialized UnstructuredProcessor: %s, strategy=%s, languages=%s, progress_interval=%ss",
-            api_url,
+            sanitize_url(api_url),
             default_strategy,
             self.default_languages,
             progress_interval,
@@ -173,7 +176,7 @@ class UnstructuredProcessor(DocumentProcessor):
         )
 
         try:
-            async with httpx2.AsyncClient(timeout=self.timeout) as client:
+            async with service_httpx_client(timeout=self.timeout) as client:
                 response = await client.post(
                     f"{self.api_url}/general/v0/general",
                     files=files,
@@ -309,7 +312,7 @@ class UnstructuredProcessor(DocumentProcessor):
             True if API is healthy, False otherwise
         """
         try:
-            async with httpx2.AsyncClient(timeout=5) as client:
+            async with service_httpx_client(timeout=5) as client:
                 response = await client.get(f"{self.api_url}/healthcheck")
                 return response.status_code == 200
         except Exception as e:

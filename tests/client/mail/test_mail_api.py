@@ -23,14 +23,27 @@ the GreenMail integration suite.
 """
 
 import base64
+import json
 import logging
+import string
+from datetime import UTC, datetime
 from typing import Any
 
 import httpx2
 import pytest
-from nextcloud_client.mail import MailClient
+from hypothesis import example, given
+from hypothesis import strategies as st
+from nextcloud_client.http import nextcloud_httpx_client
+from nextcloud_client.mail import (
+    InvalidSearchFilter,
+    MailboxNotCachedError,
+    MailClient,
+    normalize_date_bounds,
+)
+from nextcloud_client.mail import _ocs_response as _unwrap_ocs
 
 from tests.client.conftest import create_mock_response
+from tests.strategies import comparable_json_values, json_values
 
 logger = logging.getLogger(__name__)
 
@@ -160,6 +173,59 @@ async def test_list_messages_builds_params(mocker):
     assert kwargs["params"]["view"] == "threaded"
 
 
+@st.composite
+def iso_bounds(draw):
+    """An ISO datetime in any offset, paired with its Unix seconds."""
+    moment = draw(
+        st.datetimes(
+            min_value=datetime(1971, 1, 1),
+            max_value=datetime(2100, 1, 1),
+            timezones=st.none() | st.timezones(),
+        )
+    ).replace(microsecond=0)
+    aware = moment if moment.tzinfo else moment.replace(tzinfo=UTC)
+    return moment.isoformat(), str(int(aware.timestamp()))
+
+
+@given(iso_bounds(), st.sampled_from(["start", "end"]))
+def test_normalize_date_bounds_converts_iso_datetimes(bound, token):
+    """GH #1876: Mail binds start:/end: as integers, so ISO must become epoch."""
+    iso, epoch = bound
+    assert normalize_date_bounds(f"is:unread {token}:{iso} from:alice") == (
+        f"is:unread {token}:{epoch} from:alice"
+    )
+
+
+@pytest.mark.parametrize(
+    ("given_filter", "expected"),
+    [
+        ("start:1793491200 end:1794268800", "start:1793491200 end:1794268800"),
+        ("start:2026-11-01", "start:1793491200"),
+        ("end:2026-11-01", "end:1793577599"),  # bare end date includes the day
+        ("start:2026-11-01T00:00:00Z", "start:1793491200"),
+        ("subject:restart:now from:x", "subject:restart:now from:x"),
+    ],
+)
+def test_normalize_date_bounds_examples(given_filter, expected):
+    assert normalize_date_bounds(given_filter) == expected
+
+
+@pytest.mark.parametrize("value", ["yesterday", "٣"])  # Arabic-Indic 3
+def test_normalize_date_bounds_rejects_garbage(value):
+    with pytest.raises(InvalidSearchFilter, match="start: expects"):
+        normalize_date_bounds(f"start:{value}")
+
+
+async def test_list_messages_sends_epoch_for_iso_bounds(mocker):
+    mock_make_request = mocker.patch.object(
+        MailClient, "_make_request", return_value=create_mock_response(json_data=[])
+    )
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    await client.list_messages(10, search_filter="start:2026-11-01")
+
+    assert mock_make_request.call_args.kwargs["params"]["filter"] == "start:1793491200"
+
+
 async def test_list_messages_omits_optional_params(mocker):
     """Optional params are omitted when not supplied; mailboxId/limit always present."""
     mock_response = create_mock_response(json_data=[])
@@ -253,6 +319,121 @@ async def test_sync_mailbox_stops_after_max_rounds(mocker):
     client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
     await client.sync_mailbox(2, max_rounds=3)
     assert mock_make_request.call_count == 3
+
+
+async def test_list_messages_can_leave_the_initial_sync_to_the_caller(mocker):
+    """sync_if_uncached=False raises instead of syncing, so the caller can run
+    the initial sync under its own time budget."""
+    mock_make_request = mocker.patch.object(
+        MailClient, "_make_request", side_effect=_http_error(400, _NOT_CACHED_BODY)
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    with pytest.raises(MailboxNotCachedError) as exc_info:
+        await client.list_messages(2, sync_if_uncached=False)
+
+    assert exc_info.value.mailbox_id == 2
+    assert mock_make_request.call_count == 1
+
+
+async def test_sync_mailbox_reports_completion(mocker):
+    mocker.patch.object(
+        MailClient,
+        "_make_request",
+        side_effect=[
+            create_mock_response(status_code=202, json_data={}),
+            create_mock_response(status_code=200, json_data={}),
+        ],
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    assert await client.sync_mailbox(2) is True
+
+
+async def test_sync_mailbox_bounds_each_round_by_the_deadline(mocker):
+    """With a deadline, every round waits at most for what is left of it, and
+    a timeout ends the sync as incomplete instead of raising."""
+    mock_make_request = mocker.patch.object(
+        MailClient,
+        "_make_request",
+        side_effect=[
+            create_mock_response(status_code=202, json_data={}),
+            httpx2.ReadTimeout("slow"),
+        ],
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    assert await client.sync_mailbox(2, deadline=5.0) is False
+
+    timeouts = [c.kwargs["timeout"] for c in mock_make_request.call_args_list]
+    assert len(timeouts) == 2
+    assert all(0 < t <= 5.0 for t in timeouts)
+    assert timeouts[1] <= timeouts[0]
+
+
+async def test_sync_mailbox_starts_no_round_after_the_deadline(mocker):
+    mock_make_request = mocker.patch.object(MailClient, "_make_request")
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    assert await client.sync_mailbox(2, deadline=0) is False
+    mock_make_request.assert_not_called()
+
+
+async def test_sync_mailbox_without_deadline_raises_timeouts(mocker):
+    """Without a deadline the old behaviour stays: a timeout is an error."""
+    mocker.patch.object(
+        MailClient, "_make_request", side_effect=httpx2.ReadTimeout("slow")
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    with pytest.raises(httpx2.TimeoutException):
+        await client.sync_mailbox(2)
+
+
+async def test_sync_mailbox_changes_sends_what_the_web_ui_sends(mocker):
+    """An incremental sync (init=false) with the ids of the known messages,
+    so Mail can also drop the ones that vanished."""
+    mock_make_request = mocker.patch.object(
+        MailClient,
+        "_make_request",
+        return_value=create_mock_response(json_data={"newMessages": []}),
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    result = await client.sync_mailbox_changes(16, [7, 9], deadline=5.0)
+
+    assert result == "synced"
+    call = mock_make_request.call_args
+    assert call.args == ("POST", "/apps/mail/api/mailboxes/16/sync")
+    assert call.kwargs["json"] == {"ids": [7, 9], "init": False}
+    assert call.kwargs["timeout"] == 5.0
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (httpx2.ReadTimeout("slow"), "timed_out"),
+        # MailboxLockedException: another sync holds the mailbox.
+        (_http_error(409), "busy"),
+        # MailboxNotCachedException on the sync route.
+        (_http_error(428), "not_cached"),
+    ],
+)
+async def test_sync_mailbox_changes_reports_why_it_did_not_sync(
+    mocker, error, expected
+):
+    mocker.patch.object(MailClient, "_make_request", side_effect=error)
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    assert await client.sync_mailbox_changes(16, [], deadline=5.0) == expected
+
+
+async def test_sync_mailbox_changes_raises_other_failures(mocker):
+    mocker.patch.object(MailClient, "_make_request", side_effect=_http_error(403))
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    with pytest.raises(httpx2.HTTPStatusError):
+        await client.sync_mailbox_changes(16, [], deadline=5.0)
 
 
 async def test_get_message_unwraps_full_message(mocker):
@@ -893,3 +1074,134 @@ async def test_save_draft_reports_the_move_error_when_cleanup_also_fails(
 
     assert exc_info.value is move_error
     assert "Could not discard staged mail draft 42" in caplog.text
+
+
+# ── Response parsing properties ─────────────────────────────────────────
+
+
+def _raw(content: bytes, headers: dict | None = None) -> httpx2.Response:
+    return httpx2.Response(
+        200,
+        content=content,
+        headers=headers,
+        request=httpx2.Request("GET", "https://nc.example.com/ocs"),
+    )
+
+
+_ocs_envelopes = st.fixed_dictionaries(
+    {
+        "ocs": st.fixed_dictionaries(
+            {}, optional={"meta": json_values, "data": json_values}
+        )
+        | json_values
+    }
+)
+
+
+@given(st.binary() | (json_values | _ocs_envelopes).map(json.dumps).map(str.encode))
+@example(b"<html>not found</html>")
+@example(b'{"ocs": {"meta": {"statuscode": Infinity}}}')
+def test_ocs_body_raises_only_the_documented_errors(content):
+    """Whatever a misbehaving server sends, callers see RequestError (not OCS)
+    or HTTPStatusError (OCS said no), never a KeyError or TypeError."""
+    try:
+        _unwrap_ocs(_raw(content))
+    except (httpx2.RequestError, httpx2.HTTPStatusError):
+        pass
+
+
+@st.composite
+def ocs_outcomes(draw):
+    """``(statuscode as sent, the HTTP status a failure is raised with or None)``.
+
+    A missing or falsy statuscode is success; below 400 is success (mail's own
+    rule, looser than the shared ``is_success``); 400 and above raise.
+    """
+    if draw(st.booleans()):
+        return draw(st.sampled_from([None, 0, "", 100, 200])), None
+    if draw(st.booleans()):
+        return draw(st.integers(1, 399)), None
+    code = draw(st.integers(400, 599))
+    return draw(st.sampled_from([code, str(code)])), code
+
+
+@given(ocs_outcomes(), comparable_json_values, st.text())
+def test_ocs_envelope_yields_its_data_or_raises_its_code(outcome, data, message):
+    statuscode, failure = outcome
+    body = {"ocs": {"meta": {"statuscode": statuscode, "message": message}}}
+    body["ocs"]["data"] = data
+    response = _raw(json.dumps(body).encode())
+    if failure is None:
+        assert _unwrap_ocs(response) == data
+        return
+    with pytest.raises(httpx2.HTTPStatusError) as excinfo:
+        _unwrap_ocs(response)
+    assert excinfo.value.response.status_code == failure
+
+
+#: Filenames that survive a quoted-string Content-Disposition unchanged.
+_filenames = st.text(
+    st.characters(min_codepoint=0x20, max_codepoint=0x7E, exclude_characters='"\\'),
+    min_size=1,
+    max_size=30,
+).filter(lambda name: name.strip() == name)
+
+
+#: ``[a-z]{1,10}/[a-z0-9.+-]{1,15}``, built from two texts rather than
+#: ``st.from_regex``, which draws per character and so overran often enough
+#: under Hypothesis's mutations to discard about a fifth of the examples.
+_mimes = st.builds(
+    "{}/{}".format,
+    st.text(string.ascii_lowercase, min_size=1, max_size=10),
+    st.text(string.ascii_lowercase + string.digits + ".+-", min_size=1, max_size=15),
+)
+
+
+@given(
+    _filenames,
+    _mimes,
+    st.sampled_from(["", "; charset=binary", ";name=x"]),
+    st.binary(max_size=64),
+)
+async def test_attachment_reads_its_bytes_mime_and_filename(
+    filename, mime, params, content
+):
+    response = _raw(
+        content,
+        headers={
+            "content-type": mime + params,
+            "content-disposition": f'attachment; filename="{filename}"',
+        },
+    )
+    async with nextcloud_httpx_client(
+        base_url="https://nc.example.com",
+        transport=httpx2.MockTransport(lambda request: response),
+    ) as http:
+        result = await MailClient(http, "testuser").download_attachment(7, "1.2")
+    assert result == (content, mime, filename)
+
+
+#: Dispositions that reach the filename decoding (quoted, RFC 2231 and its
+#: continuations), with an arbitrary value; bare text almost never does.
+_dispositions = st.tuples(
+    st.sampled_from(
+        [
+            'attachment; filename="',
+            "attachment; filename=",
+            "attachment; filename*=",
+            "inline; filename*=UTF-8''",
+            "attachment; filename*0*=",
+        ]
+    ),
+    st.text(),
+).map("".join)
+
+
+@given(st.none() | _dispositions | st.text())
+@example("attachment; filename*=UTF-8''%E2%82%AC.txt")
+@example("attachment; filename*=bogus''%ZZ")
+def test_any_disposition_yields_a_filename_or_none(header):
+    """Content-Disposition is server-controlled; a malformed one costs the real
+    filename (the caller synthesises one), never the download."""
+    name = MailClient._filename_from_disposition(header)
+    assert name is None or isinstance(name, str)

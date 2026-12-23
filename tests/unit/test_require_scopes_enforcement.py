@@ -153,14 +153,14 @@ async def test_offline_access_allows_token_carrying_nextcloud_scopes():
 
 # ---------------------------------------------------------------------------
 # check_scopes — the same latent bug lived here, keyed on an always-None
-# getattr. It has no call sites today, so these are its only guard.
+# getattr. The stored-scope layer is tested in test_scope_authorization_stored.py.
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.unit
 async def test_check_scopes_reports_missing_scope():
     with _settings(), _authenticated_with(["notes.read"]):
-        has_all, missing = check_scopes(_make_ctx(), "notes.write")
+        has_all, missing = await check_scopes(_make_ctx(), "notes.write")
 
     assert has_all is False
     assert missing == {"notes.write"}
@@ -169,7 +169,7 @@ async def test_check_scopes_reports_missing_scope():
 @pytest.mark.unit
 async def test_check_scopes_passes_when_covered():
     with _settings(), _authenticated_with(["notes.read", "notes.write"]):
-        has_all, missing = check_scopes(_make_ctx(), "notes.write")
+        has_all, missing = await check_scopes(_make_ctx(), "notes.write")
 
     assert has_all is True
     assert missing == set()
@@ -184,7 +184,7 @@ async def test_check_scopes_denies_verified_token_carrying_no_scopes():
     through a real OAuth token that legitimately carried none.
     """
     with _settings(), _authenticated_with([]):
-        has_all, missing = check_scopes(_make_ctx(), "notes.write")
+        has_all, missing = await check_scopes(_make_ctx(), "notes.write")
 
     assert has_all is False
     assert missing == {"notes.write"}
@@ -193,7 +193,7 @@ async def test_check_scopes_denies_verified_token_carrying_no_scopes():
 @pytest.mark.unit
 async def test_check_scopes_allows_basicauth_without_token():
     with _settings():
-        has_all, missing = check_scopes(_make_ctx(), "notes.write")
+        has_all, missing = await check_scopes(_make_ctx(), "notes.write")
 
     assert has_all is True
     assert missing == set()
@@ -208,7 +208,7 @@ async def test_check_scopes_oauth_mode_without_token_fails_closed():
     wire it up.
     """
     with _settings(login_flow=True):
-        has_all, missing = check_scopes(_make_ctx(), "notes.write")
+        has_all, missing = await check_scopes(_make_ctx(), "notes.write")
 
     assert has_all is False
     assert missing == {"notes.write"}

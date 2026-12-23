@@ -1,16 +1,20 @@
 """Unit tests for the OCR tier processor + backend selection."""
 
+import html
 from types import SimpleNamespace
 from typing import Any
 
 import anyio
 import httpx2
 import pytest
+from hypothesis import event, example, given
+from hypothesis import strategies as st
 
 from nextcloud_mcp_server.document_processors import ocr
 from nextcloud_mcp_server.document_processors.base import ProcessorError
 from nextcloud_mcp_server.providers.gateway_batch import BatchPollResult
 from nextcloud_mcp_server.vector import batch_ocr_store as _bos
+from tests.strategies import json_values
 
 pytestmark = pytest.mark.unit
 
@@ -27,6 +31,7 @@ def _settings(**kw) -> Any:  # a Settings stand-in (only the read fields matter)
         embedding_gateway_client_secret=None,
         embedding_gateway_token_url=None,
         embedding_gateway_scope=None,
+        embedding_gateway_token_file=None,
         mistral_api_key=None,
         mistral_base_url=None,
         docling_api_url=None,
@@ -187,19 +192,65 @@ def test_normalize_bbox_shape_and_range():
     assert ocr._normalize_bbox([0.4, 0.5, 0.3, 0.6]) is None  # x1 < x0
 
 
-@pytest.mark.parametrize(
-    "html, expected",
-    [
-        ("<h1>Heading</h1>", "Heading"),
-        ("<p>Total due: 42.00 USD</p>", "Total due: 42.00 USD"),
-        ("<p>a <b>bold</b> word</p>", "a bold word"),  # nested tags stripped
-        ("AT&amp;T &lt;x&gt;", "AT&T <x>"),  # entities unescaped
-        ("  <p>  trim  </p>  ", "trim"),  # outer whitespace stripped
-        ("", ""),
-    ],
-)
-def test_strip_html(html, expected):
-    assert ocr._strip_html(html) == expected
+_unit = st.floats(0, 1) | st.sampled_from([0, 1])
+
+
+@st.composite
+def normalized_bboxes(draw):
+    """A well-formed gateway bbox: ints or floats in [0, 1], positive area."""
+    x0, x1 = sorted(draw(st.lists(_unit, min_size=2, max_size=2, unique=True)))
+    y0, y1 = sorted(draw(st.lists(_unit, min_size=2, max_size=2, unique=True)))
+    container = draw(st.sampled_from([list, tuple]))
+    return container([x0, y0, x1, y1])
+
+
+@given(normalized_bboxes())
+def test_normalized_bbox_round_trips(raw):
+    assert ocr._normalize_bbox(raw) == [float(v) for v in raw]
+
+
+# Booleans on purpose: float(True) is in range, so only the bool check drops them.
+_coord = st.floats() | st.integers() | st.booleans() | st.text(max_size=2)
+
+
+@given(json_values | st.lists(_coord, min_size=4, max_size=4) | normalized_bboxes())
+@example([0.1, 0.2, 0.3, float("nan")])
+def test_normalize_bbox_yields_a_valid_box_or_none(raw):
+    """Never raises; a result is a positive-area box in [0, 1] that normalizes
+    to itself, so a stored bbox survives being read back through it."""
+    out = ocr._normalize_bbox(raw)
+    event(f"bbox kept: {out is not None}")
+    if out is None:
+        return
+    x0, y0, x1, y1 = out
+    assert all(type(v) is float and 0.0 <= v <= 1.0 for v in out)
+    assert x0 < x1 and y0 < y1
+    assert ocr._normalize_bbox(out) == out
+
+
+_tags = st.from_regex(r'</?[a-z][a-z0-9]{0,4}( [a-z]+="[^"<>]*")?>', fullmatch=True)
+
+
+@st.composite
+def block_html(draw) -> tuple[str, str]:
+    """A block's text, escaped and with tags dropped anywhere, as surya emits it."""
+    text = draw(st.text(st.characters(codec="utf-8"), max_size=30))
+    escaped = html.escape(text)
+    cuts = sorted(draw(st.lists(st.integers(0, len(escaped)), max_size=4)))
+    pieces = [escaped[i:j] for i, j in zip([0, *cuts], [*cuts, len(escaped)])]
+    marked = "".join(p + draw(_tags) for p in pieces[:-1]) + pieces[-1]
+    pad = st.text(" \n\t", max_size=3)
+    return draw(pad) + marked + draw(pad), text.strip()
+
+
+@given(block_html())
+@example(("<h1>Heading</h1>", "Heading"))
+@example(("<p>a <b>bold</b> word</p>", "a bold word"))
+@example(("AT&amp;T &lt;x&gt;", "AT&T <x>"))
+@example(("  <p>  trim  </p>  ", "trim"))
+def test_strip_html(case):
+    raw, expected = case
+    assert ocr._strip_html(raw) == expected
 
 
 def test_pages_to_text_drops_unnormalized_block_bbox():
@@ -590,22 +641,101 @@ async def test_mistral_backend_applies_timeout(mocker, monkeypatch):
         await backend.ocr(b"%PDF-1.7", "application/pdf")
 
 
-# --- batch mode (Deck #332) --------------------------------------------------
+@pytest.mark.parametrize(
+    ("mime", "kind"),
+    [
+        ("application/pdf", "document_url"),
+        ("image/png", "image_url"),
+        ("image/jpeg", "image_url"),
+        ("image/webp", "image_url"),
+    ],
+)
+async def test_mistral_backend_sends_images_as_image_url(
+    mocker, monkeypatch, mime, kind
+):
+    """Mistral OCR takes images as ``image_url`` chunks, PDFs as ``document_url``
+    (#1882); the data URL carries the real MIME type either way."""
+    monkeypatch.setattr(ocr, "get_settings", lambda: _settings())
+    backend = ocr._MistralOcrBackend.__new__(ocr._MistralOcrBackend)
+    backend._model = "mistral-ocr-latest"
+    backend._client = mocker.MagicMock()
+    backend._client.ocr.process_async = mocker.AsyncMock(
+        return_value=SimpleNamespace(pages=[SimpleNamespace(index=0, markdown="hi")])
+    )
+
+    text, _, _ = await backend.ocr(b"bytes", mime)
+
+    assert text == "hi"
+    document = backend._client.ocr.process_async.call_args.kwargs["document"]
+    assert document == {"type": kind, kind: f"data:{mime};base64,Ynl0ZXM="}
 
 
 @pytest.mark.parametrize(
-    "options",
+    ("ocr_enabled", "ocr_images", "images_claimed"),
     [
-        None,
-        {},
-        {"doc_id": "d", "doc_type": "file"},  # missing user_id
-        {"user_id": "u", "doc_type": "file"},  # missing doc_id
-        {"user_id": "u", "doc_id": "d"},  # missing doc_type
-        {"user_id": "u", "doc_id": "d", "doc_type": ""},  # empty doc_type
+        (False, False, False),
+        (True, False, False),
+        (False, True, False),
+        (True, True, True),
     ],
 )
-def test_batch_identity_returns_none_without_full_identity(options):
-    assert ocr._batch_identity(options) is None
+def test_supported_mime_types_claims_images_only_when_opted_in(
+    monkeypatch, ocr_enabled, ocr_images, images_claimed
+):
+    """Images are claimed only with both DOCUMENT_OCR_ENABLED and
+    DOCUMENT_OCR_IMAGES, read per call; PDFs always."""
+    monkeypatch.setattr(
+        ocr,
+        "get_settings",
+        lambda: _settings(
+            document_ocr_enabled=ocr_enabled, document_ocr_images=ocr_images
+        ),
+    )
+    processor = ocr.OcrProcessor()
+    expected = {"application/pdf"}
+    if images_claimed:
+        expected |= {"image/png", "image/jpeg", "image/webp"}
+    assert processor.supported_mime_types == expected
+    assert processor.supports("image/png; charset=binary") is images_claimed
+    assert processor.supports("image/gif") is False
+
+
+# --- batch mode (Deck #332) --------------------------------------------------
+
+
+_IDENTITY_KEYS = ("user_id", "doc_id", "doc_type")
+_present = st.one_of(st.text(min_size=1, max_size=5), st.integers(min_value=1))
+_absent = st.sampled_from(["missing", None, "", 0])
+
+
+@st.composite
+def batch_options(draw) -> tuple[dict[str, Any] | None, tuple | None]:
+    """Processor options and the identity they carry (``None``: not all of it)."""
+    complete = draw(st.booleans())
+    event("complete" if complete else "incomplete")
+    # One key short is the case that pins each condition on its own.
+    missing = set() if complete else {draw(st.sampled_from(_IDENTITY_KEYS))}
+    options: dict[str, Any] = {}
+    for key in _IDENTITY_KEYS:
+        value = draw(_absent if key in missing else _present)
+        if value != "missing":
+            options[key] = value
+    etag = draw(st.one_of(_absent, st.text(max_size=5)))
+    if etag != "missing":
+        options["etag"] = etag
+    if not complete:
+        return draw(st.sampled_from([options, None])), None
+    expected = tuple(str(options[k]) for k in _IDENTITY_KEYS)
+    return options, (*expected, str(options.get("etag") or ""))
+
+
+@given(batch_options())
+@example(({"doc_id": "d", "doc_type": "file"}, None))  # missing user_id
+@example(({"user_id": "u", "doc_id": "d", "doc_type": ""}, None))  # empty doc_type
+def test_batch_identity_needs_all_three_keys(case):
+    """No identity without user_id, doc_id and doc_type; etag defaults to ""."""
+    options, expected = case
+    assert ocr._batch_identity(options) == expected
 
 
 def test_batch_identity_extracts_tuple_and_defaults_etag():

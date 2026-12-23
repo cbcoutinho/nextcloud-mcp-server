@@ -15,11 +15,13 @@ pytestmark = pytest.mark.unit
 def client(mocker):
     client = CalendarClient("https://cloud.example.org", "alice")
     mocker.patch.object(client, "_ensure_calendar_home", return_value=None)
+    # Calendar names are resolved against the listing before a calendar is built.
+    mocker.patch.object(client, "list_calendars", return_value=[{"name": "1"}])
     return client
 
 
 async def test_report_serializes_local_bounds_as_utc(client, mocker) -> None:
-    calendar = client._get_calendar("1")
+    calendar = await client._get_calendar("1")
     report = mocker.patch.object(
         client._dav_client,
         "report",

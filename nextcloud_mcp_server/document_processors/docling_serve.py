@@ -32,6 +32,9 @@ from typing import Any
 
 import anyio
 import httpx2
+from nextcloud_client.log_safety import sanitize_url
+
+from nextcloud_mcp_server.user_agent import service_httpx_client
 
 from .base import DocumentProcessor, ProcessingResult, ProcessorError
 
@@ -166,7 +169,7 @@ async def convert_file(
 
     url = f"{api_url.rstrip('/')}/v1/convert/file"
     try:
-        async with httpx2.AsyncClient(
+        async with service_httpx_client(
             timeout=httpx2.Timeout(timeout, connect=_CONNECT_TIMEOUT_SECONDS)
         ) as client:
             response = await client.post(url, files=files, data=data)
@@ -202,7 +205,7 @@ async def convert_file(
 async def health(api_url: str, *, timeout: float = 5.0) -> bool:
     """docling-serve liveness (``GET /health`` -> 200)."""
     try:
-        async with httpx2.AsyncClient(timeout=timeout) as client:
+        async with service_httpx_client(timeout=timeout) as client:
             response = await client.get(f"{api_url.rstrip('/')}/health")
             return response.status_code == 200
     except Exception as e:  # noqa: BLE001 -- health probe never raises
@@ -238,7 +241,7 @@ class DoclingProcessor(DocumentProcessor):
         self.progress_interval = progress_interval
         logger.info(
             "Initialized DoclingProcessor: %s, pipeline=%s, ocr_lang=%s, do_ocr=%s",
-            api_url,
+            sanitize_url(api_url),
             pipeline,
             self.ocr_lang,
             do_ocr,

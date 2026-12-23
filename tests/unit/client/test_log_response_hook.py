@@ -60,18 +60,19 @@ async def test_streamed_response_is_left_unconsumed(caplog):
     await log_response(response)
 
     assert not response.is_stream_consumed
-    assert "streaming; body not read" in caplog.text
+    assert "Response [200]" in caplog.text
 
 
-async def test_non_streamed_response_is_still_logged(caplog):
-    """Ordinary responses keep the previous behaviour at DEBUG."""
+async def test_non_streamed_response_is_logged_without_its_body(caplog):
+    """An ordinary response is logged by status only, and its body is not read."""
     response = _response(streaming=False, body=b"hello")
     caplog.set_level(logging.DEBUG, logger=HOOK_LOGGER)
 
     await log_response(response)
 
-    assert response.is_stream_consumed
-    assert "hello" in caplog.text
+    assert not response.is_stream_consumed
+    assert "Response [200]" in caplog.text
+    assert "hello" not in caplog.text
 
 
 async def test_no_read_when_debug_is_disabled(caplog):
@@ -133,13 +134,11 @@ async def test_stream_survives_the_real_hook_end_to_end(tmp_path):
     assert received == len(body)
 
 
-async def test_unmarked_stream_would_be_consumed(caplog):
-    """Pins WHY the marker is required, so its removal fails loudly.
+async def test_unmarked_stream_is_not_consumed_either(caplog):
+    """The hook reads no body at all now, marker or not (Deck card #2362).
 
-    Without the extension the hook cannot tell a streamed request apart and
-    reads it -- which is precisely the production failure. If a future change
-    makes the marker unnecessary (e.g. httpx2 exposes stream intent on the
-    request), this test should be updated deliberately, not silently.
+    It used to need ``STREAMING_REQUEST_EXTENSION`` to skip a streamed body;
+    since it logs status and size only, an unmarked stream is left alone too.
     """
     body = b"y" * 4096
 
@@ -153,14 +152,12 @@ async def test_unmarked_stream_would_be_consumed(caplog):
     )
 
     # caplog.set_level, not Logger.setLevel: the latter is a global mutation
-    # that outlives the test and would leave this logger at DEBUG for the rest
-    # of the session -- reinstating, inside the suite, the very "read on every
-    # response regardless of level" cost this change removes.
+    # that outlives the test.
     caplog.set_level(logging.DEBUG, logger=HOOK_LOGGER)
     request = http.build_request("GET", "/f.pdf")  # deliberately unmarked
     response = await http.send(request, stream=True)
     try:
-        assert response.is_stream_consumed
+        assert not response.is_stream_consumed
     finally:
         await response.aclose()
         await http.aclose()

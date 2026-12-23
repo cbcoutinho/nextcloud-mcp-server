@@ -17,7 +17,7 @@ from nextcloud_mcp_server.auth import require_scopes
 from nextcloud_mcp_server.capabilities import allowed_doc_types
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.context import get_client
-from nextcloud_mcp_server.links import file_url
+from nextcloud_mcp_server.links import file_url, page_url
 from nextcloud_mcp_server.models.semantic import (
     SemanticSearchResponse,
     SemanticSearchResult,
@@ -30,6 +30,8 @@ from nextcloud_mcp_server.observability.metrics import (
 )
 from nextcloud_mcp_server.search.access_filter import (
     MAX_PATH_PREFIXES,
+    FolderLookupError,
+    FolderNotFoundError,
     list_accessible_scope,
     normalize_path_prefixes,
     resolve_prefix_folder_ids,
@@ -59,6 +61,8 @@ from nextcloud_mcp_server.search.verification import verify_search_results
 from nextcloud_mcp_server.usage.search import record_search_usage
 from nextcloud_mcp_server.utils.validation import parse_modified_timestamp
 from nextcloud_mcp_server.vector.metrics_publisher import (
+    ImageCounts,
+    count_images_or_zero,
     count_indexed,
     estimate_hybrid_vector_bytes,
 )
@@ -87,6 +91,30 @@ def _consent_narrowed_doc_types(
     if doc_types is None:
         return sorted(allowed)
     return [dt for dt in doc_types if dt in allowed]
+
+
+async def _consent_excluded_indexed_types(ctx: Context) -> list[str] | None:
+    """Indexed doc types the caller's consent allow-set excludes, sorted.
+
+    ``None`` when there is no restriction: no Astrolabe capability, or the
+    lookup failed (the same fail-open meaning ``allowed_doc_types`` has).
+    """
+    # Lazy: the scanner pulls in the whole ingest stack.
+    from nextcloud_mcp_server.vector.scanner import (  # noqa: PLC0415
+        INDEXED_DOC_TYPES,
+    )
+
+    try:
+        client = await get_client(ctx)
+        allowed = await allowed_doc_types(client, client.username)
+    except Exception:  # noqa: BLE001 — a status read must not fail on this
+        logger.warning(
+            "Consent allow-set unavailable for the sync status", exc_info=True
+        )
+        return None
+    if allowed is None:
+        return None
+    return sorted(INDEXED_DOC_TYPES - allowed)
 
 
 def _parse_modified_bounds(
@@ -212,18 +240,13 @@ async def _rerank_pool(
 
 
 def _log_top_results(verified_results: list[SearchResult]) -> None:
-    """Log the top few results, titles included.
-
-    Safe only *after* verify-on-read: the caller is confirmed to have access to
-    these. Unverified titles are never logged — see the search algorithms.
-    """
+    """Log the top few results by type, id and score -- never their titles."""
     if not verified_results:
         return
     logger.debug(
         "Top verified results: %s",
         ", ".join(
-            f"{r.doc_type}_{r.id} (score={r.score:.3f}, title='{r.title}')"
-            for r in verified_results[:5]
+            f"{r.doc_type}_{r.id} (score={r.score:.3f})" for r in verified_results[:5]
         ),
     )
 
@@ -280,6 +303,9 @@ def _to_semantic_results(
         # are 1-based, so this is consistency, not a live bug.
         board_id = metadata.get("board_id")
         link_extra = None if board_id is None else {"board_id": str(board_id)}
+        collective_id = metadata.get("collective_id")
+        if r.doc_type == "collective_page" and collective_id is not None:
+            link_extra = {"collective_id": str(collective_id)}
         results.append(
             SemanticSearchResult(
                 id=narrowed_id,
@@ -289,10 +315,14 @@ def _to_semantic_results(
                 relevance=relevance,
                 relevance_source=relevance_source,
                 category=metadata.get("category", ""),
+                path=metadata.get("path"),
                 excerpt=r.excerpt,
+                match=metadata.get("match", "text"),
                 score=r.score,
-                chunk_index=metadata.get("chunk_index", 0),
-                total_chunks=metadata.get("total_chunks", 1),
+                # From the result, not metadata: metadata carries None for a
+                # point without chunks (an ADR-042 image point).
+                chunk_index=r.chunk_index,
+                total_chunks=r.total_chunks,
                 chunk_start_offset=r.chunk_start_offset,
                 chunk_end_offset=r.chunk_end_offset,
                 page_number=r.page_number,
@@ -319,6 +349,11 @@ def _to_semantic_results(
                 file_url=(
                     file_url(browser_base, narrowed_id)
                     if r.doc_type == "file"
+                    else None
+                ),
+                app_url=(
+                    page_url(browser_base, collective_id, narrowed_id)
+                    if r.doc_type == "collective_page"
                     else None
                 ),
             )
@@ -406,7 +441,9 @@ async def _expand_results_with_context(
                         doc_type=result.doc_type,
                         title=result.title,
                         category=result.category,
+                        path=result.path,
                         excerpt=result.excerpt,
+                        match=result.match,
                         score=result.score,
                         # This site REBUILDS the row rather than
                         # copying it, so any field omitted here
@@ -426,6 +463,7 @@ async def _expand_results_with_context(
                         page_end=result.page_end,
                         url=result.url,
                         file_url=result.file_url,
+                        app_url=result.app_url,
                         # Context expansion fields
                         has_context_expansion=True,
                         marked_text=chunk_context.marked_text,
@@ -699,6 +737,7 @@ async def nc_semantic_search(  # NOSONAR(S107)
                 "(e.g. ['/Projects/Reports', '/Shared/Specs']). Folders are "
                 "OR-ed together. Matches the file_path of indexed files "
                 "only, so setting it implicitly limits results to files. "
+                "A folder that does not exist is an error. A file path matches nothing. "
                 f"Capped at {MAX_PATH_PREFIXES} folders to bound the "
                 "OR-filter width. None or empty = no path filter."
             ),
@@ -717,13 +756,18 @@ async def nc_semantic_search(  # NOSONAR(S107)
     vector and so contribute via the BM25 sparse side only. They appear in the
     same unified result set.
 
+    When image embeddings are on (ADR-042), hybrid search with fusion="rrf"
+    also matches images by what they show. Such results have `match: "image"`
+    and no excerpt. fusion="dbsf" searches text only.
+
     Requires VECTOR_SYNC_ENABLED=true. Supports indexing of notes, files,
-    news items, deck cards, and mail messages.
+    news items, deck cards, and mail messages. Without vector sync, use
+    nc_search, which queries Nextcloud's own Unified Search providers.
 
     Args:
         query: Natural language or keyword search query
         limit: Maximum number of results to return (default: 10)
-        doc_types: Document types to search (e.g., ["note", "file", "deck_card", "news_item", "mail_message"]). None = search all indexed types (default)
+        doc_types: Document types to search (e.g., ["note", "file", "deck_card", "news_item", "mail_message", "collective_page"]). None = search all indexed types (default)
         score_threshold: Minimum fusion score. NOT a relevance percentage —
             the fused score is a rank artifact, not a calibrated measure.
             With RRF the top result scores about 2/VECTOR_SEARCH_RRF_K
@@ -852,13 +896,23 @@ async def nc_semantic_search(  # NOSONAR(S107)
     # ADR-033 Phase 3: resolve each folder prefix to its canonical Nextcloud
     # fileid so the query can scope by folder_ancestors — a true left-anchored
     # containment that is correct for every reader of a shared folder (its
-    # fileid is user-agnostic). Best-effort: unresolved prefixes fall back to
-    # the file_path MatchText branch inside build_base_filter_conditions.
-    folder_ids = (
-        await resolve_prefix_folder_ids(client.webdav, path_prefixes=folder_prefixes)
-        if folder_prefixes
-        else []
-    )
+    # fileid is user-agnostic). A folder that does not exist is an error, not a
+    # text match on its name (GH #1982).
+    try:
+        folder_ids = (
+            await resolve_prefix_folder_ids(
+                client.webdav, path_prefixes=folder_prefixes
+            )
+            if folder_prefixes
+            else []
+        )
+    except FolderNotFoundError as e:
+        raise MCPError(
+            code=-1,
+            message=f"path_prefixes folder(s) not found: {', '.join(e.folders)}",
+        ) from e
+    except FolderLookupError as e:
+        raise MCPError(code=-1, message=str(e)) from e
 
     # Expand the caller's identity to every owner whose content they
     # have read access to via Nextcloud shares. Lets a user find files
@@ -885,7 +939,12 @@ async def nc_semantic_search(  # NOSONAR(S107)
     # (typically 1-4), so the overhead is small; left as-is rather than
     # adding a "search all approved in one query" fast path.
     allowed = await allowed_doc_types(client, username)
+    # Explicitly requested types the allow-set removes, reported back so a
+    # caller can tell "consent dropped it" from "nothing matched".
+    consent_excluded: list[str] | None = None
     if allowed is not None:
+        if doc_types is not None:
+            consent_excluded = [dt for dt in doc_types if dt not in allowed] or None
         doc_types = _consent_narrowed_doc_types(doc_types, allowed)
         if not doc_types:
             logger.info(
@@ -912,6 +971,7 @@ async def nc_semantic_search(  # NOSONAR(S107)
                 granularity=granularity,
                 verified_chunk_count=0,
                 dropped_document_count=0,
+                consent_excluded_doc_types=consent_excluded,
             )
 
     # Search-metric state, recorded in the ``finally`` below so every exit —
@@ -1095,6 +1155,7 @@ async def nc_semantic_search(  # NOSONAR(S107)
             ),
             verified_chunk_count=verified_chunk_count,
             dropped_document_count=dropped_count,
+            consent_excluded_doc_types=consent_excluded,
         )
 
     except ValueError as e:
@@ -1187,6 +1248,7 @@ async def nc_get_vector_sync_status(ctx: Context) -> VectorSyncStatusResponse:
         indexed_chunks = 0
         hybrid_chunks = 0
         estimated_vector_bytes = 0
+        images = ImageCounts()
         try:
             qdrant_client = await get_qdrant_client()
             indexed_documents, indexed_chunks = await count_indexed(
@@ -1203,8 +1265,17 @@ async def nc_get_vector_sync_status(ctx: Context) -> VectorSyncStatusResponse:
                 settings.get_collection_name(),
                 settings.vector_ram_hnsw_overhead_factor,
             )
+            # Last, and zeros on its own failure: the image figures can't take
+            # the text ones down with them. Image-only files have no
+            # chunk_index == 0 point to be counted by.
+            images = await count_images_or_zero(
+                qdrant_client, settings.get_collection_name()
+            )
+            indexed_documents += images.image_only
         except Exception as e:
-            logger.warning("Failed to query Qdrant for indexed counts: %s", e)
+            logger.warning(
+                "Failed to query Qdrant for indexed counts: %s", e, exc_info=True
+            )
             # Continue with zeroed counts
 
         # Determine status
@@ -1222,6 +1293,10 @@ async def nc_get_vector_sync_status(ctx: Context) -> VectorSyncStatusResponse:
             job_counts_by_queue=pending.job_counts_by_queue,
             hybrid_chunks=hybrid_chunks,
             estimated_vector_bytes=estimated_vector_bytes,
+            image_pending=images.pending,
+            image_embedded=images.embedded,
+            image_skipped=images.skipped,
+            consent_excluded_doc_types=await _consent_excluded_indexed_types(ctx),
         )
 
     except Exception as e:

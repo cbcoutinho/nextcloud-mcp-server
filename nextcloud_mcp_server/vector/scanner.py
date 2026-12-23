@@ -9,12 +9,13 @@ import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import anyio
 from anyio.abc import TaskStatus
 from httpx2 import HTTPStatusError
 from nextcloud_client import NextcloudClient
+from nextcloud_client.log_safety import describe_file
 from nextcloud_client.models.deck import DeckCard
 from nextcloud_client.news import NewsItemType
 from qdrant_client import AsyncQdrantClient
@@ -25,10 +26,15 @@ from qdrant_client.models import (
     MatchAny,
     MatchValue,
     PayloadField,
+    PayloadSelectorExclude,
     Record,
 )
 
-from nextcloud_mcp_server.capabilities import allowed_doc_types, is_doc_type_allowed
+from nextcloud_mcp_server.capabilities import (
+    allowed_doc_types,
+    is_doc_type_allowed,
+    source_doc_types,
+)
 from nextcloud_mcp_server.config import Settings, get_settings
 from nextcloud_mcp_server.observability.metrics import (
     record_vector_sync_deletions_suppressed,
@@ -36,12 +42,14 @@ from nextcloud_mcp_server.observability.metrics import (
 )
 from nextcloud_mcp_server.observability.tracing import trace_operation
 from nextcloud_mcp_server.server.tag_exclusion import (
+    file_access_policy,
     get_excluded_file_paths,
-    is_path_excluded,
 )
 from nextcloud_mcp_server.vector import payload_keys
 from nextcloud_mcp_server.vector.dead_letter import is_dead_lettered
 from nextcloud_mcp_server.vector.mail_content import (
+    MAIL_CONTENT_VERSION,
+    MAIL_CONTENT_VERSION_KEY,
     MAIL_SCAN_MAX_PER_MAILBOX,
     list_index_window,
     mail_index_filter,
@@ -52,16 +60,40 @@ from nextcloud_mcp_server.vector.placeholder import (
 )
 from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
 from nextcloud_mcp_server.vector.queue.ports import TaskProducer
+from nextcloud_mcp_server.vector.scan_snapshot import (
+    EXCLUDED_PAYLOAD_FIELDS,
+    IndexSnapshot,
+)
 
 if TYPE_CHECKING:
     from nextcloud_mcp_server.search.algorithms import NextcloudClientProtocol
 
+from nextcloud_mcp_server.models.collectives import (
+    CollectiveTagNames,
+    CollectiveTagsUnavailable,
+    page_record_path,
+    page_tag_ids,
+)
+from nextcloud_mcp_server.vector.collective_content import (
+    COLLECTIVE_ID_KEY,
+    CollectivePagePolicyUnavailable,
+    collective_page_policy,
+)
 from nextcloud_mcp_server.vector.document_path_store import DocumentPathStore
+from nextcloud_mcp_server.vector.eviction import evict_document_for_all_readers
 from nextcloud_mcp_server.vector.sharing_state import (
     ACL_PRINCIPALS_KEY,
+    VERSION_CLAIMED,
+    VERSION_NEEDS_INDEX,
     claim_existing_index,
+    claim_shared_version,
     reconcile_document_path,
     user_principal,
+)
+from nextcloud_mcp_server.vector.text_content import (
+    content_hash,
+    deck_card_location,
+    deck_card_text,
 )
 
 logger = logging.getLogger(__name__)
@@ -73,7 +105,7 @@ logger = logging.getLogger(__name__)
 # same PR that adds a new indexed doc_type, or accept ghost-record exposure for
 # that type (see ADR-019).
 INDEXED_DOC_TYPES: frozenset[str] = frozenset(
-    {"note", "file", "deck_card", "news_item", "mail_message"}
+    {"note", "file", "deck_card", "news_item", "mail_message", "collective_page"}
 )
 
 
@@ -97,7 +129,7 @@ async def _iter_all_points(
     *,
     collection_name: str,
     scroll_filter: Filter,
-    payload_fields: list[str],
+    payload_fields: list[str] | PayloadSelectorExclude,
     page_size: int = _DELETION_TRACKING_PAGE_SIZE,
 ) -> AsyncIterator[Record]:
     """Yield every point matching the filter, paginating until exhausted.
@@ -119,6 +151,10 @@ async def _iter_all_points(
     ``set`` of doc_ids or a scalar, so nothing needs the full list. Keep it
     that way: consume this in an ``async for`` and reduce as you go — do not
     re-add a ``list(...)`` around it.
+
+    ``_local_mode_file_snapshot`` is the one caller that keeps payloads: only
+    metadata, only for tagged files, and only in local mode, which
+    qdrant-client warns against past ~20k points.
     """
     offset = None
     while True:
@@ -134,6 +170,47 @@ async def _iter_all_points(
             yield point
         if offset is None:
             break
+
+
+async def _local_mode_file_snapshot(
+    settings: Settings, file_ids: set[str]
+) -> IndexSnapshot | None:
+    """Read every file point once, in local mode only (GH #1941).
+
+    Local Qdrant has no payload indexes, so each per-file lookup in the
+    tagged-file loop is a full Python pass over the collection. Returns None in
+    network mode (indexed lookups are cheap there) and on any error, which
+    falls back to the per-file lookups. See ``scan_snapshot`` for why reading
+    it once before the loop is safe.
+
+    shortcut: read once per user scan, so N local-mode users cost N passes per
+    cycle (still O(points) each); hoist to the cycle and filter per user if
+    multi-user local deployments grow.
+    """
+    if not settings.qdrant_location or not file_ids:
+        return None
+    try:
+        qdrant_client = await get_qdrant_client()
+        return await IndexSnapshot.collect(
+            _iter_all_points(
+                qdrant_client,
+                collection_name=settings.get_collection_name(),
+                scroll_filter=Filter(
+                    must=[
+                        FieldCondition(key="doc_type", match=MatchValue(value="file"))
+                    ]
+                ),
+                payload_fields=PayloadSelectorExclude(exclude=EXCLUDED_PAYLOAD_FIELDS),
+            ),
+            "file",
+            file_ids,
+        )
+    except Exception:  # noqa: BLE001 — optimisation only; per-file lookups still work
+        logger.warning(
+            "Local-mode file snapshot failed; using per-file Qdrant lookups",
+            exc_info=True,
+        )
+        return None
 
 
 async def _scroll_doc_ids(
@@ -196,6 +273,10 @@ class DocumentTask:
     # deferred by a pre-upgrade producer) -> the post-download guard still
     # applies. Defaulted so old in-flight job payloads deserialize unchanged.
     size_bytes: int | None = None
+    # WebDAV getcontenttype at scan time, for files. Lets the worker's dedup
+    # race-guard apply the image-identity freshness rule (ADR-042 §3) before the
+    # download tells it the type. None = unknown (same producers as size_bytes).
+    content_type: str | None = None
 
 
 # Track documents potentially deleted (grace period before actual deletion)
@@ -433,8 +514,11 @@ def _record_suppressed_deletions(
         record_vector_sync_deletions_suppressed(mode, suppressed)
 
 
-def _indexed_files_scroll_filter(user_id: str) -> Filter:
-    """Filter selecting a user's readable indexed file points for deletion tracking.
+def _indexed_files_scroll_filter(user_id: str, doc_type: str = "file") -> Filter:
+    """Filter selecting a user's readable indexed points for deletion tracking.
+
+    Used for files and for the shared text types (``SHARED_TEXT_DOC_TYPES``:
+    Deck cards, notes), whose point ids are user-agnostic in the same way.
 
     Keyed on ``acl_principals`` (the observed-access set), **not** the immutable
     ``user_id`` indexer stamp. Chunk point IDs are user-agnostic, so a file shared
@@ -463,7 +547,7 @@ def _indexed_files_scroll_filter(user_id: str) -> Filter:
     mirrors ``release_document_for_user``'s own legacy ``user_id`` fallback.
     """
     return Filter(
-        must=[FieldCondition(key="doc_type", match=MatchValue(value="file"))],
+        must=[FieldCondition(key="doc_type", match=MatchValue(value=doc_type))],
         should=[
             # Modern points: I am an observed reader of this shared document.
             FieldCondition(
@@ -626,7 +710,7 @@ async def get_last_indexed_timestamp(user_id: str) -> int | None:
             if len(timestamps_sample) < 3:
                 timestamps_sample.append(indexed_at)
 
-        logger.info("Found %s indexed notes in Qdrant for user %s", num_points, user_id)
+        logger.info("Found %s indexed notes in Qdrant", num_points)
 
         if num_points:
             logger.info(
@@ -636,7 +720,7 @@ async def get_last_indexed_timestamp(user_id: str) -> int | None:
             )
             return int(max_timestamp) if max_timestamp > 0 else None
 
-        logger.info("No indexed notes found for user %s", user_id)
+        logger.info("No indexed notes found")
         return None
     except Exception as e:
         logger.warning("Failed to get last indexed timestamp: %s", e)
@@ -665,7 +749,7 @@ async def scanner_task(
         user_id: User to scan
         task_status: Status object for signaling task readiness
     """
-    logger.info("Scanner task started for user: %s", user_id)
+    logger.info("Scanner task started")
     settings = get_settings()
 
     # Signal that the task has started and is ready
@@ -711,9 +795,8 @@ async def _get_enabled_apps_or_none(
         return await nc_client.get_enabled_apps()
     except Exception as e:
         logger.warning(
-            "[SCAN-%s] Could not determine enabled apps for %s (%s); scanning all apps",
+            "[SCAN-%s] Could not determine enabled apps (%s); scanning all apps",
             scan_id,
-            user_id,
             e,
         )
         return None
@@ -737,6 +820,81 @@ def _should_scan(
 ) -> bool:
     """Whether to scan ``app_id``: installed for the user AND admin-approved."""
     return _app_enabled(app_id, enabled_apps) and is_doc_type_allowed(doc_type, allowed)
+
+
+# Per-process record of (user_id, doc_type) whose consent skip has already been
+# logged, so a standing consent exclusion is reported once at info level rather
+# than on every scan tick. Cleared for a type once it is allowed again (see
+# _reset_consent_skip_logs), so a later exclusion is logged afresh. Bounded and
+# insertion-ordered like _consent_backstop_done.
+_consent_skip_logged: dict[tuple[str, str], None] = {}
+_CONSENT_SKIP_LOGGED_MAX = 50_000
+
+
+def _mark_consent_skip_logged(key: tuple[str, str]) -> bool:
+    """Record a one-shot consent-skip marker; True if this is the first time."""
+    if key in _consent_skip_logged:
+        return False
+    if len(_consent_skip_logged) >= _CONSENT_SKIP_LOGGED_MAX:
+        overage = len(_consent_skip_logged) - _CONSENT_SKIP_LOGGED_MAX // 2
+        for stale_key in list(_consent_skip_logged)[:overage]:
+            del _consent_skip_logged[stale_key]
+    _consent_skip_logged[key] = None
+    return True
+
+
+def _reset_consent_skip_logs(user_id: str, allowed: frozenset[str] | None) -> None:
+    """Forget the consent-skip markers of every type ``allowed`` now permits."""
+    for doc_type in INDEXED_DOC_TYPES:
+        if is_doc_type_allowed(doc_type, allowed):
+            _consent_skip_logged.pop((user_id, doc_type), None)
+
+
+async def _log_scan_skip(
+    *,
+    app_id: str,
+    doc_type: str,
+    enabled_apps: set[str] | None,
+    allowed: frozenset[str] | None,
+    nc_client: NextcloudClient,
+    user_id: str,
+    scan_id: int,
+) -> None:
+    """Log why ``doc_type`` was not scanned, naming the gate that closed.
+
+    An app the user does not have is routine and stays at debug level. A type
+    missing from Astrolabe's consent allow-set is logged once per
+    (user, doc type) at info level, because it silently empties both indexing
+    and search for that type. When no entry of the capability's ``sources``
+    carries the type, the Astrolabe in use predates it (or the app is not
+    installed there), which the message says so an operator can tell it apart
+    from a source the admin or user switched off.
+    """
+    if not _app_enabled(app_id, enabled_apps):
+        logger.debug(
+            "[SCAN-%s] %s app not enabled; skipping %s",
+            scan_id,
+            app_id,
+            doc_type,
+        )
+        return
+    if not _mark_consent_skip_logged((user_id, doc_type)):
+        return
+    known = await source_doc_types(nc_client, user_id)
+    if known is not None and doc_type not in known:
+        reason = (
+            "no Astrolabe source carries this doc type (Astrolabe predates "
+            "it, or its app is not installed there)"
+        )
+    else:
+        reason = "the source is disabled by the admin or by the user"
+    logger.info(
+        "[SCAN-%s] %s excluded by the Astrolabe consent allow-set; skipping %s: %s",
+        scan_id,
+        doc_type,
+        app_id,
+        reason,
+    )
 
 
 # Text doc types whose deletion-tracking lives *inside* their scan_* function,
@@ -804,10 +962,9 @@ async def _backstop_delete_doc_type(
     )
     if doc_ids:
         logger.info(
-            "[SCAN-%s] %s disabled by admin for %s; enqueueing %d delete(s) (backstop)",
+            "[SCAN-%s] %s disabled by admin; enqueueing %d delete(s) (backstop)",
             scan_id,
             doc_type,
-            user_id,
             len(doc_ids),
         )
     for doc_id in doc_ids:
@@ -867,6 +1024,63 @@ async def _enqueue_deletes_for_disabled_types(
     return queued
 
 
+class AllowlistUnavailable(RuntimeError):
+    """``ALLOWED_TAGS`` could not be resolved; the file scan must stop."""
+
+
+async def _filter_by_file_access(
+    nc_client: NextcloudClient, tagged_files: list[dict[str, Any]], scan_id: int | str
+) -> list[dict[str, Any]]:
+    """Drop the tagged files the MCP file tools would hide.
+
+    ``EXCLUDED_TAGS`` is defense-in-depth: a folder marked off-limits must not
+    be indexed even if it (or an ancestor) carries the index tag. Its lookup
+    fails open, as before. ``ALLOWED_TAGS`` fails closed: if it cannot be
+    resolved this raises :class:`AllowlistUnavailable`, so the caller indexes
+    nothing and, because the deletion reconcile is skipped too, evicts nothing.
+
+    The webhook reconcile (``processor._reconcile_tag_event``) applies it too,
+    with ``scan_id="webhook"`` for the log lines.
+
+    The policy from ``file_access_policy`` includes Collectives tags: the
+    ``.md`` file of a page whose Collectives tags carry an ``EXCLUDED_TAGS``
+    name (or, for a page with subpages, everything under its folder) is
+    dropped, so the deletion reconcile purges a copy indexed earlier; with
+    ``ALLOWED_TAGS`` set, an allowed Collectives tag admits the page too.
+
+    Raises:
+        AllowlistUnavailable: If the ``ALLOWED_TAGS`` lookup failed, the
+            Collectives tag lookup included.
+    """
+    try:
+        excluded_paths = await get_excluded_file_paths(nc_client.webdav)
+    except Exception as e:
+        logger.warning(
+            "[SCAN-%s] EXCLUDED_TAGS lookup failed (%s); "
+            "proceeding without exclusion filter",
+            scan_id,
+            e,
+        )
+        excluded_paths = set()
+    policy = await file_access_policy(nc_client.webdav, excluded_paths)
+    if policy.deny_all:
+        raise AllowlistUnavailable(
+            "ALLOWED_TAGS lookup failed; indexing no files this pass"
+        )
+    if not policy.active:
+        return tagged_files
+    kept = [f for f in tagged_files if policy.permits(f.get("path", ""))]
+    skipped = len(tagged_files) - len(kept)
+    if skipped:
+        logger.info(
+            "[SCAN-%s] Skipped %d tagged file(s) under EXCLUDED_TAGS paths or "
+            "outside ALLOWED_TAGS",
+            scan_id,
+            skipped,
+        )
+    return kept
+
+
 async def scan_user_documents(
     user_id: str,
     send_stream: TaskProducer,
@@ -885,9 +1099,8 @@ async def scan_user_documents(
 
     scan_id = 1000 + secrets.randbelow(9000)
     logger.info(
-        "[SCAN-%s] Starting scan for user: %s, initial_sync=%s",
+        "[SCAN-%s] Starting scan, initial_sync=%s",
         scan_id,
-        user_id,
         initial_sync,
     )
 
@@ -895,7 +1108,6 @@ async def scan_user_documents(
         "vector_sync.scan_user_documents",
         attributes={
             "vector_sync.operation": "scan",
-            "vector_sync.user_id": user_id,
             "vector_sync.initial_sync": initial_sync,
             "vector_sync.scan_id": scan_id,
         },
@@ -931,12 +1143,10 @@ async def scan_user_documents(
             indexed_doc_ids = await _scroll_doc_ids(
                 qdrant_client,
                 collection_name=get_settings().get_collection_name(),
-                scroll_filter=Filter(
-                    must=[
-                        FieldCondition(key="user_id", match=MatchValue(value=user_id)),
-                        FieldCondition(key="doc_type", match=MatchValue(value="note")),
-                    ]
-                ),
+                # Keyed on acl_principals, not user_id: a note in a shared
+                # folder has one user-agnostic point set (see
+                # _indexed_files_scroll_filter).
+                scroll_filter=_indexed_files_scroll_filter(user_id, "note"),
             )
 
             logger.debug("Found %s indexed documents in Qdrant", len(indexed_doc_ids))
@@ -952,6 +1162,7 @@ async def scan_user_documents(
         # halts (or worse, mass-deletes) indexing. This is independent of
         # ``enabled_apps``, which reflects only what the user has installed.
         allowed = await allowed_doc_types(nc_client, user_id)
+        _reset_consent_skip_logs(user_id, allowed)
 
         # Notes (isolated so an uninstalled or disabled Notes app — whose API
         # returns 404 — cannot abort scanning of the other apps; this mirrors the
@@ -987,23 +1198,26 @@ async def scan_user_documents(
             except HTTPStatusError as e:
                 if e.response.status_code == 404:
                     logger.info(
-                        "[SCAN-%s] Notes app unavailable for %s (HTTP 404); skipping notes",
+                        "[SCAN-%s] Notes app unavailable (HTTP 404); skipping notes",
                         scan_id,
-                        user_id,
                     )
                 else:
-                    logger.warning("Failed to scan notes for %s: %s", user_id, e)
+                    logger.warning("Failed to scan notes: %s", e)
             except Exception as e:
-                logger.warning("Failed to scan notes for %s: %s", user_id, e)
+                logger.warning("Failed to scan notes: %s", e)
         else:
-            logger.debug(
-                "[SCAN-%s] Notes app not enabled for %s; skipping notes",
-                scan_id,
-                user_id,
+            await _log_scan_skip(
+                app_id="notes",
+                doc_type="note",
+                enabled_apps=enabled_apps,
+                allowed=allowed,
+                nc_client=nc_client,
+                user_id=user_id,
+                scan_id=scan_id,
             )
 
         if initial_sync:
-            logger.info("Sent %s documents for initial sync: %s", queued, user_id)
+            logger.info("Sent %s documents for initial sync", queued)
             return
 
         # Scan tagged files (after notes)
@@ -1070,56 +1284,42 @@ async def scan_user_documents(
                 # later than text types, which get immediate one-shot backstop
                 # deletes via _enqueue_deletes_for_disabled_types.
                 logger.debug(
-                    "[SCAN-%s] Files disabled by admin for %s; skipping tagged-file discovery",
+                    "[SCAN-%s] Files disabled by admin; skipping tagged-file discovery",
                     scan_id,
-                    user_id,
                 )
                 tagged_files = []
 
-            # Apply EXCLUDED_TAGS as defense-in-depth: a folder marked
-            # off-limits via the exclusion tag must not be indexed even if
-            # it (or an ancestor) also carries the include tag. Mirrors the
-            # "exclusion wins" contract enforced by the MCP file tools.
-            try:
-                excluded_paths = await get_excluded_file_paths(nc_client.webdav)
-            except Exception as e:
-                logger.warning(
-                    "[SCAN-%s] EXCLUDED_TAGS lookup failed (%s); "
-                    "proceeding without exclusion filter",
-                    scan_id,
-                    e,
-                )
-                excluded_paths = set()
-            if excluded_paths:
-                before = len(tagged_files)
-                tagged_files = [
-                    f
-                    for f in tagged_files
-                    if not is_path_excluded(f.get("path", ""), excluded_paths)
-                ]
-                skipped = before - len(tagged_files)
-                if skipped:
-                    logger.info(
-                        "[SCAN-%s] Skipped %d tagged file(s) under EXCLUDED_TAGS paths",
-                        scan_id,
-                        skipped,
-                    )
-
-            # Escalation-tier fingerprint for the dead-letter skip below, computed
-            # once per scan. Lazy import: document_processors.__init__ pulls the
-            # heavy parse stack (pymupdf/_isolation, Unix-only ``resource``; #877),
-            # which the scanner (API role) must not load at module import.
-            from nextcloud_mcp_server.document_processors.escalation import (  # noqa: PLC0415
-                escalation_tiers_signature,
+            # EXCLUDED_TAGS / ALLOWED_TAGS: see _filter_by_file_access. An
+            # ALLOWED_TAGS lookup failure raises into the handler below, which
+            # skips both indexing and the deletion reconcile for this pass.
+            tagged_files = await _filter_by_file_access(
+                nc_client, tagged_files, scan_id
             )
 
-            tiers_sig = escalation_tiers_signature(get_settings())
+            # Escalation-tier fingerprint for the dead-letter skip below, computed
+            # once per scan. Lazy import: the document_processors stack
+            # (pymupdf/_isolation, Unix-only ``resource``; #877) must not load
+            # with the scanner module (API role).
+            from nextcloud_mcp_server.document_processors.escalation import (  # noqa: PLC0415
+                escalation_tiers_signature,
+                image_tiers_suffix,
+            )
+            from nextcloud_mcp_server.vector.image_ingest import (  # noqa: PLC0415
+                in_image_scope,
+            )
+
+            # Computed once; image files add a per-file suffix below.
+            base_tiers_sig = escalation_tiers_signature(get_settings())
 
             # ADR-033 Phase 3: one folder-path -> fileid cache for this whole scan
             # pass, so the lazy folder-ancestor backfill (in claim_existing_index)
             # resolves each shared parent folder once instead of re-walking the
             # ancestor chain per file under the same tree.
             folder_ancestor_cache: dict[str, str | None] = {}
+
+            file_snapshot = await _local_mode_file_snapshot(
+                settings, {str(f["id"]) for f in tagged_files}
+            )
 
             for file_info in tagged_files:
                 # Files are already filtered by MIME type in find_files_by_tag()
@@ -1162,6 +1362,17 @@ async def scan_user_documents(
                 # "unknown" so the processor falls back to the post-download
                 # guard rather than gating on a bogus zero.
                 size_bytes = file_info.get("size") or None
+                content_type = file_info.get("content_type") or None
+                # ADR-042 §3: the image model that must have produced this file's
+                # image point, or None when the file takes no part in the rule.
+                image_identity = (
+                    settings.get_image_embedding_identity()
+                    if content_type and in_image_scope(content_type, index_mode)
+                    else None
+                )
+                tiers_sig = base_tiers_sig + image_tiers_suffix(
+                    settings, file_path, index_mode
+                )
 
                 # ADR-033 Phase 2: record THIS user's mount path for the file
                 # (dedup hit or fresh index below), so search can substitute the
@@ -1182,10 +1393,9 @@ async def scan_user_documents(
                     )
                 except Exception as exc:  # noqa: BLE001 — display-only; next scan retries
                     logger.debug(
-                        "Per-user path upsert failed for file %s (ID: %s) (%s); "
+                        "Per-user path upsert failed for file %s (%s); "
                         "next scan retries",
-                        file_path,
-                        file_id,
+                        describe_file(file_id, file_path),
                         exc,
                     )
 
@@ -1198,14 +1408,14 @@ async def scan_user_documents(
                     current_path=file_path,
                     webdav=nc_client.webdav,
                     folder_ancestor_cache=folder_ancestor_cache,
+                    image_identity=image_identity,
+                    snapshot=file_snapshot,
                 ):
                     _potentially_deleted.pop((user_id, file_id, "file"), None)
                     logger.debug(
-                        "Dedup: file %s (ID: %s) already indexed in tenant; "
-                        "granted access to %s without reprocessing",
-                        file_path,
-                        file_id,
-                        user_id,
+                        "Dedup: file %s already indexed in tenant; "
+                        "granted access without reprocessing",
+                        describe_file(file_id, file_path),
                     )
                     continue
 
@@ -1217,13 +1427,13 @@ async def scan_user_documents(
                 # defeated by a file shared across users -- whose single
                 # user-agnostic placeholder's user_id is overwritten by the last
                 # scanner, so every other user re-queued it on a loop.
-                if etag and await is_dead_lettered(file_id, "file", etag, tiers_sig):
+                if etag and await is_dead_lettered(
+                    file_id, "file", etag, tiers_sig, snapshot=file_snapshot
+                ):
                     _potentially_deleted.pop((user_id, file_id, "file"), None)
                     logger.debug(
-                        "Skipping dead-lettered file %s (ID: %s) until content/"
-                        "tier change",
-                        file_path,
-                        file_id,
+                        "Skipping dead-lettered file %s until content/tier change",
+                        describe_file(file_id, file_path),
                     )
                     continue
 
@@ -1236,6 +1446,7 @@ async def scan_user_documents(
                         modified_at=modified_at,
                         etag=etag,
                         file_path=file_path,
+                        image_pending=image_identity is not None,
                     )
                     await send_stream.send(
                         DocumentTask(
@@ -1248,6 +1459,7 @@ async def scan_user_documents(
                             etag=etag,
                             index_mode=index_mode,
                             size_bytes=size_bytes,
+                            content_type=content_type,
                         )
                     )
                     file_queued += 1
@@ -1257,15 +1469,17 @@ async def scan_user_documents(
                     file_key = (user_id, file_id, "file")
                     if file_key in _potentially_deleted:
                         logger.debug(
-                            "File %s (ID: %s) reappeared, removing from deletion grace period",
-                            file_path,
-                            file_id,
+                            "File %s reappeared, removing from deletion grace period",
+                            describe_file(file_id, file_path),
                         )
                         del _potentially_deleted[file_key]
 
                     # Query Qdrant for existing entry (placeholder or real)
                     existing_metadata = await query_document_metadata(
-                        doc_id=file_id, doc_type="file", user_id=user_id
+                        doc_id=file_id,
+                        doc_type="file",
+                        user_id=user_id,
+                        snapshot=file_snapshot,
                     )
 
                     # Send if never indexed or modified since last index
@@ -1289,28 +1503,33 @@ async def scan_user_documents(
                             # again -- the modified_at branch above still retries
                             # it once the file actually changes.
                             logger.debug(
-                                "Skipping file %s (ID: %s): previous parse failed permanently",
-                                file_path,
-                                file_id,
+                                "Skipping file %s: previous parse failed permanently",
+                                describe_file(file_id, file_path),
                             )
                         elif placeholder_age > stale_threshold:
                             # Only requeue if placeholder is older than 5x scan
                             # interval (large PDFs can take minutes to process).
                             logger.debug(
-                                "Found stale placeholder for file %s (ID: %s) (age=%ss), requeuing",
-                                file_path,
-                                file_id,
+                                "Found stale placeholder for file %s (age=%ss), requeuing",
+                                describe_file(file_id, file_path),
                                 format(placeholder_age, ".1f"),
                             )
                             needs_indexing = True
                         else:
                             logger.debug(
-                                "Skipping file %s (ID: %s) with recent placeholder (age=%ss < %ss)",
-                                file_path,
-                                file_id,
+                                "Skipping file %s with recent placeholder (age=%ss < %ss)",
+                                describe_file(file_id, file_path),
                                 format(placeholder_age, ".1f"),
                                 format(stale_threshold, ".1f"),
                             )
+                    elif image_identity is not None and (
+                        existing_metadata.get(payload_keys.IMAGE_EMBEDDING_IDENTITY)
+                        != image_identity
+                    ):
+                        # ADR-042 §3: unchanged content whose image point is
+                        # missing (feature just enabled) or from another image
+                        # model. Re-queued once; the re-index stamps the identity.
+                        needs_indexing = True
                     elif (
                         # Default hybrid: points indexed before INDEX_MODE existed
                         # carry no key and were dense+sparse, so they read as
@@ -1328,9 +1547,8 @@ async def scan_user_documents(
                         # downgrade is absorbed by the dedup no-downgrade rule and
                         # never reaches here.)
                         logger.info(
-                            "File %s (ID: %s) index mode changed to %s; reindexing",
-                            file_path,
-                            file_id,
+                            "File %s index mode changed to %s; reindexing",
+                            describe_file(file_id, file_path),
                             index_mode,
                         )
                         needs_indexing = True
@@ -1344,6 +1562,7 @@ async def scan_user_documents(
                             modified_at=modified_at,
                             etag=etag,
                             file_path=file_path,
+                            image_pending=image_identity is not None,
                         )
                         await send_stream.send(
                             DocumentTask(
@@ -1356,6 +1575,7 @@ async def scan_user_documents(
                                 etag=etag,
                                 index_mode=index_mode,
                                 size_bytes=size_bytes,
+                                content_type=content_type,
                             )
                         )
                         file_queued += 1
@@ -1389,16 +1609,13 @@ async def scan_user_documents(
                             )
                         except Exception as exc:  # noqa: BLE001 — non-fatal
                             logger.warning(
-                                "Path reconcile failed for file %s (ID: %s) (%s); "
+                                "Path reconcile failed for file %s (%s); "
                                 "next scan retries",
-                                file_path,
-                                file_id,
+                                describe_file(file_id, file_path),
                                 exc,
                             )
 
-            logger.info(
-                "[SCAN-%s] Found %s tagged files for %s", scan_id, file_count, user_id
-            )
+            logger.info("[SCAN-%s] Found %s tagged files", scan_id, file_count)
             record_vector_sync_scan(file_count)
 
             # Check for deleted files (not initial sync). Fail-safe: an empty
@@ -1463,7 +1680,7 @@ async def scan_user_documents(
                 )
 
         except Exception as e:
-            logger.warning("Failed to scan tagged files for %s: %s", user_id, e)
+            logger.warning("Failed to scan tagged files: %s", e)
 
         queued += file_queued
 
@@ -1480,12 +1697,16 @@ async def scan_user_documents(
                 )
                 queued += news_queued
             except Exception as e:
-                logger.warning("Failed to scan news items for %s: %s", user_id, e)
+                logger.warning("Failed to scan news items: %s", e)
         else:
-            logger.debug(
-                "[SCAN-%s] News app not enabled for %s; skipping news items",
-                scan_id,
-                user_id,
+            await _log_scan_skip(
+                app_id="news",
+                doc_type="news_item",
+                enabled_apps=enabled_apps,
+                allowed=allowed,
+                nc_client=nc_client,
+                user_id=user_id,
+                scan_id=scan_id,
             )
 
         # Scan Deck cards
@@ -1501,12 +1722,45 @@ async def scan_user_documents(
                 )
                 queued += deck_queued
             except Exception as e:
-                logger.warning("Failed to scan deck cards for %s: %s", user_id, e)
+                logger.warning("Failed to scan deck cards: %s", e)
         else:
-            logger.debug(
-                "[SCAN-%s] Deck app not enabled for %s; skipping deck cards",
-                scan_id,
-                user_id,
+            await _log_scan_skip(
+                app_id="deck",
+                doc_type="deck_card",
+                enabled_apps=enabled_apps,
+                allowed=allowed,
+                nc_client=nc_client,
+                user_id=user_id,
+                scan_id=scan_id,
+            )
+
+        # Scan Collectives pages
+        collectives_queued = 0
+        if _should_scan("collectives", "collective_page", enabled_apps, allowed):
+            try:
+                collectives_queued = await scan_collective_pages(
+                    user_id=user_id,
+                    send_stream=send_stream,
+                    nc_client=nc_client,
+                    initial_sync=initial_sync,
+                    scan_id=scan_id,
+                )
+                queued += collectives_queued
+            except Exception as e:
+                logger.warning(
+                    "Failed to scan collectives pages: %s",
+                    e,
+                    exc_info=True,
+                )
+        else:
+            await _log_scan_skip(
+                app_id="collectives",
+                doc_type="collective_page",
+                enabled_apps=enabled_apps,
+                allowed=allowed,
+                nc_client=nc_client,
+                user_id=user_id,
+                scan_id=scan_id,
             )
 
         # Scan Mail messages (newest per mailbox)
@@ -1522,27 +1776,70 @@ async def scan_user_documents(
                 )
                 queued += mail_queued
             except Exception as e:
-                logger.warning("Failed to scan mail messages for %s: %s", user_id, e)
+                logger.warning("Failed to scan mail messages: %s", e)
         else:
-            logger.debug(
-                "[SCAN-%s] Mail app not enabled for %s; skipping mail messages",
-                scan_id,
-                user_id,
+            await _log_scan_skip(
+                app_id="mail",
+                doc_type="mail_message",
+                enabled_apps=enabled_apps,
+                allowed=allowed,
+                nc_client=nc_client,
+                user_id=user_id,
+                scan_id=scan_id,
             )
 
         if queued > 0:
             logger.info(
                 "Sent %s documents (%s files, %s news items, %s deck cards, "
-                "%s mail messages) for incremental sync: %s",
+                "%s collectives pages, %s mail messages) for incremental sync",
                 queued,
                 file_queued,
                 news_queued,
                 deck_queued,
+                collectives_queued,
                 mail_queued,
-                user_id,
             )
         else:
-            logger.debug("No changes detected for %s", user_id)
+            logger.debug("No changes detected")
+
+
+async def _shared_text_needs_indexing(
+    doc_id: str,
+    doc_type: str,
+    user_id: str,
+    modified_at: int,
+    *,
+    text_hash: str | None = None,
+    refresh: dict[str, Any] | None = None,
+) -> bool:
+    """Whether this user's scan must queue a shared text document (card, note).
+
+    Wraps ``claim_shared_version``: an already-indexed version is claimed for
+    the user (their principal is added, nothing is embedded) and a version
+    another reader queued recently is left alone; only a missing, outdated or
+    stale-queued document is queued. A placeholder is stale after five scan
+    intervals, as in the per-user check this replaces.
+
+    ``text_hash`` and ``refresh`` go to ``claim_shared_version``: a document
+    whose embedded text is unchanged is claimed even under a newer
+    ``modified_at``, and the ``refresh`` fields are updated in place.
+    """
+    outcome = await claim_shared_version(
+        doc_id,
+        doc_type,
+        user_id,
+        modified_at,
+        stale_after=get_settings().vector_sync_scan_interval * 5,
+        content_hash=text_hash,
+        refresh=refresh,
+    )
+    if outcome == VERSION_CLAIMED:
+        logger.debug(
+            "%s %s already indexed in tenant; access recorded for this reader",
+            doc_type,
+            doc_id,
+        )
+    return outcome == VERSION_NEEDS_INDEX
 
 
 async def scan_notes(
@@ -1578,94 +1875,37 @@ async def scan_notes(
         nextcloud_doc_ids.add(doc_id)
         modified_at = note.get("modified", 0)
 
-        if initial_sync:
-            # Send everything on first sync - write placeholder first
-            await write_placeholder_point(
+        if not initial_sync:
+            # If document reappeared, remove from potentially_deleted
+            _potentially_deleted.pop((user_id, doc_id, "note"), None)
+
+        # Tenant-wide check (a note in a shared folder is one point set for
+        # every reader), also on the first sync so a new user does not embed a
+        # note another user already indexed.
+        if not await _shared_text_needs_indexing(doc_id, "note", user_id, modified_at):
+            continue
+
+        # Write placeholder before queuing
+        await write_placeholder_point(
+            doc_id=doc_id,
+            doc_type="note",
+            user_id=user_id,
+            modified_at=modified_at,
+            etag=note.get("etag", ""),
+        )
+        await send_stream.send(
+            DocumentTask(
+                user_id=user_id,
                 doc_id=doc_id,
                 doc_type="note",
-                user_id=user_id,
+                operation="index",
                 modified_at=modified_at,
-                etag=note.get("etag", ""),
             )
-            await send_stream.send(
-                DocumentTask(
-                    user_id=user_id,
-                    doc_id=doc_id,
-                    doc_type="note",
-                    operation="index",
-                    modified_at=modified_at,
-                )
-            )
-            queued += 1
-        else:
-            # Incremental sync: check if document exists and compare modified_at
-            # If document reappeared, remove from potentially_deleted
-            doc_key = (user_id, doc_id, "note")
-            if doc_key in _potentially_deleted:
-                logger.debug(
-                    "Document %s reappeared, removing from deletion grace period",
-                    doc_id,
-                )
-                del _potentially_deleted[doc_key]
-
-            # Query Qdrant for existing entry (placeholder or real)
-            existing_metadata = await query_document_metadata(
-                doc_id=doc_id, doc_type="note", user_id=user_id
-            )
-
-            # Send if never indexed or modified since last index
-            # Compare against stored modified_at (not indexed_at!)
-            needs_indexing = False
-            if existing_metadata is None:
-                # Never seen before
-                needs_indexing = True
-            elif existing_metadata.get("modified_at", 0) < modified_at:
-                # Document modified since last indexing
-                needs_indexing = True
-            elif existing_metadata.get("is_placeholder", False):
-                # Placeholder exists - check if it's stale (processing may have failed)
-                # Only requeue if placeholder is older than 5x scan interval
-                # (Large PDFs can take 3-4 minutes to process)
-                queued_at = existing_metadata.get("queued_at", 0)
-                placeholder_age = time.time() - queued_at
-                stale_threshold = get_settings().vector_sync_scan_interval * 5
-                if placeholder_age > stale_threshold:
-                    logger.debug(
-                        "Found stale placeholder for note %s (age=%ss), requeuing",
-                        doc_id,
-                        format(placeholder_age, ".1f"),
-                    )
-                    needs_indexing = True
-                else:
-                    logger.debug(
-                        "Skipping note %s with recent placeholder (age=%ss < %ss)",
-                        doc_id,
-                        format(placeholder_age, ".1f"),
-                        format(stale_threshold, ".1f"),
-                    )
-
-            if needs_indexing:
-                # Write placeholder before queuing
-                await write_placeholder_point(
-                    doc_id=doc_id,
-                    doc_type="note",
-                    user_id=user_id,
-                    modified_at=modified_at,
-                    etag=note.get("etag", ""),
-                )
-                await send_stream.send(
-                    DocumentTask(
-                        user_id=user_id,
-                        doc_id=doc_id,
-                        doc_type="note",
-                        operation="index",
-                        modified_at=modified_at,
-                    )
-                )
-                queued += 1
+        )
+        queued += 1
 
     # Log and record metrics after streaming
-    logger.info("[SCAN-%s] Found %s notes for %s", scan_id, note_count, user_id)
+    logger.info("[SCAN-%s] Found %s notes", scan_id, note_count)
     record_vector_sync_scan(note_count)
 
     if initial_sync:
@@ -1853,10 +2093,9 @@ async def scan_news_items(
                 queued += 1
 
     logger.info(
-        "[SCAN-%s] Found %s news items (starred+unread) for %s",
+        "[SCAN-%s] Found %s news items (starred+unread)",
         scan_id,
         item_count,
-        user_id,
     )
     record_vector_sync_scan(item_count)
 
@@ -1898,6 +2137,220 @@ async def scan_news_items(
                         doc_id,
                     )
                     _potentially_deleted[doc_key] = current_time
+
+    return queued
+
+
+async def scan_collective_pages(
+    user_id: str,
+    send_stream: TaskProducer,
+    nc_client: NextcloudClient,
+    initial_sync: bool,
+    scan_id: int,
+) -> int:
+    """Scan the pages of every collective the user belongs to and queue changes.
+
+    A page id is the fileid of its markdown file, global to the instance and
+    visible to every member, so pages take the tenant-wide shared-version check
+    (``SHARED_TEXT_DOC_TYPES``) as Deck cards do: the first member's scan embeds
+    a page and the others only record their access.
+
+    The scanner has no page text without fetching the file, so a page is
+    re-queued whenever its ``timestamp`` moves; there is no unchanged-text skip.
+
+    ``EXCLUDED_TAGS`` / ``ALLOWED_TAGS`` apply to each page, as
+    :func:`_filter_by_file_access` applies them to tagged files, resolved once
+    per scan: the system tags on the page's file and its folders, and its
+    Collectives tags (each collective's tag list fetched at most once). A
+    denied page is not queued and its shared points are evicted for every
+    reader, and with the policy set a page without a file path is not queued.
+    Unlike the file scan, the policy fails closed as a whole: if it, or a
+    collective's tag list, cannot be resolved, no page is queued and no
+    deletion is reconciled.
+
+    Raises:
+        AllowlistUnavailable: If the tag policy or a collective's tag list
+            could not be resolved.
+
+    Returns:
+        Number of pages queued for processing
+    """
+    settings = get_settings()
+    queued = 0
+
+    try:
+        policy = await collective_page_policy(nc_client)
+    except CollectivePagePolicyUnavailable as e:
+        raise AllowlistUnavailable(
+            "EXCLUDED_TAGS / ALLOWED_TAGS lookup failed; indexing no "
+            "Collectives pages this pass"
+        ) from e
+
+    indexed_page_ids: set[str] = set()
+    if not initial_sync:
+        qdrant_client = await get_qdrant_client()
+        indexed_page_ids = await _scroll_doc_ids(
+            qdrant_client,
+            collection_name=settings.get_collection_name(),
+            # Keyed on acl_principals, like Deck cards: a page has one
+            # user-agnostic point set shared by every member who can read it.
+            scroll_filter=_indexed_files_scroll_filter(user_id, "collective_page"),
+        )
+
+    collectives = await nc_client.collectives.get_collectives()
+    page_count = 0
+    denied = 0
+    nextcloud_page_ids: set[str] = set()
+    # A collective whose pages could not be listed hides them from this scan.
+    # Running deletion tracking anyway would start the grace period for every
+    # one of them on a transient error, so it is skipped for the whole scan.
+    listing_complete = True
+
+    listings: list[tuple[int, list[dict]]] = []
+    for collective in collectives:
+        collective_id = collective["id"]
+        try:
+            pages = await nc_client.collectives.get_pages(collective_id)
+        except Exception as e:
+            listing_complete = False
+            logger.warning(
+                "[SCAN-%s] Could not list pages of collective %s: %s",
+                scan_id,
+                collective_id,
+                e,
+                exc_info=True,
+            )
+            continue
+        listings.append(
+            (collective_id, [p for p in pages if not p.get("trashTimestamp")])
+        )
+
+    # The Collectives tag names of every page, resolved before anything is
+    # queued: a tag list that cannot be fetched stops the scan as a whole.
+    page_tag_names: dict[str, list[str]] = {}
+    if policy is not None:
+        tag_names = CollectiveTagNames(nc_client)
+        try:
+            for collective_id, pages in listings:
+                for page in pages:
+                    page_tag_names[str(page["id"])] = await tag_names.names(
+                        collective_id, page_tag_ids(page)
+                    )
+        except CollectiveTagsUnavailable as e:
+            raise AllowlistUnavailable(
+                "Collectives tags could not be listed while EXCLUDED_TAGS / "
+                "ALLOWED_TAGS are set; indexing no Collectives pages this pass"
+            ) from e
+
+    for collective_id, pages in listings:
+        for page in pages:
+            page_count += 1
+            doc_id = str(page["id"])
+            if policy is not None:
+                path = page_record_path(page)
+                if path is not None and not policy.permits_page(
+                    path, page_tag_names.get(doc_id, [])
+                ):
+                    # Left out of nextcloud_page_ids: if the eviction below
+                    # fails, the deletion reconcile is the backstop.
+                    denied += 1
+                    if initial_sync or doc_id in indexed_page_ids:
+                        try:
+                            await evict_document_for_all_readers(
+                                doc_id, "collective_page"
+                            )
+                        except Exception as e:
+                            logger.warning(
+                                "[SCAN-%s] Could not evict denied Collectives "
+                                "page %s: %s",
+                                scan_id,
+                                doc_id,
+                                e,
+                                exc_info=True,
+                            )
+                    continue
+                if path is None:
+                    # Cannot be checked: not indexed, and not evicted either.
+                    nextcloud_page_ids.add(doc_id)
+                    denied += 1
+                    continue
+            nextcloud_page_ids.add(doc_id)
+            modified_at = int(page.get("timestamp") or 0)
+
+            if not initial_sync:
+                _potentially_deleted.pop((user_id, doc_id, "collective_page"), None)
+
+            if not await _shared_text_needs_indexing(
+                doc_id, "collective_page", user_id, modified_at
+            ):
+                continue
+
+            await write_placeholder_point(
+                doc_id=doc_id,
+                doc_type="collective_page",
+                user_id=user_id,
+                modified_at=modified_at,
+            )
+            await send_stream.send(
+                DocumentTask(
+                    user_id=user_id,
+                    doc_id=doc_id,
+                    doc_type="collective_page",
+                    operation="index",
+                    modified_at=modified_at,
+                    metadata={COLLECTIVE_ID_KEY: collective_id},
+                )
+            )
+            queued += 1
+
+    logger.info(
+        "[SCAN-%s] Found %s collectives pages in %s collectives",
+        scan_id,
+        page_count,
+        len(collectives),
+    )
+    record_vector_sync_scan(page_count)
+    if denied:
+        logger.info(
+            "[SCAN-%s] Skipped %d Collectives page(s) denied by EXCLUDED_TAGS / "
+            "ALLOWED_TAGS (system or Collectives tags) or without a file path",
+            scan_id,
+            denied,
+        )
+
+    if initial_sync or not listing_complete:
+        return queued
+
+    grace_period = settings.vector_sync_scan_interval * 1.5
+    current_time = time.time()
+    for doc_id in indexed_page_ids - nextcloud_page_ids:
+        doc_key = (user_id, doc_id, "collective_page")
+        first_missing = _potentially_deleted.get(doc_key)
+        if first_missing is None:
+            logger.debug(
+                "Collectives page %s missing for first time, starting grace period",
+                doc_id,
+            )
+            _potentially_deleted[doc_key] = current_time
+            continue
+        if current_time - first_missing < grace_period:
+            continue
+        logger.info(
+            "Collectives page %s missing beyond %ss grace period, sending deletion",
+            doc_id,
+            format(grace_period, ".1f"),
+        )
+        await send_stream.send(
+            DocumentTask(
+                user_id=user_id,
+                doc_id=doc_id,
+                doc_type="collective_page",
+                operation="delete",
+                modified_at=0,
+            )
+        )
+        queued += 1
+        del _potentially_deleted[doc_key]
 
     return queued
 
@@ -2145,6 +2598,24 @@ async def scan_mail_messages(
                                 format(placeholder_age, ".1f"),
                             )
                             needs_indexing = True
+                    elif (
+                        existing_metadata.get(MAIL_CONTENT_VERSION_KEY) or 1
+                    ) < MAIL_CONTENT_VERSION:
+                        # Indexed under an older build_mail_content layout.
+                        # modified_at (the sent date) never changes for mail,
+                        # so this is the only route to the new text. Re-queued
+                        # once; the re-index stamps the current version. Only
+                        # an older version triggers it: after a rollback the
+                        # stored version is higher and the newer text is kept,
+                        # since the offsets it was chunked with still match it.
+                        logger.debug(
+                            "Mail message %s indexed with content version %s; "
+                            "reindexing at %s",
+                            doc_id,
+                            existing_metadata.get(MAIL_CONTENT_VERSION_KEY) or 1,
+                            MAIL_CONTENT_VERSION,
+                        )
+                        needs_indexing = True
 
                     if needs_indexing:
                         await write_placeholder_point(
@@ -2166,10 +2637,9 @@ async def scan_mail_messages(
                         queued += 1
 
     logger.info(
-        "[SCAN-%s] Found %s mail messages for %s",
+        "[SCAN-%s] Found %s mail messages",
         scan_id,
         message_count,
-        user_id,
     )
     record_vector_sync_scan(message_count)
 
@@ -2192,11 +2662,10 @@ async def scan_mail_messages(
     # and evicts them on any search that would surface them.
     if indexed_message_ids and (message_count == 0 or listing_failed):
         logger.warning(
-            "[SCAN-%s] Mail listing was incomplete for %s (%s messages seen, "
+            "[SCAN-%s] Mail listing was incomplete (%s messages seen, "
             "listing_failed=%s) while %s are indexed; skipping the deletion "
             "pass this cycle",
             scan_id,
-            user_id,
             message_count,
             listing_failed,
             len(indexed_message_ids),
@@ -2274,12 +2743,10 @@ async def scan_deck_cards(
         indexed_card_ids = await _scroll_doc_ids(
             qdrant_client,
             collection_name=settings.get_collection_name(),
-            scroll_filter=Filter(
-                must=[
-                    FieldCondition(key="user_id", match=MatchValue(value=user_id)),
-                    FieldCondition(key="doc_type", match=MatchValue(value="deck_card")),
-                ]
-            ),
+            # Keyed on acl_principals, not user_id: a card on a shared board has
+            # one user-agnostic point set, so a reader who never embedded it
+            # must still release its access when the card leaves its view.
+            scroll_filter=_indexed_files_scroll_filter(user_id, "deck_card"),
         )
         logger.debug("Found %s indexed deck cards in Qdrant", len(indexed_card_ids))
 
@@ -2325,81 +2792,52 @@ async def scan_deck_cards(
                 # Use lastModified timestamp if available
                 modified_at = card.lastModified or 0
 
-                if initial_sync:
-                    # Send everything on first sync - write placeholder first
-                    await write_placeholder_point(
+                if not initial_sync:
+                    # If the card reappeared, end its deletion grace period
+                    _potentially_deleted.pop((user_id, doc_id, "deck_card"), None)
+
+                # Tenant-wide check: a card on a shared board is one point set
+                # for every member, so the per-user check made each member's
+                # scan re-embed it (and take over its user_id) in turn. Runs on
+                # the first sync too, so a new member claims cards that are
+                # already indexed instead of embedding them again. The text
+                # hash keeps a bare lastModified bump (moving one card touches
+                # every card in the target list) from re-embedding the card;
+                # its board/list fields are updated in place instead.
+                if not await _shared_text_needs_indexing(
+                    doc_id,
+                    "deck_card",
+                    user_id,
+                    modified_at,
+                    text_hash=content_hash(
+                        deck_card_text(card.title, card.description)
+                    ),
+                    refresh=deck_card_location(board, stack, card),
+                ):
+                    continue
+
+                await write_placeholder_point(
+                    doc_id=doc_id,
+                    doc_type="deck_card",
+                    user_id=user_id,
+                    modified_at=modified_at,
+                )
+                await send_stream.send(
+                    DocumentTask(
+                        user_id=user_id,
                         doc_id=doc_id,
                         doc_type="deck_card",
-                        user_id=user_id,
+                        operation="index",
                         modified_at=modified_at,
+                        metadata={"board_id": board.id, "stack_id": stack.id},
                     )
-                    await send_stream.send(
-                        DocumentTask(
-                            user_id=user_id,
-                            doc_id=doc_id,
-                            doc_type="deck_card",
-                            operation="index",
-                            modified_at=modified_at,
-                            metadata={"board_id": board.id, "stack_id": stack.id},
-                        )
-                    )
-                    queued += 1
-                else:
-                    # Incremental sync: check if card exists and compare modified_at
-                    doc_key = (user_id, doc_id, "deck_card")
-                    if doc_key in _potentially_deleted:
-                        logger.debug(
-                            "Deck card %s reappeared, removing from deletion grace period",
-                            doc_id,
-                        )
-                        del _potentially_deleted[doc_key]
-
-                    # Query Qdrant for existing entry
-                    existing_metadata = await query_document_metadata(
-                        doc_id=doc_id, doc_type="deck_card", user_id=user_id
-                    )
-
-                    needs_indexing = False
-                    if existing_metadata is None:
-                        needs_indexing = True
-                    elif existing_metadata.get("modified_at", 0) < modified_at:
-                        needs_indexing = True
-                    elif existing_metadata.get("is_placeholder", False):
-                        queued_at = existing_metadata.get("queued_at", 0)
-                        placeholder_age = time.time() - queued_at
-                        stale_threshold = settings.vector_sync_scan_interval * 5
-                        if placeholder_age > stale_threshold:
-                            logger.debug(
-                                "Found stale placeholder for deck card %s (age=%ss), requeuing",
-                                doc_id,
-                                format(placeholder_age, ".1f"),
-                            )
-                            needs_indexing = True
-
-                    if needs_indexing:
-                        await write_placeholder_point(
-                            doc_id=doc_id,
-                            doc_type="deck_card",
-                            user_id=user_id,
-                            modified_at=modified_at,
-                        )
-                        await send_stream.send(
-                            DocumentTask(
-                                user_id=user_id,
-                                doc_id=doc_id,
-                                doc_type="deck_card",
-                                operation="index",
-                                modified_at=modified_at,
-                                metadata={"board_id": board.id, "stack_id": stack.id},
-                            )
-                        )
-                        queued += 1
+                )
+                queued += 1
 
     logger.info(
-        "[SCAN-%s] Found %s deck cards (non-archived) for %s",
+        "[SCAN-%s] Found %s deck cards (non-archived)",
         scan_id,
         card_count,
-        user_id,
     )
     record_vector_sync_scan(card_count)
 

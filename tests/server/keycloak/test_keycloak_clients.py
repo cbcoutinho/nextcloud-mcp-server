@@ -192,30 +192,28 @@ async def test_as_metadata_has_required_fields(keycloak_mcp_available):
 
 async def test_authorize_rejects_unknown_client(keycloak_mcp_available):
     """Authorization endpoint should reject client_ids that are neither
-    statically configured nor dynamically registered."""
+    statically configured nor dynamically registered, even though this lane
+    runs with ENABLE_DCR=true. The request is otherwise valid (PKCE included),
+    so the refusal comes from the client check and not an earlier one."""
+    digest = hashlib.sha256(secrets.token_urlsafe(64).encode()).digest()
     async with httpx2.AsyncClient(timeout=30.0, follow_redirects=False) as http:
         resp = await http.get(
             f"{MCP_KEYCLOAK_BASE_URL}/oauth/authorize",
             params={
                 "response_type": "code",
                 "client_id": "nonexistent-client-id",
-                "redirect_uri": "http://localhost:9999/callback",
+                "redirect_uri": "https://attacker.example.com/callback",
                 "state": "test-state",
                 "scope": "openid",
+                "code_challenge": base64.urlsafe_b64encode(digest)
+                .rstrip(b"=")
+                .decode(),
+                "code_challenge_method": "S256",
             },
         )
 
-    # Should return an error (400 or redirect with error)
-    assert resp.status_code in (400, 302)
-    if resp.status_code == 400:
-        data = resp.json()
-        assert "error" in data
-    else:
-        # 302 redirect must carry an error parameter
-        location = resp.headers.get("location", "")
-        assert "error=" in location, (
-            f"302 redirect should contain error= in Location, got: {location}"
-        )
+    assert resp.status_code == 401, resp.text
+    assert resp.json()["error"] == "unauthorized_client"
 
 
 # --- CIMD (GH #1470) ---

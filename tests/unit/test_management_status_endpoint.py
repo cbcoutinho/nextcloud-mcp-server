@@ -544,43 +544,23 @@ def test_status_advertises_rerank_capability(
     assert response.json()["rerank_available"] is expected
 
 
-@pytest.mark.parametrize(
-    "mode,offline_access,sar_enabled,vector_sync,gateway_url,expected",
-    [
-        (AuthMode.LOGIN_FLOW, False, True, True, "https://gw.example", True),
-        (AuthMode.MULTI_USER_BASIC, True, True, True, "https://gw.example", True),
-        # Opt-in: a deployment with everything SAR needs still does not serve it
-        # unless SAR_ENABLED is set.
-        (AuthMode.LOGIN_FLOW, False, False, True, "https://gw.example", False),
-        # The route is authenticated: not served in single-user mode.
-        (AuthMode.SINGLE_USER_BASIC, False, True, True, "https://gw.example", False),
-        # Names are detected by the gateway; text comes from the index.
-        (AuthMode.LOGIN_FLOW, False, True, True, "", False),
-        (AuthMode.LOGIN_FLOW, False, True, False, "https://gw.example", False),
-    ],
-)
-def test_status_advertises_sar_export_capability(
-    mode, offline_access, sar_enabled, vector_sync, gateway_url, expected
-):
-    """Astrolabe gates its SAR export UI on this (ADR-040). Always present."""
-    settings = create_mock_settings(vector_sync_enabled=vector_sync)
-    settings.sar_enabled = sar_enabled
-    settings.embedding_gateway_url = gateway_url
-    settings.enable_offline_access = offline_access
+def test_status_hides_the_sar_page_of_older_astrolabe_versions():
+    """Their page calls routes that are gone, so it must stay hidden even where
+    SAR is served. Always present: their contract expects a boolean."""
+    from nextcloud_mcp_server.plugins import Plugin  # noqa: PLC0415
 
+    sar = Plugin(
+        name="sar", available=lambda settings: True, register_tools=lambda mcp: None
+    )
+    module = "nextcloud_mcp_server.api.management"
     with (
-        patch(
-            "nextcloud_mcp_server.api.management.get_settings", return_value=settings
-        ),
-        patch(
-            "nextcloud_mcp_server.api.management.detect_auth_mode",
-            return_value=mode,
-        ),
+        patch(f"{module}.get_settings", return_value=create_mock_settings()),
+        patch(f"{module}.detect_auth_mode", return_value=AuthMode.LOGIN_FLOW),
+        patch(f"{module}.load_plugins", return_value=(sar,)),
     ):
         response = TestClient(create_test_app()).get("/api/v1/status")
 
-    assert response.status_code == 200
-    assert response.json()["sar_available"] is expected
+    assert response.json()["sar_available"] is False
 
 
 @pytest.mark.parametrize(
@@ -595,8 +575,8 @@ def test_status_advertises_sar_export_capability(
 def test_status_reports_each_installed_plugin(
     mode, offline_access, available, expected
 ):
-    """Every installed plugin gets a ``<name>_available`` key (ADR-040's
-    ``sar_available`` is one), present even when false."""
+    """Every installed plugin gets a ``<name>_available`` key, present even
+    when false."""
     from nextcloud_mcp_server.plugins import Plugin  # noqa: PLC0415
 
     fake = Plugin(
@@ -654,3 +634,31 @@ def test_status_survives_a_plugin_whose_available_raises():
 
     assert response.status_code == 200
     assert response.json()["faulty_available"] is False
+
+
+@pytest.mark.parametrize(
+    ("vector_sync", "ready", "expected"),
+    [(True, True, True), (True, False, False), (False, True, False)],
+)
+def test_status_reports_the_effective_image_search_capability(
+    vector_sync, ready, expected
+):
+    """ADR-042 §7: image_vector_ready, not the configured model, and always
+    present so a client can tell "no" from "too old to know"."""
+    settings = create_mock_settings(vector_sync_enabled=vector_sync)
+    with (
+        patch(
+            "nextcloud_mcp_server.api.management.get_settings", return_value=settings
+        ),
+        patch(
+            "nextcloud_mcp_server.api.management.detect_auth_mode",
+            return_value=AuthMode.SINGLE_USER_BASIC,
+        ),
+        patch(
+            "nextcloud_mcp_server.vector.qdrant_client.image_vector_ready",
+            return_value=ready,
+        ),
+    ):
+        response = TestClient(create_test_app()).get("/api/v1/status")
+
+    assert response.json()["image_search"] is expected

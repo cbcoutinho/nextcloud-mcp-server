@@ -1,25 +1,31 @@
 """Unit tests for WebDAV client."""
 
 import xml.etree.ElementTree as ET
-from unittest.mock import AsyncMock
-from urllib.parse import unquote
+from unittest.mock import AsyncMock, Mock
+from urllib.parse import quote, unquote
+from xml.sax.saxutils import escape as xml_escape
 
+import httpx2
 import pytest
 from httpx2 import HTTPStatusError
 from hypothesis import example, given
 from hypothesis import strategies as st
+from nextcloud_client.http import nextcloud_httpx_client
 from nextcloud_client.webdav import (
     WebDAVClient,
+    _range_total,
     like_predicate,
     normalize_etag,
 )
+
+from tests._request_mock import request_mock_client
 
 
 @pytest.mark.unit
 async def test_find_by_tag_calls_search_files(mocker):
     """Test that find_by_tag constructs correct search query."""
     # Create mock HTTP client
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
 
     # Create WebDAVClient instance
     client = WebDAVClient(mock_http_client, "testuser")
@@ -46,7 +52,7 @@ async def test_find_by_tag_calls_search_files(mocker):
 @pytest.mark.unit
 async def test_find_by_tag_with_scope_and_limit(mocker):
     """Test find_by_tag passes scope and limit parameters."""
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
 
     mock_search_files = mocker.patch.object(client, "search_files", return_value=[])
@@ -63,7 +69,7 @@ async def test_find_by_tag_with_scope_and_limit(mocker):
 @pytest.mark.unit
 def test_parse_search_response_with_tags(mocker):
     """Test that _parse_search_response correctly parses tags."""
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
 
     # Mock XML response with tags (comma-separated format)
@@ -99,7 +105,7 @@ def test_parse_search_response_with_tags(mocker):
 @pytest.mark.unit
 def test_parse_search_response_with_empty_tags(mocker):
     """Test that _parse_search_response handles files without tags."""
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
 
     # Mock XML response without tags
@@ -130,7 +136,7 @@ def test_parse_search_response_with_empty_tags(mocker):
 @pytest.mark.unit
 async def test_get_file_info_returns_file_details(mocker):
     """Test that get_file_info returns file info including file ID."""
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
 
     # Mock PROPFIND response
@@ -182,7 +188,7 @@ async def test_get_file_info_raises_on_404(mocker):
     """
     from httpx2 import HTTPStatusError, Response
 
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
 
     # Mock 404 response
@@ -203,7 +209,7 @@ async def test_get_file_info_raises_on_404(mocker):
 @pytest.mark.unit
 async def test_create_tag_creates_system_tag(mocker):
     """Test that create_tag creates a system tag via WebDAV."""
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
 
     # Mock WebDAV response with Content-Location header
@@ -235,7 +241,7 @@ async def test_create_tag_creates_system_tag(mocker):
 @pytest.mark.unit
 async def test_get_or_create_tag_returns_existing_tag(mocker):
     """Test that get_or_create_tag returns existing tag without creating."""
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
 
     # Mock existing tag
@@ -257,7 +263,7 @@ async def test_get_or_create_tag_returns_existing_tag(mocker):
 @pytest.mark.unit
 async def test_get_or_create_tag_creates_new_tag(mocker):
     """Test that get_or_create_tag creates tag when not found."""
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
 
     # Mock no existing tag
@@ -279,7 +285,7 @@ async def test_get_or_create_tag_creates_new_tag(mocker):
 @pytest.mark.unit
 async def test_assign_tag_to_file_success(mocker):
     """Test that assign_tag_to_file assigns tag via WebDAV."""
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
 
     # Mock 201 Created response
@@ -304,7 +310,7 @@ async def test_assign_tag_to_file_success(mocker):
 @pytest.mark.unit
 async def test_assign_tag_to_file_already_assigned(mocker):
     """Test that assign_tag_to_file handles already assigned (409) gracefully."""
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
 
     # Mock 409 Conflict response (already assigned)
@@ -323,7 +329,7 @@ async def test_assign_tag_to_file_already_assigned(mocker):
 @pytest.mark.unit
 async def test_remove_tag_from_file_success(mocker):
     """Test that remove_tag_from_file removes tag via WebDAV."""
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
 
     # Mock 204 No Content response
@@ -348,7 +354,7 @@ async def test_remove_tag_from_file_success(mocker):
 @pytest.mark.unit
 async def test_remove_tag_from_file_not_assigned(mocker):
     """Test that remove_tag_from_file handles not assigned (404) gracefully."""
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
 
     # Mock 404 Not Found response (tag wasn't assigned)
@@ -371,7 +377,7 @@ async def test_get_files_by_tag_detects_directories(mocker):
     Tagged folders need ``is_directory=True`` so the tag-exclusion layer
     (issue #710) can hide their descendants.
     """
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
 
     # Two-entry response: one regular file, one collection (folder).
@@ -432,7 +438,7 @@ async def test_list_directory_decodes_non_ascii_names(mocker):
     arrives as e.g. "%e5%ad%a6%e7%94%9f%e9%82%ae%e7%ae%b1". The MCP response should
     expose the decoded "学生邮箱", not the encoded form.
     """
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
 
     # PROPFIND response with one Chinese-named subdirectory and one ASCII file.
@@ -491,7 +497,7 @@ async def test_list_directory_requests_and_parses_etag(mocker):
     """list_directory must request <d:getetag/> and expose each file's etag
     (quotes stripped) so a caller can obtain one for write_file's if_match
     without a full read -- parity with the search/find paths."""
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
 
     xml_content = b"""<?xml version="1.0"?>
@@ -540,7 +546,7 @@ def test_parse_search_response_decodes_non_ascii_paths(mocker):
     Affects find_by_name, find_by_type, list_favorites, and search_files: the `path`
     and `href` fields would otherwise leak percent-encoded URL form to callers.
     """
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
 
     xml_content = b"""<?xml version="1.0"?>
@@ -617,6 +623,17 @@ def test_webdav_path_rejects_any_parent_segment(segments, position, separator):
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("scope", ["../bob", "Documents/../../bob", "..\\bob", ".."])
+async def test_search_files_rejects_parent_segment_in_scope(scope):
+    """The SEARCH scope is spliced into <d:href>, bypassing _webdav_path, so it
+    must be refused before any request is sent (GHSA-hm6h-w267-3m7j)."""
+    http = request_mock_client()
+    with pytest.raises(ValueError, match=r"\.\."):
+        await WebDAVClient(http, "testuser").search_files(scope=scope)
+    http.request.assert_not_called()
+
+
+@pytest.mark.unit
 async def test_read_file_encodes_special_chars(mocker):
     """read_file must percent-encode '#', commas, and spaces in the path (card 309).
 
@@ -625,7 +642,7 @@ async def test_read_file_encodes_special_chars(mocker):
     valid files (e.g. OHR-Bench law filenames). The outgoing request path must be
     percent-encoded.
     """
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
     client._principal_discovered = True
 
@@ -652,7 +669,7 @@ async def test_read_file_encodes_special_chars(mocker):
 @pytest.mark.unit
 async def test_read_file_ascii_path_unchanged(mocker):
     """A plain ASCII path must pass through unchanged (no spurious encoding)."""
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
     client._principal_discovered = True
 
@@ -681,7 +698,7 @@ async def test_read_file_raises_on_truncated_body(mocker):
     """
     from httpx2 import RemoteProtocolError
 
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
 
     mock_response = AsyncMock()
@@ -700,7 +717,7 @@ async def test_read_file_raises_on_truncated_body(mocker):
 @pytest.mark.unit
 async def test_read_file_accepts_matching_content_length(mocker):
     """A body matching Content-Length is returned unchanged."""
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
 
     body = b"%PDF-1.7 full body"
@@ -724,7 +741,7 @@ async def test_read_file_accepts_gzip_response_shorter_than_content_length(mocke
     decompressed body httpx2 hands back in ``response.content`` — comparing
     the two would misfire on every compressible file Nextcloud gzips (#1099).
     """
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
 
     body = b'{"key": "value"} ' * 2000  # compressible enough to be gzipped
@@ -745,7 +762,7 @@ async def test_read_file_accepts_gzip_response_shorter_than_content_length(mocke
 @pytest.mark.unit
 async def test_read_file_skips_check_without_content_length(mocker):
     """A header-less (e.g. chunked) response must not raise — nothing to compare."""
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
 
     body = b"chunked body of unknown declared length"
@@ -763,7 +780,7 @@ async def test_read_file_skips_check_without_content_length(mocker):
 async def test_read_file_returns_etag_stripped_of_quotes(mocker):
     """The ETag header is surfaced so callers can round-trip it into write_file's
     if_match and detect a concurrent edit instead of silently overwriting it."""
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
 
     mock_response = AsyncMock()
@@ -780,7 +797,7 @@ async def test_read_file_returns_etag_stripped_of_quotes(mocker):
 async def test_read_file_returns_none_etag_when_absent(mocker):
     """No ETag header (unlikely on Nextcloud, but not every WebDAV server sends
     one) must not raise -- callers simply can't pass if_match for this read."""
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
 
     mock_response = AsyncMock()
@@ -796,7 +813,7 @@ async def test_read_file_returns_none_etag_when_absent(mocker):
 @pytest.mark.unit
 async def test_write_file_sends_if_match_header_when_provided(mocker):
     """if_match must reach the server as a quoted If-Match header."""
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
     client._principal_discovered = True
 
@@ -819,7 +836,7 @@ async def test_write_file_sends_create_only_header_by_default(mocker):
     """Fail-closed default: with no if_match, a create-only ``If-None-Match: *``
     is sent so an existing file is never silently overwritten (no unconditional
     last-write-wins PUT anymore)."""
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
     client._principal_discovered = True
 
@@ -841,7 +858,7 @@ async def test_write_file_sends_force_header_for_star(mocker):
     """if_match='*' is the explicit force-overwrite escape hatch: send a bare
     (unquoted) ``If-Match: *`` so the PUT overwrites an existing file but still
     fails if the file does not exist."""
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
     client._principal_discovered = True
 
@@ -982,7 +999,7 @@ async def test_get_note_attachment_raises_on_truncated_body(mocker):
     """get_note_attachment shares the short-read guard with read_file (#965)."""
     from httpx2 import RemoteProtocolError
 
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
 
     mock_response = AsyncMock()
@@ -998,44 +1015,172 @@ async def test_get_note_attachment_raises_on_truncated_body(mocker):
         await client.get_note_attachment(123, "doc.pdf")
 
 
+def _recording_client(base_url: str, requests: list[httpx2.Request]):
+    """A real http client on ``base_url`` that records every request it sends."""
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        return httpx2.Response(201, headers={"etag": '"new-etag"'})
+
+    return nextcloud_httpx_client(
+        base_url=base_url, transport=httpx2.MockTransport(handler)
+    )
+
+
 @pytest.mark.unit
 @pytest.mark.parametrize("method", ["move_resource", "copy_resource"])
 @pytest.mark.parametrize(
-    ("destination", "expected_suffix"),
+    ("base_url", "destination", "expected_suffix"),
     [
         # '#' would otherwise be read as a URL fragment and truncate (card 309).
-        ("b/new #1.pdf", "/b/new%20%231.pdf"),
+        ("https://nc.example.com", "b/new #1.pdf", "/b/new%20%231.pdf"),
         # Non-ASCII would otherwise blow up on the ASCII-only header with
         # "'ascii' codec can't encode characters" (discussion #1337).
         (
+            "https://nc.example.com",
             "b/30-39 \ud55c\uad6d\ub300\ud559\uad50/x.txt",
             "/b/30-39%20%ED%95%9C%EA%B5%AD%EB%8C%80%ED%95%99%EA%B5%90/x.txt",
+        ),
+        # Subpath install combined with a name that needs encoding: the
+        # subpath is prefixed and the name is still encoded exactly once.
+        (
+            "https://nc.example.com/cloud",
+            "Reports/Plan #2 (draft).txt",
+            "/Reports/Plan%20%232%20%28draft%29.txt",
         ),
     ],
 )
 async def test_move_copy_encode_destination_header(
-    mocker, method, destination, expected_suffix
+    method, base_url, destination, expected_suffix
 ):
     """MOVE/COPY carry the target in a header, so it needs the same encoding
     the request URL gets for free from httpx2."""
-    mock_http_client = AsyncMock()
-    client = WebDAVClient(mock_http_client, "testuser")
-    client._principal_discovered = True
+    requests: list[httpx2.Request] = []
+    async with _recording_client(base_url, requests) as http:
+        client = WebDAVClient(http, "testuser")
+        client._principal_discovered = True
+        await getattr(client, method)("a/old.pdf", destination)
 
-    mock_response = AsyncMock()
-    mock_response.status_code = 201
-    mock_response.headers = {"etag": '"new-etag"'}
-    mock_response.raise_for_status = mocker.Mock()
-    mock_http_client.request = AsyncMock(return_value=mock_response)
-
-    await getattr(client, method)("a/old.pdf", destination)
-
-    call = mock_http_client.request.call_args
+    (request,) = requests
+    prefix = httpx2.URL(base_url).raw_path.decode().rstrip("/")
     # Source is the request path; destination is the header.
-    assert call[0][1] == "/remote.php/dav/files/testuser/a/old.pdf"
-    header = call.kwargs["headers"]["Destination"]
+    assert request.url.raw_path.decode() == (
+        f"{prefix}/remote.php/dav/files/testuser/a/old.pdf"
+    )
+    header = request.headers["Destination"]
     header.encode("ascii")  # headers are ASCII-only; unencoded paths raise here
-    assert header.endswith(expected_suffix)
+    assert "%25" not in header  # encoded once, not twice
+    assert header == f"{prefix}/remote.php/dav/files/testuser{expected_suffix}"
+
+
+# ============= Subpath installs (Nextcloud served below the domain root) =============
+#
+# httpx2 merges the base_url path into request URLs, but not into headers.
+# sabre/dav answers 403 "out of base uri" for a Destination or If: URI without
+# the subpath, so the client has to add it to every header that names a resource.
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("method", ["move_resource", "copy_resource"])
+async def test_move_copy_destination_carries_base_url_subpath(method):
+    requests: list[httpx2.Request] = []
+    async with _recording_client("https://nc.example.com/cloud", requests) as http:
+        client = WebDAVClient(http, "testuser")
+        client._principal_discovered = True
+        await getattr(client, method)("a/old.txt", "Archive 2026/new.txt")
+
+    (request,) = requests
+    assert request.url.raw_path.decode().startswith("/cloud/remote.php/dav/files/")
+    assert request.headers["Destination"].startswith("/cloud/remote.php/dav/files/")
+    assert request.headers["Destination"] == (
+        "/cloud/remote.php/dav/files/testuser/Archive%202026/new.txt"
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("method", ["move_resource", "copy_resource"])
+async def test_destination_precondition_uri_carries_base_url_subpath(method):
+    requests: list[httpx2.Request] = []
+    async with _recording_client("https://nc.example.com/cloud", requests) as http:
+        client = WebDAVClient(http, "testuser")
+        client._principal_discovered = True
+        await getattr(client, method)(
+            "a/old.txt", "b/new #1.txt", overwrite=True, if_destination_match="e1"
+        )
+
+    (request,) = requests
+    destination = request.headers["Destination"]
+    assert destination == "/cloud/remote.php/dav/files/testuser/b/new%20%231.txt"
+    assert request.headers["If"] == f'<{destination}> (["e1"])'
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "base_url", ["https://nc.example.com", "https://nc.example.com/"]
+)
+@pytest.mark.parametrize("method", ["move_resource", "copy_resource"])
+async def test_root_install_destination_is_unchanged(base_url, method):
+    requests: list[httpx2.Request] = []
+    async with _recording_client(base_url, requests) as http:
+        client = WebDAVClient(http, "testuser")
+        client._principal_discovered = True
+        await getattr(client, method)("a/old.txt", "b/new.txt")
+
+    (request,) = requests
+    assert request.headers["Destination"] == "/remote.php/dav/files/testuser/b/new.txt"
+
+
+@pytest.mark.unit
+async def test_restore_from_trash_destination_carries_base_url_subpath():
+    requests: list[httpx2.Request] = []
+    async with _recording_client("https://nc.example.com/cloud", requests) as http:
+        client = WebDAVClient(http, "testuser")
+        client._principal_discovered = True
+        await client.restore_from_trash("doc.txt.d1700000000")
+
+    (request,) = requests
+    assert request.method == "MOVE"
+    assert request.url.raw_path.decode().startswith("/cloud/remote.php/dav/trashbin/")
+    assert request.headers["Destination"] == (
+        "/cloud/remote.php/dav/trashbin/testuser/restore/doc.txt.d1700000000"
+    )
+
+
+@pytest.mark.unit
+async def test_restore_version_destination_carries_base_url_subpath():
+    requests: list[httpx2.Request] = []
+    async with _recording_client("https://nc.example.com/cloud", requests) as http:
+        client = WebDAVClient(http, "testuser")
+        client._principal_discovered = True
+        await client.restore_version("doc.txt", "1700000000", file_id=42)
+
+    (request,) = requests
+    assert request.method == "MOVE"
+    assert request.url.raw_path.decode().startswith("/cloud/remote.php/dav/versions/")
+    assert request.headers["Destination"] == (
+        "/cloud/remote.php/dav/versions/testuser/restore/target"
+    )
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("base_url", "expected"),
+    [
+        ("https://nc.example.com", "/remote.php/dav/x"),
+        ("https://nc.example.com/", "/remote.php/dav/x"),
+        ("https://nc.example.com/cloud", "/cloud/remote.php/dav/x"),
+        ("https://nc.example.com/cloud/", "/cloud/remote.php/dav/x"),
+        # The base path is used as httpx2 holds it, already encoded once.
+        ("https://nc.example.com/my%20cloud", "/my%20cloud/remote.php/dav/x"),
+    ],
+)
+async def test_dav_header_uri_prefixes_base_url_path(base_url, expected):
+    async with nextcloud_httpx_client(
+        base_url=base_url,
+        transport=httpx2.MockTransport(lambda request: httpx2.Response(500)),
+    ) as http:
+        client = WebDAVClient(http, "testuser")
+        assert client._dav_header_uri("/remote.php/dav/x") == expected
 
 
 @pytest.mark.unit
@@ -1236,7 +1381,7 @@ async def test_get_fileid_returns_none_when_absent(mocker):
 async def test_write_file_returns_normalized_etag(mocker):
     """The PUT's ETag is surfaced so a read-modify-write loop can chain writes
     without a re-GET — which is also what narrows the concurrent-edit window."""
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
     client._principal_discovered = True
 
@@ -1256,7 +1401,7 @@ async def test_write_file_returns_normalized_etag(mocker):
 async def test_write_file_falls_back_to_oc_etag(mocker):
     """Nextcloud also sends OC-ETag; the standard header wins but the fallback
     keeps the round-trip working when only the vendor header is present."""
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
     client._principal_discovered = True
 
@@ -1276,7 +1421,7 @@ async def test_write_file_etag_is_none_when_absent(mocker):
     """A proxy that strips both headers must yield None, not an empty string —
     the caller has to know it needs a re-read before the next conditional write.
     """
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
     client._principal_discovered = True
 
@@ -1359,7 +1504,7 @@ async def test_read_and_write_etags_use_the_same_representation(mocker):
     """
     header_value = '"shared123"'
 
-    read_http = AsyncMock()
+    read_http = request_mock_client()
     read_client = WebDAVClient(read_http, "testuser")
     read_response = AsyncMock()
     read_response.content = b"body"
@@ -1369,7 +1514,7 @@ async def test_read_and_write_etags_use_the_same_representation(mocker):
 
     _, _, read_etag = await read_client.read_file("Documents/notes.txt")
 
-    write_http = AsyncMock()
+    write_http = request_mock_client()
     write_client = WebDAVClient(write_http, "testuser")
     write_client._principal_discovered = True
     write_response = AsyncMock()
@@ -1397,7 +1542,7 @@ async def test_read_and_write_etags_use_the_same_representation(mocker):
 
 
 def _move_client(mocker):
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
     client._principal_discovered = True
     mock_response = AsyncMock()
@@ -1553,7 +1698,7 @@ async def test_list_directory_requests_and_parses_fileid(mocker):
     never requested, so FileInfo.file_id was always None for listings even
     though the model declared it; parity with the search/find paths.
     """
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
 
     xml_content = b"""<?xml version="1.0"?>
@@ -1602,7 +1747,7 @@ async def test_list_directory_survives_a_non_numeric_fileid(mocker):
     list_directory's catch-all handler -- so without this guard one malformed
     property would turn a core read into "unexpected error listing directory".
     """
-    mock_http_client = AsyncMock()
+    mock_http_client = request_mock_client()
     client = WebDAVClient(mock_http_client, "testuser")
 
     xml_content = b"""<?xml version="1.0"?>
@@ -1658,3 +1803,192 @@ def test_like_predicate_carries_any_literal_verbatim(value):
     literal = root.find(".//{DAV:}literal")
     assert literal is not None
     assert (literal.text or "") == value
+
+
+# ── PROPFIND listing: faithful parse ────────────────────────────────────
+
+#: Text an XML 1.0 element can carry back unchanged: no control characters
+#: (the parser folds ``\r``), surrogates or non-characters.
+_xml_text = st.text(
+    st.characters(codec="utf-8", exclude_categories=("Cc", "Cs", "Cn")),
+    min_size=1,
+    max_size=15,
+)
+
+
+def _prop(tag: str, text: str | None) -> str:
+    return "" if text is None else f"<{tag}>{xml_escape(text)}</{tag}>"
+
+
+@st.composite
+def listed_entries(draw, path: str):
+    """``(<d:response> for one child, the item list_directory should report)``."""
+    name = draw(
+        st.text(
+            st.characters(
+                codec="utf-8",
+                exclude_categories=("Cc", "Cs", "Cn"),
+                exclude_characters="/",
+            ),
+            min_size=1,
+            max_size=15,
+        )
+    )
+    is_dir = draw(st.booleans())
+    size = draw(st.none() | st.integers(min_value=0, max_value=2**63))
+    content_type = draw(st.none() | _xml_text)
+    modified = draw(st.none() | _xml_text)
+    etag_raw, etag = draw(st.none().map(lambda _: (None, None)) | transported_etags())
+    fileid = draw(
+        st.none().map(lambda _: (None, None))
+        | st.integers().map(lambda n: (str(n), n))
+        # Non-numeric costs the deep link only, never the listing.
+        | _xml_text.filter(lambda t: not any(c.isdigit() for c in t)).map(
+            lambda t: (t, None)
+        )
+    )
+    href = (
+        "/remote.php/dav/files/alice/" + quote(name, safe="") + ("/" if is_dir else "")
+    )
+    xml = (
+        f"<d:response><d:href>{href}</d:href><d:propstat><d:prop>"
+        + (
+            "<d:resourcetype><d:collection/></d:resourcetype>"
+            if is_dir
+            else "<d:resourcetype/>"
+        )
+        + _prop("d:getcontentlength", None if size is None else str(size))
+        + _prop("d:getcontenttype", content_type)
+        + _prop("d:getlastmodified", modified)
+        + _prop("d:getetag", etag_raw)
+        + _prop("oc:fileid", fileid[0])
+        + "</d:prop></d:propstat></d:response>"
+    )
+    item = {
+        "name": name,
+        "path": f"{path}/{name}" if path else name,
+        "is_directory": is_dir,
+        # The parser's decision: a file without getcontentlength reads as 0.
+        "size": None if is_dir else (size or 0),
+        "content_type": content_type,
+        "last_modified": modified,
+        # An empty <d:getetag/> carries no etag at all.
+        "etag": etag if etag_raw else None,
+        "file_id": fileid[1],
+    }
+    return xml, item
+
+
+@st.composite
+def listings(draw):
+    """A PROPFIND Depth:1 body, the path it lists, and the items it holds."""
+    path = draw(st.sampled_from(["", "Docs", "Docs/Sub"]))
+    entries = draw(st.lists(listed_entries(path), max_size=3))
+    body = (
+        '<?xml version="1.0"?>'
+        '<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">'
+        # The first response is the listed directory itself.
+        "<d:response><d:href>/remote.php/dav/files/alice/</d:href>"
+        "<d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype>"
+        "</d:prop></d:propstat></d:response>"
+        + "".join(xml for xml, _ in entries)
+        + "</d:multistatus>"
+    )
+    return body.encode(), path, [item for _, item in entries]
+
+
+@pytest.mark.unit
+@given(listings())
+async def test_list_directory_reports_exactly_the_listed_properties(case):
+    body, path, expected = case
+    async with nextcloud_httpx_client(
+        base_url="https://nc.example.com",
+        transport=httpx2.MockTransport(
+            lambda request: httpx2.Response(207, content=body)
+        ),
+    ) as http:
+        client = WebDAVClient(http, "alice")
+        client._principal_discovered = True
+        assert await client.list_directory(path) == expected
+
+
+@pytest.mark.unit
+async def test_read_file_range_sends_range_and_reads_the_total_size(mocker):
+    mock_http_client = request_mock_client()
+    client = WebDAVClient(mock_http_client, "testuser")
+    response = mocker.Mock(
+        status_code=206,
+        content=b"cdef",
+        headers={
+            "content-range": "bytes 2-5/10",
+            "content-length": "4",
+            "etag": '"e1"',
+        },
+    )
+    mock_http_client.request = AsyncMock(return_value=response)
+
+    data, total, etag = await client.read_file_range("doc.pdf", 2, 4)
+
+    assert (data, total, etag) == (b"cdef", 10, "e1")
+    assert mock_http_client.request.call_args.kwargs["headers"]["Range"] == "bytes=2-5"
+
+
+@pytest.mark.unit
+async def test_read_file_range_slices_a_whole_file_when_range_is_ignored(mocker):
+    mock_http_client = request_mock_client()
+    client = WebDAVClient(mock_http_client, "testuser")
+    response = mocker.Mock(
+        status_code=200, content=b"abcdefghij", headers={"content-length": "10"}
+    )
+    mock_http_client.request = AsyncMock(return_value=response)
+
+    assert await client.read_file_range("doc.pdf", 8, 4) == (b"ij", 10, None)
+
+
+@pytest.mark.unit
+async def test_read_file_range_reads_past_the_end_as_an_empty_page(mocker):
+    """416 Range Not Satisfiable: an empty file, or an offset at the end."""
+    from httpx2 import HTTPStatusError
+
+    mock_http_client = request_mock_client()
+    client = WebDAVClient(mock_http_client, "testuser")
+    response = mocker.Mock(status_code=416, headers={"content-range": "bytes */0"})
+    error = HTTPStatusError("416", request=mocker.Mock(), response=response)
+    mocker.patch.object(client, "_make_request", AsyncMock(side_effect=error))
+
+    assert await client.read_file_range("empty.pdf", 0, 4) == (b"", 0, None)
+
+
+@pytest.mark.unit
+async def test_read_file_range_reports_an_unknown_total_as_none(mocker):
+    mock_http_client = request_mock_client()
+    client = WebDAVClient(mock_http_client, "testuser")
+    response = mocker.Mock(
+        status_code=206, content=b"ab", headers={"content-length": "2"}
+    )
+    mock_http_client.request = AsyncMock(return_value=response)
+
+    assert await client.read_file_range("doc.pdf", 0, 2) == (b"ab", None, None)
+
+
+@pytest.mark.unit
+@given(st.text())
+def test_range_total_never_raises_on_any_content_range(header):
+    response = Mock(headers={"content-range": header})
+    total = _range_total(response)
+    assert total is None or (isinstance(total, int) and total >= 0)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("header", "total"),
+    [
+        ("bytes 0-1/10", 10),
+        ("bytes */0", 0),
+        ("bytes */*", None),
+        ("bytes 0-1/²", None),
+        ("", None),
+    ],
+)
+def test_range_total_reads_only_an_ascii_total(header, total):
+    assert _range_total(Mock(headers={"content-range": header})) == total

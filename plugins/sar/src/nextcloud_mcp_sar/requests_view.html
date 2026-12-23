@@ -1,0 +1,555 @@
+<!doctype html>
+<!-- Subject access requests: collect documents and take a request
+     through its workflow. Opened from a host's navigation by sar_request_home; every action is one of
+     this view's tools, so a model can do the same through MCP. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Subject access requests</title>
+<link rel="stylesheet" href="../_shared/ui.css">
+<style>
+  td button.plain { margin-inline-start: -12px; text-align: start; } /* its padding, so names line up */
+  .flow { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 12px 0; }
+  .flow .st { padding: 2px 12px; border: 1px solid var(--line); border-radius: 16px; font-size: var(--small); }
+  .flow .st.current { background: var(--accent-soft); border-color: var(--accent-soft); color: var(--on-accent-soft); font-weight: 600; }
+  .flow .arrow, .flow .st.done { color: var(--muted); }
+  .actions { display: flex; flex-wrap: wrap; gap: 16px; align-items: flex-end; }
+  .action { display: flex; flex-direction: column; gap: 4px; max-width: 340px; align-items: flex-start; }
+  .field { display: block; margin: 8px 0; } .field input, .field textarea { display: block; width: 100%; max-width: 520px; }
+  .tick { width: 32px; } .hits :is(th, td):nth-child(n+3) { white-space: nowrap; overflow-wrap: normal; }
+  .advanced { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px 20px; padding: 12px 0; }
+  .advanced fieldset { min-width: 0; margin: 0; padding: 0; border: 0; } .advanced legend { padding: 0; }
+  .advanced > label > input, .advanced > label > select { display: block; width: 100%; margin-top: 4px; }
+  .advanced .types { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 8px; margin-top: 4px; } .advanced .path { overflow-wrap: anywhere; min-width: 0; }
+</style>
+</head>
+<body>
+<div class="page">
+  <section id="list">
+    <div class="row">
+      <button class="primary" id="new" aria-expanded="false" aria-controls="new-form">New request</button>
+      <label><input type="checkbox" id="archived"> Show archived</label>
+    </div>
+    <div class="card" id="new-form" hidden>
+      <p class="muted" id="new-desc"></p>
+      <label class="field">Name <input id="new-name" maxlength="100" placeholder="e.g. SAR 2026-014"></label>
+      <div id="new-fields"></div>
+      <label class="field" for="new-folder">Save archives in</label>
+      <div class="row"><input id="new-folder" class="grow" style="max-width: 520px" aria-describedby="new-folder-help"><button id="pick-folder" hidden>Choose folder…</button></div>
+      <p class="small muted" id="new-folder-help">The request gets its own folder there, named after it.</p>
+      <p><button class="primary" id="create">Create request</button></p>
+    </div>
+    <ul class="list" id="baskets" aria-label="Requests"><li class="muted">Loading…</li></ul>
+  </section>
+  <main id="detail"></main>
+</div>
+<script src="../_shared/bridge.js"></script>
+<script src="../_shared/ui.js"></script>
+<script>
+"use strict";
+const { h, say } = mcpUi;
+const screen = (name) => { document.body.dataset.screen = name; };
+screen("list");
+const $ = (id) => document.getElementById(id);
+let home = { baskets: [], workflow: null };  // the sidebar's list, patched locally
+let current = null;          // the open basket's BasketResponse
+let poll = null;
+const selected = new Set();  // search hits ticked to add ("doc_type:doc_id")
+const removing = new Set();  // items ticked to remove
+let lastQuery = "";
+let lastHits = [];
+// The options of Astrolabe's search page.
+// shortcut: offers every type and algorithm; let the server list what it allows
+// once an admin's limits should show here (they apply to the results already).
+const DOC_TYPES = { note: "Notes", file: "Files", deck_card: "Deck Cards", calendar: "Calendar", contact: "Contacts", news_item: "News", mail_message: "Mail", collective_page: "Collectives" };
+const ALGORITHMS = { hybrid: "Hybrid", semantic: "Semantic", bm25: "Keyword (BM25)", exact: "Exact phrase (every document)" };
+const noFilters = () => ({ algorithm: "hybrid", doc_types: [], limit: 20, granularity: "document", relevance: 0, after: "", before: "", folders: [] });
+let filters = noFilters();
+let advancedOpen = false;
+// Unsaved edits of the open request's fields, kept across redraws:
+// null, or { <field name>: <text as typed> }.
+let fieldDraft = null;
+let folderQuery = "";  // the "Add folder" path being typed
+// The owner's Sharing section, kept across redraws of the same request.
+// sharingOpen is null until the request's first draw sets its default.
+let sharingOpen = null;
+let shareQuery = "";
+let sharePeople = null;  // the last "Find" result; null before any
+let shareRole = "editor";
+function resetSharing() { sharingOpen = null; shareQuery = ""; sharePeople = null; shareRole = "editor"; }
+
+// Astrolabe's relay round-trips arguments through PHP arrays, which turns an
+// empty object into [], so an empty object argument is left out instead.
+const compact = (args) => Object.fromEntries(Object.entries(args).filter(([, v]) =>
+  !(v && typeof v === "object" && !Array.isArray(v) && !Object.keys(v).length)));
+
+async function call(name, args) {
+  args = compact(args);
+  try {
+    return (await mcpBridge.callTool(name, args)).structuredContent;
+  } catch (e) {
+    say(mcpUi.reason(e.message), true);
+    throw e;
+  }
+}
+
+// A file's name opens it in the host, when the host can.
+const title = (doc_type, id, name) => mcpUi.can("openFile") && doc_type === "file"
+  ? h("button", { class: "plain", onclick: () => mcpUi.openFile(Number(id), name) }, name) : name;
+const key = (doc_type, doc_id) => doc_type + ":" + doc_id;
+const lines = (text) => text.split("\n").map((l) => l.trim()).filter(Boolean);
+const fmt = (iso) => iso ? new Date(iso).toLocaleString() : "";
+
+// Inputs for a workflow's fields or a processor's options; read back with readFields.
+function fieldInputs(fields, prefix, values = {}) {
+  return fields.map((f) => {
+    const id = prefix + f.name;
+    const value = values[f.name];
+    const input = f.kind === "list"
+      ? h("textarea", { id, rows: 3, placeholder: "One per line" })
+      : h("input", { id });
+    input.value = Array.isArray(value) ? value.join("\n") : (value ?? "");
+    return h("label", { class: "field" }, f.label + (f.required ? " *" : ""), input,
+      f.help ? h("span", { class: "small muted" }, f.help) : null);
+  });
+}
+function readFields(fields, prefix) {
+  return Object.fromEntries(fields.map((f) => [f.name, $(prefix + f.name)?.value ?? ""]));
+}
+
+// --- The list -----------------------------------------------------------------
+
+function renderHome(data) {
+  home = data;
+  const list = $("baskets");
+  list.replaceChildren(...(home.baskets.length ? home.baskets.map((b) =>
+    h("li", {}, h("button", { onclick: () => openBasket(b.basket_id) }, b.name,
+      h("div", { class: "small muted" }, `${b.archived ? "Archived · " : ""}${b.role === "owner" ? "" : `Shared by ${b.owner} · `}${b.state_label} · ${b.items} document${b.items === 1 ? "" : "s"}`))))
+    : [h("li", { class: "muted" }, "No requests yet.")]));
+  if (!$("new-fields").children.length) renderNewFields();
+}
+
+function renderNewFields() {
+  $("new-desc").textContent = home.workflow?.description || "";
+  $("new-fields").replaceChildren(...fieldInputs(home.workflow?.fields || [], "new-"));
+  $("new-folder").value = home.workflow?.folder || "";
+  $("pick-folder").hidden = !mcpUi.can("pickFiles");
+}
+
+async function refreshHome() {
+  renderHome(await call("sar_request_home", { include_archived: $("archived").checked }));
+}
+$("archived").addEventListener("change", refreshHome);
+function openForm(open) { $("new-form").hidden = !open; $("new").setAttribute("aria-expanded", open); if (open) $("new-name").focus(); }
+$("new").addEventListener("click", () => openForm($("new-form").hidden));
+
+$("pick-folder").addEventListener("click", async () => {
+  const [f] = await mcpUi.pickFiles("Choose where to save the archives", "folder");
+  if (f) $("new-folder").value = f.path;
+});
+
+$("create").addEventListener("click", async () => {
+  const name = $("new-name").value.trim();
+  if (!name) return say("Give the request a name", true);
+  const folder = $("new-folder").value.trim();
+  // The usual folder is made when it is missing; another one has to exist.
+  const r = await call("sar_request_create", { name, subject: lines($("new-subject").value), ...(folder && folder !== home.workflow.folder && { folder }) });
+  $("new-name").value = "";
+  openForm(false);
+  renderNewFields();
+  resetSharing(); fieldDraft = null; folderQuery = "";
+  show(r);
+  say("Created " + r.basket.name);
+});
+
+// --- One basket --------------------------------------------------------------
+
+async function openBasket(id) {
+  selected.clear(); removing.clear(); lastHits = []; lastQuery = ""; filters = noFilters(); advancedOpen = false; resetSharing();
+  fieldDraft = null; folderQuery = "";
+  show(await call("sar_request_get", { request_id: id }));
+}
+
+// Keep the sidebar in step with a basket response, without listing again.
+function patchHome(r) {
+  const s = { basket_id: r.basket_id, name: r.basket.name, state: r.basket.state, archived: !!r.basket.archived_at,
+    state_label: stateOf(r.basket.state).label, items: r.items_total, updated_at: r.basket.updated_at,
+    owner: r.basket.owner, role: r.role };
+  const rest = home.baskets.filter((b) => b.basket_id !== r.basket_id);
+  renderHome({ ...home, baskets: [s, ...rest].sort((a, b) => (b.updated_at > a.updated_at ? 1 : -1)) });
+}
+
+async function showMore() {
+  const next = await call("sar_request_get", { request_id: current.basket_id, offset: current.basket.items.length });
+  current.basket.items.push(...next.basket.items);
+  show(current);
+}
+
+function stateOf(id) { return home.workflow.states.find((s) => s.id === id) || { id, label: id }; }
+function running(r) { return r.basket.runs.some((x) => x.state === "running"); }
+
+function show(r) {
+  current = r;
+  patchHome(r);
+  clearTimeout(poll);
+  if (running(r)) {
+    poll = setTimeout(async () => {
+      const next = await call("sar_request_get", { request_id: r.basket_id });
+      if (current !== r) return;  // left the page meanwhile
+      show(next);
+      if (!running(next)) { const last = next.basket.runs.at(-1); say(last.state === "done" ? "Redaction finished" : `Redaction ${last.state}: ${last.message}`, last.state === "failed"); }
+    }, 3000);
+  }
+  const b = r.basket;
+  // A viewer sees the request as it is while it cannot change.
+  const state = r.role === "viewer" ? { ...stateOf(b.state), editable: false } : stateOf(b.state);
+  const visited = new Set(b.history.map((e) => e.from_state));
+  screen("detail");
+  $("detail").replaceChildren(...[
+    h("p", {}, h("button", { class: "plain", onclick: () => { clearTimeout(poll); current = null; screen("list"); } }, "← All requests")),
+    h("h1", {}, b.name),
+    h("div", { class: "muted" }, `Created by ${b.created_by}, ${fmt(b.created_at)}`),
+    r.role === "owner" && b.output_folder && !b.runs.length ? h("div", { class: "muted" }, `Archives will be saved in ${b.output_folder}`) : null,
+    // The workflow as a strip of its states; the current one highlighted.
+    h("div", { class: "flow", "aria-label": "Workflow" }, home.workflow.states.flatMap((s, i) => [
+      i ? h("span", { class: "arrow" }, "→") : null,
+      h("span", { class: ["st", s.id === b.state && "current", s.final && "final", visited.has(s.id) && s.id !== b.state && "done"].filter(Boolean).join(" "), title: s.final ? "final" : "" },
+        s.id === b.state && running(r) ? h("span", { class: "spinner" }) : null, " ", s.label),
+    ])),
+    renderData(r, state),
+    renderActions(r, state),
+    renderSharing(r),
+    state.editable ? renderSearch() : null,
+    renderItems(r, state),
+    renderRuns(r),
+    renderHistory(r),
+  ].filter(Boolean));
+  syncDirty();
+}
+
+function renderData(r, state) {
+  const fields = home.workflow.fields.filter((f) => f.kind !== "json");
+  if (!fields.length) return null;
+  if (!state.editable) {
+    fieldDraft = null;  // it can no longer be saved
+    return h("div", { class: "card" }, fields.map((f) => h("div", {}, h("strong", {}, f.label + ": "),
+      [].concat(r.basket.data[f.name] || []).join(", ") || "—")));
+  }
+  const labels = fieldInputs(fields, "data-", { ...r.basket.data, ...fieldDraft });
+  labels.forEach((label, i) => label.querySelector("input, textarea").addEventListener("input", (e) => {
+    fieldDraft = { ...fieldDraft, [fields[i].name]: e.target.value };
+    syncDirty();
+  }));
+  return h("div", { class: "card" }, labels,
+    h("p", { class: "row" }, h("button", { onclick: async () => {
+      const next = await call("sar_request_items", { request_id: r.basket_id, data: readFields(fields, "data-") });
+      fieldDraft = null;  // a failed save throws above and keeps the draft
+      show(next);
+      say("Saved");
+    } }, "Save"),
+      h("span", { id: "data-unsaved", class: "small warn" }, "Unsaved changes. Save or discard them before the next step."),
+      h("button", { id: "data-discard", onclick: () => { fieldDraft = null; show(current); } }, "Discard changes")));
+}
+
+// The fields' text as saving stores it: a list's non-empty lines, other text trimmed.
+const normalised = (f, value) => f.kind === "list"
+  ? lines(Array.isArray(value) ? value.join("\n") : String(value ?? "")).join("\n")
+  : String(value ?? "").trim();
+// Whether the open request has field edits that differ from what is saved.
+function fieldsDirty(r = current) {
+  if (!fieldDraft || !r) return false;
+  return home.workflow.fields.some((f) => f.name in fieldDraft
+    && normalised(f, fieldDraft[f.name]) !== normalised(f, r.basket.data[f.name]));
+}
+// Show the notice, and hold the next steps, while the fields are unsaved.
+function syncDirty() {
+  const dirty = fieldsDirty();
+  for (const id of ["data-unsaved", "data-discard"]) { const el = $(id); if (el) el.hidden = !dirty; }
+  for (const b of document.querySelectorAll("#detail button[data-transition]")) b.disabled = dirty || b.dataset.acknowledged === "false";
+}
+
+// Only the owner shares; a member sees who else is in it.
+function renderSharing(r) {
+  const { basket_id: request_id, basket: b } = r;
+  const owner = r.role === "owner";
+  if (!owner) {
+    return h("p", { class: "muted" }, `Shared by ${b.owner}. You can ${r.role === "editor" ? "change it" : "view it, not change it"}. `
+      + "You can open only the documents you have access to yourself.");
+  }
+  // The first draw of a request opens Sharing when it has members; later
+  // redraws keep what the user chose (see resetSharing).
+  if (sharingOpen === null) sharingOpen = b.members.length > 0;
+  const share = async (member, member_type, role, added = false) => {
+    const next = await call("sar_request_share", { request_id, member, member_type, role });
+    if (added) { shareQuery = ""; sharePeople = null; }  // that person was just added
+    show(next);
+    say(`Shared with ${member}`);
+  };
+  const roles = (label, value, onchange) => {
+    const select = h("select", { "aria-label": label, onchange }, h("option", { value: "viewer" }, "Can view"), h("option", { value: "editor" }, "Can edit"));
+    select.value = value;
+    return select;
+  };
+  const who = h("input", { class: "grow", "aria-label": "Share with", placeholder: "Find a user or group", maxlength: 100, value: shareQuery, oninput: (e) => { shareQuery = e.target.value; } });
+  const role = roles("What they may do", shareRole, (e) => { shareRole = e.target.value; });
+  const found = h("ul", { class: "list" });
+  const add = (p) => share(p.member, p.member_type, role.value, true);
+  const drawPeople = () => found.replaceChildren(...(sharePeople === null ? [] : sharePeople.length ? sharePeople.map((p) =>
+    h("li", {}, h("button", { onclick: () => add(p) }, p.label, h("div", { class: "small muted" }, `${p.member_type}: ${p.member}`))))
+    : [h("li", { class: "muted" }, "Nobody found. Nextcloud may need the full name.")]));
+  const find = async () => {
+    if (!who.value.trim()) return;
+    const { people } = await call("sar_request_people", { query: who.value.trim() });
+    if (current?.basket_id !== request_id) return;  // another request opened meanwhile
+    sharePeople = people;
+    // A redraw while the search ran replaced this list; draw into the one shown.
+    if (found.isConnected) drawPeople(); else show(current);
+  };
+  drawPeople();
+  who.addEventListener("keydown", (e) => { if (e.key === "Enter") find(); });
+  const details = h("details", { class: "card", open: sharingOpen }, h("summary", {}, `Sharing (${b.members.length || "only you"})`),
+    h("p", { class: "small muted" }, "Members see the title and path of every document here, and get the folder with its archives. They can open only the documents they have access to themselves."),
+    b.members.length ? h("table", {}, b.members.map((m) => h("tr", {},
+      h("td", {}, m.member, m.member_type === "group" ? h("span", { class: "small muted" }, " (group)") : null),
+      h("td", {}, roles(`What ${m.member} may do`, m.role, (e) => share(m.member, m.member_type, e.target.value))),
+      h("td", {}, h("button", { "aria-label": `Stop sharing with ${m.member}`, onclick: async () => {
+        show(await call("sar_request_unshare", { request_id, member: m.member, member_type: m.member_type }));
+        say(`No longer shared with ${m.member}`);
+      } }, "Remove"))))) : null,
+    h("div", { class: "row" }, who, role, h("button", { onclick: find }, "Find")), found);
+  details.addEventListener("toggle", () => { sharingOpen = details.open; });
+  return details;
+}
+
+function renderActions(r, state) {
+  if (running(r)) {
+    const run = r.basket.runs.at(-1);
+    return h("p", {}, h("span", { class: "spinner" }), ` ${state.label}… ${run.done} of ${r.items_total} documents. You can leave this page. `,
+      r.role === "viewer" ? null : h("button", { onclick: async () => { show(await call("sar_request_cancel", { request_id: r.basket_id })); say("Stopping after the current document"); } }, "Stop"));
+  }
+  if (state.final) {
+    const archived = !!r.basket.archived_at;
+    return h("p", { class: "muted" }, `This request is ${state.label.toLowerCase()}. `,
+      r.role === "viewer" ? null : h("button", { onclick: async () => { show(await call("sar_request_archive", { request_id: r.basket_id, archived: !archived })); await refreshHome(); say(archived ? "Back in the list" : "Archived"); } }, archived ? "Unarchive" : "Archive"));
+  }
+  if (!r.transitions.length) return null;
+  return h("div", {}, h("h2", {}, "Next steps"), h("div", { class: "actions" }, r.transitions.map((t) => {
+    const n = t.failures_to_acknowledge;
+    // Disabled while failures are not acknowledged, or the fields are unsaved (see syncDirty).
+    const button = h("button", { class: t.processor ? "primary" : "", disabled: n > 0, "data-transition": t.id, "data-acknowledged": String(!n), onclick: async () => {
+      // A transition uses the saved fields: "Redact and export" keeps the saved Subject.
+      if (fieldsDirty(r)) return say("Save or discard the changes to the fields first", true);
+      const next = await call("sar_request_transition", { request_id: r.basket_id, transition: t.id, acknowledge_failures: n > 0 });
+      show(next);
+      say(`${t.label}: now ${stateOf(next.basket.state).label}`);
+    } }, t.label);
+    const accept = n ? h("label", {}, h("input", { type: "checkbox", onchange: (e) => { button.dataset.acknowledged = String(e.target.checked); syncDirty(); } }),
+      ` I checked the ${n} document${n === 1 ? "" : "s"} that failed (listed under Redactions)`) : null;
+    return h("div", { class: "action" }, accept, button,
+      h("div", { class: "small muted" }, `→ ${stateOf(t.target).label}${t.confirm ? ". " + t.confirm : ""}`));
+  })));
+}
+
+// Found and added on the server: thousands of ids never pass through here.
+async function addMany(name, args, added = () => {}) {
+  const r = await call(name, { request_id: current.basket_id, ...args });
+  added();  // before the redraw, which draws what it changed
+  show(r);
+  say([`Added ${r.added}`, r.duplicates && `${r.duplicates} were already here`, r.left_out && `${r.left_out} did not fit`,
+    r.search_truncated && "there were more matches than one search can list"].filter(Boolean).join(", "), r.left_out > 0 || r.search_truncated);
+}
+
+// Which documents a search looks at: shared by searching and adding every match.
+function scopeArgs() {
+  const date = (v) => (v ? new Date(v).toISOString() : undefined);
+  const inFiles = !filters.doc_types.length || filters.doc_types.includes("file");
+  return JSON.parse(JSON.stringify({ doc_types: filters.doc_types.length ? filters.doc_types : undefined,
+    folders: inFiles && filters.folders.length ? filters.folders : undefined,
+    modified_after: date(filters.after), modified_before: date(filters.before) }));
+}
+// The search as the archive lists it: the words, then the filters.
+function describeSearch(query, args) {
+  const parts = [args.algorithm !== "hybrid" && ALGORITHMS[args.algorithm], args.min_relevance && `relevance from ${Math.round(args.min_relevance * 100)}%`,
+    args.doc_types?.map((d) => DOC_TYPES[d]).join(", "), args.folders && `in ${args.folders.join(", ")}`,
+    args.modified_after && `modified after ${args.modified_after}`, args.modified_before && `modified before ${args.modified_before}`].filter(Boolean);
+  return (parts.length ? `${query} (${parts.join("; ")})` : query).slice(0, 500);
+}
+function badDates() {
+  const bad = filters.after && filters.before && filters.after > filters.before;
+  if (bad) say('"Modified after" must be on or before "Modified before"', true);
+  return bad;
+}
+let lastSearch = "";
+
+function renderAdvanced() {
+  const box = h("div", { class: "advanced" });
+  const draw = () => {
+    const f = filters;
+    const exact = f.algorithm === "exact";
+    const inFiles = !f.doc_types.length || f.doc_types.includes("file");
+    const field = (label, control, hint) => h("label", {}, h("span", { class: "muted" }, label), control, hint ? h("span", { class: "small muted" }, hint) : null);
+    const pick = (label, value, options, onchange) => h("select", { "aria-label": label, onchange: (e) => { onchange(e.target.value); draw(); } },
+      Object.entries(options).map(([id, text]) => h("option", { value: id, selected: id === value }, text)));
+    const typed = h("input", { placeholder: "/Folder", "aria-label": "Folder to search", disabled: !inFiles });
+    const addFolders = (paths) => { f.folders = [...new Set([...f.folders, ...paths.filter(Boolean)])]; draw(); };
+    const percent = h("span", {}, exact ? "n/a" : f.relevance + "%");
+    const controls = () => [...box.querySelectorAll("input, select, button")];
+    const at = controls().indexOf(document.activeElement);  // redrawing must not lose the keyboard's place
+    box.replaceChildren(
+      h("fieldset", {}, h("legend", { class: "muted" }, "Document types"), h("div", { class: "types" }, Object.entries(DOC_TYPES).map(([id, text]) =>
+        h("label", {}, h("input", { type: "checkbox", checked: f.doc_types.includes(id), onchange: (e) => { f.doc_types = e.target.checked ? [...f.doc_types, id] : f.doc_types.filter((d) => d !== id); draw(); } }), " " + text)))),
+      field("Search method", pick("Search method", f.algorithm, ALGORITHMS, (v) => { f.algorithm = v; if (v === "semantic") f.granularity = "chunk"; })),
+      field("Result limit", h("input", { type: "number", min: 1, max: 100, value: f.limit, onchange: (e) => { f.limit = Math.min(100, Math.max(1, parseInt(e.target.value) || 20)); e.target.value = f.limit; } })),
+      field("Results per document", pick("Results per document", f.granularity, f.algorithm === "semantic" ? { chunk: "Best passages" } : { document: "One row per document", chunk: "Best passages" }, (v) => { f.granularity = v; })),
+      h("label", {}, h("span", { class: "muted" }, "Minimum relevance: ", percent),
+        h("input", { type: "range", min: 0, max: 100, step: 5, value: f.relevance, disabled: exact, "aria-label": "Minimum relevance", oninput: (e) => { f.relevance = Number(e.target.value); percent.textContent = f.relevance + "%"; } })),
+      field("Modified after", h("input", { type: "datetime-local", value: f.after, onchange: (e) => { f.after = e.target.value; } })),
+      field("Modified before", h("input", { type: "datetime-local", value: f.before, onchange: (e) => { f.before = e.target.value; } })),
+      h("fieldset", {}, h("legend", { class: "muted" }, "Folders (files)"),
+        mcpUi.can("pickFiles")
+          ? h("button", { disabled: !inFiles, onclick: async () => addFolders((await mcpUi.pickFiles("Choose folders to search", "folders")).map((x) => x.path)) }, "Choose folders…")
+          : h("div", { class: "row" }, typed, h("button", { disabled: !inFiles, onclick: () => addFolders([typed.value.trim()]) }, "Add")),
+        inFiles ? f.folders.map((p) => h("div", { class: "row small" }, h("span", { class: "path" }, p), h("button", { class: "plain", "aria-label": "Remove " + p, onclick: () => { f.folders = f.folders.filter((x) => x !== p); draw(); } }, "✕")))
+          : h("div", { class: "small muted" }, "Select the Files type to filter by folder")));
+    if (at >= 0) controls()[Math.min(at, controls().length - 1)].focus();
+  };
+  draw();
+  const details = h("details", { open: advancedOpen }, h("summary", {}, "Advanced options"), box);
+  details.addEventListener("toggle", () => { advancedOpen = details.open; });
+  return details;
+}
+
+function renderSearch() {
+  const box = h("input", { id: "q", class: "grow", "aria-label": "Search", placeholder: "Search your indexed files, notes, mail…", value: lastQuery, oninput: (e) => { lastQuery = e.target.value; } });
+  const folder = h("input", { id: "folder", class: "grow", placeholder: "/Folder, with its subfolders", "aria-label": "Folder", value: folderQuery, oninput: (e) => { folderQuery = e.target.value; } });
+  const addTyped = () => {
+    const path = folder.value.trim();
+    if (!path) return say("Type a folder first", true);
+    // Cleared once added, unless the user typed another path meanwhile.
+    return addMany("sar_request_add_folder", { path }, () => { if (folderQuery.trim() === path) folderQuery = ""; });
+  };
+  // The host's own picker when it offers one; a typed path otherwise.
+  const pickers = mcpUi.can("pickFiles") ? [
+    h("button", { onclick: async () => { for (const f of await mcpUi.pickFiles("Choose folders to add", "folders")) await addMany("sar_request_add_folder", { path: f.path }); } }, "Add folders…"),
+    h("button", { onclick: async () => {
+      const add = (await mcpUi.pickFiles("Choose files to add", "files")).map((f) => ({ doc_type: "file", doc_id: String(f.file_id), title: f.name, path: f.path }));
+      if (!add.length) return;
+      show(await call("sar_request_items", { request_id: current.basket_id, add })); say(`Added ${add.length}`);
+    } }, "Add files…"),
+  ] : [folder, h("button", { onclick: addTyped }, "Add folder")];
+  const go = async () => {
+    lastQuery = box.value.trim();
+    if (!lastQuery || badDates()) return;
+    const args = { ...scopeArgs(), algorithm: filters.algorithm, granularity: filters.granularity, limit: filters.limit,
+      min_relevance: filters.algorithm === "exact" ? 0 : filters.relevance / 100 };
+    const query = lastQuery;  // the box can change while the search runs
+    const res = await call("sar_request_search", { query, ...args });
+    lastSearch = describeSearch(query, args);
+    if (!res.results?.length) say("No results found");
+    lastHits = res.results || [];
+    selected.clear();
+    show(current);
+  };
+  box.addEventListener("keydown", (e) => { if (e.key === "Enter") go(); });
+  const inBasket = new Set(current.basket.items.map((i) => key(i.doc_type, i.doc_id)));
+  const addSelected = async () => {
+    const chosen = new Map(lastHits.map((x) => [key(x.doc_type, x.id), x]));  // passages of one document are one item
+    const add = [...chosen].filter(([k]) => selected.has(k))
+      .map(([, x]) => ({ doc_type: x.doc_type, doc_id: String(x.id), title: x.title || "", path: x.path || "" }));
+    const r = await call("sar_request_items", { request_id: current.basket_id, add, query: lastSearch });
+    selected.clear();
+    show(r);
+    say(`Added ${add.length}`);
+  };
+  addSelectedHandler = addSelected;
+  addBtn.disabled = !selected.size;
+  addBtn.textContent = `Add ${selected.size} selected`;
+  return h("div", {}, h("h2", {}, "Find documents"),
+    h("div", { class: "row" }, box, h("button", { onclick: go }, "Search"),
+      h("button", { title: "Every document that contains exactly these words", onclick: () => box.value.trim() ? badDates() || addMany("sar_request_add_from_search", { query: box.value.trim(), ...scopeArgs() }) : say("Type what to look for first", true) }, "Add every exact match")),
+    renderAdvanced(),
+    h("p", { class: "row" }, pickers),
+    lastHits.length ? h("div", {},
+      h("table", { class: "hits" }, h("tr", {}, h("th", {}, ""), h("th", {}, "Document"), h("th", {}, "Type"), h("th", {}, "")),
+        lastHits.map((x) => {
+          const k = key(x.doc_type, x.id);
+          const have = inBasket.has(k);
+          const box = h("input", { type: "checkbox", disabled: have, checked: have || selected.has(k), "data-key": k, "aria-label": "Select " + (x.title || k) });
+          box.addEventListener("change", () => { box.checked ? selected.add(k) : selected.delete(k);
+            for (const same of document.querySelectorAll(".hits input")) if (same.dataset.key === k) same.checked = box.checked;  // other passages of it
+            addBtn.disabled = !selected.size; addBtn.textContent = `Add ${selected.size} selected`; });
+          return h("tr", {}, h("td", { class: "tick" }, box), h("td", {}, title(x.doc_type, x.id, x.title || k), h("div", { class: "small muted" }, x.path || ""), filters.granularity === "chunk" ? h("div", { class: "small" }, (x.excerpt || "").slice(0, 300)) : null),
+            h("td", {}, x.doc_type), h("td", {}, have ? h("span", { class: "small muted" }, "added") : ""));
+        })),
+      h("p", {}, addBtn)) : null);
+}
+const addBtn = h("button", { class: "primary", disabled: true }, "Add 0 selected");
+addBtn.addEventListener("click", () => addSelectedHandler());
+let addSelectedHandler = () => {};
+
+function renderItems(r, state) {
+  const items = r.basket.items;
+  const removeBtn = h("button", { disabled: true, onclick: async () => {
+    const remove = items.filter((i) => removing.has(key(i.doc_type, i.doc_id))).map((i) => ({ doc_type: i.doc_type, doc_id: i.doc_id }));
+    removing.clear();
+    show(await call("sar_request_items", { request_id: r.basket_id, remove }));
+  } }, "Remove selected");
+  const more = r.items_total - items.length;
+  return h("div", {}, h("h2", {}, `Documents (${r.items_total})`),
+    items.length ? h("table", {}, h("tr", {}, state.editable ? h("th", {}, "") : null, h("th", {}, "Document"), h("th", {}, "Reason"), h("th", {}, "Type"), h("th", {}, "Added")),
+      items.map((i) => {
+        const k = key(i.doc_type, i.doc_id);
+        const box = state.editable ? h("input", { type: "checkbox", "aria-label": "Remove " + (i.title || k) }) : null;
+        box?.addEventListener("change", () => { box.checked ? removing.add(k) : removing.delete(k); removeBtn.disabled = !removing.size; });
+        return h("tr", {}, box ? h("td", { class: "tick" }, box) : null, h("td", {}, title(i.doc_type, i.doc_id, i.title || k), h("div", { class: "small muted" }, i.path)),
+          h("td", {}, state.editable ? h("input", { value: i.data.reason || "", maxlength: 2000, "aria-label": "Reason for " + (i.title || k), placeholder: "Printed in the archive", onchange: async (e) => {
+            i.data.reason = e.target.value.trim();
+            await call("sar_request_items", { request_id: r.basket_id, add: [{ doc_type: i.doc_type, doc_id: i.doc_id, reason: i.data.reason }] });
+            say("Reason saved");  // not shown again: that would take the focus from the next field
+          } }) : i.data.reason || ""),
+          h("td", {}, i.doc_type), h("td", { class: "small muted" }, `${i.added_by} ${fmt(i.added_at)}`));
+      })) : h("p", { class: "muted" }, state.editable ? "Search above and add what belongs to this request." : "No documents."),
+    more > 0 ? h("p", {}, h("button", { onclick: showMore }, `Show ${Math.min(more, 100)} more (${more} not shown)`)) : null,
+    state.editable && items.length ? h("p", {}, removeBtn) : null,
+    r.basket.queries.length ? h("p", { class: "small muted" }, "Searches logged: " + r.basket.queries.map((q) => `“${q}”`).join(", ")) : null);
+}
+
+function renderRuns(r) {
+  const runs = [...r.basket.runs].reverse();
+  const names = new Map(r.basket.items.map((i) => [key(i.doc_type, i.doc_id), i.title]));
+  if (!runs.length) return null;
+  return h("div", {}, h("h2", {}, "Redactions"), runs.map((x) => {
+    const c = x.counts;
+    const cls = x.state === "done" ? "ok" : x.state === "failed" ? "bad" : "warn";
+    const left = (c.failed || 0) - x.failures.length;
+    return h("div", { class: "card" },
+      h("div", {}, h("strong", {}, `#${x.n}`), " ", h("span", { class: cls }, x.state), h("span", { class: "small muted" }, ` · ${x.started_by} ${fmt(x.started_at)}`)),
+      x.message && x.state !== "cancelled" ? h("div", { class: "bad small" }, x.message) : null,
+      x.summary.archive_path ? h("div", { class: "small" }, "Archive: " + x.summary.archive_path) : null,
+      Object.keys(c).length ? h("div", { class: "small" }, `${c.ok || 0} redacted · ${c.failed || 0} failed`) : null,
+      x.failures.length ? h("details", { class: "small" }, h("summary", {}, "Documents that failed"),
+        h("ul", {}, x.failures.map((f) => h("li", {}, `${names.get(key(f.doc_type, f.doc_id)) || key(f.doc_type, f.doc_id)}: ${f.detail}`))),
+        left > 0 ? `and ${left} more` : null) : null);
+  }));
+}
+
+function renderHistory(r) {
+  const events = [...r.basket.history].reverse();
+  if (!events.length) return null;
+  return h("div", {}, h("h2", {}, "History"), h("table", {}, events.map((e) =>
+    h("tr", {}, h("td", { class: "small muted" }, fmt(e.at)), h("td", {}, e.by),
+      h("td", {}, e.from_state === e.to_state ? "" : `${stateOf(e.from_state).label} → ${stateOf(e.to_state).label}`), h("td", { class: "small muted" }, e.note || e.transition)))));
+}
+
+mcpBridge.connect(
+  { name: "sar-requests", version: "0.1.0" },
+  { availableDisplayModes: ["inline", "fullscreen"] },
+  {
+    "ui/notifications/tool-result": (p) => { if (p.structuredContent?.baskets) renderHome(p.structuredContent); },
+    "ui/notifications/host-context-changed": mcpUi.applyContext,
+  },
+  mcpUi.applyInit,
+);
+</script>
+</body>
+</html>

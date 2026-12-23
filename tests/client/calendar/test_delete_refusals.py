@@ -14,10 +14,12 @@ positional parameter is ``url`` — so the status string lands in ``exc.url``, n
 
 from __future__ import annotations
 
+from typing import Any
+
 import httpx2
 import pytest
 from caldav.lib import error as caldav_error
-from nextcloud_client.calendar import CalendarClient
+from nextcloud_client.calendar import CalendarClient, CalendarNotFoundError
 
 pytestmark = pytest.mark.unit
 
@@ -29,7 +31,7 @@ def _client(mocker, *, delete_raises: Exception | None = None) -> CalendarClient
     client._principal_resolved = True
     mocker.patch.object(client, "_ensure_calendar_home", mocker.AsyncMock())
     mocker.patch.object(
-        client, "_get_calendar", mocker.Mock(return_value=mocker.Mock())
+        client, "_get_calendar", mocker.AsyncMock(return_value=mocker.Mock())
     )
 
     obj = mocker.Mock()
@@ -157,3 +159,28 @@ def test_status_parsing_from_caldav_error(status_line, expected):
 
 def test_status_parsing_returns_none_when_absent():
     assert CalendarClient._status_from_dav_error(caldav_error.DeleteError()) is None
+
+
+@pytest.mark.parametrize(
+    "method,args",
+    [
+        ("update_event_occurrence", ("2026-09-21T10:00:00", {"title": "x"})),
+        ("delete_event_occurrence", ("2026-09-21T10:00:00",)),
+    ],
+    ids=["update", "delete"],
+)
+async def test_trashed_calendar_occurrence_is_rejected_before_writes(
+    mocker: Any, method: str, args: tuple[Any, ...]
+) -> None:
+    """An absent trashed collection cannot reach event reads or conditional PUTs."""
+    client = CalendarClient("https://cloud.example.org", "alice", password="pw")
+    mocker.patch.object(client, "_ensure_calendar_home", mocker.AsyncMock())
+    mocker.patch.object(client, "list_calendars", mocker.AsyncMock(return_value=[]))
+    find_event = mocker.patch.object(client, "_async_object_by_uid", mocker.AsyncMock())
+    write_event = mocker.patch.object(client, "_conditional_put", mocker.AsyncMock())
+
+    with pytest.raises(CalendarNotFoundError):
+        await getattr(client, method)("trashed-calendar", "event-1", *args)
+
+    find_event.assert_not_awaited()
+    write_event.assert_not_awaited()

@@ -197,6 +197,7 @@ async def _validate_nextcloud_credentials(
     password: str,
     *,
     invalid_credential_error: str = "Invalid app password",
+    auth: httpx2.Auth | None = None,
 ) -> tuple[str | None, JSONResponse | None]:
     """Validate a credential against Nextcloud and return the account UID.
 
@@ -217,6 +218,8 @@ async def _validate_nextcloud_credentials(
     Args:
         invalid_credential_error: client-facing error string for the 401 path,
             so callers can keep their own wording.
+        auth: authenticate with this instead of Basic ``login_name:password``,
+            e.g. a ``BearerAuth`` for a Nextcloud OAuth2 access token.
 
     Returns:
         ``(ocs_user_id, None)`` on success, otherwise ``(None, error_response)``
@@ -230,7 +233,7 @@ async def _validate_nextcloud_credentials(
         ) as client:
             response = await client.get(
                 f"{nextcloud_host}/ocs/v2.php/cloud/user",
-                auth=(login_name, password),
+                auth=auth or (login_name, password),
                 params={"format": "json"},
             )
     except httpx2.RequestError as e:

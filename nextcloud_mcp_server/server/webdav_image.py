@@ -19,6 +19,7 @@ from httpx2 import HTTPStatusError
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import CallToolResult, ToolAnnotations
+from nextcloud_client.log_safety import describe_file
 from nextcloud_client.webdav import OversizeDownload
 from pydantic import Field
 
@@ -30,8 +31,8 @@ from nextcloud_mcp_server.links import file_url
 from nextcloud_mcp_server.models.webdav import ViewImageResponse
 from nextcloud_mcp_server.observability.metrics import instrument_tool
 from nextcloud_mcp_server.server.tag_exclusion import (
+    file_access_policy,
     get_excluded_file_paths,
-    is_path_excluded,
 )
 from nextcloud_mcp_server.utils.image_view import (
     DEFAULT_MAX_SIZE,
@@ -110,7 +111,11 @@ async def _file_link(client: "NextcloudClient", path: str) -> str | None:
     try:
         return file_url(browser_base, await client.webdav.get_fileid(path))
     except Exception as e:  # noqa: BLE001 - see docstring
-        logger.debug("No file link for %r: fileid lookup failed: %s", path, e)
+        logger.debug(
+            "No file link for %s: fileid lookup failed (%s)",
+            describe_file(None, path),
+            type(e).__name__,
+        )
         return None
 
 
@@ -160,9 +165,10 @@ async def nc_webdav_view_image(
         )
 
     client = await get_client(ctx)
-    excluded = await get_excluded_file_paths(client.webdav)
-    if is_path_excluded(path, excluded):
-        raise ToolError(f"Access denied: {path!r} is tagged with an excluded tag")
+    policy = await file_access_policy(
+        client.webdav, await get_excluded_file_paths(client.webdav)
+    )
+    policy.check(path)
 
     source: Literal["preview", "original"] = "preview"
     try:
@@ -174,7 +180,9 @@ async def nc_webdav_view_image(
             ) from e
         # 404: no such file, or no preview provider for its type. The
         # download tells the two apart.
-        logger.debug("No preview for %r, falling back to the original", path)
+        logger.debug(
+            "No preview for %s, falling back to the original", describe_file(None, path)
+        )
         source = "original"
         raw = await _fetch_original(client, path)
 

@@ -21,8 +21,19 @@ import pytest
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from nextcloud_mcp_server.models.webdav import WriteFileResponse
+from nextcloud_mcp_server.models.webdav import FileEdit, WriteFileResponse
 from nextcloud_mcp_server.server.webdav import configure_webdav_tools
+from tests.unit._collectives_policy_fakes import (
+    AI_OK_TAG,
+    COLLECTIVE_PATH,
+    HOLIDAY_PLAN,
+    NO_AI_TAG,
+    ONBOARDING,
+    holiday_plan,
+    install_collectives,
+    onboarding,
+    set_tag_settings,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -197,6 +208,44 @@ async def test_read_file_raises_when_path_excluded(
         await fn(path="/Secret.txt", ctx=_mock_ctx(fake_client))
 
     fake_client.webdav.stream_to_file.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("tool", "client_method", "path", "extra"),
+    [
+        ("nc_webdav_read_file", "stream_to_file", "./Private/x.txt", {}),
+        ("nc_webdav_read_file", "stream_to_file", "Public//secret.txt", {}),
+        ("nc_webdav_read_file", "stream_to_file", "\\Private\\x.txt", {}),
+        ("nc_webdav_grep_file", "stream_to_file", "/Secret.txt", {"query": "x"}),
+        ("nc_webdav_grep_file", "stream_to_file", "./Private/x.txt", {"query": "x"}),
+        ("nc_webdav_grep_file", "stream_to_file", "Public//secret.txt", {"query": "x"}),
+        ("nc_webdav_grep_file", "stream_to_file", "\\Private\\x.txt", {"query": "x"}),
+        ("nc_webdav_list_directory", "list_directory", "./Private", {}),
+        ("nc_webdav_write_file", "write_file", "./Private/w.txt", {"content": "x"}),
+        ("nc_webdav_delete_resource", "delete_resource", "./Private/del.txt", {}),
+    ],
+)
+async def test_non_canonical_path_spelling_is_still_refused(
+    webdav_tools,
+    fake_client,
+    patch_get_client,
+    patch_excluded,
+    tool,
+    client_method,
+    path,
+    extra,
+):
+    """GHSA-xg6j-v24f-jv8q: a `./`, `//` or backslash spelling of an excluded
+    path resolves to the same file, so the guard must refuse it before any
+    request reaches Nextcloud."""
+    patch_get_client(fake_client)
+    patch_excluded({"Private", "Public/secret.txt", "Secret.txt"})
+
+    fn = webdav_tools[tool].fn
+    with pytest.raises(ToolError, match="excluded tag"):
+        await fn(path=path, ctx=_mock_ctx(fake_client), **extra)
+
+    getattr(fake_client.webdav, client_method).assert_not_called()
 
 
 async def test_read_file_passes_through_when_not_excluded(
@@ -1339,10 +1388,16 @@ async def test_write_file_raises_toolerror_when_content_exceeds_configured_max_s
 
     fn = webdav_tools["nc_webdav_write_file"].fn
     ctx = _mock_ctx(fake_client)
-    with pytest.raises(ToolError, match="WEBDAV_WRITE_MAX_MB"):
+    with pytest.raises(ToolError, match="WEBDAV_WRITE_MAX_MB") as exc_info:
         await fn(path="/Public/notes.md", content="hi", ctx=ctx)
 
     fake_client.webdav.write_file.assert_not_called()
+    # Writing into a desktop-client sync folder bypasses the etag guard,
+    # excluded tags and permission scoping (GH #1831), so the error must not
+    # suggest it as the alternative.
+    message = str(exc_info.value)
+    assert "web UI" in message
+    assert "sync" not in message.lower()
 
 
 async def test_write_file_size_gate_disabled_when_max_mb_is_zero(
@@ -1504,3 +1559,182 @@ async def test_page_range_without_documents_extra_says_what_to_install(
             path="/report.pdf", ctx=_mock_ctx(fake_client), page_start=2
         )
     fake_client.webdav.stream_to_file.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("tool", "method", "kwargs"),
+    [
+        ("nc_webdav_delete_resource", "delete_resource", {"path": "/Work"}),
+        (
+            "nc_webdav_move_resource",
+            "move_resource",
+            {"source_path": "Work", "destination_path": "Elsewhere"},
+        ),
+        (
+            "nc_webdav_copy_resource",
+            "copy_resource",
+            {"source_path": "Work/", "destination_path": "Work-backup"},
+        ),
+        # Overwriting the destination would delete what is inside it.
+        (
+            "nc_webdav_move_resource",
+            "move_resource",
+            {"source_path": "Empty", "destination_path": "Work", "overwrite": True},
+        ),
+        (
+            "nc_webdav_copy_resource",
+            "copy_resource",
+            {"source_path": "Empty", "destination_path": "Work", "overwrite": True},
+        ),
+        # The root is above every path.
+        (
+            "nc_webdav_copy_resource",
+            "copy_resource",
+            {"source_path": "/", "destination_path": "Backup"},
+        ),
+    ],
+)
+async def test_subtree_ops_refuse_folder_with_excluded_descendant(
+    webdav_tools, fake_client, patch_get_client, patch_excluded, tool, method, kwargs
+):
+    """An untagged folder holding an excluded one cannot be copied, moved or
+    deleted: a copy gets new file ids without the tags, so the excluded files
+    would come back readable at the new path."""
+    patch_get_client(fake_client)
+    patch_excluded({"Work/Private"})
+
+    fn = webdav_tools[tool].fn
+    with pytest.raises(ToolError, match="contains a path tagged"):
+        await fn(**kwargs, ctx=_mock_ctx(fake_client))
+
+    getattr(fake_client.webdav, method).assert_not_called()
+
+
+@pytest.mark.parametrize("source", ["Work/notes.txt", "Workshop"])
+async def test_copy_resource_allows_source_beside_excluded_folder(
+    webdav_tools, fake_client, patch_get_client, patch_excluded, source
+):
+    """A sibling of the excluded folder, or a name sharing its prefix, is
+    not above it and still copies."""
+    patch_get_client(fake_client)
+    patch_excluded({"Work/Private"})
+    fake_client.webdav.copy_resource.return_value = {"status_code": 201}
+
+    fn = webdav_tools["nc_webdav_copy_resource"].fn
+    await fn(source_path=source, destination_path="Copy", ctx=_mock_ctx(fake_client))
+
+    fake_client.webdav.copy_resource.assert_called_once()
+
+
+# ── Collectives tags (GHSA-595j-6r48-4344) ──────────────────────────────
+
+
+@pytest.fixture
+def collectives_tagged(mocker, fake_client, patch_get_client, patch_excluded):
+    """``EXCLUDED_TAGS=no-ai``; only a Collectives tag marks ``Onboarding``.
+
+    No system tag exists, so the page is denied by its Collectives tag alone.
+    """
+    patch_get_client(fake_client)
+    patch_excluded(set())
+    fake_client.webdav.get_tag_by_name = AsyncMock(return_value=None)
+    set_tag_settings(mocker, excluded="no-ai")
+    install_collectives(mocker, [onboarding([NO_AI_TAG]), holiday_plan([])])
+    return fake_client
+
+
+async def test_list_directory_omits_collectives_tagged_page(
+    webdav_tools, collectives_tagged
+):
+    collectives_tagged.webdav.list_directory = AsyncMock(
+        return_value=[
+            {"path": f"/{ONBOARDING}", "name": "Onboarding.md", "is_directory": False},
+            {
+                "path": f"/{HOLIDAY_PLAN}",
+                "name": "Holiday Plan.md",
+                "is_directory": False,
+            },
+        ]
+    )
+
+    fn = webdav_tools["nc_webdav_list_directory"].fn
+    result = await fn(path=f"/{COLLECTIVE_PATH}", ctx=_mock_ctx(collectives_tagged))
+
+    assert [f.path for f in result.files] == [f"/{HOLIDAY_PLAN}"]
+
+
+@pytest.mark.parametrize(
+    ("tool", "client_method", "kwargs"),
+    [
+        ("nc_webdav_read_file", "stream_to_file", {"path": f"/{ONBOARDING}"}),
+        (
+            "nc_webdav_edit_file",
+            "stream_to_file",
+            {
+                "path": f"/{ONBOARDING}",
+                "edits": [FileEdit(old_string="a", new_string="b")],
+            },
+        ),
+        (
+            "nc_webdav_write_file",
+            "write_file",
+            {"path": f"/{ONBOARDING}", "content": "x"},
+        ),
+        ("nc_webdav_delete_resource", "delete_resource", {"path": f"/{ONBOARDING}"}),
+        (
+            "nc_webdav_move_resource",
+            "move_resource",
+            {"source_path": f"/{ONBOARDING}", "destination_path": "/Public/x.md"},
+        ),
+        (
+            "nc_webdav_move_resource",
+            "move_resource",
+            {"source_path": "/Public/x.md", "destination_path": f"/{ONBOARDING}"},
+        ),
+        (
+            "nc_webdav_copy_resource",
+            "copy_resource",
+            {"source_path": f"/{ONBOARDING}", "destination_path": "/Public/x.md"},
+        ),
+    ],
+)
+async def test_file_tools_refuse_collectives_tagged_page(
+    webdav_tools, collectives_tagged, tool, client_method, kwargs
+):
+    fn = webdav_tools[tool].fn
+    with pytest.raises(ToolError, match="excluded tag"):
+        await fn(ctx=_mock_ctx(collectives_tagged), **kwargs)
+
+    getattr(collectives_tagged.webdav, client_method).assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("tags", "readable"),
+    [([AI_OK_TAG], True), ([AI_OK_TAG, NO_AI_TAG], False)],
+)
+async def test_allowed_collectives_tag_admits_a_page_to_read(
+    mocker,
+    webdav_tools,
+    fake_client,
+    patch_get_client,
+    patch_excluded,
+    parsing,
+    tags,
+    readable,
+):
+    patch_get_client(fake_client)
+    patch_excluded(set())
+    fake_client.webdav.get_tag_by_name = AsyncMock(return_value=None)
+    set_tag_settings(mocker, excluded="no-ai", allowed="ai-ok")
+    install_collectives(mocker, [onboarding(tags)])
+    parsing(parseable=False)
+    _spool(fake_client, b"welcome", "text/markdown", "e1")
+
+    fn = webdav_tools["nc_webdav_read_file"].fn
+    if readable:
+        result = await fn(path=f"/{ONBOARDING}", ctx=_mock_ctx(fake_client))
+        assert result.content == "welcome"
+    else:
+        with pytest.raises(ToolError, match="excluded tag"):
+            await fn(path=f"/{ONBOARDING}", ctx=_mock_ctx(fake_client))
+        fake_client.webdav.stream_to_file.assert_not_called()

@@ -4,6 +4,7 @@ from nextcloud_client.models.deck import (
     CARD_URL_DESCRIPTION,
     DeckAttachment,
     DeckBoard,
+    DeckBoardSummary,
     DeckCard,
     DeckCardSummary,
     DeckComment,
@@ -19,7 +20,9 @@ from .base import BaseResponse, StatusResponse
 class ListBoardsResponse(BaseResponse):
     """Response model for listing deck boards."""
 
-    boards: List[DeckBoard] = Field(description="List of deck boards")
+    boards: list[DeckBoard | DeckBoardSummary] = Field(
+        description="List of deck boards (summaries unless detail='full')"
+    )
     total: int = Field(description="Total number of boards")
 
 
@@ -35,6 +38,14 @@ class BoardOperationResponse(StatusResponse):
     """Response model for board operations like update/delete."""
 
     board_id: int = Field(description="ID of the affected board")
+
+
+class UpdateBoardResponse(BoardOperationResponse):
+    """Response model for a board update, reporting the resulting state."""
+
+    title: str = Field(description="The board title after the update")
+    color: str = Field(description="The board color after the update")
+    archived: bool = Field(description="Whether the board is archived after the update")
 
 
 # Stack Response Models

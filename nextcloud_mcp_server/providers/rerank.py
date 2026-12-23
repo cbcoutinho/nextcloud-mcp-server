@@ -19,7 +19,9 @@ from dataclasses import dataclass
 
 import httpx2
 
-from .gateway import GatewayTokenProvider
+from nextcloud_mcp_server.user_agent import service_httpx_client
+
+from .gateway import TokenProvider
 
 logger = logging.getLogger(__name__)
 
@@ -94,7 +96,7 @@ class RerankClient:
         self,
         url: str,
         model: str,
-        token_provider: GatewayTokenProvider | None = None,
+        token_provider: TokenProvider | None = None,
         *,
         api_key: str | None = None,
         timeout_seconds: float = _RERANK_REQUEST_TIMEOUT_SECONDS,
@@ -179,7 +181,7 @@ class RerankClient:
             # deliberately aggressive settings, which is exactly when a caller
             # is relying on the number they set.
             connect_timeout = min(_RERANK_CONNECT_TIMEOUT_SECONDS, self._timeout)
-            async with httpx2.AsyncClient(
+            async with service_httpx_client(
                 timeout=httpx2.Timeout(self._timeout, connect=connect_timeout)
             ) as client:
                 resp = await client.post(
