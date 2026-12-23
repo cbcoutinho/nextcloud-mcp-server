@@ -124,8 +124,9 @@ The refresh grant is proxied with the MCP server's own client credentials, so th
 - Each `authorization_code` exchange that returns a refresh token opens a *refresh grant* for the client (`refresh_grants`, `refresh_grant_tokens`, migration 016). Tokens are recorded as SHA-256 hashes, never as themselves.
 - The `refresh_token` grant requires a `client_id` (form field or HTTP Basic) and refuses a mismatch or an expired token with `invalid_grant`, **before** contacting the IdP. Proxying first would let another client rotate the token and leave its owner holding a dead one.
 - On success, the rotated token joins the grant. With an IdP that does not rotate, the grant is renewed on the same token. A grant lasts as long as the token's `refresh_expires_in` (90 days if the IdP does not send it), and every refresh renews it.
+- A token with no grant was issued before grants existed, and its client is unknown. For 30 days after migration 016 runs it is accepted if the IdP accepts it, and the first client to refresh it claims it. After that it gets `invalid_grant` and the client authorizes again. A client that refreshes at least once in those 30 days notices nothing.
 
-Unlike proxy codes, grants outlive the OAuth flow and must survive restarts, so they are in the token database and not in memory. With the default ephemeral token database they are lost on restart.
+Unlike proxy codes, grants outlive the OAuth flow and must survive restarts, so they are in the token database and not in memory. With the default ephemeral token database they are lost on restart, and the 30 days start again.
 
 ## Alternatives Considered
 
