@@ -14,19 +14,31 @@ from typing import Any, AsyncGenerator, AsyncIterator
 from urllib.parse import parse_qs, quote, urlparse
 
 import anyio
-import httpx
 import httpx2
 import pytest
-from httpx import HTTPStatusError
+from httpx2 import HTTPStatusError
+from hypothesis import settings
 from mcp import ClientSession
 from mcp.client.context import ClientRequestContext
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import ElicitRequestParams, ElicitResult, ErrorData
+from nextcloud_client import NextcloudClient
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
-from nextcloud_mcp_server.client import NextcloudClient
+from nextcloud_mcp_server.http import nextcloud_client_from_env, nextcloud_client_kwargs
 
 logger = logging.getLogger(__name__)
+
+# Property-based tests (Hypothesis). In CI, Hypothesis loads its built-in "ci"
+# profile by itself (derandomized, no deadline, no example database, failure
+# blob printed, too_slow suppressed) -- do not re-register it, which would drop
+# part of that. Locally, only the deadline goes: per-example timing under xdist
+# is too noisy to be a signal. Override with `pytest --hypothesis-profile=...`.
+settings.register_profile("dev", deadline=None)
+# Hypothesis has already loaded "ci" if its own detection fired (CI,
+# GITHUB_ACTIONS, ...); defer to that rather than re-deriving it from CI alone.
+if settings.get_current_profile_name() != "ci":
+    settings.load_profile("dev")
 
 # Default scopes for OAuth testing - all app-specific read/write scopes.
 #
@@ -54,9 +66,16 @@ DEFAULT_FULL_SCOPES = (
     "news.read news.write "
     "collectives.read collectives.write "
     "shopping_list.read shopping_list.write "
-    "mail.read mail.write mail.send "
+    "pantry.read pantry.write "
+    "whiteboard.read whiteboard.write "
+    "photos.read photos.write "
+    "lucarne.read lucarne.write "
+    "activity.read "
+    "search.read "
+    "mail.read mail.write mail.send mail.draft "
     "talk.read talk.write "
-    "semantic.read"
+    "semantic.read "
+    "sar.read sar.write"
 )
 
 # Read-only scopes (all read scopes across apps) - should match DEFAULT_FULL_SCOPES read portion
@@ -74,9 +93,16 @@ DEFAULT_READ_SCOPES = (
     "news.read "
     "collectives.read "
     "shopping_list.read "
+    "pantry.read "
+    "whiteboard.read "
+    "photos.read "
+    "lucarne.read "
+    "activity.read "
+    "search.read "
     "mail.read "
     "talk.read "
-    "semantic.read"
+    "semantic.read "
+    "sar.read"
 )
 
 # Write-only scopes (all write scopes across apps) - should match DEFAULT_FULL_SCOPES write portion
@@ -94,8 +120,12 @@ DEFAULT_WRITE_SCOPES = (
     "news.write "
     "collectives.write "
     "shopping_list.write "
-    "mail.write mail.send "
-    "talk.write"
+    "pantry.write "
+    "whiteboard.write "
+    "lucarne.write "
+    "mail.write mail.send mail.draft "
+    "talk.write "
+    "sar.write"
 )
 
 
@@ -121,7 +151,7 @@ async def wait_for_nextcloud(
     """
     logger.info("Waiting for Nextcloud server at %s to be ready...", host)
 
-    async with httpx.AsyncClient(timeout=5.0) as client:
+    async with httpx2.AsyncClient(timeout=5.0) as client:
         for attempt in range(1, max_attempts + 1):
             try:
                 # Try to hit the status endpoint
@@ -134,7 +164,7 @@ async def wait_for_nextcloud(
                             data.get("versionstring", "unknown"),
                         )
                         return True
-            except (httpx.RequestError, httpx.TimeoutException) as e:
+            except (httpx2.RequestError, httpx2.TimeoutException) as e:
                 logger.debug("Attempt %s/%s: %s", attempt, max_attempts, e)
 
             if attempt < max_attempts:
@@ -162,6 +192,7 @@ async def create_mcp_client_session(
     elicitation_callback: Any = None,
     sampling_callback: Any = None,
     headers: dict[str, str] | None = None,
+    max_sse_event_size: int | None = None,
 ) -> AsyncIterator[ClientSession]:
     """
     Factory function to create an MCP client session with proper lifecycle management.
@@ -185,6 +216,8 @@ async def create_mcp_client_session(
             Should match signature: async def callback(context: ClientRequestContext, params: CreateMessageRequestParams) -> CreateMessageResult | ErrorData
         headers: Optional custom headers (e.g., for BasicAuth). If both headers and token are provided,
             custom headers take precedence.
+        max_sse_event_size: Raise the SDK client's limit on one server-sent
+            event (1 MiB by default). None keeps the SDK default.
 
     Yields:
         Initialized MCP ClientSession
@@ -211,7 +244,12 @@ async def create_mcp_client_session(
         follow_redirects=True,
     )
     async with http_client:
-        async with streamable_http_client(url, http_client=http_client) as (
+        transport_kwargs: dict[str, Any] = {}
+        if max_sse_event_size is not None:
+            transport_kwargs["max_sse_event_size"] = max_sse_event_size
+        async with streamable_http_client(
+            url, http_client=http_client, **transport_kwargs
+        ) as (
             read_stream,
             write_stream,
         ):
@@ -248,10 +286,26 @@ async def nc_client(anyio_backend) -> AsyncGenerator[NextcloudClient, Any]:
         pytest.fail(f"Nextcloud server at {host} is not ready")
 
     logger.info("Creating session-scoped NextcloudClient from environment variables.")
-    client = NextcloudClient.from_env()
-
-    # Perform a quick check to ensure connection works
+    username = os.environ["NEXTCLOUD_USERNAME"]
+    password = os.environ["NEXTCLOUD_PASSWORD"]
+    client = login_client = app_password = None
     try:
+        app_password = await _exchange_for_app_password(host, username, password)
+        client = NextcloudClient(
+            base_url=host,
+            username=username,
+            auth=httpx2.BasicAuth(username, app_password or password),
+            password=app_password or password,
+            **nextcloud_client_kwargs(),
+        )
+        # User and group admin needs the login password: Nextcloud answers 403
+        # to an app password for actions that require password confirmation.
+        # Same user on both clients, so swapping the sub-clients is safe.
+        login_client = nextcloud_client_from_env()
+        client.users = login_client.users
+        client.groups = login_client.groups
+
+        # Perform a quick check to ensure connection works
         await client.capabilities()
         logger.info(
             "NextcloudClient session fixture initialized and capabilities checked."
@@ -261,7 +315,55 @@ async def nc_client(anyio_backend) -> AsyncGenerator[NextcloudClient, Any]:
         logger.error("Failed to initialize NextcloudClient session fixture: %s", e)
         pytest.fail(f"Failed to connect to Nextcloud or get capabilities: {e}")
     finally:
-        await client.close()
+        for c in (client, login_client):
+            if c is not None:
+                await c.close()
+        if app_password:
+            await _revoke_app_password(host, username, app_password)
+
+
+# Names the token in Nextcloud's device list, so one a killed session never
+# revoked is easy to find and prune.
+_TEST_TOKEN_AGENT = "nextcloud-mcp-server integration tests"
+
+
+async def _exchange_for_app_password(
+    host: str, username: str, password: str
+) -> str | None:
+    """Trade the login password for an app password; ``None`` if it is one.
+
+    The client strips cookies, so every request with the login password is a
+    full login: ~0.4 s each on the dev stack, against ~0.09 s with an app
+    password. nc_client does most of the integration tier's setup and cleanup.
+    """
+    async with httpx2.AsyncClient(base_url=host, auth=(username, password)) as http:
+        resp = await http.get(
+            "/ocs/v2.php/core/getapppassword",
+            headers={
+                "OCS-APIRequest": "true",
+                "Accept": "application/json",
+                "User-Agent": _TEST_TOKEN_AGENT,
+            },
+        )
+    if resp.status_code == 403:  # Nextcloud's answer when password is a token
+        logger.info("NEXTCLOUD_PASSWORD is already an app password; using it")
+        return None
+    resp.raise_for_status()
+    return resp.json()["ocs"]["data"]["apppassword"]
+
+
+async def _revoke_app_password(host: str, username: str, app_password: str) -> None:
+    """Revoke the session's token; never raises, so it can't mask a failure."""
+    try:
+        async with httpx2.AsyncClient(
+            base_url=host, auth=(username, app_password)
+        ) as http:
+            resp = await http.delete(
+                "/ocs/v2.php/core/apppassword", headers={"OCS-APIRequest": "true"}
+            )
+        resp.raise_for_status()
+    except httpx2.HTTPError:
+        logger.warning("Could not revoke the test app password", exc_info=True)
 
 
 @pytest.fixture(scope="session")
@@ -1326,7 +1428,7 @@ async def shared_oauth_client_credentials(anyio_backend, oauth_callback_server):
     logger.info("Setting up shared OAuth client credentials for all test users...")
     logger.info("Using real callback server at: %s", callback_url)
 
-    async with httpx.AsyncClient(timeout=30.0) as http_client:
+    async with httpx2.AsyncClient(timeout=30.0) as http_client:
         # OIDC Discovery
         discovery_url = f"{nextcloud_host}/.well-known/openid-configuration"
         discovery_response = await http_client.get(discovery_url)
@@ -1419,7 +1521,7 @@ async def shared_jwt_oauth_client_credentials(anyio_backend, oauth_callback_serv
     logger.info("Setting up shared JWT OAuth client credentials...")
     logger.info("Using real callback server at: %s", callback_url)
 
-    async with httpx.AsyncClient(timeout=30.0) as http_client:
+    async with httpx2.AsyncClient(timeout=30.0) as http_client:
         # OIDC Discovery
         discovery_url = f"{nextcloud_host}/.well-known/openid-configuration"
         discovery_response = await http_client.get(discovery_url)
@@ -1504,7 +1606,7 @@ async def get_mcp_server_resource_metadata(mcp_base_url: str) -> dict:
     Raises:
         HTTPStatusError: If metadata endpoint is not available
     """
-    async with httpx.AsyncClient(timeout=30.0) as http_client:
+    async with httpx2.AsyncClient(timeout=30.0) as http_client:
         prm_url = f"{mcp_base_url}/.well-known/oauth-protected-resource"
         logger.debug("Fetching resource metadata from: %s", prm_url)
 
@@ -1549,7 +1651,7 @@ async def _create_oauth_client_with_scopes(
         raise ValueError("NEXTCLOUD_HOST environment variable not set")
 
     # Discover registration endpoint
-    async with httpx.AsyncClient(timeout=30.0) as http_client:
+    async with httpx2.AsyncClient(timeout=30.0) as http_client:
         discovery_url = f"{nextcloud_host}/.well-known/openid-configuration"
         discovery_response = await http_client.get(discovery_url)
         discovery_response.raise_for_status()
@@ -1602,7 +1704,7 @@ async def read_only_oauth_client_credentials(anyio_backend, oauth_callback_serve
 
     auth_states, callback_url = oauth_callback_server
 
-    async with httpx.AsyncClient(timeout=30.0) as http_client:
+    async with httpx2.AsyncClient(timeout=30.0) as http_client:
         discovery_url = f"{nextcloud_host}/.well-known/openid-configuration"
         discovery_response = await http_client.get(discovery_url)
         discovery_response.raise_for_status()
@@ -1675,7 +1777,7 @@ async def write_only_oauth_client_credentials(anyio_backend, oauth_callback_serv
 
     auth_states, callback_url = oauth_callback_server
 
-    async with httpx.AsyncClient(timeout=30.0) as http_client:
+    async with httpx2.AsyncClient(timeout=30.0) as http_client:
         discovery_url = f"{nextcloud_host}/.well-known/openid-configuration"
         discovery_response = await http_client.get(discovery_url)
         discovery_response.raise_for_status()
@@ -1748,7 +1850,7 @@ async def full_access_oauth_client_credentials(anyio_backend, oauth_callback_ser
 
     auth_states, callback_url = oauth_callback_server
 
-    async with httpx.AsyncClient(timeout=30.0) as http_client:
+    async with httpx2.AsyncClient(timeout=30.0) as http_client:
         discovery_url = f"{nextcloud_host}/.well-known/openid-configuration"
         discovery_response = await http_client.get(discovery_url)
         discovery_response.raise_for_status()
@@ -1827,7 +1929,7 @@ async def no_custom_scopes_oauth_client_credentials(
 
     auth_states, callback_url = oauth_callback_server
 
-    async with httpx.AsyncClient(timeout=30.0) as http_client:
+    async with httpx2.AsyncClient(timeout=30.0) as http_client:
         discovery_url = f"{nextcloud_host}/.well-known/openid-configuration"
         discovery_response = await http_client.get(discovery_url)
         discovery_response.raise_for_status()
@@ -2041,7 +2143,7 @@ async def playwright_oauth_token(
 
     # Exchange authorization code for access token
     logger.info("Exchanging authorization code for access token...")
-    async with httpx.AsyncClient(timeout=30.0) as http_client:
+    async with httpx2.AsyncClient(timeout=30.0) as http_client:
         token_response = await http_client.post(
             token_endpoint,
             data={
@@ -2202,6 +2304,8 @@ async def _get_oauth_token_with_scopes(
     scopes: str,
     resource: str | None = None,
     mcp_server_base_url: str = "http://localhost:8004",  # login-flow container port
+    username: str | None = None,
+    password: str | None = None,
 ) -> str:
     """
     Helper function to obtain OAuth token with specific scopes.
@@ -2213,14 +2317,16 @@ async def _get_oauth_token_with_scopes(
         scopes: Space-separated list of scopes (e.g., "openid profile email notes.read")
         resource: Optional resource parameter (RFC 8707) for token audience
         mcp_server_base_url: Base URL of the MCP server for resource metadata discovery
+        username: Nextcloud user to log in as (default: NEXTCLOUD_USERNAME)
+        password: That user's password (default: NEXTCLOUD_PASSWORD)
 
     Returns:
         OAuth access token string with requested scopes
     """
 
     nextcloud_host = os.getenv("NEXTCLOUD_HOST")
-    username = os.getenv("NEXTCLOUD_USERNAME")
-    password = os.getenv("NEXTCLOUD_PASSWORD")
+    username = username or os.getenv("NEXTCLOUD_USERNAME")
+    password = password or os.getenv("NEXTCLOUD_PASSWORD")
 
     if not all([nextcloud_host, username, password]):
         pytest.skip(
@@ -2350,7 +2456,7 @@ async def _get_oauth_token_with_scopes(
 
     # Exchange authorization code for access token
     logger.info("Exchanging authorization code for access token...")
-    async with httpx.AsyncClient(timeout=30.0) as token_client:
+    async with httpx2.AsyncClient(timeout=30.0) as token_client:
         token_response = await token_client.post(
             token_endpoint,
             data={
@@ -2507,7 +2613,7 @@ async def test_users_setup(anyio_backend, nc_client: NextcloudClient):
         try:
             # Use admin nc_client to create the group via User API
             # First, try to create it (will fail if exists, but that's okay)
-            async with httpx.AsyncClient() as http_client:
+            async with httpx2.AsyncClient() as http_client:
                 base_url = str(nc_client._client.base_url)
                 # Get password from environment since nc_client doesn't expose it
                 password = os.getenv("NEXTCLOUD_PASSWORD")
@@ -2650,7 +2756,7 @@ async def _get_oauth_token_for_user(
     prm_url = f"{mcp_server_url}/.well-known/oauth-protected-resource"
 
     logger.debug("Fetching PRM metadata from: %s", prm_url)
-    async with httpx.AsyncClient() as client:
+    async with httpx2.AsyncClient() as client:
         prm_response = await client.get(prm_url, timeout=10)
         if prm_response.status_code != 200:
             logger.warning("Failed to fetch PRM metadata: %s", prm_response.status_code)
@@ -2750,7 +2856,7 @@ async def _get_oauth_token_for_user(
 
     # Exchange code for token
     logger.info("Exchanging auth code for access token (%s)...", username)
-    async with httpx.AsyncClient(timeout=30.0) as http_client:
+    async with httpx2.AsyncClient(timeout=30.0) as http_client:
         token_response = await http_client.post(
             token_endpoint,
             data={

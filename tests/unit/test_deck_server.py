@@ -1,12 +1,14 @@
 from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
-
-from nextcloud_mcp_server.models.deck import (
+from nextcloud_client.models.deck import (
     DeckACL,
     DeckAssignedUser,
     DeckBoard,
+    DeckBoardSummary,
     DeckCard,
     DeckCardSummary,
     DeckComment,
@@ -16,6 +18,7 @@ from nextcloud_mcp_server.models.deck import (
     DeckStack,
     DeckUser,
 )
+
 from nextcloud_mcp_server.server.deck import (
     _SHARE_TYPE_DECK,
     _append_archived_cards,
@@ -28,10 +31,12 @@ from nextcloud_mcp_server.server.deck import (
     _resolve_note_path,
     _shape_cards,
     _shape_comments,
+    _summarize_board,
     _summarize_card,
     _truncate_card_descriptions,
     _truncate_comment_message,
     _validate_positive_length,
+    deck_get_boards,
 )
 
 pytestmark = pytest.mark.unit
@@ -706,3 +711,100 @@ async def test_archived_cards_by_stack_maps_stack_id_to_cards(mocker):
     assert [c.id for c in result[3]] == [10]
     assert result[4] == []
     client.deck.get_archived_stacks.assert_awaited_once_with(1)
+
+
+# deck_get_boards (compact board list) --------------------------------------
+
+
+_FULL_ONLY_BOARD_KEYS = ("owner", "acl", "permissions", "users", "labels", "settings")
+
+
+@pytest.fixture
+def boards_client(mocker):
+    """Patch the tool's client with one whose ``get_boards`` returns boards."""
+    # Pin require_scopes to the BasicAuth pass-through path.
+    mocker.patch(
+        "nextcloud_mcp_server.auth.scope_authorization.get_settings",
+        return_value=SimpleNamespace(enable_login_flow=False),
+    )
+    client = SimpleNamespace(deck=AsyncMock())
+
+    async def fake_get_client(ctx):
+        return client
+
+    mocker.patch(
+        "nextcloud_mcp_server.server.deck.get_client", side_effect=fake_get_client
+    )
+    return client
+
+
+def _boards_ctx():
+    return SimpleNamespace(request_context=SimpleNamespace())
+
+
+def test_summarize_board_projects_compact_fields():
+    board = _make_board(3)
+    board.url = "https://cloud.example.test/apps/deck/board/3"
+
+    summary = _summarize_board(board)
+
+    assert isinstance(summary, DeckBoardSummary)
+    assert summary.model_dump() == {
+        "id": 3,
+        "title": "Board 3",
+        "color": "FF0000",
+        "archived": False,
+        "deletedAt": 0,
+        "url": "https://cloud.example.test/apps/deck/board/3",
+    }
+
+
+async def test_deck_get_boards_defaults_to_summaries(boards_client):
+    boards_client.deck.get_boards.return_value = [_make_board(1), _make_board(2)]
+
+    result = await deck_get_boards(ctx=_boards_ctx())
+
+    boards_client.deck.get_boards.assert_awaited_once_with()
+    assert result.total == 2
+    assert [b.id for b in result.boards] == [1, 2]
+    for board in result.boards:
+        assert isinstance(board, DeckBoardSummary)
+        row = board.model_dump(by_alias=True)
+        assert set(row) == {"id", "title", "color", "archived", "deletedAt", "url"}
+        for key in (*_FULL_ONLY_BOARD_KEYS, "ETag", "etag"):
+            assert key not in row
+
+
+async def test_deck_get_boards_full_returns_boards_unchanged(boards_client):
+    boards = [_make_board(1, acl=[]), _make_board(2)]
+    boards_client.deck.get_boards.return_value = boards
+
+    result = await deck_get_boards(ctx=_boards_ctx(), detail="full")
+
+    assert result.total == 2
+    assert result.boards == boards
+    for board in result.boards:
+        assert isinstance(board, DeckBoard)
+        row = board.model_dump()
+        for key in ("owner", "acl", "permissions", "users"):
+            assert key in row
+    assert result.boards[0].owner.uid == "testuser"
+    assert [u.uid for u in result.boards[1].users] == ["alice", "bob"]
+
+
+async def test_deck_get_boards_summary_keeps_archived_and_deleted_markers(
+    boards_client,
+):
+    live = _make_board(1)
+    archived = _make_board(2)
+    archived.archived = True
+    deleted = _make_board(3)
+    deleted.deletedAt = 1_700_000_000
+    boards_client.deck.get_boards.return_value = [live, archived, deleted]
+
+    result = await deck_get_boards(ctx=_boards_ctx())
+
+    by_id = {b.id: b for b in result.boards}
+    assert (by_id[1].archived, by_id[1].deletedAt) == (False, 0)
+    assert (by_id[2].archived, by_id[2].deletedAt) == (True, 0)
+    assert (by_id[3].archived, by_id[3].deletedAt) == (False, 1_700_000_000)

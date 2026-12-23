@@ -11,6 +11,8 @@ would be indistinguishable from a ranking regression.
 
 import anyio
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 from nextcloud_mcp_server.providers.rerank import (
     RerankedIndex,
@@ -104,21 +106,18 @@ class TestAvailability:
 
 
 class TestEndpointResolution:
-    @pytest.mark.parametrize(
-        "gateway,expected",
-        [
-            ("https://gw.example", "https://gw.example/v1/rerank"),
-            ("https://gw.example/", "https://gw.example/v1/rerank"),
-            ("https://gw.example/v1", "https://gw.example/v1/rerank"),
-            ("https://gw.example/v1/", "https://gw.example/v1/rerank"),
-        ],
+    @given(
+        st.from_regex(r"\Ahttps?://[a-z][a-z0-9.-]{0,20}(:[0-9]{1,5})?\Z"),
+        st.sampled_from(["", "/", "/v1", "/v1/"]),
     )
-    def test_gateway_url_normalisation_is_idempotent(self, gateway, expected):
+    @example("https://gw.example", "")
+    @example("https://gw.example", "/v1/")
+    def test_gateway_url_normalisation_is_idempotent(self, origin, suffix):
         """EMBEDDING_GATEWAY_URL is a bare origin in some deployments and already
-        /v1-suffixed in others; both must reach the same endpoint."""
+        /v1-suffixed in others; every spelling reaches the same endpoint."""
         assert (
-            rerank_mod.rerank_endpoint(_settings(embedding_gateway_url=gateway))
-            == expected
+            rerank_mod.rerank_endpoint(_settings(embedding_gateway_url=origin + suffix))
+            == f"{origin}/v1/rerank"
         )
 
     @pytest.mark.parametrize(
@@ -252,6 +251,30 @@ class TestReordering:
         _, sent = capture[0]
         assert len(sent) == 2, "the blank excerpt is not worth a model slot"
         assert len(out) == 3, "but the row is still returned"
+
+    async def test_image_hits_keep_their_retrieval_slot(self, monkeypatch):
+        """Deck #1614: an image hit has no text to score. At the tail, the
+        callers' trim back to the verification budget always dropped it."""
+        _stub_client(
+            monkeypatch,
+            ranking=[
+                RerankedIndex(index=2, score=0.9),  # positions in the SENT list
+                RerankedIndex(index=0, score=0.5),
+                RerankedIndex(index=1, score=0.1),
+            ],
+        )
+        results = _results(4)
+        results[1].excerpt = ""
+        results[1].metadata = {"match": "image"}
+
+        out, reranked = await rerank_mod.rerank_results(
+            results, "q", settings=_settings(), surface="mcp"
+        )
+
+        assert reranked == RERANK_APPLIED
+        # Sent rows 0, 2, 3 reranked as 3, 0, 2 around the image in slot 1.
+        assert [r.id for r in out] == ["3", "1", "0", "2"]
+        assert out[1].rerank_score is None
 
 
 class TestDegradation:

@@ -1,17 +1,46 @@
 """Pydantic models for Nextcloud Mail app responses."""
 
-from pydantic import BaseModel, ConfigDict, Field
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .base import BaseResponse, StatusResponse
 
 
-class MailAddress(BaseModel):
-    """An email address with an optional display label."""
+class _LabelledAddress(BaseModel):
+    """Fields shared by addresses the Mail app returns and recipients we send.
+
+    Each subclass declares ``email`` itself: optional when read from Mail,
+    required when sending. A subclass may not narrow a field it inherits.
+    """
 
     model_config = ConfigDict(populate_by_name=True)
 
     label: str | None = Field(None, description="Display name")
+
+
+class MailAddress(_LabelledAddress):
+    """An email address with an optional display label."""
+
     email: str | None = Field(None, description="Email address")
+
+
+class MailRecipient(_LabelledAddress):
+    """A recipient passed to the send and draft tools: ``email`` is required
+    and has the shape of an address."""
+
+    email: str = Field(description="Email address")
+
+    @field_validator("email")
+    @classmethod
+    def _looks_like_an_address(cls, value: str) -> str:
+        # Not full RFC 5322 validation: enough to refuse what the Mail app
+        # would otherwise answer with a bare 500 (a name, a stray space).
+        address = value.strip()
+        local, at, domain = address.rpartition("@")
+        if not at or not local or not domain or any(c.isspace() for c in address):
+            raise ValueError(f"not an email address: {value!r}")
+        return address
 
 
 class MailAccount(BaseModel):
@@ -26,6 +55,26 @@ class MailAccount(BaseModel):
     is_delegated: bool = Field(
         False, alias="isDelegated", description="Whether this is a delegated account"
     )
+    editor_mode: str | None = Field(
+        None,
+        alias="editorMode",
+        description="Composer mode, 'richtext' or 'plaintext'. Mail tools "
+        "write HTML for 'richtext' unless is_html is given.",
+    )
+    has_signature: bool = Field(
+        False,
+        description="Whether a signature is configured. Mail tools append it "
+        "unless include_signature is false.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _derive_has_signature(cls, data: Any) -> Any:
+        # The signature text itself stays out of the response.
+        if isinstance(data, dict) and "has_signature" not in data:
+            sig = data.get("signature")
+            data = {**data, "has_signature": isinstance(sig, str) and bool(sig.strip())}
+        return data
 
 
 class MailMailbox(BaseModel):
@@ -182,6 +231,12 @@ class ListMailboxesResponse(BaseResponse):
     total_count: int = Field(description="Total number of mailboxes")
 
 
+#: How fresh the results of nc_mail_list_messages are (see its docstring).
+ListSyncStatus = Literal[
+    "synced", "initial_sync", "timed_out", "busy", "failed", "skipped"
+]
+
+
 class ListMessagesResponse(BaseResponse):
     """Response model for listing message envelopes."""
 
@@ -192,6 +247,16 @@ class ListMessagesResponse(BaseResponse):
         "stop on an empty result"
     )
     has_more: bool = Field(False, description="Whether more messages may exist")
+    sync_status: ListSyncStatus | None = Field(
+        None,
+        description="How fresh the results are: synced (changes fetched from "
+        "IMAP first), initial_sync (mailbox loaded from IMAP for the first "
+        "time), timed_out, busy or failed (served from Mail's cache, which may be "
+        "behind; see notice), skipped (no sync was requested)",
+    )
+    notice: str | None = Field(
+        None, description="What to know about the freshness of these results"
+    )
 
 
 class GetMessageResponse(BaseResponse):
@@ -207,6 +272,19 @@ class SendMessageResponse(BaseResponse):
         default=True, description="Whether the message was sent successfully"
     )
     message: str = Field(default="", description="Status or error message")
+
+
+class SaveDraftResponse(BaseResponse):
+    """Response model for saving a draft (nothing is sent)."""
+
+    account_id: int = Field(description="Mail account the draft was saved to")
+    subject: str = Field(description="Subject of the saved draft")
+    move_result: str | None = Field(
+        None,
+        description="The Mail app's confirmation that the draft was written to "
+        "IMAP, e.g. 'Message moved to IMAP'",
+    )
+    message: str = Field(description="Human-readable summary")
 
 
 class MailActionResponse(StatusResponse):
@@ -248,3 +326,28 @@ class GetAttachmentResponse(BaseResponse):
     mime: str | None = Field(None, description="MIME type")
     size: int | None = Field(None, description="Size in bytes")
     content: str | None = Field(None, description="Attachment content, base64-encoded")
+
+
+class ViewMailAttachmentResponse(BaseResponse):
+    """Structured part of ``nc_mail_view_attachment``. The image itself travels
+    alongside it as an MCP image block."""
+
+    message_id: int = Field(description="Message the attachment belongs to")
+    attachment_id: str = Field(description="ID of the attachment")
+    name: str = Field(description="File name of the attachment")
+    mime_type: str = Field(
+        description="Format of the image sent: image/jpeg or image/png"
+    )
+    width: int = Field(description="Width of the image sent, in pixels")
+    height: int = Field(description="Height of the image sent, in pixels")
+    source_width: int = Field(
+        description=(
+            "Width of the attachment as decoded, after orientation. Larger than "
+            "width when the image was scaled down, so a larger max_size would "
+            "show more detail."
+        )
+    )
+    source_height: int = Field(
+        description="Height of the attachment as decoded, after orientation"
+    )
+    size: int = Field(description="Size of the image sent, in bytes")

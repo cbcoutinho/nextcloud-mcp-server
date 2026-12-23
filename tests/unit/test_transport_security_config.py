@@ -14,7 +14,7 @@ import logging
 
 import pytest
 
-from nextcloud_mcp_server.app import _build_transport_security, _csv_setting
+from nextcloud_mcp_server.app import _build_transport_security
 from nextcloud_mcp_server.config import _reload_config, set_override
 
 pytestmark = pytest.mark.unit
@@ -41,22 +41,6 @@ def clean_settings():
     for key in applied:
         set_override(key, _DEFAULTS[key.lower()])
     _reload_config()
-
-
-@pytest.mark.parametrize(
-    "raw,expected",
-    [
-        ("", []),
-        ("*", ["*"]),
-        ("a.example", ["a.example"]),
-        ("a.example,b.example", ["a.example", "b.example"]),
-        (" a.example , b.example ", ["a.example", "b.example"]),
-        ("a.example,,b.example", ["a.example", "b.example"]),
-        (",", []),
-    ],
-)
-def test_csv_setting(raw, expected):
-    assert _csv_setting(raw) == expected
 
 
 def test_protection_defaults_off(clean_settings):
@@ -114,4 +98,25 @@ def test_allowlist_without_protection_warns(clean_settings, caplog):
         settings = _build_transport_security()
 
     assert settings.enable_dns_rebinding_protection is False
-    assert any("have no effect" in r.message for r in caplog.records)
+    assert any("has no effect" in r.message for r in caplog.records)
+
+
+def test_wildcard_origin_with_protection_refuses_to_start(clean_settings):
+    """The SDK matches '*' literally, so it would refuse every browser origin
+    that OriginCheckMiddleware lets through."""
+    clean_settings("MCP_DNS_REBINDING_PROTECTION", "true")
+    clean_settings("MCP_ALLOWED_HOSTS", "localhost:*")
+    clean_settings("CORS_ALLOW_ORIGINS", "*")
+
+    with pytest.raises(ValueError, match="origin wildcard"):
+        _build_transport_security()
+
+
+def test_protection_checks_the_same_origins_as_the_middleware(clean_settings):
+    clean_settings("MCP_DNS_REBINDING_PROTECTION", "true")
+    clean_settings("MCP_ALLOWED_HOSTS", "localhost:*")
+    clean_settings("CORS_ALLOW_ORIGINS", "http://localhost:6274")
+
+    settings = _build_transport_security()
+
+    assert settings.allowed_origins == ["http://localhost:6274"]

@@ -253,6 +253,30 @@ async def test_list_tools_fails_open_when_capabilities_error(mocker):
     assert "deck_assign_dependent_card" in names
 
 
+async def test_list_tools_asks_once_when_capabilities_error(mocker):
+    """A rejected credential must not cost one failed OCS login per gated tool.
+
+    Failures are not cached, so the gate used to re-ask for every gated tool;
+    with a revoked app password that is a burst of failed logins, which feeds
+    Nextcloud's brute-force throttle and stalls ``tools/list``.
+    """
+    mcp = NextcloudMCPServer("test")
+    for i in range(5):
+
+        @mcp.tool(name=f"gated_{i}")
+        @require_capability("deck", min_version="1.18.0")
+        async def gated() -> str:
+            return "ok"
+
+    client = _client(raises=RuntimeError("401 Unauthorized"))
+    _patch_gate_client(mocker, client)
+
+    names = {tool.name for tool in await mcp.list_tools()}
+
+    assert len(names) == 5
+    assert client.capabilities.await_count == 1
+
+
 async def test_list_tools_fails_open_when_no_client_is_available(mocker):
     mcp, client = _server(_payload(deck={"version": "1.17.2"}))
     mocker.patch.object(
@@ -323,17 +347,10 @@ async def test_escape_hatch_disables_hiding_and_refusal(mocker, disable_gating):
 @pytest.mark.parametrize(
     "raw,expected_disabled",
     [
-        # Dynaconf casts env vars with TOML syntax, which only recognises
-        # lowercase true/false — so a capitalised or numeric value arrives as a
-        # string, and `bool("False")` would invert the operator's intent.
-        ("true", True),
+        # Strings, not bools: `bool("False")` would invert the operator's
+        # intent. The full spelling family is parse_bool's property test.
         ("True", True),
-        ("1", True),
-        ("yes", True),
-        ("false", False),
         ("False", False),
-        ("0", False),
-        ("", False),
     ],
 )
 async def test_escape_hatch_reads_env_var_spellings(

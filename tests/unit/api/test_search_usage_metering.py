@@ -18,7 +18,11 @@ from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.testclient import TestClient
 
-from nextcloud_mcp_server.api.visualization import unified_search
+from nextcloud_mcp_server.api.visualization import (
+    _build_search_algorithm,
+    unified_search,
+)
+from nextcloud_mcp_server.search.algorithms import QueryEmbeddingUnavailable
 from nextcloud_mcp_server.vector.oauth_sync import NotProvisionedError
 
 pytestmark = pytest.mark.unit
@@ -53,7 +57,7 @@ def _post(body, *, metering_enabled=True, token_count=42):
             new=AsyncMock(return_value=("alice", {})),
         ),
         patch(
-            "nextcloud_mcp_server.api.visualization.BM25HybridSearchAlgorithm",
+            "nextcloud_mcp_server.search.selection.BM25HybridSearchAlgorithm",
             return_value=algo,
         ),
         patch("nextcloud_mcp_server.api.visualization.record_search_usage", new=usage),
@@ -139,13 +143,17 @@ def _post_metrics(body, *, algo_raises=None):
             new=AsyncMock(return_value=("alice", {})),
         ),
         patch(
-            "nextcloud_mcp_server.api.visualization.BM25HybridSearchAlgorithm",
+            "nextcloud_mcp_server.search.selection.BM25HybridSearchAlgorithm",
             return_value=algo,
         ),
-        # `algorithm="semantic"` resolves to the dense-only class, so both must
-        # be stubbed or that parametrisation reaches a real search.
+        # Every algorithm resolves to its own class, so each must be stubbed
+        # or that parametrisation reaches a real search.
         patch(
-            "nextcloud_mcp_server.api.visualization.SemanticSearchAlgorithm",
+            "nextcloud_mcp_server.search.selection.SemanticSearchAlgorithm",
+            return_value=algo,
+        ),
+        patch(
+            "nextcloud_mcp_server.search.selection.ExactMatchAlgorithm",
             return_value=algo,
         ),
         patch("nextcloud_mcp_server.api.visualization.record_search_request", new=spy),
@@ -196,3 +204,56 @@ def test_error_path_still_records_a_sample():
 
     assert resp.status_code == 500
     assert spy.call_args.kwargs["status"] == "error"
+
+
+def test_unavailable_query_embedding_is_a_503_with_a_code():
+    """Fail fast with a code a client can branch on (Astrolabe offers keyword
+    search for it), not the generic 500 — and still count the request."""
+    resp, spy = _post_metrics(
+        {"query": "q", "algorithm": "hybrid"},
+        algo_raises=QueryEmbeddingUnavailable("no embedding within 10s"),
+    )
+
+    assert resp.status_code == 503
+    body = resp.json()
+    assert body["code"] == "embedding_unavailable"
+    assert "10s" in body["message"]
+    assert spy.call_args.kwargs["status"] == "error"
+
+
+def test_exact_has_its_own_label_on_success_and_error():
+    """An exact match is not a hybrid search: it must not land on the hybrid
+    series, and its success and error samples must share one label."""
+    ok, ok_spy = _post_metrics({"query": "q", "algorithm": "exact"})
+    bad, bad_spy = _post_metrics(
+        {"query": "q", "algorithm": "exact"},
+        algo_raises=RuntimeError("qdrant exploded"),
+    )
+
+    assert (ok.status_code, bad.status_code) == (200, 500)
+    assert ok_spy.call_args.kwargs["algorithm"] == "exact"
+    assert bad_spy.call_args.kwargs["algorithm"] == "exact"
+
+
+def test_bm25_has_its_own_metric_label():
+    """Keyword search no longer runs the hybrid query, so it must not report
+    on the hybrid series."""
+    resp, spy = _post_metrics({"query": "q", "algorithm": "bm25"})
+
+    assert resp.status_code == 200
+    assert spy.call_args.kwargs["algorithm"] == "bm25"
+
+
+@pytest.mark.parametrize(("algorithm", "dense"), [("bm25", False), ("hybrid", True)])
+def test_only_hybrid_embeds_the_query(algorithm, dense):
+    """``bm25`` must build the keyword-only algorithm: it is what Astrolabe
+    offers when the embedding service is down."""
+    settings = MagicMock()
+    settings.vector_sync_enabled = True
+
+    algo, resolved, _ = _build_search_algorithm(
+        algorithm, settings, score_threshold=0.0, fusion="rrf"
+    )
+
+    assert resolved == algorithm
+    assert algo.dense is dense

@@ -6,7 +6,7 @@ Without the fix, requests with Host headers that don't match the default allowed
 (127.0.0.1:*, localhost:*, [::1]:*) would be rejected with a 421 Misdirected Request error.
 """
 
-import httpx
+import httpx2
 import pytest
 
 
@@ -72,7 +72,7 @@ async def test_accepts_various_host_headers():
         "id": 1,
     }
 
-    async with httpx.AsyncClient() as client:
+    async with httpx2.AsyncClient() as client:
         for test_case in test_cases:
             print(f"\n🧪 Testing: {test_case['name']}")
             print(f"   Host header: {test_case['headers']['Host']}")
@@ -139,7 +139,7 @@ async def test_dns_rebinding_protection_is_disabled():
         "id": 1,
     }
 
-    async with httpx.AsyncClient() as client:
+    async with httpx2.AsyncClient() as client:
         response = await client.post(
             mcp_url,
             json=initialize_request,
@@ -172,3 +172,45 @@ async def test_dns_rebinding_protection_is_disabled():
         print(
             f"   Request with Host '{malicious_host}' succeeded: {response.status_code}"
         )
+
+
+@pytest.mark.integration
+async def test_refuses_browser_origin_by_default():
+    """Single-user BasicAuth has no client authentication on /mcp, so a web
+    page must not be able to drive it: any Origin is refused unless listed,
+    while a client that sends none still initializes."""
+    body = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-06-18",
+            "capabilities": {},
+            "clientInfo": {"name": "origin-test", "version": "0"},
+        },
+    }
+    accept = {"Accept": "application/json, text/event-stream"}
+    async with httpx2.AsyncClient(timeout=10.0) as client:
+        for origin in ("null", "http://localhost:8000", "https://evil.example"):
+            refused = await client.post(
+                "http://localhost:8000/mcp",
+                json=body,
+                headers={**accept, "Origin": origin},
+            )
+            assert refused.status_code == 403, origin
+            assert "mcp-session-id" not in refused.headers
+
+        preflight = await client.options(
+            "http://localhost:8000/mcp",
+            headers={
+                "Origin": "https://evil.example",
+                "Access-Control-Request-Method": "POST",
+            },
+        )
+        assert "access-control-allow-origin" not in preflight.headers
+
+        allowed = await client.post(
+            "http://localhost:8000/mcp", json=body, headers=accept
+        )
+        assert allowed.status_code == 200
+        assert "mcp-session-id" in allowed.headers

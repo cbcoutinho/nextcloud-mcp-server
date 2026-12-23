@@ -1,5 +1,12 @@
 # ADR-020: Deployment Modes and Configuration Validation
 
+> **Note (2026-12-21):** the server-rendered `/app` web UI and the browser
+> login (`/oauth/login`, `/oauth/login-callback`, `/oauth/logout`) described
+> below were removed because Astrolabe is the UI. Besides MCP, the server now
+> offers only the `/api/v1` management API and the MCP App views; provisioning
+> goes through the MCP tools (`nc_auth_provision_access` / `nc_auth_check_status`
+> or Flow 2). The text below is kept as written.
+
 **Status:** Accepted — the deployment-mode model is current and lives in `config_validators.MODE_REQUIREMENTS`. Partly superseded: by ADR-022 for the mode list (`oauth_single_audience` renamed to `login_flow`; the `ENABLE_MULTI_USER_BASIC_AUTH` and `ENABLE_LOGIN_FLOW` env-var aliases were removed in favour of `MCP_DEPLOYMENT_MODE` as the single source of truth), and by ADR-025 for configuration *loading* (dynaconf, not `os.getenv`). Unknown or misspelled env vars are no longer dropped in silence — `config._warn_unknown_env_vars` warns with a did-you-mean at startup.
 **Date:** 2025-12-20
 **Deciders:** Development Team
@@ -185,6 +192,7 @@ def detect_auth_mode(settings: Settings) -> AuthMode:
     3. Single-user BasicAuth
     4. OAuth single-audience (default OAuth mode)
     """
+
 
 def validate_configuration(settings: Settings) -> tuple[AuthMode, list[str]]:
     """Validate configuration for detected mode.

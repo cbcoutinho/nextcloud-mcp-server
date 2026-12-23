@@ -10,6 +10,8 @@ extraction tier a PDF starts in:
   * the text-quality score distinguishes clean prose from mashed/space-less junk.
 """
 
+import time
+
 import pymupdf
 import pytest
 
@@ -69,6 +71,66 @@ def test_text_quality_mashed_tokens_scores_low():
     # space-less / mashed layer (the "Student 147" failure mode)
     mashed = "01322234567mobileoutstandingresilienceacademicachievementhurdles"
     assert clf._text_quality(mashed) < clf.MIN_TEXT_QUALITY
+
+
+def test_text_quality_ignores_toc_leaders():
+    # GH #1802: each leader run is one >20-char token, which zeroed the score of
+    # every table-of-contents page and sent page-range reads to paid OCR.
+    toc = "".join(
+        f"Chapter {i} Getting started {leader * 70} {i}\n"
+        for i, leader in enumerate(".·…_-–—" * 3, start=1)
+    )
+    assert clf._text_quality(toc) == pytest.approx(1.0)
+
+
+def test_text_quality_ignores_markdown_markup():
+    # GH #1802: a sparse figure page from the structured tier's markdown. The
+    # image references, <br>/pipes and emphasis are markup glued into long
+    # tokens; the page must score as its plain text does.
+    plain = "Remove the screws and lift the cover off the base unit\nSee figure"
+    markdown = (
+        "**_Disassemble_** the screws and lift the cover off the base unit\n"
+        "![](/tmp/pdf-images/manual.pdf-1-0.png)\n"
+        "|Heat<br>sink|See<br>figure|\n"
+        # The path embeds the document name, which may itself hold ")".
+        "![](/tmp/pdf-images/report (1).pdf/report (1).pdf-1-1.png)\n"
+    )
+    assert clf._text_quality(plain) == pytest.approx(1.0)
+    assert clf._text_quality(markdown) == pytest.approx(1.0)
+
+
+def test_text_quality_unclosed_image_references_stay_linear():
+    # Untrusted page text: a long line of unclosed "![](" must neither raise nor
+    # go quadratic (uncapped this line takes ~45s; capped ~0.2s).
+    line = "![](/tmp/pdf-images/a " * 20_000
+    started = time.perf_counter()
+    assert 0.0 <= clf._text_quality(line) <= 1.0
+    assert time.perf_counter() - started < 5.0
+
+
+def test_text_quality_markup_does_not_mask_junk():
+    mashed = "01322234567mobileoutstandingresilienceacademicachievementhurdles"
+    markdown = f"**{mashed}**\n![](/tmp/pdf-images/manual.pdf-0-0.png)\n|{mashed}|"
+    assert clf._text_quality(markdown) < clf.MIN_TEXT_QUALITY
+
+
+def test_toc_pages_in_a_short_range_stay_fast():
+    # GH #1802 end to end: 2 TOC pages out of 4 used to hit page_fraction=0.5.
+    toc = "".join(f"Chapter {i} Getting started {'.' * 70} {i}\n" for i in range(24))
+    prose = "This page is ordinary prose with normal words and spacing. " * 20
+    pages = [toc, prose, toc, prose]
+    bounds, off = [], 0
+    for i, p in enumerate(pages):
+        bounds.append({"page": i, "start_offset": off, "end_offset": off + len(p)})
+        off += len(p)
+    c = clf.classify_from_text("".join(pages), bounds)
+    assert c.recommended_tier == "fast"
+    assert c.ocr_page_fraction == pytest.approx(0.0)
+
+
+def test_text_quality_leaders_do_not_mask_junk():
+    mashed = "01322234567mobileoutstandingresilienceacademicachievementhurdles"
+    assert clf._text_quality(f"{mashed} {'.' * 40} 3") < clf.MIN_TEXT_QUALITY
 
 
 def test_text_quality_empty_is_zero():
@@ -448,3 +510,43 @@ def test_classify_pdf_glyph_corrupt_routes_structured():
     assert "corrupt_glyphs" in c.flags
     assert c.mean_control_ratio > clf.GLYPH_CORRUPTION_RATIO
     assert c.mean_text_quality >= clf.MIN_TEXT_QUALITY  # control signal, not quality
+
+
+# --- zero-width characters ---------------------------------------------------
+# Some born-digital PDFs separate words with U+200B instead of U+0020.
+
+_ZW_PROSE = (
+    "the committee reviewed the annual budget and agreed to fund two new "
+    "projects in the coming spring, subject to a final vote next month"
+)
+
+
+def test_text_quality_zero_width_space_separated_matches_spaces():
+    spaced = clf._text_quality(_ZW_PROSE)
+    zw = clf._text_quality(_ZW_PROSE.replace(" ", "\u200b"))
+    assert spaced >= 0.9
+    assert zw == pytest.approx(spaced)
+    # Junk with no separators of any kind still scores below the floor.
+    mashed = "01322234567mobileoutstandingresilienceacademicachievementhurdles"
+    assert clf._text_quality(mashed) < clf.MIN_TEXT_QUALITY
+
+
+@pytest.mark.parametrize("joiner", ["\u200c", "\u200d", "\u2060", "\ufeff"])
+def test_text_quality_ignores_joiners_inside_words(joiner):
+    base = "ab" + "cd efg " + _ZW_PROSE
+    with_joiner = "ab" + joiner + "cd efg " + _ZW_PROSE
+    assert clf._text_quality(with_joiner) == pytest.approx(clf._text_quality(base))
+
+
+def test_text_quality_joiners_do_not_mask_junk():
+    mashed = "01322234567mobileoutstandingresilienceacademicachievementhurdles"
+    assert clf._text_quality("\u200d".join(mashed)) < clf.MIN_TEXT_QUALITY
+
+
+def test_classify_from_text_zero_width_separated_routes_fast():
+    page = _ZW_PROSE.replace(" ", "\u200b") + "\n"
+    full, bounds = _two_page(page, page)
+    c = clf.classify_from_text(full, bounds)
+    assert c.recommended_tier == "fast"
+    assert "bad_text_layer" not in c.flags
+    assert c.mean_text_quality >= 0.9

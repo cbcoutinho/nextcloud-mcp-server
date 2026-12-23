@@ -2,7 +2,7 @@
 
 import logging
 
-import httpx
+import httpx2
 import pytest
 
 from nextcloud_mcp_server.document_processors.escalation import (
@@ -104,7 +104,7 @@ class TestHealthCheckFilter:
             level=logging.INFO,
             pathname="",
             lineno=0,
-            msg='127.0.0.1:12345 - "POST /oauth/login HTTP/1.1" 302',
+            msg='127.0.0.1:12345 - "POST /oauth/token HTTP/1.1" 200',
             args=(),
             exc_info=None,
         )
@@ -125,12 +125,12 @@ class TestExpectedExceptionFilter:
                 from_tier="fast", to_tier="structured", reason="corrupt_glyphs"
             ),
             BatchPending(retry_in=5),
-            httpx.ConnectError("All connection attempts failed"),
-            httpx.ReadTimeout("timed out"),
-            httpx.HTTPStatusError(
+            httpx2.ConnectError("All connection attempts failed"),
+            httpx2.ReadTimeout("timed out"),
+            httpx2.HTTPStatusError(
                 "404",
-                request=httpx.Request("GET", "https://embedding-gateway/ocr"),
-                response=httpx.Response(404),
+                request=httpx2.Request("GET", "https://embedding-gateway/ocr"),
+                response=httpx2.Response(404),
             ),
         ],
     )

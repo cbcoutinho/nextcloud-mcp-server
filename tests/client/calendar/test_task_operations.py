@@ -5,9 +5,9 @@ import uuid
 from datetime import datetime, timedelta
 
 import pytest
-from httpx import HTTPStatusError
-
-from nextcloud_mcp_server.client import NextcloudClient
+from caldav.elements import cdav
+from httpx2 import HTTPStatusError
+from nextcloud_client import NextcloudClient
 
 logger = logging.getLogger(__name__)
 
@@ -496,3 +496,270 @@ async def test_list_todos_with_filters(
                 await nc_client.calendar.delete_todo(calendar_name, uid)
             except Exception:
                 pass
+
+
+async def _raw_todo(
+    nc_client: NextcloudClient, calendar_name: str, uid: str
+) -> tuple[bytes, str, str]:
+    """Fetch the server's stored VTODO data, ETag, and resource URL."""
+    await nc_client.calendar._ensure_calendar_home()
+    calendar = await nc_client.calendar._get_calendar(calendar_name)
+    todo = await nc_client.calendar._async_object_by_uid(
+        calendar, uid, cdav.CompFilter("VTODO")
+    )
+    await todo.load()
+    response = await nc_client.calendar._dav_client.request(str(todo.url), "GET")
+    return (
+        response._raw_body,
+        await nc_client.calendar._object_etag(todo),
+        str(todo.url),
+    )
+
+
+async def test_subtask_parent_unchanged_on_create_reparent_and_clear(
+    nc_client: NextcloudClient, temporary_calendar: str
+):
+    """Parent links belong only to the child and preserve the parent's old ETag."""
+    calendar = temporary_calendar
+    uids: list[str] = []
+    try:
+        parent_a = await nc_client.calendar.create_todo(
+            calendar, {"summary": "Parent A"}
+        )
+        parent_b = await nc_client.calendar.create_todo(
+            calendar, {"summary": "Parent B"}
+        )
+        uids.extend([parent_a["uid"], parent_b["uid"]])
+        original = {uid: await _raw_todo(nc_client, calendar, uid) for uid in uids}
+
+        child = await nc_client.calendar.create_todo(
+            calendar, {"summary": "Child", "parent_uid": parent_a["uid"]}
+        )
+        uids.append(child["uid"])
+        child_todo = next(
+            item
+            for item in await nc_client.calendar.list_todos(calendar)
+            if item["uid"] == child["uid"]
+        )
+        assert child_todo["parent_uid"] == parent_a["uid"]
+        assert (
+            await _raw_todo(nc_client, calendar, parent_a["uid"])
+            == original[parent_a["uid"]]
+        )
+        assert (
+            await _raw_todo(nc_client, calendar, parent_b["uid"])
+            == original[parent_b["uid"]]
+        )
+
+        await nc_client.calendar.update_todo(
+            calendar, child["uid"], {"parent_uid": parent_b["uid"]}
+        )
+        child_todo = next(
+            item
+            for item in await nc_client.calendar.list_todos(calendar)
+            if item["uid"] == child["uid"]
+        )
+        assert child_todo["parent_uid"] == parent_b["uid"]
+        assert (
+            await _raw_todo(nc_client, calendar, parent_a["uid"])
+            == original[parent_a["uid"]]
+        )
+        assert (
+            await _raw_todo(nc_client, calendar, parent_b["uid"])
+            == original[parent_b["uid"]]
+        )
+
+        await nc_client.calendar.update_todo(calendar, child["uid"], {"parent_uid": ""})
+        child_todo = next(
+            item
+            for item in await nc_client.calendar.list_todos(calendar)
+            if item["uid"] == child["uid"]
+        )
+        assert child_todo.get("parent_uid") in (None, "")
+        assert (
+            await _raw_todo(nc_client, calendar, parent_a["uid"])
+            == original[parent_a["uid"]]
+        )
+        assert (
+            await _raw_todo(nc_client, calendar, parent_b["uid"])
+            == original[parent_b["uid"]]
+        )
+        updated = await nc_client.calendar.update_todo(
+            calendar,
+            parent_a["uid"],
+            {"summary": "Parent A updated"},
+            etag=original[parent_a["uid"]][1],
+        )
+        assert updated["uid"] == parent_a["uid"]
+    finally:
+        for uid in reversed(uids):
+            try:
+                await nc_client.calendar.delete_todo(calendar, uid)
+            except Exception:
+                logger.exception("Could not clean up todo %s", uid)
+
+
+async def test_move_todo_keeps_raw_resource_and_returns_target_details(
+    nc_client: NextcloudClient, temporary_calendar: str, shared_calendar_2: str
+):
+    """A real cross-list MOVE retains the exact iCalendar payload."""
+    source_name, target_name = temporary_calendar, shared_calendar_2
+    created: list[tuple[str, str]] = []
+    try:
+        created_item = await nc_client.calendar.create_todo(
+            source_name,
+            {
+                "summary": "Move fidelity",
+                "dtstart": "2026-12-01T09:00:00",
+                "due": "2026-12-01T10:00:00",
+                "recurrence_rule": "FREQ=DAILY",
+            },
+        )
+        uid = created_item["uid"]
+        created.append((source_name, uid))
+        raw, _, source_href = await _raw_todo(nc_client, source_name, uid)
+        assert b"RRULE" in raw
+
+        # Pin fields that a parse-and-reserialize move could silently rewrite.
+        source_obj = await nc_client.calendar._async_object_by_uid(
+            await nc_client.calendar._get_calendar(source_name),
+            uid,
+            cdav.CompFilter("VTODO"),
+        )
+        raw_with_extensions = raw.replace(
+            b"END:VTODO", b"SEQUENCE:3\r\nX-UNKNOWN-PROP:keep\r\nEND:VTODO"
+        )
+        override = (
+            b"BEGIN:VTODO\r\nUID:"
+            + uid.encode()
+            + b"\r\nRECURRENCE-ID:20261202T090000\r\n"
+            b"DTSTART:20261202T110000\r\nDUE:20261202T120000\r\n"
+            b"SUMMARY:Moved occurrence\r\nEND:VTODO\r\n"
+        )
+        raw_with_extensions = raw_with_extensions.replace(
+            b"END:VCALENDAR", override + b"END:VCALENDAR"
+        )
+        response = await nc_client.calendar._dav_client.put(
+            str(source_obj.url),
+            raw_with_extensions,
+            {"Content-Type": "text/calendar; charset=utf-8"},
+        )
+        assert response.status < 400
+        raw, _, _ = await _raw_todo(nc_client, source_name, uid)
+        assert b"SEQUENCE:3" in raw
+        assert b"X-UNKNOWN-PROP:keep" in raw
+        assert b"RECURRENCE-ID:20261202T090000" in raw
+
+        # Test both a resource-path collision and UID uniqueness at another href.
+        target_url = str((await nc_client.calendar._get_calendar(target_name)).url)
+        for filename in (f"{uid}.ics", f"another-{uid}.ics"):
+            collision_response = await nc_client.calendar._dav_client.put(
+                f"{target_url}{filename}",
+                raw,
+                {"Content-Type": "text/calendar; charset=utf-8"},
+            )
+            assert collision_response.status in (201, 204)
+            collision_raw, _, _ = await _raw_todo(nc_client, target_name, uid)
+            with pytest.raises(HTTPStatusError) as collision_error:
+                await nc_client.calendar.move_todo(source_name, target_name, uid)
+            assert collision_error.value.response.status_code in (409, 412)
+            assert (await _raw_todo(nc_client, source_name, uid))[0] == raw
+            assert (await _raw_todo(nc_client, target_name, uid))[0] == collision_raw
+            await nc_client.calendar.delete_todo(target_name, uid)
+
+        moved = await nc_client.calendar.move_todo(source_name, target_name, uid)
+        assert moved["uid"] == uid
+        assert moved["calendar_name"] == target_name
+        assert moved["href"] != source_href
+        target_raw, target_etag, _ = await _raw_todo(nc_client, target_name, uid)
+        assert target_raw == raw
+        assert target_etag
+        assert not any(
+            todo["uid"] == uid
+            for todo in await nc_client.calendar.list_todos(source_name)
+        )
+        created.remove((source_name, uid))
+        created.append((target_name, uid))
+
+        # A stale MOVE precondition is refused and preserves the moved resource.
+        target_obj = await nc_client.calendar._async_object_by_uid(
+            await nc_client.calendar._get_calendar(target_name),
+            uid,
+            cdav.CompFilter("VTODO"),
+        )
+        refused = await nc_client.calendar._dav_client.request(
+            str(target_obj.url),
+            "MOVE",
+            headers={
+                "Destination": source_href,
+                "Overwrite": "F",
+                "If-Match": '"stale-etag"',
+            },
+        )
+        assert refused.status == 412
+        assert (await _raw_todo(nc_client, target_name, uid))[0] == raw
+    finally:
+        for calendar_name, todo_uid in created:
+            try:
+                await nc_client.calendar.delete_todo(calendar_name, todo_uid)
+            except Exception:
+                logger.exception("Could not clean up todo %s", todo_uid)
+
+
+async def test_move_todo_stale_source_etag_preserves_concurrent_edit(
+    nc_client: NextcloudClient,
+    temporary_calendar: str,
+    shared_calendar_2: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """A concurrent source edit between ETag read and MOVE survives a 412."""
+    source_name, target_name = temporary_calendar, shared_calendar_2
+    created = await nc_client.calendar.create_todo(
+        source_name, {"summary": "Move race", "dtstart": "2026-12-01T09:00:00"}
+    )
+    uid = created["uid"]
+    original_request = nc_client.calendar._dav_client.request
+    try:
+        original_raw, old_etag, source_href = await _raw_todo(
+            nc_client, source_name, uid
+        )
+        edit_raw = original_raw.replace(
+            b"SUMMARY:Move race", b"SUMMARY:Concurrent edit"
+        )
+        move_seen = False
+
+        async def edit_before_move(url, method="GET", body="", headers=None, **kwargs):
+            nonlocal move_seen
+            if method == "MOVE" and not move_seen:
+                move_seen = True
+                edit_response = await nc_client.calendar._dav_client.put(
+                    source_href,
+                    edit_raw.decode("utf-8"),
+                    {
+                        "Content-Type": "text/calendar; charset=utf-8",
+                        "If-Match": old_etag,
+                    },
+                )
+                assert edit_response.status < 400
+            return await original_request(url, method, body, headers, **kwargs)
+
+        monkeypatch.setattr(nc_client.calendar._dav_client, "request", edit_before_move)
+        with pytest.raises(HTTPStatusError) as stale_error:
+            await nc_client.calendar.move_todo(source_name, target_name, uid)
+        assert stale_error.value.response.status_code == 412
+        assert move_seen
+        stored_raw, _, _ = await _raw_todo(nc_client, source_name, uid)
+        assert stored_raw == edit_raw
+        assert not any(
+            todo["uid"] == uid
+            for todo in await nc_client.calendar.list_todos(target_name)
+        )
+    finally:
+        monkeypatch.setattr(nc_client.calendar._dav_client, "request", original_request)
+        for calendar_name in (source_name, target_name):
+            try:
+                await nc_client.calendar.delete_todo(calendar_name, uid)
+            except Exception:
+                logger.exception(
+                    "Could not clean up todo %s from %s", uid, calendar_name
+                )

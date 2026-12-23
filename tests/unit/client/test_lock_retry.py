@@ -23,11 +23,11 @@ after a lock race would give up early.
 from __future__ import annotations
 
 import pytest
-from httpx import HTTPStatusError, Request, Response
-
-from nextcloud_mcp_server.client.base import (
+from httpx2 import HTTPStatusError, Request, Response
+from nextcloud_client.base import (
     LOCK_MAX_RETRIES,
     MAX_RETRIES,
+    SERVER_ERROR_MAX_ATTEMPTS,
     retry_on_429,
 )
 
@@ -37,7 +37,7 @@ pytestmark = pytest.mark.unit
 @pytest.fixture
 def no_sleep(mocker):
     """Keep the backoffs from actually elapsing."""
-    return mocker.patch("nextcloud_mcp_server.client.base.anyio.sleep")
+    return mocker.patch("nextcloud_client.base.anyio.sleep")
 
 
 def _status_error(status: int) -> HTTPStatusError:
@@ -105,7 +105,7 @@ def test_lock_backoff_is_jittered():
     lockstep collision that could never resolve. Randomising the wait is what
     lets one of them win.
     """
-    from nextcloud_mcp_server.client.base import _lock_backoff
+    from nextcloud_client.base import _lock_backoff
 
     draws = {_lock_backoff(2) for _ in range(50)}
 
@@ -161,9 +161,14 @@ async def test_rate_limit_budget_is_unchanged(no_sleep):
     assert no_sleep.call_count == MAX_RETRIES
 
 
-@pytest.mark.parametrize("status", [400, 403, 404, 409, 500, 507])
+@pytest.mark.parametrize("status", [400, 403, 404, 409, 500, 501, 507])
 async def test_other_statuses_are_not_retried(no_sleep, status):
-    """Only "not now" is retried. Everything else is a decision, not a delay."""
+    """Only "not now" is retried. Everything else is a decision, not a delay.
+
+    The wrapped call here carries no HTTP method, so it is treated as
+    non-idempotent and an ambiguous 500 is not re-sent either (see
+    ``test_server_error_retry.py`` for the 5xx policy).
+    """
     calls: list[int] = []
 
     with pytest.raises(HTTPStatusError):
@@ -171,3 +176,26 @@ async def test_other_statuses_are_not_retried(no_sleep, status):
 
     assert len(calls) == 1
     no_sleep.assert_not_called()
+
+
+async def test_server_errors_do_not_spend_the_rate_limit_budget(no_sleep):
+    """5xx retries have their own budget; a later 429 still gets all of its."""
+    calls: list[int] = []
+    tool = _failing_then([503] * (SERVER_ERROR_MAX_ATTEMPTS - 1) + [429] * 20, calls)
+
+    with pytest.raises(RuntimeError, match="Maximum number of retries"):
+        await tool()
+
+    assert len(calls) == SERVER_ERROR_MAX_ATTEMPTS - 1 + MAX_RETRIES
+
+
+async def test_server_errors_do_not_spend_the_lock_budget(no_sleep):
+    """A 423 after 5xx retries still gets every lock retry, then surfaces."""
+    calls: list[int] = []
+    tool = _failing_then([503] * (SERVER_ERROR_MAX_ATTEMPTS - 1) + [423] * 20, calls)
+
+    with pytest.raises(HTTPStatusError) as exc_info:
+        await tool()
+
+    assert exc_info.value.response.status_code == 423
+    assert len(calls) == SERVER_ERROR_MAX_ATTEMPTS - 1 + LOCK_MAX_RETRIES + 1

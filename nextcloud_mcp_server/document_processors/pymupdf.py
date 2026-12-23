@@ -15,19 +15,24 @@ import anyio
 # pymupdf4llm.to_markdown() when page_chunks=True (returns str, not list[dict]).
 # See: https://github.com/pymupdf/pymupdf4llm/issues/323
 import pymupdf
+from nextcloud_client.log_safety import describe_file
 
 from nextcloud_mcp_server.config import get_settings
+from nextcloud_mcp_server.document_source import (
+    DocumentSource,
+    MemoryDocumentSource,
+    resolve_path,
+)
 from nextcloud_mcp_server.observability.metrics import record_document_parse_mode
 
 from ._isolation import PdfParseFailed, run_isolated_pdf_parse, uses_markdown
+from ._text_normalize import normalize_zero_width
 from .base import DocumentProcessor, ProcessingResult, ProcessorError
-from .source import DocumentSource, MemoryDocumentSource, resolve_path
 
 logger = logging.getLogger(__name__)
 
 # Stand-in for the filename in log lines when the document came from bytes (a
 # note attachment, a deck card) and so has no path to name.
-_UNNAMED = "<bytes>"
 
 
 def _record_parse_mode(
@@ -59,6 +64,15 @@ def _record_parse_mode(
         metadata["markdown_skipped_reason"] = (
             "disabled" if settings.document_markdown_max_pages <= 0 else "page_ceiling"
         )
+
+
+def _wants_one_shot(options: Optional[dict[str, Any]]) -> bool:
+    """Whether the caller asked for a parse subprocess that exits with the call.
+
+    Interactive reads set ``one_shot_parse`` so no worker stays pooled on the API
+    pod (see _isolation's module docstring). Ingest leaves it unset.
+    """
+    return bool(options and options.get("one_shot_parse"))
 
 
 class PyMuPDFProcessor(DocumentProcessor):
@@ -193,7 +207,9 @@ class PyMuPDFProcessor(DocumentProcessor):
         page_boundaries: list[dict[str, Any]] = []
         current_offset = 0
         for chunk in page_chunks:
-            text = chunk.get("text", "")
+            # Length-preserving (U+200B -> space), so the boundaries below
+            # stay exact -- see normalize_zero_width.
+            text = normalize_zero_width(chunk.get("text", ""))
             # 1-based, from pymupdf4llm's classic extractor (the worker forces
             # it via use_layout(False); layout mode would name this
             # ``page_number`` instead). The ``page`` key written below is *our*
@@ -253,7 +269,7 @@ class PyMuPDFProcessor(DocumentProcessor):
                 await progress_callback(0, 100, "Opening PDF document")
 
             try:
-                metadata, page_count = await anyio.to_thread.run_sync(  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+                metadata, page_count = await anyio.to_thread.run_sync(  # type: ignore[attr-defined]
                     self._read_metadata_sync, source_path, filename, source.size
                 )
             except pymupdf.FileDataError as exc:
@@ -278,7 +294,7 @@ class PyMuPDFProcessor(DocumentProcessor):
                 # fault and must remain retryable.
                 logger.warning(
                     "PDF %s is not a readable document (%s); failing as unreadable",
-                    filename or _UNNAMED,
+                    describe_file((options or {}).get("doc_id"), filename),
                     exc,
                     extra={
                         "processor": self.name,
@@ -325,11 +341,12 @@ class PyMuPDFProcessor(DocumentProcessor):
                     mem_limit_mb=settings.document_parse_mem_limit_mb,
                     process_slots=settings.document_parse_process_slots,
                     markdown_max_pages=settings.document_markdown_max_pages,
+                    one_shot=_wants_one_shot(options),
                 )
             except PdfParseFailed as exc:
                 logger.warning(
                     "Isolated PDF parse failed for %s (reason=%s): %s",
-                    filename or _UNNAMED,
+                    describe_file((options or {}).get("doc_id"), filename),
                     exc.reason,
                     exc,
                     extra={
@@ -374,7 +391,7 @@ class PyMuPDFProcessor(DocumentProcessor):
 
             logger.info(
                 "Successfully processed PDF %s: %s pages, %s chars, %s images",
-                filename or _UNNAMED,
+                describe_file((options or {}).get("doc_id"), filename),
                 metadata["page_count"],
                 len(md_text),
                 metadata.get("image_count", 0),
@@ -417,7 +434,7 @@ class PyMuPDFProcessor(DocumentProcessor):
         # Basic document info
         metadata["page_count"] = doc.page_count
         metadata["format"] = "PDF 1." + str(
-            doc.pdf_version() if hasattr(doc, "pdf_version") else "?"  # type: ignore[call-non-callable]  # ty: ignore[call-non-callable]
+            doc.pdf_version() if hasattr(doc, "pdf_version") else "?"  # type: ignore[call-non-callable]  # ty: ignore[not-callable]
         )
 
         if filename:

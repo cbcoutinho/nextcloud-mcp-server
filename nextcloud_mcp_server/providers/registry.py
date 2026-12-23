@@ -2,7 +2,7 @@
 
 import logging
 
-import httpx
+import httpx2
 
 from ..config import get_settings
 from .base import Provider
@@ -44,35 +44,26 @@ def create_provider() -> Provider:
     if settings.embedding_provider == "gateway":
         from .gateway import (  # noqa: PLC0415
             GatewayProvider,
-            GatewayTokenProvider,
+            build_gateway_token_provider,
         )
 
         # Settings.__post_init__ guarantees the URL is set when the
         # provider is gateway; assert narrows the type for the checker.
         assert settings.embedding_gateway_url is not None
-        # __post_init__ enforces all-or-nothing on the M2M creds, so
-        # checking one is enough to know the full triple is present.
-        token_provider = None
-        if settings.embedding_gateway_client_id:
-            assert settings.embedding_gateway_token_url is not None
-            assert settings.embedding_gateway_client_secret is not None
-            token_provider = GatewayTokenProvider(
-                token_url=settings.embedding_gateway_token_url,
-                client_id=settings.embedding_gateway_client_id,
-                client_secret=settings.embedding_gateway_client_secret,
-                scope=settings.embedding_gateway_scope,
-            )
+        token_provider = build_gateway_token_provider(settings)
         logger.info(
             "Using embedding gateway provider: url=%s, model=%s, auth=%s",
             settings.embedding_gateway_url,
             settings.embedding_gateway_model,
-            "oidc-m2m" if token_provider else "none",
+            token_provider.auth_label if token_provider else "none",
         )
         return GatewayProvider(
             base_url=settings.embedding_gateway_url,
             embedding_model=settings.embedding_gateway_model,
             token_provider=token_provider,
             embedding_dimensions=settings.embedding_dimensions,
+            image_embedding_model=settings.image_embedding_model,
+            image_embedding_dimensions=settings.image_embedding_dimensions,
         )
 
     # 1. Bedrock
@@ -87,10 +78,13 @@ def create_provider() -> Provider:
             embedding_model=settings.bedrock_embedding_model,
             aws_access_key_id=settings.aws_access_key_id,
             aws_secret_access_key=settings.aws_secret_access_key,
+            image_embedding_model=settings.image_embedding_model,
+            image_embedding_dimensions=settings.image_embedding_dimensions,
         )
 
     # 2. OpenAI
     if settings.openai_api_key:
+        _warn_image_model_unsupported(settings.image_embedding_model, "OpenAI")
         logger.info(
             "Using OpenAI provider: base_url=%s, embedding_model=%s",
             settings.openai_base_url or "default",
@@ -105,6 +99,7 @@ def create_provider() -> Provider:
 
     # 3. Mistral
     if settings.mistral_api_key:
+        _warn_image_model_unsupported(settings.image_embedding_model, "Mistral")
         logger.info(
             "Using Mistral provider: base_url=%s, embedding_model=%s",
             settings.mistral_base_url or "default",
@@ -118,6 +113,7 @@ def create_provider() -> Provider:
 
     # 4. Ollama
     if settings.ollama_base_url:
+        _warn_image_model_unsupported(settings.image_embedding_model, "Ollama")
         logger.info(
             "Using Ollama provider: %s, embedding_model=%s",
             settings.ollama_base_url,
@@ -129,7 +125,7 @@ def create_provider() -> Provider:
             verify_ssl=settings.ollama_verify_ssl,
             embedding_dimensions=settings.embedding_dimensions,
             max_batch_chars=settings.ollama_embed_max_batch_chars,
-            timeout=httpx.Timeout(settings.ollama_embed_timeout, connect=5),
+            timeout=httpx2.Timeout(settings.ollama_embed_timeout, connect=5),
         )
 
     # 5. Simple (fallback)
@@ -139,7 +135,26 @@ def create_provider() -> Provider:
         "Using SimpleProvider for testing/development. "
         "For production, configure Bedrock, OpenAI, Mistral, or Ollama."
     )
-    return SimpleProvider(dimension=settings.simple_embedding_dimension)
+    return SimpleProvider(
+        dimension=settings.simple_embedding_dimension,
+        image_embedding_model=settings.image_embedding_model,
+    )
+
+
+def _warn_image_model_unsupported(image_model: str | None, provider: str) -> None:
+    """Say so when IMAGE_EMBEDDING_MODEL is set on a provider without image support.
+
+    The capability stays off either way (ADR-042 §8); the warning keeps a
+    configured-but-ignored model from reading as a silently broken feature.
+    """
+    if image_model:
+        logger.warning(
+            "IMAGE_EMBEDDING_MODEL=%s is set, but the %s provider has no image "
+            "embedding support; image embeddings stay off. Route images through "
+            "the embedding gateway (EMBEDDING_PROVIDER=gateway) or Bedrock.",
+            image_model,
+            provider,
+        )
 
 
 # Singleton instance

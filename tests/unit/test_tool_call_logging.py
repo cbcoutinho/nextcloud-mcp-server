@@ -12,7 +12,10 @@ import logging
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import event, example, given
+from hypothesis import strategies as st
 from mcp import types
+from mcp.client import Client
 from mcp.server.auth.middleware.auth_context import auth_context_var
 from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken
@@ -27,6 +30,7 @@ from nextcloud_mcp_server.observability.metrics import (
 from nextcloud_mcp_server.server import AVAILABLE_APPS, configure_app_tools
 from nextcloud_mcp_server.server.auth_tools import register_auth_tools
 from nextcloud_mcp_server.server.oauth_tools import register_oauth_tools
+from tests.unit._leak_patterns import assert_no_leak
 
 pytestmark = pytest.mark.unit
 
@@ -89,7 +93,7 @@ class TestToolCallLine:
         assert record.mcp_tool == "nc_semantic_search"
         assert record.outcome == "success"
         assert isinstance(record.duration_ms, int)
-        assert "'query': 'safeguarding policy'" in record.mcp_tool_args
+        assert "'query': '<19 chars>'" in record.mcp_tool_args
         assert "'limit': 3" in record.mcp_tool_args
         # No unregistered-name noise on the normal path
         assert not hasattr(record, "mcp_tool_requested")
@@ -101,6 +105,39 @@ class TestToolCallLine:
         with caplog.at_level(logging.INFO, logger=LOGGER):
             await _wrap(inner)(_request())
 
+        record = _line(caplog)
+        assert record.outcome == "tool_error"
+        assert record.levelno == logging.WARNING
+
+    async def test_tool_error_in_the_wire_shape(self, caplog):
+        """What the runner actually hands a middleware: the serialized dict."""
+
+        async def inner(_ctx):
+            return {"content": [], "isError": True}
+
+        with caplog.at_level(logging.INFO, logger=LOGGER):
+            await _wrap(inner)(_request())
+
+        assert _line(caplog).outcome == "tool_error"
+
+    async def test_tool_error_through_the_real_runner(self, caplog):
+        """The fakes above return whichever shape they are written with; only a
+        real ``Client(server)`` round-trip shows what the SDK passes along. Every
+        failure was logged as success until this was checked end to end."""
+
+        mcp = MCPServer(name="test-tool-error-outcome")
+
+        @mcp.tool()
+        async def nc_semantic_search() -> str:
+            raise ValueError("board 999 not found")
+
+        instrument_call_tool_outcomes(mcp)
+
+        with caplog.at_level(logging.INFO, logger=LOGGER):
+            async with Client(mcp) as client:
+                result = await client.call_tool("nc_semantic_search", {})
+
+        assert result.is_error is True
         record = _line(caplog)
         assert record.outcome == "tool_error"
         assert record.levelno == logging.WARNING
@@ -167,6 +204,49 @@ class TestToolCallLine:
         assert record.mcp_user == "alice"
         assert record.mcp_client_id == "claude-ai"
 
+    async def test_name_like_arguments_render_by_length(self, caplog):
+        """C6 (Deck card #2362): names, paths and addresses by length only."""
+        args = {
+            "path": "Invented Folder/Quarterly report - long title.pdf",
+            "title": "Invented title.docx",
+            "folder_name": "Invented Folder",
+            "dest": "Invented Archive/copy.pdf",
+            "source_url": "https://cloud.example.test/s/invented.pdf?x=1",
+            "email": "someone@example.test",
+            "content": "private body",
+            "limit": 3,
+            "include_trash": True,
+            "cursor": None,
+        }
+        token = auth_context_var.set(
+            AuthenticatedUser(
+                AccessToken(token="t", client_id="c", scopes=[], resource="alice")
+            )
+        )
+        try:
+            with caplog.at_level(logging.INFO, logger=LOGGER):
+                await _wrap(_ok)(_request(**args))
+        finally:
+            auth_context_var.reset(token)
+
+        record = _line(caplog)
+        for field in ("mcp_tool", "mcp_user", "mcp_tool_args", "outcome"):
+            assert hasattr(record, field), field
+        rendered = record.mcp_tool_args
+        for key in ("path", "title", "folder_name", "dest", "source_url", "email"):
+            assert f"'{key}': '<{len(args[key])} chars>'" in rendered
+        assert "'content': <12 chars>" in rendered
+        assert "'limit': 3" in rendered
+        assert "'include_trash': True" in rendered
+        assert "'cursor': None" in rendered
+        assert_no_leak(
+            f"{record.getMessage()} {rendered}",
+            "Invented",
+            "Quarterly",
+            "someone@",
+            "private body",
+        )
+
 
 def test_every_tool_function_is_named_after_the_tool_it_registers():
     """Keeps the per-tool metrics joinable with the per-call ones.
@@ -215,18 +295,43 @@ class TestSanitizeToolArgs:
         for secret in ("eyJ...", "shh", "hunter2"):
             assert secret not in rendered
         assert rendered.count("[redacted]") == 4
-        assert "'query': 'notes'" in rendered
+        # C6: a query is name-like, so only its length is kept.
+        assert "'query': '<5 chars>'" in rendered
 
     def test_redacts_a_secret_the_tool_never_declared(self):
         """A caller can send any key to any tool; the key still gets caught."""
         assert "hunter2" not in _sanitize_tool_args({"password": "hunter2"})
 
     def test_long_value_capped_without_hiding_later_arguments(self):
-        rendered = _sanitize_tool_args({"content": "x" * 5000, "path": "/notes/a.md"})
+        rendered = _sanitize_tool_args({"filter": "x" * 5000, "path": "/notes/a.md"})
 
         assert "x" * 150 in rendered
         assert "x" * 300 not in rendered
-        assert "'path': '/notes/a.md'" in rendered
+        assert "'path': '<11 chars>'" in rendered
+
+    def test_free_text_bodies_logged_by_size_only(self):
+        """#1644: note/file bodies and messages never reach the log line."""
+        rendered = _sanitize_tool_args(
+            {
+                "content": "private page text",
+                "message": "hi there",
+                "new_description": ["a", "b"],
+                "message_id": 42,
+                "description": None,
+                "path": "/notes/a.md",
+            }
+        )
+
+        assert "private page text" not in rendered
+        assert "hi there" not in rendered
+        assert "'content': <17 chars>" in rendered
+        assert "'message': <8 chars>" in rendered
+        assert "'new_description': <10 chars>" in rendered
+        assert "'message_id': 42" in rendered
+        assert "'description': None" in rendered
+        # C6: names and paths by length, quoted; bodies stay unquoted.
+        assert "'path': '<11 chars>'" in rendered
+        assert "/notes/a.md" not in rendered
 
     def test_many_arguments_capped_overall(self):
         rendered = _sanitize_tool_args({f"k{i}": "y" * 150 for i in range(50)})
@@ -238,3 +343,38 @@ class TestSanitizeToolArgs:
         assert _sanitize_tool_args(None) is None
         # ctx and etag are dropped as noise, leaving nothing
         assert _sanitize_tool_args({"ctx": object(), "etag": "abc"}) is None
+
+
+#: Headers that start with a known scheme word in any case, followed by a
+#: space, another separator or none. Plain ``st.text()`` almost never does.
+_scheme_prefixed_headers = st.builds(
+    lambda scheme, sep, rest: scheme + sep + rest,
+    st.sampled_from(
+        ["Basic", "basic", "BASIC", "bASIC", "Bearer", "bearer", "BEARER", "bEARER"]
+    ),
+    st.sampled_from([" ", "", "\t", ":"]),
+    st.text(),
+)
+
+
+@given(st.text() | _scheme_prefixed_headers)
+@example("bare-token-without-scheme")  # its first word IS the secret
+@example("Token abc123")
+def test_auth_scheme_never_echoes_credentials(header):
+    """The /mcp auth log line carries a known scheme word or a placeholder,
+    nothing else, so no part of any header can reach the log."""
+    from nextcloud_mcp_server.app import _auth_scheme
+
+    scheme = _auth_scheme(header)
+    event("placeholder" if scheme == "<other>" else "known scheme")
+    assert scheme.lower() in {"basic", "bearer", "<other>"}
+
+
+@given(st.sampled_from(["Basic", "Bearer"]), st.text())
+@example("Basic", "dXNlcjphcHAtcGFzc3dvcmQ=")
+@example("Bearer", "eyJhbGciOi.payload.sig")
+def test_auth_scheme_names_the_known_schemes_in_any_case(scheme, credential):
+    from nextcloud_mcp_server.app import _auth_scheme
+
+    header = f"{scheme.swapcase()} {credential}"
+    assert _auth_scheme(header) == scheme.swapcase()

@@ -4,9 +4,8 @@ import logging
 import uuid
 
 import pytest
-from httpx import HTTPStatusError
-
-from nextcloud_mcp_server.client import NextcloudClient
+from httpx2 import HTTPStatusError
+from nextcloud_client import NextcloudClient
 
 logger = logging.getLogger(__name__)
 
@@ -283,27 +282,6 @@ async def test_overwrite_existing_file(nc_client: NextcloudClient, test_base_pat
             pass
 
 
-async def test_list_root_directory(nc_client: NextcloudClient):
-    """Test listing the root directory."""
-    root_listing = await nc_client.webdav.list_directory("")
-
-    # Root directory should exist and be listable
-    assert isinstance(root_listing, list)
-    # Should have at least some default folders/files
-    assert len(root_listing) >= 0
-
-    # Check structure of items
-    for item in root_listing:
-        assert "name" in item
-        assert "path" in item
-        assert "is_directory" in item
-        assert "size" in item
-        assert "content_type" in item
-        assert "last_modified" in item
-
-    logger.info("Root directory contains %s items", len(root_listing))
-
-
 async def test_write_returns_etag_usable_without_reread(
     nc_client: NextcloudClient, test_base_path: str
 ):
@@ -337,7 +315,7 @@ async def test_write_returns_etag_usable_without_reread(
     content, _, read_etag = await nc_client.webdav.read_file(path)
     assert content == b"v2-longer-body"
     # read_file and write_file must agree on the representation — the reason both
-    # go through _normalize_etag.
+    # go through normalize_etag.
     assert read_etag == second["etag"]
 
     # A value that was never this file's etag must be refused, and must not

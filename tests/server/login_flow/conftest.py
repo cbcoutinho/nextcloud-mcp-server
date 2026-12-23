@@ -12,12 +12,13 @@ import json
 import logging
 import os
 import secrets
+import subprocess
 import time
 from typing import Any, AsyncGenerator
 from urllib.parse import quote, urlparse, urlunparse
 
 import anyio
-import httpx
+import httpx2
 import pytest
 from mcp import ClientSession
 from mcp.types import ElicitRequestParams, ElicitResult
@@ -37,20 +38,72 @@ logger = logging.getLogger(__name__)
 LOGIN_FLOW_MCP_URL = "http://localhost:8004/mcp"
 LOGIN_FLOW_MCP_BASE_URL = "http://localhost:8004"
 
+_OCC = ["docker", "compose", "exec", "-T", "app", "php", "/var/www/html/occ"]
+
+
+def _occ_remove_client(client_id: str) -> None:
+    """Delete an OIDC client; a client that does not exist is not an error."""
+    subprocess.run([*_OCC, "oidc:remove", client_id], check=False, capture_output=True)
+
+
+def _occ_create_client(
+    name: str,
+    client_id: str,
+    callback_url: str,
+    *,
+    resource_url: str,
+    token_type: str | None = None,
+    allowed_scopes: str | None = None,
+) -> str:
+    """Create a static (admin-registered) confidential OIDC client via occ and
+    return its secret. Any leftover client with the same id is removed first.
+
+    Static, not DCR: from oidc 2.5.0 an RFC 8707 ``resource`` is accepted only
+    if the admin approved it for the client, which happens automatically for a
+    static client's own ``resource_url`` and never for a DCR client
+    (``ResourcePolicyService::isAllowed``) -- so a DCR client sending the
+    resource the MCP server advertises gets ``invalid_target``.
+    """
+    _occ_remove_client(client_id)
+    cmd = [
+        *_OCC,
+        "oidc:create",
+        name,
+        callback_url,
+        "--client_id",
+        client_id,
+        "--type",
+        "confidential",
+        "--flow",
+        "code",
+        "--resource_url",
+        resource_url,
+    ]
+    if token_type:
+        cmd += ["--token_type", token_type]
+    if allowed_scopes:
+        cmd += ["--allowed_scopes", allowed_scopes]
+    result = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    try:
+        client_output = json.loads(result.stdout.strip())
+    except json.JSONDecodeError as e:
+        raise RuntimeError(
+            f"occ oidc:create returned non-JSON output: {result.stdout[:200]!r}"
+        ) from e
+    client_secret = client_output.get("client_secret")
+    if not client_secret:
+        raise ValueError("occ oidc:create did not return client_secret in JSON output")
+    return client_secret
+
 
 @pytest.fixture(scope="session")
 async def login_flow_oauth_client_credentials(anyio_backend, oauth_callback_server):
     """Create OAuth client credentials for the login-flow MCP server (port 8004).
 
-    Uses Dynamic Client Registration against Nextcloud's OIDC endpoint.
-    The client only needs openid/profile/email scopes since Login Flow v2
-    uses app passwords for Nextcloud API access, not OAuth tokens.
+    A static client (``occ oidc:create``) registered for the resource the
+    server advertises in its protected-resource metadata, which the token
+    fixtures then request -- see ``_occ_create_client`` for why not DCR.
     """
-    from nextcloud_mcp_server.auth.client_registration import (
-        delete_client,
-        register_client,
-    )
-
     nextcloud_host = os.getenv("NEXTCLOUD_HOST")
     if not nextcloud_host:
         pytest.skip("Login Flow tests require NEXTCLOUD_HOST")
@@ -61,7 +114,7 @@ async def login_flow_oauth_client_credentials(anyio_backend, oauth_callback_serv
 
     logger.info("Setting up OAuth client for login-flow MCP server (port 8004)...")
 
-    async with httpx.AsyncClient(timeout=30.0) as http_client:
+    async with httpx2.AsyncClient(timeout=30.0) as http_client:
         discovery_url = f"{nextcloud_host}/.well-known/openid-configuration"
         discovery_response = await http_client.get(discovery_url)
         discovery_response.raise_for_status()
@@ -69,44 +122,38 @@ async def login_flow_oauth_client_credentials(anyio_backend, oauth_callback_serv
 
         token_endpoint = oidc_config["token_endpoint"]
         authorization_endpoint = oidc_config["authorization_endpoint"]
-        registration_endpoint = oidc_config["registration_endpoint"]
 
-    # Login flow only needs identity scopes for the MCP session;
-    # we also request resource scopes so the token passes the MCP server's
-    # scope validation (the server advertises these scopes).
-    client_info = await register_client(
-        nextcloud_url=nextcloud_host,
-        registration_endpoint=registration_endpoint,
-        client_name="Pytest - Login Flow Test Client",
-        redirect_uris=[callback_url],
-        scopes=DEFAULT_FULL_SCOPES,
-        token_type="Bearer",
+    # The client must be registered for exactly the resource the token fixtures
+    # request (the oidc app matches it as a string), i.e. the advertised one.
+    resource_url = (await get_mcp_server_resource_metadata(LOGIN_FLOW_MCP_BASE_URL))[
+        "resource"
+    ]
+    client_id = f"pytestLoginFlowClient{secrets.token_hex(8)}"
+    # Login flow only needs identity scopes for the MCP session; we also allow
+    # resource scopes so the token passes the MCP server's scope validation.
+    client_secret = _occ_create_client(
+        "Pytest - Login Flow Test Client",
+        client_id,
+        callback_url,
+        resource_url=resource_url,
+        allowed_scopes=DEFAULT_FULL_SCOPES,
     )
 
-    logger.info("Login Flow OAuth client ready: %s...", client_info.client_id[:16])
+    logger.info(
+        "Login Flow OAuth client ready: %s... (resource %s)",
+        client_id[:16],
+        resource_url,
+    )
 
     yield (
-        client_info.client_id,
-        client_info.client_secret,
+        client_id,
+        client_secret,
         callback_url,
         token_endpoint,
         authorization_endpoint,
     )
 
-    # Cleanup
-    try:
-        await delete_client(
-            nextcloud_url=nextcloud_host,
-            client_id=client_info.client_id,
-            registration_access_token=client_info.registration_access_token,
-            client_secret=client_info.client_secret,
-            registration_client_uri=client_info.registration_client_uri,
-        )
-        logger.info(
-            "Cleaned up Login Flow OAuth client: %s...", client_info.client_id[:16]
-        )
-    except Exception as e:
-        logger.warning("Failed to clean up Login Flow OAuth client: %s", e)
+    _occ_remove_client(client_id)
 
 
 @pytest.fixture(scope="session")
@@ -187,7 +234,7 @@ async def login_flow_oauth_token(
     finally:
         await context.close()
 
-    async with httpx.AsyncClient(timeout=30.0) as http_client:
+    async with httpx2.AsyncClient(timeout=30.0) as http_client:
         token_response = await http_client.post(
             token_endpoint,
             data={
@@ -358,6 +405,10 @@ async def nc_mcp_login_flow_client(
         """
         message = params.message
         logger.info("Elicitation received: %s...", message[:100])
+        schema = getattr(params, "requested_schema", None) or {}
+        if "confirm" in schema.get("properties", {}):
+            # A save prompt (sar_apply_changes): confirm, keeping the suggested name.
+            return ElicitResult(action="accept", content={"confirm": True})
 
         # Extract login URL from elicitation message
         for line in message.split("\n"):
@@ -647,7 +698,7 @@ async def _get_login_flow_token_for_user(
         await context.close()
 
     # Exchange code for token
-    async with httpx.AsyncClient(timeout=30.0) as http_client:
+    async with httpx2.AsyncClient(timeout=30.0) as http_client:
         token_response = await http_client.post(
             token_endpoint,
             data={
@@ -1007,160 +1058,21 @@ async def nc_mcp_login_flow_ldap_alice_client(
         yield session
 
 
-# Static OIDC client used by the management API integration tests.
-# Matches the `mcp-login-flow` allowlist
-# (`ALLOWED_MGMT_CLIENT=astrolabeMcpClientOAuth00000000000`) — i.e. the same
-# id `app-hooks/before-starting/26-configure-astrolabe-oauth.sh` provisions
-# in real deployments — so tokens issued to it pass the management API
-# allowlist check on `mcp-login-flow` and exercise the production-shaped
-# code path.
-STATIC_MGMT_CLIENT_ID = "astrolabeMcpClientOAuth00000000000"
-
-
-@pytest.fixture(scope="session")
-async def login_flow_static_client_credentials(anyio_backend, oauth_callback_server):
-    """Pre-create the static OIDC client `astrolabeMcpClientOAuth00000000000`
-    via `occ oidc:create` with the test's OAuth callback URL.
-
-    The static client_id matches the id provisioned by
-    `app-hooks/before-starting/26-configure-astrolabe-oauth.sh` in real
-    deployments, and is allowlisted on `mcp-login-flow` via
-    `ALLOWED_MGMT_CLIENT`, so tokens it issues pass the management API
-    allowlist check. Uses a confidential JWT-token client to match
-    production Astrolabe configuration.
-
-    Yields: (client_id, client_secret, callback_url, token_endpoint, authorization_endpoint)
-    """
-    import json
-    import subprocess
-
-    nextcloud_host = os.getenv("NEXTCLOUD_HOST")
-    if not nextcloud_host:
-        pytest.skip("Static client tests require NEXTCLOUD_HOST")
-
-    auth_states, callback_url = oauth_callback_server
-    client_id = STATIC_MGMT_CLIENT_ID
-
-    # Idempotent: remove if a previous session left one behind
-    subprocess.run(
-        [
-            "docker",
-            "compose",
-            "exec",
-            "-T",
-            "app",
-            "php",
-            "/var/www/html/occ",
-            "oidc:remove",
-            client_id,
-        ],
-        check=False,
-        capture_output=True,
-    )
-
-    logger.info(
-        "Creating static OIDC client %s with callback %s", client_id, callback_url
-    )
-    result = subprocess.run(
-        [
-            "docker",
-            "compose",
-            "exec",
-            "-T",
-            "app",
-            "php",
-            "/var/www/html/occ",
-            "oidc:create",
-            "Login Flow Static Client (test)",
-            callback_url,
-            "--client_id",
-            client_id,
-            "--type",
-            "confidential",
-            "--flow",
-            "code",
-            "--token_type",
-            "jwt",
-            "--resource_url",
-            LOGIN_FLOW_MCP_BASE_URL,
-            "--allowed_scopes",
-            DEFAULT_FULL_SCOPES,
-        ],
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    try:
-        client_output = json.loads(result.stdout.strip())
-    except json.JSONDecodeError as e:
-        raise RuntimeError(
-            f"occ oidc:create returned non-JSON output: {result.stdout[:200]!r}"
-        ) from e
-    client_secret = client_output.get("client_secret")
-    if not client_secret:
-        raise ValueError("occ oidc:create did not return client_secret in JSON output")
-
-    async with httpx.AsyncClient(timeout=30.0) as http_client:
-        discovery_response = await http_client.get(
-            f"{nextcloud_host}/.well-known/openid-configuration"
-        )
-        discovery_response.raise_for_status()
-        oidc_config = discovery_response.json()
-
-    yield (
-        client_id,
-        client_secret,
-        callback_url,
-        oidc_config["token_endpoint"],
-        oidc_config["authorization_endpoint"],
-    )
-
-    subprocess.run(
-        [
-            "docker",
-            "compose",
-            "exec",
-            "-T",
-            "app",
-            "php",
-            "/var/www/html/occ",
-            "oidc:remove",
-            client_id,
-        ],
-        check=False,
-        capture_output=True,
-    )
-
-
-@pytest.fixture(scope="session")
-async def login_flow_static_client_token(
-    anyio_backend,
+async def _auth_code_access_token(
     browser,
-    login_flow_static_client_credentials,
-    oauth_callback_server,
+    auth_states: dict[str, str],
+    *,
+    client_id: str,
+    client_secret: str,
+    callback_url: str,
+    token_endpoint: str,
+    authorization_endpoint: str,
+    username: str,
+    password: str,
 ) -> str:
-    """Drive the OAuth auth-code flow using the static OIDC client and
-    return the raw access_token string.
-
-    Mirrors `login_flow_oauth_token` but feeds it static credentials instead
-    of a DCR-generated client. Required for hitting management API
-    endpoints which gate on `ALLOWED_MGMT_CLIENT`.
-    """
-    nextcloud_host = os.getenv("NEXTCLOUD_HOST")
-    username = os.getenv("NEXTCLOUD_USERNAME")
-    password = os.getenv("NEXTCLOUD_PASSWORD")
-    if not all([nextcloud_host, username, password]):
-        pytest.skip(
-            "Static client OAuth requires NEXTCLOUD_HOST, NEXTCLOUD_USERNAME, NEXTCLOUD_PASSWORD"
-        )
-    # ty doesn't treat pytest.skip as NoReturn, so narrow explicitly.
-    assert nextcloud_host is not None and username is not None and password is not None
-
-    auth_states, _ = oauth_callback_server
-    client_id, client_secret, callback_url, token_endpoint, authorization_endpoint = (
-        login_flow_static_client_credentials
-    )
-
+    """Drive the browser auth-code flow for a static confidential client and
+    return the raw access_token. The authorize request carries no RFC 8707
+    ``resource`` parameter."""
     state = secrets.token_urlsafe(32)
     scopes_encoded = quote(DEFAULT_FULL_SCOPES, safe="")
     auth_url = (
@@ -1206,7 +1118,7 @@ async def login_flow_static_client_token(
     finally:
         await context.close()
 
-    async with httpx.AsyncClient(timeout=30.0) as http_client:
+    async with httpx2.AsyncClient(timeout=30.0) as http_client:
         token_response = await http_client.post(
             token_endpoint,
             data={
@@ -1221,3 +1133,105 @@ async def login_flow_static_client_token(
         token_data = token_response.json()
 
     return token_data["access_token"]
+
+
+# Static OIDC client used by the management API integration tests.
+# Matches the `mcp-login-flow` allowlist
+# (`ALLOWED_MGMT_CLIENT=astrolabeMcpClientOAuth00000000000`) — i.e. the same
+# id `app-hooks/before-starting/26-configure-astrolabe-oauth.sh` provisions
+# in real deployments — so tokens issued to it pass the management API
+# allowlist check on `mcp-login-flow` and exercise the production-shaped
+# code path.
+STATIC_MGMT_CLIENT_ID = "astrolabeMcpClientOAuth00000000000"
+
+
+@pytest.fixture(scope="session")
+async def login_flow_static_client_credentials(anyio_backend, oauth_callback_server):
+    """Pre-create the static OIDC client `astrolabeMcpClientOAuth00000000000`
+    via `occ oidc:create` with the test's OAuth callback URL.
+
+    The static client_id matches the id provisioned by
+    `app-hooks/before-starting/26-configure-astrolabe-oauth.sh` in real
+    deployments, and is allowlisted on `mcp-login-flow` via
+    `ALLOWED_MGMT_CLIENT`, so tokens it issues pass the management API
+    allowlist check. Uses a confidential JWT-token client to match
+    production Astrolabe configuration.
+
+    Yields: (client_id, client_secret, callback_url, token_endpoint, authorization_endpoint)
+    """
+    nextcloud_host = os.getenv("NEXTCLOUD_HOST")
+    if not nextcloud_host:
+        pytest.skip("Static client tests require NEXTCLOUD_HOST")
+
+    auth_states, callback_url = oauth_callback_server
+    client_id = STATIC_MGMT_CLIENT_ID
+
+    logger.info(
+        "Creating static OIDC client %s with callback %s", client_id, callback_url
+    )
+    client_secret = _occ_create_client(
+        "Login Flow Static Client (test)",
+        client_id,
+        callback_url,
+        resource_url=LOGIN_FLOW_MCP_BASE_URL,
+        token_type="jwt",
+        allowed_scopes=DEFAULT_FULL_SCOPES,
+    )
+
+    async with httpx2.AsyncClient(timeout=30.0) as http_client:
+        discovery_response = await http_client.get(
+            f"{nextcloud_host}/.well-known/openid-configuration"
+        )
+        discovery_response.raise_for_status()
+        oidc_config = discovery_response.json()
+
+    yield (
+        client_id,
+        client_secret,
+        callback_url,
+        oidc_config["token_endpoint"],
+        oidc_config["authorization_endpoint"],
+    )
+
+    _occ_remove_client(client_id)
+
+
+@pytest.fixture(scope="session")
+async def login_flow_static_client_token(
+    anyio_backend,
+    browser,
+    login_flow_static_client_credentials,
+    oauth_callback_server,
+) -> str:
+    """Drive the OAuth auth-code flow using the static OIDC client and
+    return the raw access_token string.
+
+    Mirrors `login_flow_oauth_token` but feeds it static credentials instead
+    of a DCR-generated client. Required for hitting management API
+    endpoints which gate on `ALLOWED_MGMT_CLIENT`.
+    """
+    nextcloud_host = os.getenv("NEXTCLOUD_HOST")
+    username = os.getenv("NEXTCLOUD_USERNAME")
+    password = os.getenv("NEXTCLOUD_PASSWORD")
+    if not all([nextcloud_host, username, password]):
+        pytest.skip(
+            "Static client OAuth requires NEXTCLOUD_HOST, NEXTCLOUD_USERNAME, NEXTCLOUD_PASSWORD"
+        )
+    # ty doesn't treat pytest.skip as NoReturn, so narrow explicitly.
+    assert nextcloud_host is not None and username is not None and password is not None
+
+    auth_states, _ = oauth_callback_server
+    client_id, client_secret, callback_url, token_endpoint, authorization_endpoint = (
+        login_flow_static_client_credentials
+    )
+    return await _auth_code_access_token(
+        browser,
+        auth_states,
+        client_id=client_id,
+        client_secret=client_secret,
+        callback_url=callback_url,
+        token_endpoint=token_endpoint,
+        authorization_endpoint=authorization_endpoint,
+        username=username,
+        password=password,
+    )

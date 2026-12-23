@@ -3,9 +3,8 @@ import time
 import uuid
 
 import pytest
-from httpx import HTTPStatusError
-
-from nextcloud_mcp_server.client import NextcloudClient
+from httpx2 import HTTPStatusError
+from nextcloud_client import NextcloudClient
 
 # Note: nc_client fixture is session-scoped in conftest.py
 # Note: temporary_note and temporary_note_with_attachment fixtures are function-scoped in conftest.py
@@ -181,7 +180,7 @@ async def test_attachments_cleanup_on_note_delete(
     attachment_dir_path = (
         f"{webdav_base}/Notes/{category_path_part}.attachments.{note_id}"
     )
-    propfind_headers = {"Depth": "0", "OCS-APIRequest": "true"}
+    propfind_headers = {"Depth": "0"}
     try:
         propfind_resp = await nc_client._client.request(
             "PROPFIND", attachment_dir_path, headers=propfind_headers
@@ -324,7 +323,7 @@ async def test_attachments_category_change_handling(nc_client: NextcloudClient):
         old_attachment_dir_path = (
             f"{webdav_base}/Notes/{initial_category}/.attachments.{note_id}"
         )
-        propfind_headers = {"Depth": "0", "OCS-APIRequest": "true"}
+        propfind_headers = {"Depth": "0"}
         try:
             propfind_resp = await nc_client._client.request(
                 "PROPFIND", old_attachment_dir_path, headers=propfind_headers
@@ -413,7 +412,7 @@ async def test_attachments_category_change_handling(nc_client: NextcloudClient):
                 new_attachment_dir_path = (
                     f"{webdav_base}/Notes/{new_category}/.attachments.{note_id}"
                 )
-                propfind_headers = {"Depth": "0", "OCS-APIRequest": "true"}
+                propfind_headers = {"Depth": "0"}
                 try:
                     resp = await nc_client._client.request(
                         "PROPFIND", new_attachment_dir_path, headers=propfind_headers

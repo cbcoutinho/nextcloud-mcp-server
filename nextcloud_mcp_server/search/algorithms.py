@@ -2,18 +2,55 @@
 
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Generator, Iterable, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
+import anyio
 from qdrant_client.models import Filter, ScoredPoint
 
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.search.access_filter import build_ownership_filter
+from nextcloud_mcp_server.vector import payload_keys
 from nextcloud_mcp_server.vector.placeholder import get_placeholder_filter
 from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
 
 logger = logging.getLogger(__name__)
+
+
+class QueryEmbeddingUnavailable(RuntimeError):
+    """The search query could not be embedded within the search budget.
+
+    Raised instead of waiting: the embedding provider's own timeout (120 s) and
+    retries are sized for ingest, where riding out a GPU cold start is right,
+    but a search that waits that long has outlived its caller. The HTTP API maps
+    this to a 503 with ``code: "embedding_unavailable"``; keyword search
+    (``algorithm: "bm25"``) does not embed and still works.
+    """
+
+
+@contextmanager
+def query_embedding_budget(seconds: float) -> Generator[None]:
+    """Bound the query-embedding call in the block to ``seconds``, failing fast.
+
+    Any failure in the block (the limit, a gateway 5xx after the provider's
+    retries, a misconfigured provider) becomes
+    :class:`QueryEmbeddingUnavailable`, so every search surface reports one
+    condition the same way. That deliberately includes programming errors
+    raised by the provider: they surface as a 503 too, with the original
+    exception chained as ``__cause__`` and logged by the API handler.
+    Cancellation is a ``BaseException`` and passes through untouched.
+    """
+    try:
+        with anyio.fail_after(seconds):
+            yield
+    except Exception as exc:
+        raise QueryEmbeddingUnavailable(
+            f"The search query could not be embedded ({type(exc).__name__}; "
+            f"search limit {seconds:g}s). Keyword search (algorithm "
+            '"bm25") does not need the embedding service.'
+        ) from exc
 
 
 @runtime_checkable
@@ -81,10 +118,15 @@ class NextcloudClientProtocol(Protocol):
         """Mail client for accessing mail message documents."""
         ...
 
+    @property
+    def collectives(self) -> Any:
+        """Collectives client for accessing collective page documents."""
+        ...
+
     # Top-level client helper (not a sub-client) used by verify-on-read to
     # gate file results on current vector-index tag membership.
     async def find_files_by_tag(
-        self, tag_name: str, mime_type_filter: str | None = None
+        self, tag_name: str, mime_type_filter: str | Sequence[str] | None = None
     ) -> list[dict]:
         """Return files carrying ``tag_name`` (folders expanded by MIME)."""
         ...
@@ -186,6 +228,9 @@ class SearchResult:
         chunk_index: Zero-based index of this chunk in the document
         total_chunks: Total number of chunks in the document
         point_id: Qdrant point ID for batch vector retrieval (None if not from Qdrant)
+        user_id: User whose scan indexed the document (None if unknown)
+        owner_id: Owner of the document (None if unknown)
+        unverified: Set by a verifier that could not check access
     """
 
     id: str
@@ -221,6 +266,9 @@ class SearchResult:
     chunk_index: int = 0
     total_chunks: int = 1
     point_id: str | None = None
+    user_id: str | None = None
+    owner_id: str | None = None
+    unverified: bool = False
 
     def __post_init__(self):
         """Validate score is non-negative.
@@ -274,6 +322,10 @@ def build_search_result_from_point(
     metadata: dict[str, Any] = dict(metadata_extras) if metadata_extras else {}
     metadata["chunk_index"] = point.payload.get("chunk_index")
     metadata["total_chunks"] = point.payload.get("total_chunks")
+    # ADR-042: an image hit matched the file's picture, not a text passage, so
+    # it has no excerpt. Marked so a renderer can show a thumbnail instead.
+    if point.payload.get(payload_keys.VECTOR_KIND) == payload_keys.VECTOR_KIND_IMAGE:
+        metadata["match"] = "image"
 
     # File-specific metadata for PDF viewer
     if doc_type == "file" and (path := point.payload.get("file_path")):
@@ -287,6 +339,13 @@ def build_search_result_from_point(
             metadata["board_id"] = board_id
         if stack_id := point.payload.get("stack_id"):
             metadata["stack_id"] = stack_id
+
+    # The collective a page belongs to: the Collectives API needs it for the
+    # verify-on-read check, and the page link is built from it.
+    if doc_type == "collective_page" and (
+        collective_id := point.payload.get("collective_id")
+    ):
+        metadata["collective_id"] = collective_id
 
     return SearchResult(
         id=doc_id,
@@ -303,6 +362,8 @@ def build_search_result_from_point(
         chunk_index=point.payload.get("chunk_index", 0),
         total_chunks=point.payload.get("total_chunks", 1),
         point_id=str(point.id),
+        user_id=point.payload.get("user_id"),
+        owner_id=point.payload.get("owner_id"),
     )
 
 

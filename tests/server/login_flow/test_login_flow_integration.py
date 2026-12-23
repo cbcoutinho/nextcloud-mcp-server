@@ -45,9 +45,7 @@ class TestLoginFlowAuthTools:
         assert data["username"] is not None
         # ``scopes`` may legitimately be ``None`` — per ProvisionStatusResponse
         # in models/auth.py, ``None`` is the documented sentinel for "all
-        # scopes granted" and is what the web provisioning path
-        # (``provision_routes.py``, used by Astrolabe's "Enable Semantic
-        # Search" flow) stores. So accept either a non-empty list or None;
+        # scopes granted", which a provisioning path may store. So accept either a non-empty list or None;
         # the field's *presence* in the payload is what we care about here.
         assert data["scopes"] is None or len(data["scopes"]) > 0
         logger.info("Provisioned as: %s, scopes: %s", data["username"], data["scopes"])
@@ -451,7 +449,7 @@ class TestLoginFlowDeck:
         """Create board → list boards → get board details."""
         import os
 
-        import httpx
+        import httpx2
 
         suffix = uuid.uuid4().hex[:8]
         board_title = f"LoginFlow Board {suffix}"
@@ -485,15 +483,16 @@ class TestLoginFlowDeck:
             )
             assert detail_result.is_error is False
         finally:
-            # Clean up board via Deck REST API (no MCP delete_board tool exists)
+            # Clean up board via Deck REST API (deck_delete_board is version-gated,
+            # so it may be hidden on the Deck under test)
             if board_id is not None:
                 nc_host = os.getenv("NEXTCLOUD_HOST", "http://localhost:8080")
                 nc_user = os.getenv("NEXTCLOUD_USERNAME", "admin")
                 nc_pass = os.getenv("NEXTCLOUD_PASSWORD", "admin")
                 try:
-                    async with httpx.AsyncClient(
+                    async with httpx2.AsyncClient(
                         base_url=nc_host,
-                        auth=httpx.BasicAuth(nc_user, nc_pass),
+                        auth=httpx2.BasicAuth(nc_user, nc_pass),
                         headers={"OCS-APIREQUEST": "true"},
                     ) as client:
                         resp = await client.delete(
@@ -653,37 +652,3 @@ class TestLoginFlowConnectivity:
         """Verify resource templates are available."""
         templates = await nc_mcp_login_flow_client.list_resource_templates()
         logger.info("Resource templates: %s", len(templates.resource_templates))
-
-
-# ---------------------------------------------------------------------------
-# Browser login route (GH #1068)
-# ---------------------------------------------------------------------------
-#
-# Regression guard for GH #1068: in login_flow mode with offline access
-# disabled (the default — the mcp-login-flow container sets TOKEN_ENCRYPTION_KEY
-# but not ENABLE_BACKGROUND_OPERATIONS), app.py built oauth_context with
-# storage=None, so GET /oauth/login dereferenced None and returned HTTP 500.
-# The existing suite drives provisioning through the MCP tool / app-password
-# paths (which use the always-initialized shared storage) and never exercised
-# this browser route, so the bug shipped. This asserts the route redirects to
-# the IdP instead of 500-ing.
-
-
-class TestBrowserOAuthLoginRoute:
-    """The browser /oauth/login route must not 500 on default login_flow config."""
-
-    LOGIN_FLOW_MCP_BASE_URL = "http://localhost:8004"
-
-    async def test_oauth_login_redirects_not_500(self):
-        import httpx
-
-        async with httpx.AsyncClient(follow_redirects=False) as client:
-            resp = await client.get(f"{self.LOGIN_FLOW_MCP_BASE_URL}/oauth/login")
-
-        # 302 redirect to the IdP authorization endpoint — the pre-#1068
-        # behaviour was a 500 from `None.store_oauth_session`.
-        assert resp.status_code == 302, (
-            f"/oauth/login returned {resp.status_code}, expected 302 "
-            f"(GH #1068 regression: oauth_context storage was None)"
-        )
-        assert "location" in resp.headers

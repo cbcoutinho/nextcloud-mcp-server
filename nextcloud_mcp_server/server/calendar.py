@@ -2,17 +2,20 @@ import datetime as dt
 import logging
 from typing import Any, Optional
 
+import httpx2
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
+from nextcloud_client.calendar import BULK_EVENT_LIMIT
+from nextcloud_client.dav_errors import DavPreconditionFailed
 
 from nextcloud_mcp_server.auth import require_scopes
-from nextcloud_mcp_server.client.dav_errors import DavPreconditionFailed
 from nextcloud_mcp_server.context import get_client
 from nextcloud_mcp_server.models.calendar import (
     AvailabilitySlot,
     Calendar,
     CalendarEventSummary,
+    CalendarReadError,
     CompleteTodoResponse,
     DeleteEventResponse,
     DeleteTodoResponse,
@@ -20,6 +23,7 @@ from nextcloud_mcp_server.models.calendar import (
     ListCalendarsResponse,
     ListEventsResponse,
     ListTodosResponse,
+    MoveTodoResponse,
     Reminder,
     Todo,
     UpcomingEventsResponse,
@@ -33,7 +37,7 @@ logger = logging.getLogger(__name__)
 def _stale_etag_error(uid: str, e: DavPreconditionFailed) -> ToolError:
     """Turn a 412 into something the caller can act on.
 
-    ``DavPreconditionFailed`` reaches an MCP client as an httpx status error
+    ``DavPreconditionFailed`` reaches an MCP client as an httpx2 status error
     naming a CalDAV URL -- accurate, and useless for deciding what to do. The
     only recovery is to re-read, re-apply and retry, so the message says that
     and names the tool that actually returns a current ETag.
@@ -274,7 +278,8 @@ def configure_calendar_tools(mcp: MCPServer):
                 search_all_calendars=True, in which case it is ignored.
             start_date: Start date for search (YYYY-MM-DD format, e.g., "2025-01-01")
             end_date: End date for search (YYYY-MM-DD format, e.g., "2025-01-31")
-            limit: Maximum number of events to return
+            limit: Maximum number of events to return, applied after the filters
+                and keeping the earliest by start
             min_attendees: Filter events with at least this many attendees
             min_duration_minutes: Filter events with at least this duration
             categories: Filter events containing any of these categories (comma-separated, e.g., "work,meeting")
@@ -294,6 +299,8 @@ def configure_calendar_tools(mcp: MCPServer):
             raise ToolError(
                 "calendar_name is required when search_all_calendars is False"
             )
+        if limit < 0:
+            raise ToolError("limit must be 0 or greater")
 
         client = await get_client(ctx)
 
@@ -339,33 +346,38 @@ def configure_calendar_tools(mcp: MCPServer):
         if location_contains is not None:
             filters["location_contains"] = location_contains
 
+        # Fetch one past the limit: a surplus event is how we know the listing
+        # was cut, which the response reports as ``truncated``.
+        failures: list[dict[str, str]] = []
         if search_all_calendars:
             # Search across all calendars with filters
             events = await client.calendar.search_events_across_calendars(
                 start_datetime=start_datetime,
                 end_datetime=end_datetime,
                 filters=filters if filters else None,
+                limit=limit + 1,
+                failures=failures,
             )
-            events = events[:limit]
+            # Merged in calendar order, so re-sort before the global cut.
+            events.sort(key=lambda e: e.get("start_datetime", ""))
         else:
             # Search in specific calendar
             events = await client.calendar.get_calendar_events(
                 calendar_name=calendar_name,
                 start_datetime=start_datetime,
                 end_datetime=end_datetime,
-                limit=limit,
+                limit=limit + 1,
+                filters=filters if filters else None,
             )
-
+        truncated = len(events) > limit
+        events = events[:limit]
+        if not search_all_calendars:
             # Enrich events with calendar context for per-event mapping.
             # Note: calendar_display_name is not available here without an
             # extra list_calendars() call; the response-level calendar_name
             # already identifies the calendar for single-calendar queries.
             for event in events:
                 event["calendar_name"] = calendar_name
-
-            # Apply filters if provided
-            if filters:
-                events = client.calendar._apply_event_filters(events, filters)
 
         summaries = [_event_dict_to_summary(e) for e in events]
         return ListEventsResponse(
@@ -374,6 +386,8 @@ def configure_calendar_tools(mcp: MCPServer):
             start_date=start_date or None,
             end_date=end_date or None,
             total_found=len(summaries),
+            truncated=truncated,
+            errors=[CalendarReadError(**f) for f in failures],
         )
 
     @mcp.tool(
@@ -427,6 +441,7 @@ def configure_calendar_tools(mcp: MCPServer):
         timezone: str | None = None,
         reminders: list[Reminder] | None = None,
         etag: str = "",
+        recurrence_id: str | None = None,
     ):
         """Update any aspect of an existing event.
 
@@ -445,6 +460,15 @@ def configure_calendar_tools(mcp: MCPServer):
 
         Reminders, likewise. Omit them all and the stored alarms survive. Pass
         ``reminders=[]`` to clear them, or a list to replace them wholesale.
+
+        One occurrence of a recurring event: pass ``recurrence_id``, the
+        occurrence's original start exactly as ``nc_calendar_list_events``
+        reports it in ``recurrence_id``. Only that occurrence changes (it gets
+        an RFC 5545 override that starts as a copy of it), and every other
+        occurrence keeps the series' values. Without ``recurrence_id`` the
+        update applies to the whole series. The recurrence parameters
+        (``recurring``, ``recurrence_rule``, ``recurrence_end_date``) describe the
+        series and are rejected together with ``recurrence_id``.
         """
         client = await get_client(ctx)
 
@@ -491,6 +515,13 @@ def configure_calendar_tools(mcp: MCPServer):
         if reminders is not None:
             event_data["reminders"] = _reminders_to_dicts(reminders)
 
+        if recurrence_id:
+            try:
+                return await client.calendar.update_event_occurrence(
+                    calendar_name, event_uid, recurrence_id, event_data, etag
+                )
+            except ValueError as e:
+                raise ToolError(str(e)) from e
         return await client.calendar.update_event(
             calendar_name, event_uid, event_data, etag
         )
@@ -507,15 +538,42 @@ def configure_calendar_tools(mcp: MCPServer):
         calendar_name: str,
         event_uid: str,
         ctx: Context,
+        recurrence_id: str | None = None,
     ) -> DeleteEventResponse:
-        """Delete a calendar event.
+        """Delete a calendar event, or one occurrence of a recurring event.
+
+        Without ``recurrence_id`` the whole stored event is deleted, which for a
+        recurring event is every occurrence. With ``recurrence_id`` (the
+        occurrence's original start, as ``nc_calendar_list_events`` reports it)
+        only that occurrence is cancelled: the series gains an EXDATE and loses
+        any override for it. An unknown or already-cancelled occurrence is an
+        error, never a silent no-op.
 
         A missing event is reported as success (status 404) so retries are safe.
+        An unknown calendar raises ``CalendarNotFoundError`` and includes the
+        available calendar names. Use ``nc_calendar_list_calendars`` to discover
+        them.
         A server *refusal* — a scheduled/iMIP object, or a stale entry in the
         calendar trashbin holding the UID — comes back with ``success=False`` and
         a message explaining the likely cause, rather than raising.
         """
         client = await get_client(ctx)
+        if recurrence_id:
+            try:
+                occurrence = await client.calendar.delete_event_occurrence(
+                    calendar_name, event_uid, recurrence_id
+                )
+            except ValueError as e:
+                raise ToolError(str(e)) from e
+            return DeleteEventResponse(
+                success=True,
+                status_code=occurrence.get("status_code"),
+                message=f"Cancelled the occurrence at {recurrence_id}; the rest "
+                "of the series is unchanged.",
+                deleted_uid=event_uid,
+                calendar_name=calendar_name,
+                recurrence_id=recurrence_id,
+            )
         result = await client.calendar.delete_event(calendar_name, event_uid)
         return DeleteEventResponse(
             success=result.get("success", True),
@@ -542,6 +600,7 @@ def configure_calendar_tools(mcp: MCPServer):
         location: str = "",
         description: str = "",
         reminder_minutes: int = 15,
+        timezone: str = "",
     ):
         """Quick meeting creation with smart defaults
 
@@ -565,11 +624,22 @@ def configure_calendar_tools(mcp: MCPServer):
             location: Meeting location
             description: Meeting description/agenda
             reminder_minutes: Minutes before meeting to send reminder (default: 15)
+            timezone: IANA timezone ``date``/``time`` are expressed in (e.g.
+                ``"Europe/Amsterdam"``). Defaults to the user's Nextcloud
+                timezone setting. Only if that is unset or unreadable is the
+                meeting stored as floating local time.
 
         Returns:
             Dict with meeting creation result
         """
         client = await get_client(ctx)
+
+        if not timezone:
+            try:
+                timezone = await client.users.get_current_user_timezone()
+            except (httpx2.HTTPError, KeyError, ValueError) as e:
+                # Fail open: a floating meeting beats no meeting.
+                logger.warning("Could not read the user's timezone: %s", e)
 
         # Combine date and time for start_datetime
         start_datetime = f"{date}T{time}:00"
@@ -591,6 +661,7 @@ def configure_calendar_tools(mcp: MCPServer):
             "status": "CONFIRMED",
             "priority": 5,
             "privacy": "PUBLIC",
+            "timezone": timezone,
         }
 
         return await client.calendar.create_event(calendar_name, event_data)
@@ -613,6 +684,7 @@ def configure_calendar_tools(mcp: MCPServer):
         now = dt.datetime.now()
         end_datetime = now + dt.timedelta(days=days_ahead)
 
+        failures: list[dict[str, str]] = []
         if calendar_name:
             # Get events from specific calendar
             events = await client.calendar.get_calendar_events(
@@ -625,28 +697,12 @@ def configure_calendar_tools(mcp: MCPServer):
             for event in events:
                 event["calendar_name"] = calendar_name
         else:
-            # Get events from all calendars
-            all_calendars = await client.calendar.list_calendars()
-            all_events = []
-
-            for calendar in all_calendars:
-                try:
-                    cal_events = await client.calendar.get_calendar_events(
-                        calendar_name=calendar["name"],
-                        start_datetime=now,
-                        end_datetime=end_datetime,
-                        limit=limit,
-                    )
-                    for event in cal_events:
-                        event["calendar_name"] = calendar["name"]
-                        event["calendar_display_name"] = calendar["display_name"]
-                    all_events.extend(cal_events)
-                except Exception as e:
-                    logger.warning(
-                        "Error getting events from calendar %s: %s", calendar["name"], e
-                    )
-                    continue
-
+            all_events = await client.calendar.search_events_across_calendars(
+                start_datetime=now,
+                end_datetime=end_datetime,
+                limit=limit,
+                failures=failures,
+            )
             # Sort by start time and limit
             all_events.sort(key=lambda x: x.get("start_datetime", ""))
             events = all_events[:limit]
@@ -656,6 +712,7 @@ def configure_calendar_tools(mcp: MCPServer):
             events=summaries,
             days_ahead=days_ahead,
             calendar_name=calendar_name or None,
+            errors=[CalendarReadError(**f) for f in failures],
         )
 
     @mcp.tool(
@@ -797,6 +854,7 @@ def configure_calendar_tools(mcp: MCPServer):
         new_reminder_minutes: Optional[int] = None,
         # Move operation parameters
         target_calendar: Optional[str] = None,
+        apply_to_series: bool = False,
     ):
         """Perform bulk operations (update/delete) on events matching filter criteria.
 
@@ -823,6 +881,12 @@ def configure_calendar_tools(mcp: MCPServer):
 
             # For move operations:
             target_calendar: Calendar to move events to (requires operation="move")
+
+            apply_to_series: A matched occurrence of a recurring event stands for
+                the whole stored series: update/delete act on every occurrence,
+                not only those inside the date filter. Such matches are skipped
+                (status "skipped") unless this is true. Move never takes a
+                recurring series.
 
         Returns:
             Summary of operation results including counts and details
@@ -862,6 +926,8 @@ def configure_calendar_tools(mcp: MCPServer):
             filter_criteria["status"] = status
         if location_contains is not None:
             filter_criteria["location_contains"] = location_contains
+        if calendar_name is not None:
+            filter_criteria["calendar_name"] = calendar_name
         # Add datetime strings for client compatibility
         if start_date:
             filter_criteria["start_date"] = start_date
@@ -875,23 +941,25 @@ def configure_calendar_tools(mcp: MCPServer):
                     calendar_name=calendar_name,
                     start_datetime=start_datetime,
                     end_datetime=end_datetime,
+                    filters=filter_criteria or None,
+                    limit=BULK_EVENT_LIMIT,
                 )
-                if filter_criteria:
-                    events = client.calendar._apply_event_filters(
-                        events, filter_criteria
-                    )
             else:
                 events = await client.calendar.search_events_across_calendars(
                     start_datetime=start_datetime,
                     end_datetime=end_datetime,
                     filters=filter_criteria,
+                    limit=BULK_EVENT_LIMIT,
                 )
 
+            targets, skipped = client.calendar._bulk_targets(
+                events, apply_to_series, "delete"
+            )
             deleted_count = 0
             failed_count = 0
-            results = []
+            results = list(skipped)
 
-            for event in events:
+            for event in targets:
                 try:
                     outcome = await client.calendar.delete_event(
                         event.get("calendar_name", calendar_name), event["uid"]
@@ -931,9 +999,10 @@ def configure_calendar_tools(mcp: MCPServer):
 
             return {
                 "operation": "delete",
-                "total_found": len(events),
+                "total_found": len(targets) + len(skipped),
                 "deleted_count": deleted_count,
                 "failed_count": failed_count,
+                "skipped_count": len(skipped),
                 "results": results,
             }
 
@@ -957,7 +1026,7 @@ def configure_calendar_tools(mcp: MCPServer):
                 raise ToolError("No update data provided for update operation")
 
             return await client.calendar.bulk_update_events(
-                filter_criteria, update_data
+                filter_criteria, update_data, apply_to_series=apply_to_series
             )
 
         elif operation == "move":
@@ -970,23 +1039,25 @@ def configure_calendar_tools(mcp: MCPServer):
                     calendar_name=calendar_name,
                     start_datetime=start_datetime,
                     end_datetime=end_datetime,
+                    filters=filter_criteria or None,
+                    limit=BULK_EVENT_LIMIT,
                 )
-                if filter_criteria:
-                    events = client.calendar._apply_event_filters(
-                        events, filter_criteria
-                    )
             else:
                 events = await client.calendar.search_events_across_calendars(
                     start_datetime=start_datetime,
                     end_datetime=end_datetime,
                     filters=filter_criteria,
+                    limit=BULK_EVENT_LIMIT,
                 )
 
+            targets, skipped = client.calendar._bulk_targets(
+                events, apply_to_series, "move"
+            )
             moved_count = 0
             failed_count = 0
-            results = []
+            results = list(skipped)
 
-            for event in events:
+            for event in targets:
                 try:
                     # Create event in target calendar
                     event_data = {
@@ -1053,9 +1124,10 @@ def configure_calendar_tools(mcp: MCPServer):
 
             return {
                 "operation": "move",
-                "total_found": len(events),
+                "total_found": len(targets) + len(skipped),
                 "moved_count": moved_count,
                 "failed_count": failed_count,
+                "skipped_count": len(skipped),
                 "target_calendar": target_calendar,
                 "results": results,
             }
@@ -1092,7 +1164,13 @@ def configure_calendar_tools(mcp: MCPServer):
         client = await get_client(ctx)
 
         if action == "list":
-            return await client.calendar.list_calendars()
+            # Wrap in ListCalendarsResponse so the result is one content block,
+            # not one per calendar (GH #568). Mirrors nc_calendar_list_calendars.
+            calendars_data = await client.calendar.list_calendars()
+            calendars = [Calendar(**cal_data) for cal_data in calendars_data]
+            return ListCalendarsResponse(
+                calendars=calendars, total_count=len(calendars)
+            )
 
         elif action == "create":
             if not calendar_name:
@@ -1199,6 +1277,9 @@ def configure_calendar_tools(mcp: MCPServer):
         dtstart: str = "",
         categories: str = "",
         reminders: list[Reminder] | None = None,
+        recurrence_rule: str = "",
+        recurrence_end_date: str = "",
+        parent_uid: str = "",
     ):
         """Create a new todo/task in a calendar.
 
@@ -1217,6 +1298,14 @@ def configure_calendar_tools(mcp: MCPServer):
             categories: Comma-separated categories (e.g., "work,urgent")
             reminders: Ordered list of alarms. See ``nc_calendar_create_event``
                 for the shape.
+            recurrence_rule: RFC5545 RRULE making the todo recur (e.g.,
+                "FREQ=MONTHLY"). Requires ``dtstart``, which anchors the
+                series. Pass the same value as ``due`` if unsure.
+            recurrence_end_date: Date (or ISO datetime) the series stops
+                recurring, written as the rule's ``UNTIL``. Inclusive. Leave
+                empty when ``recurrence_rule`` already carries ``UNTIL`` or
+                ``COUNT``.
+            parent_uid: UID of the parent task, if this is a sub-task.
 
         Returns:
             Dict with todo creation result
@@ -1231,6 +1320,9 @@ def configure_calendar_tools(mcp: MCPServer):
             "due": due,
             "dtstart": dtstart,
             "categories": categories,
+            "recurrence_rule": recurrence_rule,
+            "recurrence_end_date": recurrence_end_date,
+            "parent_uid": parent_uid,
         }
         if reminders is not None:
             todo_data["reminders"] = _reminders_to_dicts(reminders)
@@ -1238,13 +1330,37 @@ def configure_calendar_tools(mcp: MCPServer):
         return await client.calendar.create_todo(calendar_name, todo_data)
 
     @mcp.tool(
+        title="Move Todo Task",
+        annotations=ToolAnnotations(idempotent_hint=False, open_world_hint=True),
+    )
+    @require_scopes("todo.write", "calendar.read")
+    @instrument_tool
+    async def nc_calendar_move_todo(
+        source_calendar_name: str,
+        target_calendar_name: str,
+        todo_uid: str,
+        ctx: Context,
+    ) -> MoveTodoResponse:
+        """Move a task between calendars while preserving its UID and data.
+
+        Uses an atomic CalDAV MOVE, refusing to overwrite a destination task
+        or discard a concurrent source edit. Moving a parent does not move its
+        subtasks: they remain in their current calendar, pointing to its UID.
+        """
+        client = await get_client(ctx)
+        result = await client.calendar.move_todo(
+            source_calendar_name, target_calendar_name, todo_uid
+        )
+        return MoveTodoResponse(**result)
+
+    @mcp.tool(
         title="Update Todo Task",
         annotations=ToolAnnotations(idempotent_hint=False, open_world_hint=True),
     )
     @require_scopes("todo.write", "calendar.read")
     @instrument_tool
-    # The suppression on the signature below silences python:S107 -- 14
-    # parameters, one over Sonar's limit. On an MCP tool the parameter list IS
+    # The suppression on the signature below silences python:S107 -- 16
+    # parameters, three over Sonar's limit. On an MCP tool the parameter list IS
     # the published input schema: the rule's usual remedy, bundling them into
     # one object, would nest every optional field a level deeper for every
     # caller and every generated client. The sibling nc_calendar_update_event
@@ -1275,6 +1391,9 @@ def configure_calendar_tools(mcp: MCPServer):
         completed: Optional[str] = None,
         categories: Optional[str] = None,
         reminders: list[Reminder] | None = None,
+        recurrence_rule: str | None = None,
+        recurrence_end_date: str | None = None,
+        parent_uid: Optional[str] = None,
         etag: str = "",
     ) -> UpdateTodoResponse:
         """Update an existing todo/task.
@@ -1289,13 +1408,24 @@ def configure_calendar_tools(mcp: MCPServer):
             priority: New priority (0-9)
             percent_complete: New completion percentage (0-100)
             due: New due date/time (ISO format). Date-only means whole-day.
+                Pass an empty string to remove the due date.
             dtstart: New start date/time (ISO format). Date-only means whole-day.
                 A side left unchanged keeps the stored kind, so a bare date
                 still becomes a date-time on an existing timed todo.
+                Pass an empty string to remove it (refused while the todo
+                recurs unless recurrence_rule="" is passed as well).
             completed: Completion timestamp (ISO format)
             categories: New categories (comma-separated)
             reminders: Replacement alarm list. Omit to keep the stored alarms,
                 or pass ``[]`` to clear them.
+            recurrence_rule: New RFC5545 RRULE, replacing the stored one.
+                ``""`` removes the series. The todo needs a ``dtstart``.
+            recurrence_end_date: Date the series stops recurring. Alone it
+                re-bounds the *stored* rule, replacing any ``UNTIL``/``COUNT``.
+                Combined with a ``recurrence_rule`` that already bounds itself
+                it raises.
+            parent_uid: Parent task UID. Omit to keep the current parent. Pass
+                an empty string to clear it.
             etag: The ETag you read this todo with (from nc_calendar_list_todos
                 or a previous update). The write is refused if the todo changed
                 since, so your read-modify-write cycle cannot silently discard
@@ -1332,6 +1462,12 @@ def configure_calendar_tools(mcp: MCPServer):
             todo_data["categories"] = categories
         if reminders is not None:
             todo_data["reminders"] = _reminders_to_dicts(reminders)
+        if recurrence_rule is not None:
+            todo_data["recurrence_rule"] = recurrence_rule
+        if recurrence_end_date is not None:
+            todo_data["recurrence_end_date"] = recurrence_end_date
+        if parent_uid is not None:
+            todo_data["parent_uid"] = parent_uid
 
         try:
             result = await client.calendar.update_todo(
@@ -1485,9 +1621,14 @@ def configure_calendar_tools(mcp: MCPServer):
         if summary_contains is not None:
             filters["summary_contains"] = summary_contains
 
+        failures: list[dict[str, str]] = []
         todos_data = await client.calendar.search_todos_across_calendars(
-            filters if filters else None
+            filters if filters else None, failures=failures
         )
 
         todos = [Todo(**todo_data) for todo_data in todos_data]
-        return ListTodosResponse(todos=todos, total_count=len(todos))
+        return ListTodosResponse(
+            todos=todos,
+            total_count=len(todos),
+            errors=[CalendarReadError(**f) for f in failures],
+        )

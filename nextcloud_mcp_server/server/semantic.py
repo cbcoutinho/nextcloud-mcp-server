@@ -4,7 +4,7 @@ import logging
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 import anyio
-from httpx import RequestError
+from httpx2 import RequestError
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.shared.exceptions import MCPError
 from mcp.types import (
@@ -17,7 +17,7 @@ from nextcloud_mcp_server.auth import require_scopes
 from nextcloud_mcp_server.capabilities import allowed_doc_types
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.context import get_client
-from nextcloud_mcp_server.links import file_url
+from nextcloud_mcp_server.links import file_url, page_url
 from nextcloud_mcp_server.models.semantic import (
     SemanticSearchResponse,
     SemanticSearchResult,
@@ -30,17 +30,16 @@ from nextcloud_mcp_server.observability.metrics import (
 )
 from nextcloud_mcp_server.search.access_filter import (
     MAX_PATH_PREFIXES,
+    FolderLookupError,
+    FolderNotFoundError,
     list_accessible_scope,
     normalize_path_prefixes,
     resolve_prefix_folder_ids,
 )
-from nextcloud_mcp_server.search.algorithms import SearchResult
-from nextcloud_mcp_server.search.bm25_hybrid import (
-    GRANULARITY_DOCUMENT,
-    BM25HybridSearchAlgorithm,
-    search_method_label,
-)
+from nextcloud_mcp_server.search.algorithms import SearchAlgorithm, SearchResult
+from nextcloud_mcp_server.search.bm25_hybrid import GRANULARITY_DOCUMENT
 from nextcloud_mcp_server.search.context import get_chunk_with_context
+from nextcloud_mcp_server.search.exact import ExactMatchAlgorithm
 from nextcloud_mcp_server.search.relevance import (
     filter_by_relevance,
     relevance_for,
@@ -53,17 +52,24 @@ from nextcloud_mcp_server.search.rerank import (
     rerank_available,
     rerank_results,
 )
+from nextcloud_mcp_server.search.selection import (
+    SearchAlgorithmName,
+    build_search_algorithm,
+    search_algorithm_label,
+)
 from nextcloud_mcp_server.search.verification import verify_search_results
 from nextcloud_mcp_server.usage.search import record_search_usage
 from nextcloud_mcp_server.utils.validation import parse_modified_timestamp
 from nextcloud_mcp_server.vector.metrics_publisher import (
+    ImageCounts,
+    count_images_or_zero,
     count_indexed,
     estimate_hybrid_vector_bytes,
 )
 from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle / lazy-import guard
-    from nextcloud_mcp_server.client import NextcloudClient
+    from nextcloud_client import NextcloudClient
 
 logger = logging.getLogger(__name__)
 
@@ -85,6 +91,30 @@ def _consent_narrowed_doc_types(
     if doc_types is None:
         return sorted(allowed)
     return [dt for dt in doc_types if dt in allowed]
+
+
+async def _consent_excluded_indexed_types(ctx: Context) -> list[str] | None:
+    """Indexed doc types the caller's consent allow-set excludes, sorted.
+
+    ``None`` when there is no restriction: no Astrolabe capability, or the
+    lookup failed (the same fail-open meaning ``allowed_doc_types`` has).
+    """
+    # Lazy: the scanner pulls in the whole ingest stack.
+    from nextcloud_mcp_server.vector.scanner import (  # noqa: PLC0415
+        INDEXED_DOC_TYPES,
+    )
+
+    try:
+        client = await get_client(ctx)
+        allowed = await allowed_doc_types(client, client.username)
+    except Exception:  # noqa: BLE001 — a status read must not fail on this
+        logger.warning(
+            "Consent allow-set unavailable for the sync status", exc_info=True
+        )
+        return None
+    if allowed is None:
+        return None
+    return sorted(INDEXED_DOC_TYPES - allowed)
 
 
 def _parse_modified_bounds(
@@ -121,7 +151,7 @@ def _parse_modified_bounds(
 
 
 async def _retrieve_candidates(
-    search_algo: BM25HybridSearchAlgorithm,
+    search_algo: SearchAlgorithm,
     *,
     doc_types: list[str] | None,
     fetch_limit: int,
@@ -153,6 +183,10 @@ async def _retrieve_candidates(
     all_results: list[SearchResult] = []
     for dtype in doc_types:
         all_results.extend(await search_algo.search(doc_type=dtype, **search_kwargs))
+
+    # An exact match is every document, not a ranking: the caller pages it.
+    if isinstance(search_algo, ExactMatchAlgorithm):
+        return all_results
 
     # Sort then cap to match the cross-app branch's over-fetch budget. Without
     # this, N doc_types x fetch_limit results would all flow into verification,
@@ -206,18 +240,13 @@ async def _rerank_pool(
 
 
 def _log_top_results(verified_results: list[SearchResult]) -> None:
-    """Log the top few results, titles included.
-
-    Safe only *after* verify-on-read: the caller is confirmed to have access to
-    these. Unverified titles are never logged — see the search algorithms.
-    """
+    """Log the top few results by type, id and score -- never their titles."""
     if not verified_results:
         return
     logger.debug(
         "Top verified results: %s",
         ", ".join(
-            f"{r.doc_type}_{r.id} (score={r.score:.3f}, title='{r.title}')"
-            for r in verified_results[:5]
+            f"{r.doc_type}_{r.id} (score={r.score:.3f})" for r in verified_results[:5]
         ),
     )
 
@@ -227,6 +256,7 @@ def _to_semantic_results(
     *,
     browser_base: str | None,
     fusion: str,
+    algorithm: str,
     rerank_model: str | None,
 ) -> list[SemanticSearchResult]:
     """Map retrieved rows onto the public response model.
@@ -261,10 +291,7 @@ def _to_semantic_results(
             rerank_score=r.rerank_score,
             score=r.score,
             fusion=fusion,
-            # This tool always runs BM25HybridSearchAlgorithm, so the
-            # fused-score branch is the right one; it never takes the
-            # dense-only cosine path.
-            algorithm="hybrid",
+            algorithm=algorithm,
             rerank_model=rerank_model,
         )
         metadata = r.metadata or {}
@@ -276,6 +303,9 @@ def _to_semantic_results(
         # are 1-based, so this is consistency, not a live bug.
         board_id = metadata.get("board_id")
         link_extra = None if board_id is None else {"board_id": str(board_id)}
+        collective_id = metadata.get("collective_id")
+        if r.doc_type == "collective_page" and collective_id is not None:
+            link_extra = {"collective_id": str(collective_id)}
         results.append(
             SemanticSearchResult(
                 id=narrowed_id,
@@ -285,10 +315,14 @@ def _to_semantic_results(
                 relevance=relevance,
                 relevance_source=relevance_source,
                 category=metadata.get("category", ""),
+                path=metadata.get("path"),
                 excerpt=r.excerpt,
+                match=metadata.get("match", "text"),
                 score=r.score,
-                chunk_index=metadata.get("chunk_index", 0),
-                total_chunks=metadata.get("total_chunks", 1),
+                # From the result, not metadata: metadata carries None for a
+                # point without chunks (an ADR-042 image point).
+                chunk_index=r.chunk_index,
+                total_chunks=r.total_chunks,
                 chunk_start_offset=r.chunk_start_offset,
                 chunk_end_offset=r.chunk_end_offset,
                 page_number=r.page_number,
@@ -315,6 +349,11 @@ def _to_semantic_results(
                 file_url=(
                     file_url(browser_base, narrowed_id)
                     if r.doc_type == "file"
+                    else None
+                ),
+                app_url=(
+                    page_url(browser_base, collective_id, narrowed_id)
+                    if r.doc_type == "collective_page"
                     else None
                 ),
             )
@@ -402,7 +441,9 @@ async def _expand_results_with_context(
                         doc_type=result.doc_type,
                         title=result.title,
                         category=result.category,
+                        path=result.path,
                         excerpt=result.excerpt,
+                        match=result.match,
                         score=result.score,
                         # This site REBUILDS the row rather than
                         # copying it, so any field omitted here
@@ -422,6 +463,7 @@ async def _expand_results_with_context(
                         page_end=result.page_end,
                         url=result.url,
                         file_url=result.file_url,
+                        app_url=result.app_url,
                         # Context expansion fields
                         has_context_expansion=True,
                         marked_text=chunk_context.marked_text,
@@ -467,6 +509,77 @@ async def _expand_results_with_context(
     return results
 
 
+def _exact_page(
+    results: list[SearchResult], *, exact: bool, offset: int, limit: int
+) -> tuple[list[SearchResult], int | None]:
+    """One page of an exact match, and the number of matches; ranked
+    results pass through unchanged, with no count.
+
+    Every match, in a stable order so pages do not overlap, cut to the page
+    BEFORE verify-on-read (one Nextcloud round-trip per document; an exact
+    match can hold thousands). The count is therefore of indexed matches, as
+    on the HTTP API.
+    """
+    if not exact:
+        return results, None
+    results.sort(key=lambda r: (r.doc_type, (r.title or "").casefold(), r.id))
+    return results[offset : offset + limit], len(results)
+
+
+def _exact_truncated(search_algo: SearchAlgorithm) -> bool | None:
+    """Whether an exact match stopped at its cap; None for ranked searches."""
+    if isinstance(search_algo, ExactMatchAlgorithm):
+        return search_algo.truncated
+    return None
+
+
+def _check_algorithm_options(
+    algorithm: str,
+    *,
+    granularity: Literal["chunk", "document"],
+    rerank: bool,
+    offset: int,
+    score_threshold: float,
+) -> Literal["chunk", "document"]:
+    """Reject option combinations ``algorithm`` cannot honour; return the
+    granularity to use.
+
+    Mirrors the HTTP search API: an exact match is a set, so it is always one
+    row per document and has nothing for a reranker to order, and only the
+    BM25-backed algorithms implement grouping by document. Rejecting rather
+    than ignoring, since a silently dropped option is indistinguishable from a
+    ranking bug.
+    """
+    if algorithm == "exact":
+        if rerank:
+            raise MCPError(
+                code=-1, message="rerank does not apply to algorithm='exact'"
+            )
+        if score_threshold:
+            raise MCPError(
+                code=-1,
+                message="score_threshold does not apply to algorithm='exact'",
+            )
+        return "document"
+    if offset:
+        raise MCPError(
+            code=-1,
+            message=(
+                "offset is supported only for algorithm='exact'; ranked "
+                "results are not stable across pages, so raise limit instead"
+            ),
+        )
+    if algorithm == "semantic" and granularity == GRANULARITY_DOCUMENT:
+        raise MCPError(
+            code=-1,
+            message=(
+                "granularity='document' needs algorithm 'hybrid', 'bm25' or "
+                "'exact'; 'semantic' returns passages only"
+            ),
+        )
+    return granularity
+
+
 @require_scopes("semantic.read")
 @instrument_tool
 async def nc_semantic_search(  # NOSONAR(S107)
@@ -477,7 +590,41 @@ async def nc_semantic_search(  # NOSONAR(S107)
     # so the smell is inherent to the surface rather than to this function.
     query: str,
     ctx: Context,
+    algorithm: Annotated[
+        SearchAlgorithmName,
+        Field(
+            description=(
+                "How to search. 'hybrid' (default) fuses dense semantic and "
+                "BM25 keyword retrieval: the best general choice. 'semantic' "
+                "is dense vectors only, for conceptual matches with no shared "
+                "words. 'bm25' is keyword only, for exact terms, codes and "
+                "acronyms; it never calls the embedding service. 'exact' is "
+                "not ranked: it returns EVERY document whose text contains "
+                "the query as a phrase (case-insensitive) or whose path "
+                "contains its words, one row per document, all with relevance "
+                "1.0, and `total_found` is the true count. Use it to "
+                "enumerate all documents mentioning a name or term; page "
+                "through them with `offset` while offset < total_found. "
+                "total_found counts indexed matches, and documents you can "
+                "no longer access are dropped from each page, so a page can "
+                "be shorter than `limit` before the end: keep paging. Each "
+                "row is the document's first matching chunk, so "
+                "include_context shows the text around that match."
+            ),
+        ),
+    ] = "hybrid",
     limit: Annotated[int, Field(ge=1, le=100)] = 10,
+    offset: Annotated[
+        int,
+        Field(
+            ge=0,
+            description=(
+                "algorithm='exact' only: skip this many matching documents "
+                "(stable order: doc_type, then title). Ranked algorithms "
+                "reject a non-zero offset, since their pages are not stable."
+            ),
+        ),
+    ] = 0,
     doc_types: list[str] | None = None,
     score_threshold: Annotated[float, Field(ge=0.0)] = 0.0,
     min_relevance: Annotated[
@@ -590,6 +737,7 @@ async def nc_semantic_search(  # NOSONAR(S107)
                 "(e.g. ['/Projects/Reports', '/Shared/Specs']). Folders are "
                 "OR-ed together. Matches the file_path of indexed files "
                 "only, so setting it implicitly limits results to files. "
+                "A folder that does not exist is an error. A file path matches nothing. "
                 f"Capped at {MAX_PATH_PREFIXES} folders to bound the "
                 "OR-filter width. None or empty = no path filter."
             ),
@@ -599,20 +747,27 @@ async def nc_semantic_search(  # NOSONAR(S107)
     """
     Search Nextcloud content across apps, indexed in Qdrant.
 
-    Qdrant native hybrid search combining dense semantic vectors (conceptual
-    similarity, natural language) and BM25 sparse vectors (precise
+    By default, Qdrant native hybrid search combining dense semantic vectors
+    (conceptual similarity, natural language) and BM25 sparse vectors (precise
     keyword/acronym matching), fused in the database for optimal relevance.
+    `algorithm` selects dense-only ('semantic'), keyword-only ('bm25'), or an
+    unranked exhaustive phrase match ('exact') instead.
     Documents indexed keyword-only (``keyword-index`` tag) carry no dense
     vector and so contribute via the BM25 sparse side only. They appear in the
     same unified result set.
 
+    When image embeddings are on (ADR-042), hybrid search with fusion="rrf"
+    also matches images by what they show. Such results have `match: "image"`
+    and no excerpt. fusion="dbsf" searches text only.
+
     Requires VECTOR_SYNC_ENABLED=true. Supports indexing of notes, files,
-    news items, deck cards, and mail messages.
+    news items, deck cards, and mail messages. Without vector sync, use
+    nc_search, which queries Nextcloud's own Unified Search providers.
 
     Args:
         query: Natural language or keyword search query
         limit: Maximum number of results to return (default: 10)
-        doc_types: Document types to search (e.g., ["note", "file", "deck_card", "news_item", "mail_message"]). None = search all indexed types (default)
+        doc_types: Document types to search (e.g., ["note", "file", "deck_card", "news_item", "mail_message", "collective_page"]). None = search all indexed types (default)
         score_threshold: Minimum fusion score. NOT a relevance percentage —
             the fused score is a rank artifact, not a calibrated measure.
             With RRF the top result scores about 2/VECTOR_SEARCH_RRF_K
@@ -651,7 +806,9 @@ async def nc_semantic_search(  # NOSONAR(S107)
     the supported way to search "just this subdirectory".
 
     Returns:
-        SemanticSearchResponse with matching documents ranked by fusion scores.
+        SemanticSearchResponse with matching documents, ranked (or, for
+        'exact', in a stable doc_type/title order with `truncated` set when
+        the match hit its cap).
 
         Each result carries a `url` that opens that exact chunk in the
         Astrolabe UI. Offer it alongside anything you quote from `excerpt`
@@ -671,17 +828,17 @@ async def nc_semantic_search(  # NOSONAR(S107)
     client = await get_client(ctx)
     username = client.username
 
-    # Self-describing method label, mirroring BM25HybridSearchAlgorithm: the
-    # query always fuses dense + sparse prefetches (keyword-only documents
-    # contribute via the sparse side), so the label is always the fusion one.
-    # Derived from the BOUNDED label helper, not by interpolating the raw
-    # parameter. `fusion` is caller-controlled and is not validated until
-    # the algorithm is constructed inside the try below — but this value
-    # becomes a Prometheus label on every exit path including the error one,
-    # so an arbitrary string here would mint a permanent time series per
-    # distinct value. An invalid mode still raises when the algorithm is
-    # built; this only bounds what gets reported.
-    search_method = search_method_label(fusion)
+    # Self-describing method label: `bm25_hybrid_<fusion>` for hybrid (as
+    # before), the algorithm's own name otherwise. Derived from the BOUNDED
+    # label helper, not by interpolating the raw parameter. `fusion` is
+    # caller-controlled and is not validated until the algorithm is
+    # constructed inside the try below — but this value becomes a Prometheus
+    # label on every exit path including the error one, so an arbitrary
+    # string here would mint a permanent time series per distinct value. An
+    # invalid mode still raises when the algorithm is built; this only bounds
+    # what gets reported.
+    search_method = search_algorithm_label(algorithm, fusion)
+    exact = algorithm == "exact"
 
     logger.info(
         "%s: query=%r, user=%s, limit=%d, score_threshold=%s, fusion=%s",
@@ -702,6 +859,16 @@ async def nc_semantic_search(  # NOSONAR(S107)
 
     modified_after_ts, modified_before_ts = _parse_modified_bounds(
         modified_after, modified_before
+    )
+
+    # Before the metric-recording try, like _parse_modified_bounds above: a
+    # malformed request is not a search, so it records no sample.
+    granularity = _check_algorithm_options(
+        algorithm,
+        granularity=granularity,
+        rerank=rerank,
+        offset=offset,
+        score_threshold=score_threshold,
     )
 
     # Capability gate. Rejecting is deliberate: silently returning
@@ -729,13 +896,23 @@ async def nc_semantic_search(  # NOSONAR(S107)
     # ADR-033 Phase 3: resolve each folder prefix to its canonical Nextcloud
     # fileid so the query can scope by folder_ancestors — a true left-anchored
     # containment that is correct for every reader of a shared folder (its
-    # fileid is user-agnostic). Best-effort: unresolved prefixes fall back to
-    # the file_path MatchText branch inside build_base_filter_conditions.
-    folder_ids = (
-        await resolve_prefix_folder_ids(client.webdav, path_prefixes=folder_prefixes)
-        if folder_prefixes
-        else []
-    )
+    # fileid is user-agnostic). A folder that does not exist is an error, not a
+    # text match on its name (GH #1982).
+    try:
+        folder_ids = (
+            await resolve_prefix_folder_ids(
+                client.webdav, path_prefixes=folder_prefixes
+            )
+            if folder_prefixes
+            else []
+        )
+    except FolderNotFoundError as e:
+        raise MCPError(
+            code=-1,
+            message=f"path_prefixes folder(s) not found: {', '.join(e.folders)}",
+        ) from e
+    except FolderLookupError as e:
+        raise MCPError(code=-1, message=str(e)) from e
 
     # Expand the caller's identity to every owner whose content they
     # have read access to via Nextcloud shares. Lets a user find files
@@ -762,7 +939,12 @@ async def nc_semantic_search(  # NOSONAR(S107)
     # (typically 1-4), so the overhead is small; left as-is rather than
     # adding a "search all approved in one query" fast path.
     allowed = await allowed_doc_types(client, username)
+    # Explicitly requested types the allow-set removes, reported back so a
+    # caller can tell "consent dropped it" from "nothing matched".
+    consent_excluded: list[str] | None = None
     if allowed is not None:
+        if doc_types is not None:
+            consent_excluded = [dt for dt in doc_types if dt not in allowed] or None
         doc_types = _consent_narrowed_doc_types(doc_types, allowed)
         if not doc_types:
             logger.info(
@@ -789,6 +971,7 @@ async def nc_semantic_search(  # NOSONAR(S107)
                 granularity=granularity,
                 verified_chunk_count=0,
                 dropped_document_count=0,
+                consent_excluded_doc_types=consent_excluded,
             )
 
     # Search-metric state, recorded in the ``finally`` below so every exit —
@@ -801,14 +984,13 @@ async def nc_semantic_search(  # NOSONAR(S107)
     metric_reranked = "false"
 
     try:
-        # The nc_semantic_search tool deliberately uses BM25-hybrid (dense +
-        # sparse with RRF/DBSF fusion) as the single tool-layer algorithm.
-        # SemanticSearchAlgorithm is not dead code — it backs the dense-only
-        # option that the API surface exposes explicitly
-        # (api/visualization.py). Both algorithms take accessible_owners,
-        # so ACL-aware search works on every surface.
-        search_algo = BM25HybridSearchAlgorithm(
-            score_threshold=score_threshold, fusion=fusion
+        # Built by the same helper as the HTTP search API, so "semantic",
+        # "bm25", "hybrid" and "exact" mean the same on both surfaces. Every
+        # algorithm takes accessible_owners, so search is ACL-aware throughout.
+        # An invalid fusion raises ValueError here, inside the try, so the
+        # rejection is reported and still records its metric sample.
+        search_algo = build_search_algorithm(
+            algorithm, score_threshold=score_threshold, fusion=fusion
         )
 
         overfetch = limit * 2
@@ -840,6 +1022,10 @@ async def nc_semantic_search(  # NOSONAR(S107)
         # per-doc_type loop's higher cost is visible rather than averaged
         # away against the single-query branch.
         record_search_stage("mcp", "retrieve", anyio.current_time() - retrieve_start)
+
+        all_results, exact_total = _exact_page(
+            all_results, exact=exact, offset=offset, limit=limit
+        )
 
         # Rerank the merged pool BEFORE verification, and before trimming to
         # the verification budget. After the merge so one cross-encoder pass
@@ -896,7 +1082,7 @@ async def nc_semantic_search(  # NOSONAR(S107)
             verified_results,
             min_relevance=min_relevance,
             fusion=fusion,
-            algorithm="hybrid",
+            algorithm=algorithm,
             rerank_model=settings.search_rerank_model,
         )
         search_results = verified_results[:limit]
@@ -910,6 +1096,7 @@ async def nc_semantic_search(  # NOSONAR(S107)
             search_results,
             browser_base=browser_base,
             fusion=fusion,
+            algorithm=algorithm,
             rerank_model=settings.search_rerank_model,
         )
         # Expand results with surrounding context if requested
@@ -926,12 +1113,12 @@ async def nc_semantic_search(  # NOSONAR(S107)
 
         # Usage metering (Deck #67): record the query embedding's token
         # count as a billable 'tokens_embedded' event. query_token_count
-        # is set by BM25HybridSearchAlgorithm during the search() above; the
-        # doc_types loop reuses one search_algo instance for the same query
-        # and the algorithm caches the dense embedding per query, so the
-        # query is embedded — and metered — exactly once regardless of how
-        # many doc_types were searched. See record_search_usage for the
-        # metric/privacy details.
+        # is set by the algorithm during the search() above, and is None for
+        # bm25 and exact, which embed nothing. For the algorithms that do
+        # embed, the doc_types loop reuses one search_algo instance and the
+        # embedding is cached per query, so the query is embedded — and
+        # metered — exactly once however many doc_types were searched. See
+        # record_search_usage for the metric/privacy details.
         #
         # NOTE (v1 billing gap): this fires only on a fully successful
         # search. If the query embed succeeded (provider billed the tokens,
@@ -956,9 +1143,10 @@ async def nc_semantic_search(  # NOSONAR(S107)
         return SemanticSearchResponse(
             results=results,
             query=query,
-            total_found=len(results),
+            total_found=len(results) if exact_total is None else exact_total,
             search_method=search_method,
             granularity=granularity,
+            truncated=_exact_truncated(search_algo),
             reranked=rerank_outcome == RERANK_APPLIED,
             rerank_model=(
                 settings.search_rerank_model
@@ -967,6 +1155,7 @@ async def nc_semantic_search(  # NOSONAR(S107)
             ),
             verified_chunk_count=verified_chunk_count,
             dropped_document_count=dropped_count,
+            consent_excluded_doc_types=consent_excluded,
         )
 
     except ValueError as e:
@@ -1059,6 +1248,7 @@ async def nc_get_vector_sync_status(ctx: Context) -> VectorSyncStatusResponse:
         indexed_chunks = 0
         hybrid_chunks = 0
         estimated_vector_bytes = 0
+        images = ImageCounts()
         try:
             qdrant_client = await get_qdrant_client()
             indexed_documents, indexed_chunks = await count_indexed(
@@ -1075,8 +1265,17 @@ async def nc_get_vector_sync_status(ctx: Context) -> VectorSyncStatusResponse:
                 settings.get_collection_name(),
                 settings.vector_ram_hnsw_overhead_factor,
             )
+            # Last, and zeros on its own failure: the image figures can't take
+            # the text ones down with them. Image-only files have no
+            # chunk_index == 0 point to be counted by.
+            images = await count_images_or_zero(
+                qdrant_client, settings.get_collection_name()
+            )
+            indexed_documents += images.image_only
         except Exception as e:
-            logger.warning("Failed to query Qdrant for indexed counts: %s", e)
+            logger.warning(
+                "Failed to query Qdrant for indexed counts: %s", e, exc_info=True
+            )
             # Continue with zeroed counts
 
         # Determine status
@@ -1094,6 +1293,10 @@ async def nc_get_vector_sync_status(ctx: Context) -> VectorSyncStatusResponse:
             job_counts_by_queue=pending.job_counts_by_queue,
             hybrid_chunks=hybrid_chunks,
             estimated_vector_bytes=estimated_vector_bytes,
+            image_pending=images.pending,
+            image_embedded=images.embedded,
+            image_skipped=images.skipped,
+            consent_excluded_doc_types=await _consent_excluded_indexed_types(ctx),
         )
 
     except Exception as e:

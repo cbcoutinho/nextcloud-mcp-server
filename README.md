@@ -29,6 +29,8 @@ NEXTCLOUD_PASSWORD=your_app_password \
   uvx nextcloud-mcp-server run --transport stdio
 ```
 
+`NEXTCLOUD_HOST` may include a subpath when Nextcloud is not served from the domain root, for example `https://example.com/nextcloud`.
+
 Or add it directly to your MCP client configuration (e.g. `claude_desktop_config.json` or `.claude/settings.json`):
 
 ```json
@@ -74,6 +76,7 @@ For Kubernetes, see [cbcoutinho/helm-charts](https://github.com/cbcoutinho/helm-
 - **Document Processing** - OCR and text extraction from PDFs, DOCX, images with progress notifications
 - **Flexible Deployment** - Docker, Kubernetes ([Helm chart](https://github.com/cbcoutinho/helm-charts)), VM, or local installation
 - **Production-Ready Auth** - Basic Auth with app passwords; multi-user via Login Flow v2 — MCP clients authenticate via OAuth, the server handles Nextcloud app passwords transparently
+- **Disable Individual Tools** - Remove named tools for every user and transport with `MCP_DISABLED_TOOLS`, for example to allow file writes but not deletions, or to shrink the tool list. See [docs/configuration.md](docs/configuration.md#disabling-individual-tools-optional)
 - **Tag-Based File Exclusion** - Hide sensitive files/folders from MCP file tools by tagging them with a configured Nextcloud system tag (`EXCLUDED_TAGS`). See [docs/configuration.md](docs/configuration.md#tag-based-file-exclusion-optional)
 - **Multiple Transports** - streamable-http (default) and stdio
 
@@ -84,16 +87,21 @@ For Kubernetes, see [cbcoutinho/helm-charts](https://github.com/cbcoutinho/helm-
 | **Notes** | 7 | Full CRUD, keyword search, semantic search |
 | **Calendar** | 20+ | Events, todos (tasks), recurring events, attendees, availability |
 | **Contacts** | 8 | Full CardDAV support, address books |
-| **Files (WebDAV)** | 14 | Filesystem access, OCR/document processing, file comments |
+| **Files (WebDAV)** | 23 | Filesystem access, in-place text edits, OCR/document processing, file comments |
 | **Deck** | 15 | Boards, stacks, cards, labels, assignments |
 | **Cookbook** | 13 | Recipe management, URL import (schema.org) |
 | **Tables** | 5 | Row operations on Nextcloud Tables |
 | **Sharing** | 10+ | Create and manage shares |
 | **News** | 8 | Feeds, folders, items, feed health monitoring |
-| **Mail** | 13 | Accounts, mailboxes, messages, attachments, send; flags (read/unread, star), tags, move, delete |
+| **Mail** | 14 | Accounts, mailboxes, messages, attachments, send, drafts (saved without sending); flags (read/unread, star), tags, move, delete |
 | **Collectives** | 16 | Full CRUD on collectives, pages, and tags |
 | **Talk (spreed)** | 6 | List conversations, read/post messages, mark as read, list participants |
 | **Shopping List** | 12 | Lists and items — add a whole recipe's ingredients in one call, tick items off, clear checked |
+| **Pantry** | 9 | Household checklists by house and list name: add items without duplicates, add a Cookbook recipe's ingredients scaled to servings, check items off |
+| **Whiteboard** | 6 | Read a board as shapes, texts, arrows, tables and comments. Create boards and add, change or delete elements |
+| **Lucarne** | 14 | Catalogues, channel subscriptions filed into catalogues, playlists with videos (requires the Lucarne AppAPI app, 1.3.0 or later) |
+| **Activity** | 2 | Read the activity stream from a saved cursor to find what changed since the last session (incremental change discovery) |
+| **Photos** | 8 | List albums and their files, find the albums a file is in, create, rename and delete albums, add and remove files ([docs](docs/photos.md)) |
 | **Semantic Search** | 2+ | Vector search for Notes, Files, News items, Deck cards, and Mail messages (experimental, opt-in, requires infrastructure) |
 
 Want to see another Nextcloud app supported? [Open an issue](https://github.com/cbcoutinho/nextcloud-mcp-server/issues) or contribute a pull request!
@@ -129,7 +137,7 @@ To set it up, see the [Astrolabe setup guide](https://docs.astrolabecloud.com/us
 
 ## Semantic Search
 
-An experimental RAG pipeline that lets MCP clients find Nextcloud content by **meaning** rather than keywords — a query for "car" also surfaces notes about "vehicle" or "transportation". Disabled by default (`ENABLE_SEMANTIC_SEARCH=false`); requires a vector database and embedding service. See [docs/semantic-search-architecture.md](docs/semantic-search-architecture.md) and [docs/configuration.md](docs/configuration.md).
+An experimental RAG pipeline that lets MCP clients find Nextcloud content by **meaning** rather than keywords — a query for "car" also surfaces notes about "vehicle" or "transportation". Disabled by default (`ENABLE_SEMANTIC_SEARCH=false`); requires the `semantic` extra (`pip install 'nextcloud-mcp-server[semantic]'`, included in the Docker image), a vector database and an embedding service. See [docs/semantic-search-architecture.md](docs/semantic-search-architecture.md) and [docs/configuration.md](docs/configuration.md).
 
 For result *ordering* — turning the fused rank score into a calibrated relevance score with a cross-encoder, self-hosted via Infinity/vLLM or hosted via Cohere, with or without an embedding gateway — see [docs/reranking.md](docs/reranking.md).
 
@@ -143,8 +151,9 @@ For result *ordering* — turning the fused rank score into a calibrated relevan
 - **[Authentication](docs/authentication.md)** — Basic Auth, Login Flow v2
 - **[Running the Server](docs/running.md)** — Start, manage, troubleshoot
 - **[App Documentation](docs/)** — Per-app guides (Notes, Calendar, Contacts, WebDAV, Deck, Cookbook, Tables)
-- **[Semantic Search Architecture](docs/semantic-search-architecture.md)** + **[Vector Sync UI](docs/user-guide/vector-sync-ui.md)**
+- **[Semantic Search Architecture](docs/semantic-search-architecture.md)** + **[Vector Sync UI (Astrolabe)](docs/user-guide/vector-sync-ui.md)**
 - **[Reranking](docs/reranking.md)** — cross-encoder relevance scoring (Infinity, vLLM, Cohere); no embedding gateway required
+- **[Subject access requests](docs/subject-access-requests.md)** · **[Building a page for a plugin](docs/plugin-views.md)**
 - **[Login Flow v2](docs/login-flow-v2.md)** — recommended multi-user setup (architecture, env vars, scope reference, troubleshooting)
 - **[Troubleshooting](docs/troubleshooting.md)** · **[Comparison with Context Agent](docs/comparison-context-agent.md)**
 
@@ -154,6 +163,7 @@ Contributions are welcome!
 
 - Report bugs or request features: [GitHub Issues](https://github.com/cbcoutinho/nextcloud-mcp-server/issues)
 - Submit improvements: [Pull Requests](https://github.com/cbcoutinho/nextcloud-mcp-server/pulls)
+- How contributions work, including our AI-assisted contribution policy: [CONTRIBUTING.md](CONTRIBUTING.md)
 - Development guidelines: [CLAUDE.md](CLAUDE.md)
 
 ## Security

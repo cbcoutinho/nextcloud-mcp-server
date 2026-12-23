@@ -2,4 +2,7 @@
 
 set -euox pipefail
 
-php /var/www/html/occ app:enable news
+# shellcheck source=../lib/occ.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../lib/occ.sh"
+
+occ_retry app:enable news

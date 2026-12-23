@@ -34,13 +34,16 @@ Design notes:
 
 from __future__ import annotations
 
+import asyncio
 import logging
+import time
 import warnings
-from dataclasses import asdict
+from dataclasses import asdict, fields
 from datetime import datetime, timedelta, timezone
 from types import TracebackType
 from typing import TYPE_CHECKING, Any
 
+from nextcloud_client.log_safety import describe_file
 from procrastinate import (
     App,
     BaseRetryStrategy,
@@ -55,11 +58,10 @@ from procrastinate.jobs import Job, Status
 from procrastinate.manager import QUEUEING_LOCK_CONSTRAINT
 
 from ...config import get_procrastinate_conninfo, get_settings
-from .. import payload_keys
 from ..scanner import DocumentTask
 
 if TYPE_CHECKING:
-    from ...client import NextcloudClient
+    from nextcloud_client import NextcloudClient
 
 logger = logging.getLogger(__name__)
 
@@ -156,29 +158,15 @@ def tier_for_queue(queue: str | None) -> str:
 # the blueprint's task names in place (namespace prefixing), so a single shared
 # Blueprint cannot be added to more than one App — which the tests (in-memory +
 # real Postgres) and any re-init path require.
-async def process_document_task(
-    context: JobContext,
-    *,
-    user_id: str,
-    doc_id: str,
-    doc_type: str,
-    operation: str,
-    modified_at: int,
-    file_path: str | None = None,
-    metadata: dict[str, int | str] | None = None,
-    etag: str | None = None,
-    owner_id: str | None = None,
-    index_mode: str = payload_keys.INDEX_MODE_HYBRID,
-    size_bytes: int | None = None,
-    **_forward_compat: Any,
-) -> None:
+async def process_document_task(context: JobContext, **task_kwargs: Any) -> None:
     """Worker entry: rebuild the DocumentTask, resolve creds, run the pipeline.
 
     Payload contract: procrastinate invokes this as
-    ``await_func(**job.task_kwargs)``, so every :class:`DocumentTask` field must
-    be accepted here with a default (an older producer's payload omits new
-    fields) and ``**_forward_compat`` absorbs fields a newer producer adds, so a
-    version skew degrades to ignoring them rather than failing the job.
+    ``await_func(**job.task_kwargs)``. The task is rebuilt from the
+    :class:`DocumentTask` fields present in the payload, so a field an older
+    producer omits takes its dataclass default, and one a newer producer adds
+    is ignored: a version skew degrades instead of failing the job. A new
+    DocumentTask field therefore needs a default, and nothing here.
 
     Queue-aware (Deck #323): the tier this worker runs is the tier of the job's
     current queue. A low-quality parse raises ``EscalateError``, which the
@@ -198,28 +186,77 @@ async def process_document_task(
         else None
     )
 
-    task = DocumentTask(
-        user_id=user_id,
-        doc_id=doc_id,
-        doc_type=doc_type,
-        operation=operation,
-        modified_at=modified_at,
-        file_path=file_path,
-        metadata=metadata,
-        etag=etag,
-        owner_id=owner_id,
-        index_mode=index_mode,
-        size_bytes=size_bytes,
-    )
+    known = {f.name for f in fields(DocumentTask)}
+    task = DocumentTask(**{k: v for k, v in task_kwargs.items() if k in known})
+    # procrastinate's own job lines are raised to WARNING (they carry every
+    # task argument), so the start and end of a job are logged here, with the
+    # job's identity and the file placeholder only (Deck card #2362).
+    fields_ = _job_log_fields(task)
+    started = time.monotonic()
+    logger.info("ingest.job_start %s", fields_["text"], extra=fields_["extra"])
     try:
-        nc_client = await _resolve_client(user_id)
-    except NotProvisionedError:
+        await _run_document_task(task, tier, process_document, NotProvisionedError)
+    except BaseException as exc:
+        error_class = type(exc).__name__
+        # A tier hop or a batch-OCR re-poll ends this attempt, not the job.
+        # Cancellation (a worker shutdown) is not a document failure.
+        cancelled = isinstance(exc, asyncio.CancelledError)
+        deferred = error_class in _DEFERRING_EXCEPTIONS
+        outcome = "cancelled" if cancelled else "deferred" if deferred else "failure"
+        logger.log(
+            logging.INFO if deferred or cancelled else logging.WARNING,
+            "ingest.job_end outcome=%s error_class=%s duration_ms=%d %s",
+            outcome,
+            error_class,
+            int((time.monotonic() - started) * 1000),
+            fields_["text"],
+            extra={**fields_["extra"], "outcome": outcome, "error_class": error_class},
+        )
+        raise
+    logger.info(
+        "ingest.job_end outcome=success duration_ms=%d %s",
+        int((time.monotonic() - started) * 1000),
+        fields_["text"],
+        extra={**fields_["extra"], "outcome": "success"},
+    )
+
+
+# Control-flow signals of the tiered pipeline (document_processors.escalation),
+# matched by name: that module is not importable on the API pod.
+_DEFERRING_EXCEPTIONS = frozenset({"EscalateError", "BatchPending"})
+
+
+def _job_log_fields(task: DocumentTask) -> dict[str, Any]:
+    """Message text and ``extra`` for a job line: ids, never names or users."""
+    file = describe_file(task.doc_id, task.file_path)
+    text = (
+        f"doc_id={task.doc_id} doc_type={task.doc_type} "
+        f"operation={task.operation} {file}"
+    )
+    extra = {
+        "doc_id": task.doc_id,
+        "doc_type": task.doc_type,
+        "operation": task.operation,
+        **file.extra,
+    }
+    return {"text": text, "extra": extra}
+
+
+async def _run_document_task(
+    task: DocumentTask,
+    tier: str | None,
+    process_document: Any,
+    not_provisioned: type[Exception],
+) -> None:
+    try:
+        nc_client = await _resolve_client(task.user_id)
+    except not_provisioned:
         # A deprovisioned user must not pin a worker slot retrying forever.
         # Finish the job as a no-op; the next scan re-enqueues once the user
         # re-provisions an app password. Other errors (transient DB/network)
         # propagate so procrastinate's retry strategy handles them.
         logger.warning(
-            "ingest.skip_no_credentials user=%s doc=%s:%s", user_id, doc_type, doc_id
+            "ingest.skip_no_credentials doc=%s:%s", task.doc_type, task.doc_id
         )
         return
 
@@ -364,24 +401,10 @@ async def reclaim_stalled_ingest_jobs(context: JobContext, timestamp: int) -> No
 
 
 async def _resolve_client(user_id: str) -> NextcloudClient:
-    """Build an authenticated NextcloudClient for ``user_id`` in the worker.
+    """Build an authenticated NextcloudClient for ``user_id`` in the worker."""
+    from ..oauth_sync import resolve_background_client  # noqa: PLC0415
 
-    Single-user BasicAuth uses the shared env credentials; every multi-user mode
-    resolves the user's locally-stored app password (BasicAuth).
-    """
-    from ...client import NextcloudClient  # noqa: PLC0415
-    from ...config_validators import AuthMode, detect_auth_mode  # noqa: PLC0415
-
-    settings = get_settings()
-    if detect_auth_mode(settings) == AuthMode.SINGLE_USER_BASIC:
-        return NextcloudClient.from_env()
-
-    from ..oauth_sync import get_user_client_basic_auth  # noqa: PLC0415
-
-    host = settings.nextcloud_host
-    if not host:
-        raise ValueError("NEXTCLOUD_HOST is required for multi-user ingest")
-    return await get_user_client_basic_auth(user_id, host)
+    return await resolve_background_client(user_id)
 
 
 def _first_leaf(exc: BaseException) -> BaseException:
@@ -405,9 +428,9 @@ def _is_transient_infra_error(exc: BaseException) -> bool:
     infrastructure that should recover on its own. Imports are lazy: this only
     runs in the worker, and the module is also imported by the API pod to defer.
     """
-    import httpx  # noqa: PLC0415
+    import httpx2  # noqa: PLC0415
 
-    if isinstance(exc, (httpx.TimeoutException, httpx.ConnectError)):
+    if isinstance(exc, (httpx2.TimeoutException, httpx2.ConnectError)):
         return True
     try:
         import openai  # noqa: PLC0415
@@ -531,7 +554,7 @@ def _build_ingest_blueprint() -> Blueprint:
     # retry loop in process_document is disabled on this path via max_retries=1.
     # The task's default queue is the cheapest tier; the producer defers there
     # explicitly and the strategy hops a job up the ladder on a poor parse.
-    bp.task(  # type: ignore[no-matching-overload]  # ty: ignore[no-matching-overload]
+    bp.task(  # type: ignore[no-matching-overload]
         name="process_document",
         queue=DEFAULT_INGEST_QUEUE,
         pass_context=True,

@@ -6,7 +6,7 @@ just Nextcloud's default ~100-result SEARCH page (which silently truncated large
 folders and left documents unindexed).
 
 The behaviour we pin:
-  * offset paging when the server honours ``<d:firstresult>``;
+  * offset paging when the server honours ``<sd:firstresult>``;
   * automatic fallback to a single bounded fetch when the server *ignores*
     offset (the real Nextcloud 31 behaviour -- a page repeats already-seen rows);
   * a single short page terminates immediately;
@@ -17,10 +17,9 @@ The behaviour we pin:
 from typing import Any
 from unittest.mock import AsyncMock
 
-import httpx
+import httpx2
 import pytest
-
-from nextcloud_mcp_server.client.webdav import WebDAVClient
+from nextcloud_client.webdav import FILE_ID_BATCH, FILE_ID_HEADROOM, WebDAVClient
 
 pytestmark = pytest.mark.unit
 
@@ -28,7 +27,7 @@ pytestmark = pytest.mark.unit
 def _make_client(mocker) -> Any:
     # Returned as Any so tests can reassign mocked search methods without
     # tripping ty's invalid-assignment on the real WebDAVClient signatures.
-    client: Any = WebDAVClient(mocker.AsyncMock(spec=httpx.AsyncClient), "alice")
+    client: Any = WebDAVClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "alice")
     return client
 
 
@@ -91,14 +90,12 @@ async def test_truncation_warns_and_increments_metric(mocker):
         return corpus[offset : offset + limit]
 
     client.search_files = AsyncMock(side_effect=fake)
-    metric = mocker.patch(
-        "nextcloud_mcp_server.client.webdav.document_scan_truncated_total"
-    )
+    metric = mocker.patch("nextcloud_client.instrumentation.hooks.on_scan_truncated")
 
     results = await client.search_files_all(scope="dir", page_size=5, max_results=5)
 
     assert len(results) == 5
-    metric.inc.assert_called_once()
+    metric.assert_called_once()
 
 
 async def test_offset_ignored_fallback_truncation_metric(mocker):
@@ -110,14 +107,12 @@ async def test_offset_ignored_fallback_truncation_metric(mocker):
         return corpus[:limit]  # offset ignored
 
     client.search_files = AsyncMock(side_effect=fake)
-    metric = mocker.patch(
-        "nextcloud_mcp_server.client.webdav.document_scan_truncated_total"
-    )
+    metric = mocker.patch("nextcloud_client.instrumentation.hooks.on_scan_truncated")
 
     results = await client.search_files_all(scope="dir", page_size=10, max_results=10)
 
     assert len(results) == 10
-    metric.inc.assert_called_once()
+    metric.assert_called_once()
 
 
 async def test_offset_page_exception_falls_back_to_single_fetch(mocker):
@@ -187,7 +182,9 @@ def test_build_search_xml_emits_offset_only_when_set(mocker):
         offset=200,
     )
     assert "<d:nresults>100</d:nresults>" in paged
-    assert "<d:firstresult>200</d:firstresult>" in paged
+    # searchdav reads firstresult from its own namespace; <d:firstresult> is ignored.
+    assert "<sd:firstresult>200</sd:firstresult>" in paged
+    assert 'xmlns:sd="https://github.com/icewind1991/SearchDAV/ns"' in paged
 
     unlimited = client._build_search_xml(
         scope="dir",
@@ -198,3 +195,40 @@ def test_build_search_xml_emits_offset_only_when_set(mocker):
         offset=None,
     )
     assert "<d:limit>" not in unlimited
+
+
+async def test_find_files_by_ids_batches_and_ors_the_ids(mocker):
+    """One SEARCH per FILE_ID_BATCH ids, OR-ing an oc:fileid match per id; a
+    single id is sent as a bare match (no one-operand <d:or>)."""
+    client = _make_client(mocker)
+    client.search_files = AsyncMock(return_value=[])
+    ids = list(range(1, FILE_ID_BATCH + 2))
+
+    await client.find_files_by_ids(ids)
+
+    first, second = (c.kwargs for c in client.search_files.await_args_list)
+    assert first["where_conditions"].startswith("<d:or>")
+    assert first["where_conditions"].count("<oc:fileid/>") == FILE_ID_BATCH
+    assert first["limit"] == 2 * FILE_ID_BATCH + FILE_ID_HEADROOM
+    assert second["where_conditions"] == (
+        f"<d:eq><d:prop><oc:fileid/></d:prop><d:literal>{ids[-1]}</d:literal></d:eq>"
+    )
+
+
+async def test_find_files_by_ids_full_page_raises(mocker):
+    """A full page may be truncated, and a missing row would read as
+    inaccessible and evict a live file, so it raises (the verifier fails open)."""
+    client = _make_client(mocker)
+    client.search_files = AsyncMock(return_value=_corpus(4 + FILE_ID_HEADROOM))
+
+    with pytest.raises(RuntimeError, match="truncated"):
+        await client.find_files_by_ids([1, 2])
+
+
+async def test_find_files_by_ids_single_id_with_two_paths(mocker):
+    """One file mounted twice is two rows, not a truncated page."""
+    client = _make_client(mocker)
+    rows = [{"file_id": 1, "path": p} for p in ("/a/f.pdf", "/b/f.pdf")]
+    client.search_files = AsyncMock(return_value=rows)
+
+    assert await client.find_files_by_ids([1]) == rows

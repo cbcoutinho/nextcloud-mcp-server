@@ -39,11 +39,10 @@ from nextcloud_mcp_server.http import nextcloud_httpx_client
 
 logger = logging.getLogger(__name__)
 
-_OCS_HEADERS = {"OCS-APIRequest": "true"}
 _TIMEOUT = 10.0
 
 
-async def _ocs_whoami(
+async def ocs_whoami(
     *,
     auth: tuple[str, str] | None = None,
     bearer: str | None = None,
@@ -53,7 +52,7 @@ async def _ocs_whoami(
     if not host:
         return None
 
-    headers = dict(_OCS_HEADERS)
+    headers: dict[str, str] = {}
     if bearer:
         headers["Authorization"] = f"Bearer {bearer}"
 
@@ -68,9 +67,7 @@ async def _ocs_whoami(
             response.raise_for_status()
             payload: Any = response.json()
     except Exception as e:
-        logger.warning(
-            "Could not resolve a Nextcloud UID for a Login Flow grant: %s", e
-        )
+        logger.warning("Could not resolve a Nextcloud UID via OCS /cloud/user: %s", e)
         return None
 
     ocs = payload.get("ocs") if isinstance(payload, dict) else None
@@ -93,7 +90,7 @@ async def caller_identities(user_id: str, access_token: str | None = None) -> se
     if not access_token:
         return identities
 
-    caller_uid = await _ocs_whoami(bearer=access_token)
+    caller_uid = await ocs_whoami(bearer=access_token)
     if caller_uid:
         identities.add(caller_uid.casefold())
     return identities
@@ -113,7 +110,6 @@ async def revoke_app_password(login_name: str, app_password: str) -> None:
             await client.delete(
                 f"{host.rstrip('/')}/ocs/v2.php/core/apppassword",
                 auth=(login_name, app_password),
-                headers=_OCS_HEADERS,
             )
     except Exception as e:
         logger.warning("Could not revoke the refused Login Flow app password: %s", e)
@@ -133,7 +129,7 @@ async def grant_belongs_to_caller(
         logger.warning("Login Flow v2 grant carried no loginName; refusing to store it")
         return False
 
-    granter_uid = await _ocs_whoami(auth=(login_name, app_password))
+    granter_uid = await ocs_whoami(auth=(login_name, app_password))
     if not granter_uid:
         return False
 

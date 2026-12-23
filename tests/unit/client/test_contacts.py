@@ -5,17 +5,28 @@ so they cover the issue #716 regression surface and the edge cases flagged in
 PR #719 review without standing up the compose stack.
 """
 
+import re
 from datetime import date
 
 import pytest
-
-from nextcloud_mcp_server.client.contacts import (
+from hypothesis import assume, example, given
+from hypothesis import strategies as st
+from nextcloud_client.contacts import (
+    _ADR_COMPONENTS,
+    _N_COMPONENTS,
     ContactsClient,
     _build_contact_from_data,
+    _escape_n_component,
     _first_custom,
+    _merge_n_value,
     _normalize_contact_data,
+    _parse_vcard,
+    _project_contact,
+    _split_unescaped,
+    _unescape_component,
     _wrap_contact_field,
 )
+from pythonvCard4.vcard import Contact, ValidationError
 
 pytestmark = pytest.mark.unit
 
@@ -107,9 +118,7 @@ def test_invalid_bday_is_dropped_not_raised(caplog):
     """An unparseable BDAY must warn and be omitted, not crash the call."""
     import logging
 
-    with caplog.at_level(
-        logging.WARNING, logger="nextcloud_mcp_server.client.contacts"
-    ):
+    with caplog.at_level(logging.WARNING, logger="nextcloud_client.contacts"):
         vcard = _vcard(fn="Alice", bday="not-a-date")
     assert "BDAY" not in vcard
     assert any("bday" in r.message.lower() for r in caplog.records)
@@ -178,7 +187,7 @@ def test_unknown_keys_are_ignored_without_error(caplog):
     """Future-compat: callers sending unknown keys shouldn't blow up."""
     import logging
 
-    with caplog.at_level(logging.DEBUG, logger="nextcloud_mcp_server.client.contacts"):
+    with caplog.at_level(logging.DEBUG, logger="nextcloud_client.contacts"):
         vcard = _vcard(fn="Alice", totally_made_up_field="ignored")
     assert "FN:Alice" in vcard
     assert "totally_made_up_field" not in vcard
@@ -229,9 +238,7 @@ def test_missing_fn_logs_warning(caplog):
     """A missing ``fn`` should log a warning so operators notice malformed payloads."""
     import logging
 
-    with caplog.at_level(
-        logging.WARNING, logger="nextcloud_mcp_server.client.contacts"
-    ):
+    with caplog.at_level(logging.WARNING, logger="nextcloud_client.contacts"):
         try:
             _build_contact_from_data({"email": "x@example.com"}, uid="no-fn-uid")
         except Exception:
@@ -423,8 +430,12 @@ class TestNormalizeContactData:
         _normalize_contact_data(original)
         assert original == {"phone": "123", "organization": "Acme"}
 
-    def test_passthrough_for_unknown_keys(self):
-        assert _normalize_contact_data({"foo": "bar"}) == {"foo": "bar"}
+    def test_unknown_keys_dropped_with_warning(self, caplog):
+        """GH #1814: a dropped key must be visible, on create and update alike."""
+        with caplog.at_level("WARNING", logger="nextcloud_client.contacts"):
+            out = _normalize_contact_data({"fn": "x", "foo": "bar"})
+        assert out == {"fn": "x"}
+        assert "['foo']" in caplog.text
 
 
 class TestMergeVcardProperties:
@@ -437,7 +448,7 @@ class TestMergeVcardProperties:
 
     @staticmethod
     def _merge(raw: str, data: dict) -> str:
-        from nextcloud_mcp_server.client.contacts import ContactsClient
+        from nextcloud_client.contacts import ContactsClient
 
         client = ContactsClient.__new__(ContactsClient)  # no HTTP / no __init__
         return client._merge_vcard_properties(raw, data)
@@ -754,7 +765,7 @@ class TestUpdatePreservesUnsupportedProperties:
             mocker, object_name="alice.vcf", raw_vcard=self.RICH_VCARD
         )
         mocker.patch(
-            "nextcloud_mcp_server.client.contacts.Contact.from_vcard",
+            "nextcloud_client.contacts.Contact.from_vcard",
             side_effect=ValueError("unparseable"),
         )
 
@@ -802,7 +813,7 @@ class TestVcardLineFolding:
 
     @staticmethod
     def _merge(raw: str, data: dict) -> str:
-        from nextcloud_mcp_server.client.contacts import ContactsClient
+        from nextcloud_client.contacts import ContactsClient
 
         client = ContactsClient.__new__(ContactsClient)
         return client._merge_vcard_properties(raw, data)
@@ -994,3 +1005,496 @@ class TestVcardLineFolding:
         assert len(url_lines) == 1
         assert url_lines[0] == "item1.URL:https://new.example.com"
         assert "item1.X-ABLabel:homepage" in result
+
+
+class TestStructuredName:
+    """Issue #1749: write vCard N on create and update."""
+
+    @staticmethod
+    def _merge(raw: str, data: dict) -> str:
+        client = ContactsClient.__new__(ContactsClient)
+        return client._merge_vcard_properties(raw, _normalize_contact_data(data))
+
+    def test_create_writes_n_from_flat_keys(self):
+        card = _vcard(fn="Jane Doe", given_name="Jane", family_name="Doe")
+        assert "N:Doe;Jane;;;" in card
+        assert _project_contact(_parse_vcard(card))["n"][:2] == ["Doe", "Jane"]
+
+    def test_create_with_fn_only_writes_empty_n(self):
+        assert "N:;;;;" in _vcard(fn="Jane Doe")
+
+    def test_create_derives_fn_from_parts(self):
+        card = _vcard(
+            n={
+                "honorific_prefix": "Dr.",
+                "given_name": "Jane",
+                "family_name": "van Doe",
+            }
+        )
+        assert "FN:Dr. Jane van Doe" in card
+        assert "N:van Doe;Jane;;Dr.;" in card
+
+    @pytest.mark.parametrize("n", ["Doe;Jane;;;", ["Doe", "Jane"]])
+    def test_n_string_and_list_forms(self, n):
+        assert "N:Doe;Jane;;;" in _vcard(fn="x", n=n)
+
+    def test_flat_key_wins_over_n(self):
+        assert "N:Roe;Jane;;;" in _vcard(fn="x", n="Doe;Jane", family_name="Roe")
+
+    def test_create_escapes_separators(self):
+        card = _vcard(fn="x", given_name="Jane", family_name="Doe;x")
+        assert "N:Doe\\;x;Jane;;;" in card
+
+    def test_update_changes_only_given_components(self):
+        existing = "BEGIN:VCARD\nVERSION:3.0\nUID:u\nFN:Jane\nN:Doe;Jane;Q\\;R;Dr.;\nEND:VCARD\n"
+        result = self._merge(existing, {"given_name": "Janet"})
+        assert "N:Doe;Janet;Q\\;R;Dr.;" in result
+        assert "FN:Jane" in result
+
+    def test_update_adds_n_when_missing(self):
+        existing = "BEGIN:VCARD\nVERSION:3.0\nUID:u\nFN:Jane Doe\nEND:VCARD\n"
+        result = self._merge(existing, {"family_name": "Doe", "given_name": "Jane"})
+        assert "N:Doe;Jane;;;" in result
+
+    def test_update_keeps_n_parameters_and_group(self):
+        existing = (
+            "BEGIN:VCARD\nVERSION:4.0\nUID:u\nFN:J\n"
+            "item1.N;SORT-AS=Doe:Doe;J;;;\nEND:VCARD\n"
+        )
+        result = self._merge(existing, {"given_name": "Jane"})
+        assert "item1.N;SORT-AS=Doe:Doe;Jane;;;" in result
+
+    def test_update_preserves_extra_components(self):
+        existing = "BEGIN:VCARD\nVERSION:4.0\nUID:u\nFN:J\nN:Doe;J;;;;x\nEND:VCARD\n"
+        assert "N:Doe;Jane;;;;x" in self._merge(existing, {"given_name": "Jane"})
+
+    def test_none_component_is_not_supplied_on_update(self):
+        existing = "BEGIN:VCARD\nVERSION:4.0\nUID:u\nFN:J\nN:Doe;J;;;\nEND:VCARD\n"
+        result = self._merge(existing, {"given_name": "Jane", "family_name": None})
+        assert "N:Doe;Jane;;;" in result
+
+    def test_empty_n_string_is_not_supplied_on_update(self):
+        existing = "BEGIN:VCARD\nVERSION:4.0\nUID:u\nFN:J\nN:Doe;J;;;\nEND:VCARD\n"
+        assert "N:Doe;J;;;" in self._merge(existing, {"n": "", "note": "x"})
+
+    def test_list_component_is_space_joined(self):
+        card = _vcard(fn="x", additional_names=["Mary", "Anne"], family_name="Doe")
+        assert "N:Doe;;Mary Anne;;" in card
+
+
+@pytest.mark.parametrize("bad_line", ["BDAY;VALUE=DATE:--1226", "GEO:37.38,-122.08"])
+def test_unparseable_property_drops_only_that_property(bad_line: str):
+    """Issue #1551: one bad property must not blank the whole contact."""
+    vcard = (
+        "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Jane Doe\r\nN:Doe;Jane;;;\r\n"
+        f"TEL;TYPE=CELL:+1 555 010 1234\r\n{bad_line}\r\nUID:u1\r\nEND:VCARD\r\n"
+    )
+    projection = _project_contact(_parse_vcard(vcard))
+    assert projection["fullname"] == "Jane Doe"
+    assert projection["tel"][0]["value"] == "+1 555 010 1234"
+    assert projection["birthday"] is None
+
+
+def test_parse_vcard_without_fn_still_raises():
+    """No line is at fault, so the original error surfaces to the caller's net."""
+    with pytest.raises(ValidationError):
+        _parse_vcard("BEGIN:VCARD\r\nVERSION:3.0\r\nEND:VCARD\r\n")
+
+
+def test_two_unparseable_properties_are_both_dropped():
+    """Probing lines in isolation handles several bad lines; leave-one-out would not."""
+    vcard = (
+        "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Jane Doe\r\nBDAY:--1226\r\n"
+        "GEO:37.38,-122.08\r\nEMAIL:jane@example.com\r\nEND:VCARD\r\n"
+    )
+    projection = _project_contact(_parse_vcard(vcard))
+    assert projection["fullname"] == "Jane Doe"
+    assert projection["email"][0]["value"] == "jane@example.com"
+
+
+@pytest.mark.parametrize("bad_line", ["BDAY;VALUE=DATE:--1226", "GEO:37.38,-122.08"])
+def test_upstream_still_raises_on_bad_property(bad_line: str):
+    """Canary for the pythonvCard4 bug ``_parse_vcard`` works around (GH #1551).
+
+    Upstream: https://github.com/sharf-shawon/pythonvCard4/issues/2. When a
+    dependency bump makes this fail, upstream parses the shape: drop that case,
+    and once both pass drop ``_parse_vcard``/``_parses_alone`` too.
+    """
+    with pytest.raises(ValueError):
+        Contact.from_vcard(f"BEGIN:VCARD\r\nFN:x\r\n{bad_line}\r\nEND:VCARD\r\n")
+
+
+# ── N value escaping (property-based) ────────────────────────────────────
+
+
+def _crlf_to_lf(value: str) -> str:
+    return value.replace("\r\n", "\n").replace("\r", "\n")
+
+
+name_parts = st.dictionaries(st.sampled_from(_N_COMPONENTS), st.text())
+
+
+@given(st.text())
+@example("Doe;x")
+@example("C:\\")
+@example("a\\nb")  # a literal backslash-n, not a line break
+def test_escape_n_component_is_one_lossless_component(value):
+    escaped = _escape_n_component(value)
+
+    assert _split_unescaped(escaped) == [escaped]
+    assert _unescape_component(escaped) == _crlf_to_lf(value)
+
+
+@given(name_parts, name_parts)
+# An escaped trailing backslash ("\\\\") was read as escaping the separator
+# after it, so the next merge shifted every component one slot to the left.
+@example({"family_name": "C:\\"}, {"given_name": "Bob"})
+def test_merge_n_value_writes_supplied_slots_and_keeps_the_rest(first, second):
+    merged = _merge_n_value(_merge_n_value("", first), second)
+
+    expected = [second.get(k, first.get(k, "")) for k in _N_COMPONENTS]
+    assert [_unescape_component(c) for c in _split_unescaped(merged)] == [
+        _crlf_to_lf(v) for v in expected
+    ]
+    assert _merge_n_value(merged, second) == merged
+
+
+# ── Structured values on read (property-based) ───────────────────────────
+
+#: Component text. Line-breaking characters other than CR/LF are excluded: the
+#: vCard is split with ``str.splitlines``, which breaks on those too, and
+#: neither we nor the library escape them.
+_component = st.text(
+    st.characters(exclude_categories=("Cc", "Cs", "Zl", "Zp"))
+    | st.sampled_from(";,\\\n\r")
+)
+
+
+def _structured_line(name: str, comps: list[str], sep: str) -> str:
+    return f"{name}:{sep.join(_escape_n_component(c) for c in comps)}"
+
+
+@given(
+    st.lists(_component, min_size=5, max_size=5),
+    st.lists(_component, min_size=7, max_size=7),
+    st.lists(_component, min_size=1, max_size=3),
+    st.lists(_component, min_size=1, max_size=4),
+)
+# pythonvCard4 <= 0.2.0 unescapes before splitting, so each of these split one
+# component in two (sharf-shawon/pythonvCard4#5).
+@example(
+    ["Doe;Jr", "John", "", "", ""],
+    ["", "", "1; Main St", "Town", "", "", ""],
+    ["J;D"],
+    ["R,D", "Sales"],
+)
+def test_structured_values_parse_into_their_components(n, adr, nickname, categories):
+    """An escaped separator inside a component stays inside it on read."""
+    text = "\n".join(
+        [
+            "BEGIN:VCARD",
+            "VERSION:4.0",
+            "FN:x",
+            _structured_line("N", n, ";"),
+            _structured_line("ADR;TYPE=home", adr, ";"),
+            _structured_line("NICKNAME", nickname, ";"),
+            _structured_line("CATEGORIES", categories, ","),
+            "END:VCARD",
+        ]
+    )
+
+    contact = _parse_vcard(text)
+
+    assert contact.n == [_crlf_to_lf(c) for c in n]
+    assert contact.adr == [{"value": [_crlf_to_lf(c) for c in adr], "type": ["home"]}]
+    assert contact.nickname == [_crlf_to_lf(c) for c in nickname]
+    assert contact.categories == [_crlf_to_lf(c) for c in categories]
+
+
+def _merge(raw: str, data: dict) -> str:
+    client = ContactsClient.__new__(ContactsClient)
+    return client._merge_vcard_properties(raw, _normalize_contact_data(data))
+
+
+_param_token = st.from_regex(r"[A-Za-z0-9-]{1,8}", fullmatch=True)
+_not_a_token = st.one_of(
+    st.integers(),
+    st.booleans(),
+    st.floats(),
+    st.none(),
+    st.dictionaries(_param_token, st.integers(), max_size=2),
+    st.tuples(
+        _param_token,
+        st.characters(codec="utf-8").filter(
+            lambda c: not re.fullmatch(r"[A-Za-z0-9-]", c)
+        ),
+        _param_token,
+    ).map("".join),  # a token with one foreign character
+    st.just(""),
+)
+
+
+@st.composite
+def adr_types(draw) -> tuple[object, list[str]]:
+    """An ADR ``type`` as a caller may send it, and the tokens that survive."""
+    if draw(st.booleans()):  # one scalar value
+        if draw(st.booleans()):
+            token = draw(_param_token)
+            return token, [token]
+        value = draw(_not_a_token.filter(lambda v: v is not None))
+        return value, []
+    items = draw(
+        st.lists(st.tuples(st.booleans(), _param_token, _not_a_token), max_size=4)
+    )
+    values = [token if keep else junk for keep, token, junk in items]
+    expected = [token for keep, token, _ in items if keep]
+    return draw(st.sampled_from([list, tuple]))(values), expected
+
+
+class TestAddress:
+    """GH #1814: write vCard ADR on create and update."""
+
+    WORK = {
+        "type": "work",
+        "street": "Example Street 1",
+        "locality": "Hamburg",
+        "region": "Hamburg",
+        "postal_code": "20095",
+        "country": "Germany",
+    }
+    WORK_LINE = "ADR;TYPE=work:;;Example Street 1;Hamburg;Hamburg;20095;Germany"
+
+    def test_create_writes_adr_and_reads_back(self):
+        card = _vcard(fn="Jane", adr=self.WORK)
+        assert self.WORK_LINE in card
+        assert _project_contact(_parse_vcard(card))["adr"] == [
+            {
+                "value": [
+                    "",
+                    "",
+                    "Example Street 1",
+                    "Hamburg",
+                    "Hamburg",
+                    "20095",
+                    "Germany",
+                ],
+                "type": ["work"],
+            }
+        ]
+
+    def test_create_list_string_and_address_alias(self):
+        card = _vcard(fn="Jane", address=[self.WORK, ";;Home St;Kiel;;24103;DE"])
+        assert card.count("ADR") == 2
+        assert "ADR:;;Home St;Kiel;;24103;DE" in card
+
+    def test_create_escapes_separators(self):
+        card = _vcard(fn="Jane", adr={"street": "Main St; Apt 2", "locality": "A,B"})
+        assert "ADR:;;Main St\\; Apt 2;A\\,B;;;" in card
+
+    @given(adr_types())
+    @example((5, []))
+    @example((True, []))
+    @example(({"work": 1}, []))  # a dict used to write its keys as TYPE
+    @example((1.5, []))
+    def test_type_keeps_exactly_its_param_tokens(self, case):
+        """A non-iterable type used to raise; anything not a param token is dropped."""
+        types, expected = case
+        existing = "BEGIN:VCARD\nVERSION:3.0\nUID:u\nFN:J\nEND:VCARD\n"
+        adr = {"street": "S", "type": types}
+        params = f";TYPE={','.join(expected)}" if expected else ""
+        for card in (_vcard(fn="J", adr=adr), _merge(existing, {"adr": adr})):
+            assert f"\r\nADR{params}:;;S;;;;\r\n" in card
+
+    def test_a_dropped_type_is_logged(self, caplog):
+        """The property above pins the output; this pins the warning that a
+        dropped value must leave (CLAUDE.md, Error Handling)."""
+        existing = "BEGIN:VCARD\nVERSION:3.0\nUID:u\nFN:J\nEND:VCARD\n"
+        adr = {"street": "S", "type": 5}
+        with caplog.at_level("WARNING", logger="nextcloud_client.contacts"):
+            for card in (_vcard(fn="J", adr=adr), _merge(existing, {"adr": adr})):
+                assert "ADR:;;S;;;;" in card
+        assert "invalid ADR type" in caplog.text
+
+    def test_type_cannot_inject_a_property(self):
+        adr = {"street": "S", "type": ["home", "work\nEMAIL:evil@x"]}
+        existing = "BEGIN:VCARD\nVERSION:3.0\nUID:u\nFN:J\nEND:VCARD\n"
+        for card in (_vcard(fn="J", adr=adr), _merge(existing, {"adr": adr})):
+            assert "ADR;TYPE=home:;;S;;;;" in card
+            assert "EMAIL" not in card
+
+    def test_empty_address_is_skipped(self):
+        assert "ADR" not in _vcard(fn="Jane", adr={"type": "home"})
+
+    def test_update_replaces_all_addresses_in_place(self):
+        existing = (
+            "BEGIN:VCARD\nVERSION:3.0\nUID:u\nFN:J\n"
+            "ADR;TYPE=home:;;Old 1;X;;;\nNOTE:n\nADR;TYPE=work:;;Old 2;Y;;;\n"
+            "END:VCARD\n"
+        )
+        lines = _merge(existing, {"adr": self.WORK}).split("\r\n")
+        assert lines[4] == self.WORK_LINE
+        assert "NOTE:n" in lines
+        assert not any("Old" in line for line in lines)
+
+    def test_update_adds_adr_when_missing(self):
+        existing = "BEGIN:VCARD\nVERSION:3.0\nUID:u\nFN:J\nEND:VCARD\n"
+        result = _merge(existing, {"adr": self.WORK})
+        assert self.WORK_LINE in result
+
+    def test_update_empty_list_clears_none_keeps(self):
+        existing = "BEGIN:VCARD\nVERSION:3.0\nUID:u\nFN:J\nADR:;;Old;X;;;\nEND:VCARD\n"
+        assert "ADR" not in _merge(existing, {"adr": []})
+        assert "ADR:;;Old;X;;;" in _merge(existing, {"adr": None, "note": "x"})
+
+    @pytest.mark.parametrize(
+        ("alias", "canonical"),
+        [("address", "adr"), ("phone", "tel"), ("organization", "org")],
+    )
+    def test_none_canonical_does_not_shadow_alias(self, alias, canonical):
+        out = _normalize_contact_data({canonical: None, alias: "v"})
+        assert out == _normalize_contact_data({canonical: "v"})
+        assert out[canonical]
+
+    def test_update_org_none_keeps_existing_org(self):
+        """``None`` used to be written verbatim as ``ORG:None``."""
+        existing = "BEGIN:VCARD\nVERSION:3.0\nUID:u\nFN:J\nORG:Acme\nEND:VCARD\n"
+        assert "ORG:Acme" in _merge(existing, {"org": None})
+
+    def test_update_replaces_grouped_adr(self):
+        existing = (
+            "BEGIN:VCARD\nVERSION:3.0\nUID:u\nFN:J\n"
+            "item1.ADR:;;Old;X;;;\nitem1.X-ABLabel:office\nEND:VCARD\n"
+        )
+        result = _merge(existing, {"adr": self.WORK})
+        assert "Old" not in result
+        assert result.count("ADR") == 1
+
+    @pytest.mark.parametrize(
+        "adr", [{"street": ""}, {"zip": "123"}, [{}], "", ";;;"], ids=repr
+    )
+    def test_update_with_no_usable_address_keeps_existing(self, adr, caplog):
+        """Only a literal ``[]`` clears; a misspelled key must not wipe ADR."""
+        existing = "BEGIN:VCARD\nVERSION:3.0\nUID:u\nFN:J\nADR:;;Old;X;;;\nEND:VCARD\n"
+        with caplog.at_level("WARNING", logger="nextcloud_client.contacts"):
+            result = _merge(existing, {"adr": adr})
+        assert "ADR:;;Old;X;;;" in result
+        assert "no usable address" in caplog.text
+
+    def test_unknown_adr_keys_are_logged(self, caplog):
+        with caplog.at_level("WARNING", logger="nextcloud_client.contacts"):
+            card = _vcard(fn="J", adr={"street": "S", "zip": "123"})
+        assert "ADR:;;S;;;;" in card
+        assert "['zip']" in caplog.text
+
+    def test_non_dict_entry_is_logged_and_skipped(self, caplog):
+        with caplog.at_level("WARNING", logger="nextcloud_client.contacts"):
+            card = _vcard(fn="J", adr=[4242, self.WORK])
+        assert card.count("ADR") == 1
+        assert "not a dict or str: int" in caplog.text
+        assert "4242" not in caplog.text
+
+    def test_overlong_string_is_truncated_with_warning(self, caplog):
+        with caplog.at_level("WARNING", logger="nextcloud_client.contacts"):
+            card = _vcard(fn="J", adr="a;b;c;d;e;f;Secret St;extra")
+        assert "ADR:a;b;c;d;e;f;Secret St\r\n" in card
+        # Logged once (parsed once) and without the address itself: it is PII.
+        assert caplog.text.count("Truncating ADR string from 8") == 1
+        assert "Secret" not in caplog.text
+
+    def test_no_usable_address_warning_has_no_values(self, caplog):
+        with caplog.at_level("WARNING", logger="nextcloud_client.contacts"):
+            _normalize_contact_data({"fn": "J", "adr": {"zip": "SecretZip"}})
+        assert "no usable address (dict)" in caplog.text
+        assert "SecretZip" not in caplog.text
+
+
+@given(
+    st.lists(_component, min_size=7, max_size=7), st.sampled_from(["create", "update"])
+)
+# pythonvCard4's escape_text leaves a bare CR unescaped, so create lost it.
+@example(["", "", "", "", "", "", "0\r"], "create")
+def test_adr_components_round_trip(components, path):
+    """Any seven components written by create or update parse back unchanged."""
+    assume(any(c.strip() for c in components))
+    adr = dict(zip(_ADR_COMPONENTS, components))
+    if path == "create":
+        card = _vcard(fn="J", adr=adr)
+    else:
+        existing = "BEGIN:VCARD\nVERSION:3.0\nUID:u\nFN:J\nEND:VCARD\n"
+        card = _merge(existing, {"adr": adr})
+    assert _parse_vcard(card).adr[0]["value"] == [_crlf_to_lf(c) for c in components]
+
+
+class TestNoContactDataInLogs:
+    """Contact values are personal data: no log line may carry one.
+
+    Each test feeds a sentinel through a path that logs, and asserts the sentinel
+    is absent from every captured record, tracebacks included.
+    """
+
+    SECRET = "SENTINEL-PII-1990"
+    LOGGER = "nextcloud_client.contacts"
+
+    def _assert_clean(self, caplog):
+        assert caplog.records, "the path under test should have logged"
+        assert self.SECRET not in caplog.text
+
+    def test_invalid_bday(self, caplog):
+        with caplog.at_level("WARNING", logger=self.LOGGER):
+            _vcard(fn="J", bday=self.SECRET)
+        self._assert_clean(caplog)
+
+    def test_dict_email_on_update(self, caplog):
+        existing = "BEGIN:VCARD\nVERSION:3.0\nUID:u\nFN:J\nEND:VCARD\n"
+        with caplog.at_level("WARNING", logger=self.LOGGER):
+            _merge(existing, {"email": {"value": self.SECRET}})
+        self._assert_clean(caplog)
+
+    def test_rejected_adr_type(self, caplog):
+        with caplog.at_level("WARNING", logger=self.LOGGER):
+            _vcard(fn="J", adr={"street": "S", "type": f"x\nEMAIL:{self.SECRET}"})
+        self._assert_clean(caplog)
+
+    async def test_reparse_failure_after_update(self, mocker, caplog):
+        """pythonvCard4 puts the bad value in the message (date.fromisoformat)."""
+        client = _update_client(
+            mocker,
+            object_name="u.vcf",
+            raw_vcard="BEGIN:VCARD\nVERSION:3.0\nUID:u\nFN:J\nEND:VCARD\n",
+        )
+        mocker.patch(
+            "nextcloud_client.contacts.Contact.from_vcard",
+            side_effect=ValueError(f"Invalid isoformat string: '{self.SECRET}'"),
+        )
+        with caplog.at_level("WARNING", logger=self.LOGGER):
+            await client.update_contact(
+                addressbook="contacts", uid="u", contact_data={"fn": "J"}
+            )
+        self._assert_clean(caplog)
+        assert "ValueError" in caplog.text  # still diagnosable
+
+    async def test_unparseable_card_in_list(self, mocker, caplog):
+        client = ContactsClient.__new__(ContactsClient)
+        client.username = "testuser"
+        client._principal_discovered = True
+        response = mocker.Mock()
+        response.content = (
+            b'<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" '
+            b'xmlns:card="urn:ietf:params:xml:ns:carddav"><d:response>'
+            b"<d:href>/remote.php/dav/addressbooks/users/testuser/c/u.vcf</d:href>"
+            b"<d:propstat><d:prop><d:getetag>e</d:getetag><card:address-data>"
+            b"BEGIN:VCARD\nFN:J\nEND:VCARD</card:address-data></d:prop>"
+            b"</d:propstat></d:response></d:multistatus>"
+        )
+        mocker.patch.object(
+            client, "_make_request", mocker.AsyncMock(return_value=response)
+        )
+        mocker.patch(
+            "nextcloud_client.contacts.Contact.from_vcard",
+            side_effect=ValueError(f"Invalid isoformat string: '{self.SECRET}'"),
+        )
+        with caplog.at_level("WARNING", logger=self.LOGGER):
+            contacts = await client.list_contacts(addressbook="c")
+        assert contacts[0]["contact"] == {}
+        self._assert_clean(caplog)
+        assert "ValueError" in caplog.text

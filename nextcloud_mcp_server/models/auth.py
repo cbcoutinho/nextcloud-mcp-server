@@ -56,14 +56,16 @@ class UpdateScopesResponse(BaseResponse):
     new_scopes: list[str] | None = Field(None, description="Updated scope set")
 
 
-# All supported application-level scopes (frozenset for O(1) membership tests).
+# The server's own application-level scopes. Plugins add theirs:
+# ``plugins.supported_scopes()`` is the full vocabulary, and what every
+# grant/validation path checks against.
 #
-# Every scope named in a ``@require_scopes`` decorator must be a member: a scope
-# outside this set cannot be granted by any provisioning path, so the tool
-# requiring it is permanently unreachable in Login Flow v2 mode. That is how
-# ``semantic.read`` shipped dead (GH #1277) and how ``mail.send`` did before it.
-# ``test_every_tool_scope_is_grantable`` enforces the invariant.
-ALL_SUPPORTED_SCOPES: frozenset[str] = frozenset(
+# Every scope named in a ``@require_scopes`` decorator must be supported: a
+# scope outside the vocabulary cannot be granted by any provisioning path, so
+# the tool requiring it is permanently unreachable in Login Flow v2 mode. That is
+# how ``semantic.read`` shipped dead (GH #1277) and how ``mail.send`` did before
+# it. ``test_every_tool_scope_is_grantable`` enforces the invariant.
+CORE_SCOPES: frozenset[str] = frozenset(
     {
         "notes.read",
         "notes.write",
@@ -88,12 +90,28 @@ ALL_SUPPORTED_SCOPES: frozenset[str] = frozenset(
         "mail.read",
         "mail.write",
         "mail.send",
+        # Saving drafts only. Deliberately not implied by, and not implying,
+        # mail.send or mail.write: it lets an agent prepare a message that a
+        # person reviews and sends, on a deployment that withholds mail.send.
+        "mail.draft",
         "talk.read",
         "talk.write",
         "collectives.read",
         "collectives.write",
         "shopping_list.read",
         "shopping_list.write",
+        "pantry.read",
+        "pantry.write",
+        "whiteboard.read",
+        "whiteboard.write",
+        "photos.read",
+        "photos.write",
+        "lucarne.read",
+        "lucarne.write",
+        # Nextcloud Unified Search (nc_search*). Per-provider app scopes narrow
+        # it further: see PROVIDER_SCOPES in server/unified_search.py.
+        "search.read",
+        "activity.read",
         # MCP-server-level rather than a Nextcloud app, but it gates tools the
         # same way, so it lives in the same vocabulary. Advertised in DCR only
         # when vector sync is enabled — see app.py.

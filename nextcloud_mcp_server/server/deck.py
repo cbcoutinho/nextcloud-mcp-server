@@ -2,20 +2,45 @@ import logging
 from typing import Final, Literal, cast
 
 import anyio
-from httpx import HTTPStatusError, RequestError
+from httpx2 import HTTPStatusError, RequestError
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import MCPError
 from mcp.types import ToolAnnotations
+from nextcloud_client import NextcloudClient
+from nextcloud_client.comments import (
+    COMMENT_MAX_LENGTH,
+    is_blank_comment,
+    measured_length,
+)
+from nextcloud_client.deck import (
+    MAX_SPLIT_COMMENT_PARTS,
+    CommentTooLongToSplitError,
+    PartialSplitCommentError,
+    _normalize_color,
+    split_comment,
+)
+from nextcloud_client.models.deck import (
+    DeckAssignedUser,
+    DeckBoard,
+    DeckBoardSummary,
+    DeckCard,
+    DeckCardSummary,
+    DeckComment,
+    DeckCommentSummary,
+    DeckLabel,
+    DeckStack,
+    DeckUser,
+)
 
 from nextcloud_mcp_server.auth import require_scopes
-from nextcloud_mcp_server.capabilities import require_capability
-from nextcloud_mcp_server.client import NextcloudClient
+from nextcloud_mcp_server.capabilities import require_capability, unmet_capability
 from nextcloud_mcp_server.context import get_client
 from nextcloud_mcp_server.links import with_links
 from nextcloud_mcp_server.models.deck import (
     AttachFileResponse,
     AttachmentOperationResponse,
+    BoardOperationResponse,
     BoardOverviewResponse,
     CardCommentOperationResponse,
     CardCommentResponse,
@@ -24,15 +49,6 @@ from nextcloud_mcp_server.models.deck import (
     CreateCardResponse,
     CreateLabelResponse,
     CreateStackResponse,
-    DeckAssignedUser,
-    DeckBoard,
-    DeckCard,
-    DeckCardSummary,
-    DeckComment,
-    DeckCommentSummary,
-    DeckLabel,
-    DeckStack,
-    DeckUser,
     LabelOperationResponse,
     ListAttachmentsResponse,
     ListBoardsResponse,
@@ -42,15 +58,10 @@ from nextcloud_mcp_server.models.deck import (
     ListStacksResponse,
     StackOperationResponse,
     StackOverview,
+    UpdateBoardResponse,
 )
 from nextcloud_mcp_server.observability.metrics import instrument_tool
 from nextcloud_mcp_server.request_context import current_context
-from nextcloud_mcp_server.utils.message_splitter import (
-    COMMENT_MAX_LENGTH,
-    is_blank_comment,
-    measured_length,
-    split_message,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -77,17 +88,49 @@ def _validate_positive_length(
         raise ToolError(f"{name} must be positive, got {value}")
 
 
+# Card startdate and color first ship in Deck 1.18.0 (Nextcloud 34).
+_CARD_FIELDS_MIN_DECK_VERSION = "1.18.0"
+
+
+async def _require_card_fields_supported(
+    client: NextcloudClient, startdate: str | None, color: str | None
+) -> None:
+    """Refuse startdate/color on Deck < 1.18 instead of silently dropping them.
+
+    Older Deck ignores the keys, so the write would "succeed" with the field
+    unset. Checked before writing, so nothing is half-applied. Fail-open like
+    the tool gates: unknown capabilities let the write through.
+
+    Also surfaces a malformed color as a ``ToolError`` rather than the client
+    layer's bare ``ValueError``.
+    """
+    try:
+        _normalize_color(color)
+    except ValueError as e:
+        raise ToolError(str(e)) from e
+    requested = [
+        name
+        for name, value in (("startdate", startdate), ("color", color))
+        if value is not None
+    ]
+    if not requested:
+        return
+    reason = await unmet_capability(
+        client, client.username, "deck", _CARD_FIELDS_MIN_DECK_VERSION
+    )
+    if reason:
+        raise ToolError(
+            f"{' and '.join(requested)} cannot be set on this Deck: {reason}. "
+            "Retry without it."
+        )
+
+
 # Nextcloud's core comment cap (see COMMENT_MAX_LENGTH). Deck adds no check of
 # its own: its CommentService::create translates the overflow into a 400, but
 # its update() has no such catch and leaks a masked 500 (see
 # _comment_http_error). Aliased rather than re-declared so the many references
 # below -- and their tests -- keep reading the same value as file comments.
 _COMMENT_MAX_LENGTH: Final[int] = COMMENT_MAX_LENGTH
-
-# Ceiling on overflow="split". Ten comments is already a wall of text on a card;
-# past that the content wants to be a note or a file attachment, not an
-# activity-log entry.
-_MAX_SPLIT_PARTS: Final[int] = 10
 
 # How a comment overflowing _COMMENT_MAX_LENGTH is handled.
 CommentOverflow = Literal["error", "split"]
@@ -115,19 +158,7 @@ def _validate_comment_message(message: str) -> None:
         raise ToolError(_too_long_message(message, length))
 
 
-def _min_parts_for(length: int) -> int:
-    """Lower bound on the parts a message of ``length`` would need.
-
-    Ignores boundaries and the ``(i/N)`` prefix, both of which only ever cost
-    budget -- so a real split needs at least this many. That makes it a cheap
-    way to rule a split out without running the splitter over a huge message,
-    which matters because this runs on the failure path that fires exactly when
-    a caller sends far too much.
-    """
-    return -(-length // _COMMENT_MAX_LENGTH)
-
-
-def _too_long_to_split_message(length: int, parts_needed: int | None) -> str:
+def _too_long_to_split_message(e: CommentTooLongToSplitError) -> str:
     """Explain a message too long for even the split path to help with.
 
     Shared by the error mode and the split mode so the two can never disagree:
@@ -135,15 +166,11 @@ def _too_long_to_split_message(length: int, parts_needed: int | None) -> str:
     would itself be rejected just restarts the retry loop this all exists to
     end.
     """
-    needed = (
-        str(parts_needed)
-        if parts_needed is not None
-        else f"at least {_min_parts_for(length)}"
-    )
+    needed = str(e.parts_needed) if e.exact else f"at least {e.parts_needed}"
     return (
-        f"Comment message is {length} characters; Nextcloud Deck allows "
+        f"Comment message is {e.length} characters; Nextcloud Deck allows "
         f"{_COMMENT_MAX_LENGTH} per comment. Splitting it would need {needed} "
-        f"comments, more than the {_MAX_SPLIT_PARTS}-part limit, so "
+        f"comments, more than the {MAX_SPLIT_COMMENT_PARTS}-part limit, so "
         f'overflow="split" will not work either. Nothing was posted. Content '
         f"this long belongs in a note (nc_notes_create_note) or a file "
         f"(nc_webdav_write_file) attached to the card with deck_attach_note / "
@@ -160,22 +187,17 @@ def _too_long_message(message: str, length: int) -> str:
     the exact overage, that nothing was written, and the parameter that fixes
     it -- along with what that parameter will cost.
     """
-    # Only promise a split that would actually be accepted. The cheap bound
-    # first, so a multi-megabyte paste never reaches the splitter.
-    if _min_parts_for(length) > _MAX_SPLIT_PARTS:
-        return _too_long_to_split_message(length, None)
-
+    # Only promise a split that would actually be accepted. Splitting here
+    # purely to quote a part count duplicates the work create_split_comment
+    # does if the caller then retries with overflow="split". That is
+    # deliberate: this is a rejection path, split_comment bounds the input
+    # cheaply before splitting, and telling the agent up front what the remedy
+    # costs is the whole point.
+    try:
+        parts = split_comment(message)
+    except CommentTooLongToSplitError as e:
+        return _too_long_to_split_message(e)
     overage = length - _COMMENT_MAX_LENGTH
-    # Splitting here purely to quote a part count duplicates the work
-    # _post_split_comment does if the caller then retries with overflow="split".
-    # That is deliberate: this is a rejection path, the input is bounded to
-    # _MAX_SPLIT_PARTS * _COMMENT_MAX_LENGTH by the check above, and telling the
-    # agent up front what the remedy costs is the whole point. Don't try to
-    # thread a cached result through -- the two calls are far apart and the
-    # coupling would cost more than the split.
-    parts = split_message(message, max_length=_COMMENT_MAX_LENGTH)
-    if len(parts) > _MAX_SPLIT_PARTS:
-        return _too_long_to_split_message(length, len(parts))
     return (
         f"Comment message is {length} characters; Nextcloud Deck's limit is "
         f"{_COMMENT_MAX_LENGTH} (measured after trimming whitespace, counting "
@@ -306,28 +328,22 @@ def _comment_http_error(
     return MCPError(code=-32603, message=reason)
 
 
-def _partial_split_error(
-    e: HTTPStatusError | RequestError,
-    *,
-    card_id: int,
-    posted: list[DeckComment],
-    failed_part: int,
-    total_parts: int,
-) -> MCPError:
+def _partial_split_error(error: PartialSplitCommentError) -> MCPError:
     """Report a split that died partway through.
 
-    No rollback is attempted, deliberately. Deleting the parts already posted
-    is itself a write that can 403 or time out, and a half-deleted thread is
-    harder to reason about than a clearly-labelled partial one -- it would also
-    destroy content a human may already have read. Deck has no transactional
-    multi-comment endpoint, so atomicity was never on the table; the honest
-    move is to say exactly what exists.
+    The client attempts no rollback (see PartialSplitCommentError): a
+    half-deleted thread is harder to reason about than a clearly-labelled
+    partial one, so the honest move is to say exactly what exists.
 
     The bracketed tail is a machine-readable summary for agents that
     pattern-match; the prose ahead of it carries the same facts for those that
     do not.
     """
-    posted_ids = [comment.id for comment in posted]
+    card_id = error.card_id
+    failed_part = error.failed_part
+    total_parts = error.total_parts
+    posted_ids = [comment.id for comment in error.posted]
+    e = error.__cause__
     detail = _ocs_error_message(e) if isinstance(e, HTTPStatusError) else str(e)
     reason = detail or str(e)
 
@@ -369,46 +385,16 @@ def _partial_split_error(
 async def _post_split_comment(
     client: NextcloudClient, card_id: int, message: str, parent_id: int | None
 ) -> CardCommentResponse:
-    """Post an over-length message as a numbered thread.
-
-    Everything checkable without writing is checked first, so a message that
-    cannot be posted never leaves a partial thread behind.
-    """
+    """Post an over-length message as a numbered thread (see create_split_comment)."""
     _validate_comment_message_not_blank(message)
-    length = measured_length(message)
-    # Cheap bound first, so an enormous paste is rejected without running the
-    # splitter over it.
-    if _min_parts_for(length) > _MAX_SPLIT_PARTS:
-        raise ToolError(_too_long_to_split_message(length, None))
-
-    parts = split_message(message, max_length=_COMMENT_MAX_LENGTH)
-    if len(parts) > _MAX_SPLIT_PARTS:
-        raise ToolError(_too_long_to_split_message(length, len(parts)))
-
-    posted: list[DeckComment] = []
-    for index, part in enumerate(parts, 1):
-        # Parts 2..N hang off part 1 so the card renders one thread rather than
-        # N unrelated comments.
-        reply_to = parent_id if index == 1 else posted[0].id
-        try:
-            posted.append(
-                await client.deck.create_comment(card_id, part, parent_id=reply_to)
-            )
-        except (HTTPStatusError, RequestError) as e:
-            raise _partial_split_error(
-                e,
-                card_id=card_id,
-                posted=posted,
-                failed_part=index,
-                total_parts=len(parts),
-            ) from e
-
-    logger.info(
-        "Split a %d-character comment into %d parts on card %s",
-        measured_length(message),
-        len(posted),
-        card_id,
-    )
+    try:
+        posted = await client.deck.create_split_comment(
+            card_id, message, parent_id=parent_id
+        )
+    except CommentTooLongToSplitError as e:
+        raise ToolError(_too_long_to_split_message(e)) from e
+    except PartialSplitCommentError as e:
+        raise _partial_split_error(e) from e
     return CardCommentResponse(comment=posted[0], parts=posted, part_count=len(posted))
 
 
@@ -488,6 +474,18 @@ def _filter_cards(
     return cards
 
 
+def _summarize_board(board: DeckBoard) -> DeckBoardSummary:
+    """Project a full DeckBoard down to its compact DeckBoardSummary."""
+    return DeckBoardSummary(
+        id=board.id,
+        title=board.title,
+        color=board.color,
+        archived=board.archived,
+        deletedAt=board.deletedAt,
+        url=board.url,
+    )
+
+
 def _summarize_card(card: DeckCard, description_preview_length: int) -> DeckCardSummary:
     """Project a full DeckCard down to its compact DeckCardSummary."""
     description = card.description or ""
@@ -506,11 +504,14 @@ def _summarize_card(card: DeckCard, description_preview_length: int) -> DeckCard
         stackId=card.stackId,
         archived=card.archived,
         duedate=card.duedate,
+        startdate=card.startdate,
         done=card.done,
+        color=card.color,
         labels=[lbl.title for lbl in (card.labels or [])],
         assignedUsers=assignees,
         attachmentCount=card.attachmentCount,
         commentsUnread=card.commentsUnread,
+        commentsCount=card.commentsCount,
         hasDescription=has_description,
         descriptionPreview=preview,
     )
@@ -690,11 +691,34 @@ async def _resolve_note_attach_path(client, note_id: int) -> str:
 @require_scopes("deck.read")
 @with_links
 @instrument_tool
-async def deck_get_boards(ctx: Context) -> ListBoardsResponse:
-    """Get all Nextcloud Deck boards"""
+async def deck_get_boards(
+    ctx: Context, detail: DetailLevel = "summary"
+) -> ListBoardsResponse:
+    """Get all Nextcloud Deck boards.
+
+    Boards are returned as compact summaries by default to keep the response
+    small: each row carries the board's id, title, color, archived flag,
+    deletedAt and deep link. The list includes archived boards
+    (``archived: true``) and boards that were deleted but not yet purged
+    (a non-zero ``deletedAt``, where 0 means not deleted), so check both
+    before picking a board to work on. A deleted board can be restored with
+    deck_undo_delete_board.
+
+    For more about one board: deck_get_board returns its ACL, users and
+    permissions, deck_get_labels returns its labels, and
+    deck_get_board_overview shows the board's state (stacks and cards).
+
+    Args:
+        detail: "summary" (default) returns compact board rows. "full"
+            returns the complete board objects (the old behavior), with
+            owner, ACL, permissions, users and settings.
+    """
     client = await get_client(ctx)
     boards = await client.deck.get_boards()
-    return ListBoardsResponse(boards=boards, total=len(boards))
+    if detail == "full":
+        return ListBoardsResponse(boards=list(boards), total=len(boards))
+    summaries = [_summarize_board(b) for b in boards]
+    return ListBoardsResponse(boards=list(summaries), total=len(summaries))
 
 
 @require_scopes("deck.read")
@@ -1173,6 +1197,84 @@ async def deck_create_board(
 
 @require_scopes("deck.write")
 @instrument_tool
+async def deck_update_board(
+    ctx: Context,
+    board_id: int,
+    title: str | None = None,
+    color: str | None = None,
+    archived: bool | None = None,
+) -> UpdateBoardResponse:
+    """Rename, recolour, archive or unarchive a Nextcloud Deck board.
+
+    Omitted fields keep their current values. ``archived=True`` archives the
+    board and ``archived=False`` unarchives it. At least one field must be
+    given, otherwise an error is returned and no request is sent.
+
+    Args:
+        board_id: The ID of the board
+        title: New title for the board
+        color: New hexadecimal color for the board (e.g. FF0000)
+        archived: True to archive the board, False to unarchive it
+    """
+    if title is None and color is None and archived is None:
+        raise ToolError("Provide at least one of title, color or archived")
+    client = await get_client(ctx)
+    await client.deck.update_board(board_id, title, color, archived)
+    board = await client.deck.get_board(board_id)
+    return UpdateBoardResponse(
+        success=True,
+        message="Board updated successfully",
+        board_id=board_id,
+        title=board.title,
+        color=board.color,
+        archived=board.archived,
+    )
+
+
+@require_scopes("deck.write")
+# Deck versions before 1.18.6 (and before 1.17.8 / 1.16.9 on the older lines)
+# break file access for every board member when a board whose cards have file
+# attachments is deleted (nextcloud/deck#8433). require_capability takes a
+# single floor, so the fixed 1.16.9 and 1.17.8 releases are hidden as well.
+@require_capability("deck", min_version="1.18.6")
+@instrument_tool
+async def deck_delete_board(ctx: Context, board_id: int) -> BoardOperationResponse:
+    """Delete a Nextcloud Deck board.
+
+    This is a soft delete: deck_undo_delete_board restores the board as long
+    as Deck has not purged it yet (Deck's retention window).
+
+    Args:
+        board_id: The ID of the board
+    """
+    client = await get_client(ctx)
+    await client.deck.delete_board(board_id)
+    return BoardOperationResponse(
+        success=True,
+        message="Board deleted successfully",
+        board_id=board_id,
+    )
+
+
+@require_scopes("deck.write")
+@instrument_tool
+async def deck_undo_delete_board(ctx: Context, board_id: int) -> BoardOperationResponse:
+    """Restore a Nextcloud Deck board deleted with deck_delete_board.
+
+    Args:
+        board_id: The ID of the deleted board
+    """
+    client = await get_client(ctx)
+    await client.deck.undo_delete_board(board_id)
+    return BoardOperationResponse(
+        success=True,
+        message="Board restored successfully",
+        board_id=board_id,
+    )
+
+
+@require_scopes("deck.write")
+@instrument_tool
 async def deck_create_stack(
     ctx: Context, board_id: int, title: str, order: int
 ) -> CreateStackResponse:
@@ -1248,6 +1350,8 @@ async def deck_create_card(
     order: int = 999,
     description: str | None = None,
     duedate: str | None = None,
+    startdate: str | None = None,
+    color: str | None = None,
 ) -> CreateCardResponse:
     """Create a new card in a Nextcloud Deck stack
 
@@ -1259,10 +1363,21 @@ async def deck_create_card(
         order: Order for sorting the cards
         description: Description of the card
         duedate: Due date of the card (ISO-8601 format)
+        startdate: Start date of the card (ISO-8601 format)
+        color: Card color as hex RGB, e.g. "FF0000"
     """
     client = await get_client(ctx)
+    await _require_card_fields_supported(client, startdate, color)
     card = await client.deck.create_card(
-        board_id, stack_id, title, type, order, description, duedate
+        board_id,
+        stack_id,
+        title,
+        type,
+        order,
+        description,
+        duedate,
+        startdate=startdate,
+        color=color,
     )
     return CreateCardResponse(
         id=card.id,
@@ -1287,6 +1402,8 @@ async def deck_update_card(
     duedate: str | None = None,
     archived: bool | None = None,
     done: str | None = None,
+    startdate: str | None = None,
+    color: str | None = None,
 ) -> CardOperationResponse:
     """Update a Nextcloud Deck card
 
@@ -1302,8 +1419,13 @@ async def deck_update_card(
         duedate: New due date for the card (ISO-8601 format)
         archived: Whether the card should be archived
         done: Completion date for the card (ISO-8601 format)
+        startdate: New start date for the card (ISO-8601 format).
+            Pass an empty string to clear it.
+        color: New card color as hex RGB, e.g. "FF0000".
+            Pass an empty string to clear it.
     """
     client = await get_client(ctx)
+    await _require_card_fields_supported(client, startdate, color)
     await client.deck.update_card(
         board_id,
         stack_id,
@@ -1316,6 +1438,8 @@ async def deck_update_card(
         duedate,
         archived,
         done,
+        startdate=startdate,
+        color=color,
     )
     return CardOperationResponse(
         success=True,
@@ -2078,6 +2202,7 @@ def configure_deck_tools(mcp: MCPServer):
 
     # Resources
     @mcp.resource("nc://Deck/boards")
+    @require_scopes("deck.read")
     async def deck_boards_resource():
         """List all Nextcloud Deck boards.
 
@@ -2089,6 +2214,7 @@ def configure_deck_tools(mcp: MCPServer):
         return [board.model_dump() for board in boards]
 
     @mcp.resource("nc://Deck/boards/{board_id}")
+    @require_scopes("deck.read")
     async def deck_board_resource(board_id: int):
         """Get details of a specific Nextcloud Deck board.
 
@@ -2100,6 +2226,7 @@ def configure_deck_tools(mcp: MCPServer):
         return board.model_dump()
 
     @mcp.resource("nc://Deck/boards/{board_id}/stacks")
+    @require_scopes("deck.read")
     async def deck_stacks_resource(board_id: int):
         """List all stacks in a Nextcloud Deck board.
 
@@ -2111,6 +2238,7 @@ def configure_deck_tools(mcp: MCPServer):
         return [stack.model_dump() for stack in stacks]
 
     @mcp.resource("nc://Deck/boards/{board_id}/stacks/{stack_id}")
+    @require_scopes("deck.read")
     async def deck_stack_resource(board_id: int, stack_id: int):
         """Get details of a specific Nextcloud Deck stack.
 
@@ -2122,6 +2250,7 @@ def configure_deck_tools(mcp: MCPServer):
         return stack.model_dump()
 
     @mcp.resource("nc://Deck/boards/{board_id}/stacks/{stack_id}/cards")
+    @require_scopes("deck.read")
     async def deck_cards_resource(board_id: int, stack_id: int):
         """List all cards in a Nextcloud Deck stack.
 
@@ -2135,6 +2264,7 @@ def configure_deck_tools(mcp: MCPServer):
         return []
 
     @mcp.resource("nc://Deck/boards/{board_id}/stacks/{stack_id}/cards/{card_id}")
+    @require_scopes("deck.read")
     async def deck_card_resource(board_id: int, stack_id: int, card_id: int):
         """Get details of a specific Nextcloud Deck card.
 
@@ -2146,6 +2276,7 @@ def configure_deck_tools(mcp: MCPServer):
         return card.model_dump()
 
     @mcp.resource("nc://Deck/boards/{board_id}/labels")
+    @require_scopes("deck.read")
     async def deck_labels_resource(board_id: int):
         """List all labels in a Nextcloud Deck board.
 
@@ -2157,6 +2288,7 @@ def configure_deck_tools(mcp: MCPServer):
         return [label.model_dump() for label in (board.labels or [])]
 
     @mcp.resource("nc://Deck/boards/{board_id}/labels/{label_id}")
+    @require_scopes("deck.read")
     async def deck_label_resource(board_id: int, label_id: int):
         """Get details of a specific Nextcloud Deck label.
 
@@ -2225,6 +2357,23 @@ def configure_deck_tools(mcp: MCPServer):
         title="Create Deck Board",
         annotations=ToolAnnotations(idempotent_hint=False, open_world_hint=True),
     )(deck_create_board)
+
+    mcp.tool(
+        title="Update Deck Board",
+        annotations=ToolAnnotations(idempotent_hint=False, open_world_hint=True),
+    )(deck_update_board)
+
+    mcp.tool(
+        title="Delete Deck Board",
+        annotations=ToolAnnotations(
+            destructive_hint=True, idempotent_hint=True, open_world_hint=True
+        ),
+    )(deck_delete_board)
+
+    mcp.tool(
+        title="Restore Deleted Deck Board",
+        annotations=ToolAnnotations(idempotent_hint=True, open_world_hint=True),
+    )(deck_undo_delete_board)
 
     # Stack Tools
 

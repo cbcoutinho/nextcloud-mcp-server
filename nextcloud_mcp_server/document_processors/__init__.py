@@ -1,41 +1,30 @@
-"""Document processing plugins for extracting text from various file formats."""
+"""Document processing plugins for extracting text from various file formats.
 
-from nextcloud_mcp_server.config import get_settings
+The public names load on first use. Every PDF worker subprocess imports this
+package to reach ``_isolation``, and must not pay for the processors, settings
+and metrics it never uses (Deck #1474).
+"""
 
-from .base import DocumentProcessor, ProcessingResult, ProcessorError
-from .ocr import OcrProcessor
-from .pymupdf import PyMuPDFProcessor
-from .pypdfium2_fast import Pypdfium2FastProcessor
-from .registry import ProcessorRegistry, get_registry
+from importlib import import_module
+from typing import TYPE_CHECKING, Any
 
-# Register processors at module initialization. The tiered PDF pipeline selects
-# by tier (not priority): Pypdfium2FastProcessor is the ``fast`` tier,
-# PyMuPDFProcessor the ``structured`` rollback, and a single OcrProcessor is the
-# ``ocr`` tier — its backend (gateway vs direct Mistral), model (Mistral, surya,
-# …), and sync/batch mode are all chosen from settings. It is reached only when
-# ``document_ocr_enabled`` is set. OCR gets the lowest priority so it's never the
-# non-tiered default for PDFs.
-#
-# This module is imported lazily (first parse), never at app startup, so reading
-# settings here does not drag the parse stack onto the startup path (#877).
-_settings = get_settings()
-_registry = get_registry()
-_registry.register(Pypdfium2FastProcessor(), priority=20)
-_registry.register(
-    PyMuPDFProcessor(
-        extract_images=_settings.pymupdf_extract_images,
-        image_dir=_settings.pymupdf_image_dir,
-    ),
-    priority=10,
-)
-_registry.register(
-    OcrProcessor(
-        name="ocr",
-        tier="ocr",
-        model_setting="document_ocr_model",
-    ),
-    priority=1,
-)
+if TYPE_CHECKING:
+    from ._builtin import (
+        CollaboraProcessor,
+        DocumentProcessor,
+        DocxProcessor,
+        MsgProcessor,
+        OcrProcessor,
+        PptxProcessor,
+        ProcessingResult,
+        ProcessorError,
+        ProcessorRegistry,
+        PyMuPDFProcessor,
+        Pypdfium2FastProcessor,
+        TextProcessor,
+        XlsxProcessor,
+        get_registry,
+    )
 
 __all__ = [
     "DocumentProcessor",
@@ -43,7 +32,21 @@ __all__ = [
     "ProcessorError",
     "ProcessorRegistry",
     "get_registry",
+    "CollaboraProcessor",
+    "DocxProcessor",
+    "MsgProcessor",
+    "PptxProcessor",
+    "TextProcessor",
+    "XlsxProcessor",
     "PyMuPDFProcessor",
     "Pypdfium2FastProcessor",
     "OcrProcessor",
 ]
+
+
+def __getattr__(name: str) -> Any:
+    # AttributeError for anything else: ``from package import submodule`` relies
+    # on it to fall back to importing the submodule.
+    if name not in __all__:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    return getattr(import_module("._builtin", __name__), name)

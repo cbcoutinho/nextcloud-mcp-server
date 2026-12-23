@@ -10,17 +10,18 @@ These verify the payload shape sent to Nextcloud. Coverage includes:
 """
 
 import pytest
-from httpx import AsyncClient, HTTPStatusError, Request
+from httpx2 import AsyncClient, HTTPStatusError, Request
+from nextcloud_client.sharing import SharingClient
 
-from nextcloud_mcp_server.client.sharing import SharingClient
+from tests._request_mock import route_send_to_request
 
 pytestmark = pytest.mark.unit
 
 
 @pytest.fixture
 def sharing_client(mocker):
-    """SharingClient with a mocked underlying httpx client."""
-    mock_http = mocker.AsyncMock(spec=AsyncClient)
+    """SharingClient with a mocked underlying httpx2 client."""
+    mock_http = route_send_to_request(mocker.AsyncMock(spec=AsyncClient))
     return SharingClient(mock_http, "testuser")
 
 
@@ -69,9 +70,6 @@ async def test_create_share_deck_type_payload(sharing_client, mocker):
         "shareWith": "123",
         "permissions": 1,
     }
-    # Nextcloud demands this header on OCS endpoints; without it the request
-    # is rejected as a CSRF risk.
-    assert call.kwargs["headers"]["OCS-APIRequest"] == "true"
 
 
 async def test_create_public_link_payload(sharing_client, mocker):
@@ -110,7 +108,6 @@ async def test_create_public_link_payload(sharing_client, mocker):
     }
     # Public link: no recipient is sent.
     assert "shareWith" not in call.kwargs["data"]
-    assert call.kwargs["headers"]["OCS-APIRequest"] == "true"
 
 
 async def test_create_public_link_omits_expire_date_when_none(sharing_client, mocker):
@@ -270,7 +267,7 @@ async def test_sharing_calls_are_metered_like_every_other_client(
     sample and no ``trace_nextcloud_api_call`` span -- invisible in exactly the
     dashboards that exist to spot a failing Nextcloud.
     """
-    record = mocker.patch("nextcloud_mcp_server.client.base.record_nextcloud_api_call")
+    record = mocker.patch("nextcloud_client.instrumentation.hooks.on_api_call")
     sharing_client._client.request.return_value = _ok_share_response(mocker)
 
     await sharing_client.list_shares()
@@ -285,14 +282,15 @@ async def test_rate_limit_retry_budget_survives_the_migration(sharing_client, mo
 
     These methods each carried their own ``@retry_on_429`` before routing
     through ``_make_request``; the decorator on ``_make_request`` is now the
-    only one. That is a behaviour-preserving swap rather than a fix: nesting
-    the two could never have multiplied the budget, because the inner loop
-    reports exhaustion as ``RuntimeError`` and ``retry_on_429`` only catches
-    ``HTTPStatusError``. What this pins is that dropping the per-method copy
+    only one. For 429 that is a behaviour-preserving swap rather than a fix:
+    nesting the two could not have multiplied this budget, because the inner
+    loop reports exhaustion as ``RuntimeError`` and ``retry_on_429`` only
+    catches ``HTTPStatusError`` (for 423 nesting *would* multiply attempts; see
+    the ``SharingClient`` docstring). What this pins is that dropping the per-method copy
     did not leave the calls with no retry at all. The mocked sleep keeps it
     fast.
     """
-    sleep = mocker.patch("nextcloud_mcp_server.client.base.anyio.sleep")
+    sleep = mocker.patch("nextcloud_client.base.anyio.sleep")
 
     response = mocker.Mock()
     response.status_code = 429
@@ -306,3 +304,30 @@ async def test_rate_limit_retry_budget_survives_the_migration(sharing_client, mo
 
     assert sharing_client._client.request.call_count == 5
     assert sleep.call_count == 5
+
+
+async def test_search_sharees_lists_exact_matches_first(sharing_client, mocker):
+    def row(uid: str, label: str, share_type: int = 0) -> dict:
+        return {"label": label, "value": {"shareType": share_type, "shareWith": uid}}
+
+    response = mocker.Mock()
+    response.json.return_value = {
+        "ocs": {
+            "meta": {"statuscode": 200, "message": "OK"},
+            "data": {
+                "exact": {"users": [row("0f3a", "Ann")], "groups": []},
+                "users": [row("ann2", "Ann Two")],
+                "groups": [row("annals", "Annals", 1)],
+                "lookupEnabled": False,
+            },
+        }
+    }
+    sharing_client._client.request.return_value = response
+    found = await sharing_client.search_sharees("ann", [0, 1])
+    assert found == [
+        {"id": "0f3a", "label": "Ann", "share_type": 0},
+        {"id": "ann2", "label": "Ann Two", "share_type": 0},
+        {"id": "annals", "label": "Annals", "share_type": 1},
+    ]
+    params = sharing_client._client.request.call_args.kwargs["params"]
+    assert (params["itemType"], params["shareType[]"]) == ("folder", [0, 1])

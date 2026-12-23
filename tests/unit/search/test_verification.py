@@ -4,12 +4,16 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import anyio
-import httpx
+import httpx2
 import pytest
-from httpx import HTTPStatusError
+from httpx2 import HTTPStatusError
+from qdrant_client.models import ScoredPoint
 
-from nextcloud_mcp_server.search import verification
-from nextcloud_mcp_server.search.algorithms import SearchResult
+from nextcloud_mcp_server.search import exact, verification
+from nextcloud_mcp_server.search.algorithms import (
+    SearchResult,
+    build_search_result_from_point,
+)
 from nextcloud_mcp_server.search.verification import (
     _verify_deck_cards,
     _verify_files,
@@ -21,6 +25,20 @@ from nextcloud_mcp_server.search.verification import (
 )
 from nextcloud_mcp_server.vector.mail_content import MAIL_SCAN_MAX_PER_MAILBOX
 from nextcloud_mcp_server.vector.scanner import INDEXED_DOC_TYPES
+from tests.unit._collectives_policy_fakes import (
+    COLLECTIVE_PATH,
+    HOLIDAY_PLAN,
+    NO_AI_TAG,
+    ONBOARDING,
+    PROJECTS_README,
+    ROADMAP,
+    holiday_plan,
+    install_collectives,
+    not_found,
+    onboarding,
+    projects,
+    set_tag_settings,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -37,6 +55,8 @@ def _make_result(
     chunk_index: int = 0,
     score: float = 0.9,
     metadata: dict | None = None,
+    user_id: str | None = None,
+    owner_id: str | None = None,
 ) -> SearchResult:
     # Mirror the producer-side stringification (scanner writes str(note["id"])
     # etc. into Qdrant payloads). Tests pass int literals for readability;
@@ -49,13 +69,23 @@ def _make_result(
         score=score,
         chunk_index=chunk_index,
         metadata=metadata,
+        user_id=user_id,
+        owner_id=owner_id,
     )
 
 
 def _http_error(status_code: int) -> HTTPStatusError:
-    request = httpx.Request("GET", "http://test.local/x")
-    response = httpx.Response(status_code=status_code, request=request)
+    request = httpx2.Request("GET", "http://test.local/x")
+    response = httpx2.Response(status_code=status_code, request=request)
     return HTTPStatusError(f"{status_code}", request=request, response=response)
+
+
+def _notes_only_client(notes_client, *, shared_ids=()) -> SimpleNamespace:
+    """A client whose Files tree holds only ``shared_ids`` (none by default)."""
+    webdav = SimpleNamespace(
+        file_accessible_by_id=AsyncMock(side_effect=lambda i: i in shared_ids)
+    )
+    return SimpleNamespace(notes=notes_client, webdav=webdav, username="alice")
 
 
 # ---------------------------------------------------------------------------
@@ -84,7 +114,7 @@ async def test_verify_notes_200_keeps_all(mocker):
     notes_client = SimpleNamespace(
         get_note=mocker.AsyncMock(return_value={"id": 1, "content": "x"})
     )
-    client = SimpleNamespace(notes=notes_client, username="alice")
+    client = _notes_only_client(notes_client)
 
     result = await _verify_notes(
         client, [_make_result(1), _make_result(2), _make_result(3)], _sem()
@@ -99,7 +129,7 @@ async def test_verify_notes_404_drops(mocker):
     notes_client = SimpleNamespace(
         get_note=mocker.AsyncMock(side_effect=_http_error(404))
     )
-    client = SimpleNamespace(notes=notes_client, username="alice")
+    client = _notes_only_client(notes_client)
 
     result = await _verify_notes(client, [_make_result(42)], _sem())
 
@@ -107,15 +137,46 @@ async def test_verify_notes_404_drops(mocker):
 
 
 @pytest.mark.unit
+async def test_verify_notes_404_kept_when_shared_outside_notes_folder(mocker):
+    """A note shared with the user but mounted outside their Notes folder (e.g.
+    under /Deck) 404s in the Notes API yet is readable via Files (#1667)."""
+    notes_client = SimpleNamespace(
+        get_note=mocker.AsyncMock(side_effect=_http_error(404))
+    )
+    client = _notes_only_client(notes_client, shared_ids={42})
+
+    result = await _verify_notes(client, [_make_result(42), _make_result(7)], _sem())
+
+    assert result == {"42"}
+
+
+@pytest.mark.unit
+async def test_verify_notes_404_files_check_error_keeps(mocker):
+    """A failing Files check fails open, like every other transient error."""
+    notes_client = SimpleNamespace(
+        get_note=mocker.AsyncMock(side_effect=_http_error(404))
+    )
+    client = _notes_only_client(notes_client)
+    client.webdav.file_accessible_by_id.side_effect = _http_error(503)
+
+    result = await _verify_notes(client, [_make_result(42)], _sem())
+
+    assert result == {"42"}
+
+
+@pytest.mark.unit
 async def test_verify_notes_403_drops(mocker):
     notes_client = SimpleNamespace(
         get_note=mocker.AsyncMock(side_effect=_http_error(403))
     )
-    client = SimpleNamespace(notes=notes_client, username="alice")
+    # Reachable via Files, yet dropped: only a 404 triggers the shared-note
+    # fallback, matching nc_notes_get_note.
+    client = _notes_only_client(notes_client, shared_ids={42})
 
     result = await _verify_notes(client, [_make_result(42)], _sem())
 
     assert result == set()
+    client.webdav.file_accessible_by_id.assert_not_awaited()
 
 
 @pytest.mark.unit
@@ -124,7 +185,7 @@ async def test_verify_notes_transient_5xx_keeps(mocker):
     notes_client = SimpleNamespace(
         get_note=mocker.AsyncMock(side_effect=_http_error(503))
     )
-    client = SimpleNamespace(notes=notes_client, username="alice")
+    client = _notes_only_client(notes_client)
 
     result = await _verify_notes(client, [_make_result(42)], _sem())
 
@@ -142,7 +203,7 @@ async def test_verify_notes_429_keeps_as_transient(mocker):
     notes_client = SimpleNamespace(
         get_note=mocker.AsyncMock(side_effect=_http_error(429))
     )
-    client = SimpleNamespace(notes=notes_client, username="alice")
+    client = _notes_only_client(notes_client)
 
     result = await _verify_notes(client, [_make_result(42)], _sem())
 
@@ -154,7 +215,7 @@ async def test_verify_notes_unexpected_exception_keeps(mocker):
     notes_client = SimpleNamespace(
         get_note=mocker.AsyncMock(side_effect=RuntimeError("boom"))
     )
-    client = SimpleNamespace(notes=notes_client, username="alice")
+    client = _notes_only_client(notes_client)
 
     result = await _verify_notes(client, [_make_result(7)], _sem())
 
@@ -171,7 +232,7 @@ async def test_verify_notes_non_numeric_id_keeps(mocker):
     notes_client = SimpleNamespace(
         get_note=mocker.AsyncMock(side_effect=AssertionError("must not be called"))
     )
-    client = SimpleNamespace(notes=notes_client, username="alice")
+    client = _notes_only_client(notes_client)
 
     result = await _verify_notes(client, [_make_result("not-a-number")], _sem())
 
@@ -193,7 +254,7 @@ async def test_verify_notes_mixed_outcomes(mocker):
         raise AssertionError(f"unexpected id {note_id}")
 
     notes_client = SimpleNamespace(get_note=mocker.AsyncMock(side_effect=side_effect))
-    client = SimpleNamespace(notes=notes_client, username="alice")
+    client = _notes_only_client(notes_client)
 
     result = await _verify_notes(
         client, [_make_result(1), _make_result(2), _make_result(3)], _sem()
@@ -215,7 +276,7 @@ async def test_verify_notes_string_doc_id_matches_production(mocker):
     notes_client = SimpleNamespace(
         get_note=mocker.AsyncMock(return_value={"id": 42, "content": "x"})
     )
-    client = SimpleNamespace(notes=notes_client, username="alice")
+    client = _notes_only_client(notes_client)
 
     result = await _verify_notes(client, [_make_result("42", doc_type="note")], _sem())
 
@@ -482,7 +543,7 @@ async def test_verify_news_items_unexpected_exception_keeps_all(mocker):
     """A non-HTTP exception from get_items must keep all results (fail open).
 
     Covers the catch-all ``except Exception`` branch that exists so a bug
-    in the News client (or an httpx connection error) cannot silently shrink
+    in the News client (or an httpx2 connection error) cannot silently shrink
     the result set.
     """
     news_client = SimpleNamespace(
@@ -594,41 +655,67 @@ def _patch_excluded(mocker, paths: set[str] | None = None, *, side_effect=None):
     )
 
 
-def _file_client(mocker, *, tagged=None, find_side_effect=None, username="alice"):
-    """Build a client whose find_files_by_tag returns the given tagged files."""
+def _tagged_file(file_id, path, content_type="application/pdf"):
+    """A directly-tagged file row, as get_files_by_tag returns it."""
+    return {"id": file_id, "path": path, "content_type": content_type}
+
+
+def _tagged_folder(path):
+    return {"id": 1, "path": path, "is_directory": True, "content_type": ""}
+
+
+def _tree_row(file_id, path, content_type="application/pdf"):
+    """A find_files_by_ids row: user-relative path, no leading slash."""
+    return {"file_id": file_id, "path": path, "content_type": content_type}
+
+
+def _file_client(
+    mocker,
+    *,
+    tagged=None,
+    in_tree=None,
+    find_side_effect=None,
+    username="alice",
+):
+    """A client whose tag REPORT returns ``tagged`` (for every index tag) and
+    whose SEARCH-by-fileid returns ``in_tree``."""
     if find_side_effect is not None:
-        find = mocker.AsyncMock(side_effect=find_side_effect)
+        by_tag = mocker.AsyncMock(side_effect=find_side_effect)
     else:
-        find = mocker.AsyncMock(return_value=tagged if tagged is not None else [])
+        by_tag = mocker.AsyncMock(return_value=tagged if tagged is not None else [])
     return SimpleNamespace(
-        find_files_by_tag=find,
-        webdav=SimpleNamespace(),
+        webdav=SimpleNamespace(
+            get_tag_by_name=mocker.AsyncMock(
+                side_effect=lambda name: {"id": 9, "name": name}
+            ),
+            get_files_by_tag=by_tag,
+            find_files_by_ids=mocker.AsyncMock(return_value=in_tree or []),
+        ),
         username=username,
     )
 
 
 @pytest.mark.unit
 async def test_verify_files_tagged_is_kept(mocker):
-    """A file currently carrying an index tag is kept, and the tagged set is
-    fetched with one batch call per tag (not one per result). Both tags are
-    queried by default (keyword-index is on by default)."""
+    """A directly-tagged file is kept from the tag REPORT alone: no per-result
+    lookup. Both index tags are queried (keyword-index is on by default)."""
     _patch_excluded(mocker)
-    client = _file_client(mocker, tagged=[{"id": 100, "path": "/Documents/foo.pdf"}])
+    client = _file_client(mocker, tagged=[_tagged_file(100, "/Documents/foo.pdf")])
 
     result = await _verify_files(client, [_make_result(100, doc_type="file")], _sem())
 
     assert result == {"100"}
-    client.find_files_by_tag.assert_any_await(
-        "vector-index", mime_type_filter="application/pdf"
-    )
+    names = [c.args[0] for c in client.webdav.get_tag_by_name.await_args_list]
+    assert names == ["vector-index", "keyword-index"]
+    client.webdav.find_files_by_ids.assert_not_awaited()
 
 
 @pytest.mark.unit
 async def test_verify_files_untagged_drops(mocker):
-    """A file removed from the vector-index tag (absent from the tagged set) is
-    dropped even though it may still exist and be readable by the user."""
+    """A file removed from the index tags is dropped even though it may still
+    exist and be readable by the user."""
     _patch_excluded(mocker)
-    client = _file_client(mocker, tagged=[{"id": 100, "path": "/Documents/foo.pdf"}])
+    client = _file_client(mocker, tagged=[_tagged_file(100, "/Documents/foo.pdf")])
 
     result = await _verify_files(
         client,
@@ -641,8 +728,70 @@ async def test_verify_files_untagged_drops(mocker):
 
 
 @pytest.mark.unit
+async def test_verify_files_under_tagged_folder_is_kept(mocker):
+    """A file inheriting the tag from an ancestor folder is kept, found by one
+    batched SEARCH-by-fileid over just the results — never a folder walk."""
+    _patch_excluded(mocker)
+    client = _file_client(
+        mocker,
+        tagged=[_tagged_folder("/Cases")],
+        in_tree=[
+            _tree_row(300, "Cases/2026/a.pdf"),
+            _tree_row(400, "Elsewhere/b.pdf"),  # in the tree, not under a tag
+            _tree_row(500, "Cases/c.mp4", content_type="video/mp4"),
+        ],
+    )
+
+    result = await _verify_files(
+        client,
+        [_make_result(i, doc_type="file") for i in (300, 400, 500, 600)],
+        _sem(),
+    )
+
+    # 400: not under a tagged folder; 500: not an indexable type; 600: not in
+    # the user's tree (deleted/unshared).
+    assert result == {"300"}
+    client.webdav.find_files_by_ids.assert_awaited_once_with([300, 400, 500, 600])
+
+
+@pytest.mark.unit
+async def test_verify_files_row_without_fileid_is_skipped(mocker):
+    """A SEARCH row missing its fileid is skipped, not a KeyError that would
+    fail the whole page open: the other rows are still verified."""
+    _patch_excluded(mocker)
+    client = _file_client(
+        mocker,
+        tagged=[_tagged_folder("/Cases")],
+        in_tree=[{"path": "Cases/x.pdf", "content_type": "application/pdf"}],
+    )
+
+    result = await _verify_files(
+        client,
+        [_make_result(300, doc_type="file"), _make_result(400, doc_type="file")],
+        _sem(),
+    )
+
+    assert result == set()
+
+
+@pytest.mark.unit
+async def test_verify_files_folder_prefix_is_not_a_match(mocker):
+    """`Cases` being tagged must not cover a sibling `Cases-old`."""
+    _patch_excluded(mocker)
+    client = _file_client(
+        mocker,
+        tagged=[_tagged_folder("/Cases")],
+        in_tree=[_tree_row(300, "Cases-old/a.pdf")],
+    )
+
+    result = await _verify_files(client, [_make_result(300, doc_type="file")], _sem())
+
+    assert result == set()
+
+
+@pytest.mark.unit
 async def test_verify_files_deleted_drops(mocker):
-    """A deleted file is absent from the tagged set → dropped (caller evicts)."""
+    """A deleted file is in no tag listing → dropped (caller evicts)."""
     _patch_excluded(mocker)
     client = _file_client(mocker, tagged=[])
 
@@ -652,11 +801,10 @@ async def test_verify_files_deleted_drops(mocker):
 
 
 @pytest.mark.unit
-async def test_verify_files_empty_tag_set_skips_exclusion_lookup(mocker):
-    """When the tag REPORT returns no files, the EXCLUDED_TAGS lookup is skipped
-    entirely: an empty tagged set drops every valid-id result regardless of
-    exclusions, so the lookup's 2xN WebDAV fan-out is wasted work. Malformed
-    doc_ids are still kept (fail-open), exactly as on the non-empty path."""
+async def test_verify_files_nothing_visible_skips_lookups(mocker):
+    """With no tagged folders there is nothing to inherit, so no SEARCH; and
+    with nothing visible the EXCLUDED_TAGS fan-out cannot change the outcome,
+    so it is skipped. Malformed doc_ids are still kept (fail-open)."""
     excluded = _patch_excluded(mocker, {"Secret"})
     client = _file_client(mocker, tagged=[])
 
@@ -669,33 +817,71 @@ async def test_verify_files_empty_tag_set_skips_exclusion_lookup(mocker):
         _sem(),
     )
 
-    # Valid id absent from the (empty) tagged set → dropped; malformed id kept.
     assert result == {"not-a-file-id"}
-    # The optimization: no exclusion fan-out when there is nothing to filter.
+    client.webdav.find_files_by_ids.assert_not_awaited()
     excluded.assert_not_awaited()
 
 
 @pytest.mark.unit
 async def test_verify_files_excluded_path_drops(mocker):
-    """A tagged file under an EXCLUDED_TAGS folder must not surface — exclusion
-    wins, parity with the scanner's defense-in-depth filter."""
+    """A tagged file under an EXCLUDED_TAGS folder must not surface — whether
+    tagged directly or through a folder. Exclusion wins, parity with the
+    scanner's defense-in-depth filter."""
     # get_excluded_file_paths returns slash-stripped (normalised) paths.
     _patch_excluded(mocker, {"Secret"})
     client = _file_client(
         mocker,
         tagged=[
-            {"id": 100, "path": "/Documents/foo.pdf"},
-            {"id": 200, "path": "/Secret/bar.pdf"},
+            _tagged_file(100, "/Documents/foo.pdf"),
+            _tagged_file(200, "/Secret/bar.pdf"),
+            _tagged_folder("/Secret"),
         ],
+        in_tree=[_tree_row(300, "Secret/baz.pdf")],
     )
 
     result = await _verify_files(
         client,
-        [_make_result(100, doc_type="file"), _make_result(200, doc_type="file")],
+        [_make_result(i, doc_type="file") for i in (100, 200, 300)],
         _sem(),
     )
 
     assert result == {"100"}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("tagged", ["directly", "through a folder"])
+@pytest.mark.parametrize(
+    "paths", [("Docs/a.pdf", "hr/a.pdf"), ("hr/a.pdf", "Docs/a.pdf")]
+)
+async def test_verify_files_any_excluded_path_drops(mocker, tagged, paths):
+    """A file mounted at two paths is dropped when either is excluded."""
+    _patch_excluded(mocker, {"hr"})
+    item = (
+        _tagged_file(100, "/Docs/a.pdf")
+        if tagged == "directly"
+        else _tagged_folder("/Docs")
+    )
+    client = _file_client(
+        mocker, tagged=[item], in_tree=[_tree_row(100, p) for p in paths]
+    )
+
+    assert (
+        await _verify_files(client, [_make_result(100, doc_type="file")], _sem())
+        == set()
+    )
+
+
+@pytest.mark.unit
+async def test_verify_files_path_lookup_failure_keeps_the_known_exclusion(mocker):
+    _patch_excluded(mocker, {"hr"})
+    client = _file_client(
+        mocker,
+        tagged=[_tagged_file(100, "/hr/a.pdf"), _tagged_file(200, "/Docs/b.pdf")],
+    )
+    client.webdav.find_files_by_ids.side_effect = RuntimeError("down")
+
+    results = [_make_result(i, doc_type="file") for i in (100, 200)]
+    assert await _verify_files(client, results, _sem()) == {"200"}
 
 
 @pytest.mark.unit
@@ -728,11 +914,27 @@ async def test_verify_files_tag_fetch_failure_keeps_all(mocker):
 
 
 @pytest.mark.unit
+async def test_verify_files_id_lookup_failure_keeps_all(mocker):
+    """A failed SEARCH-by-fileid is a blip, not a denial: keep everything."""
+    _patch_excluded(mocker)
+    client = _file_client(mocker, tagged=[_tagged_folder("/Cases")])
+    client.webdav.find_files_by_ids.side_effect = _http_error(503)
+
+    result = await _verify_files(
+        client,
+        [_make_result(7, doc_type="file"), _make_result(8, doc_type="file")],
+        _sem(),
+    )
+
+    assert result == {"7", "8"}
+
+
+@pytest.mark.unit
 async def test_verify_files_exclusion_lookup_failure_proceeds(mocker):
     """If the EXCLUDED_TAGS lookup fails, proceed without the exclusion filter
     rather than dropping legitimate tagged hits."""
     _patch_excluded(mocker, side_effect=RuntimeError("ocs down"))
-    client = _file_client(mocker, tagged=[{"id": 100, "path": "/Documents/foo.pdf"}])
+    client = _file_client(mocker, tagged=[_tagged_file(100, "/Documents/foo.pdf")])
 
     result = await _verify_files(client, [_make_result(100, doc_type="file")], _sem())
 
@@ -741,8 +943,8 @@ async def test_verify_files_exclusion_lookup_failure_proceeds(mocker):
 
 @pytest.mark.unit
 async def test_verify_files_non_numeric_id_keeps(mocker):
-    """A malformed (non-numeric) doc_id cannot be matched against the numeric
-    tag REPORT, so it is kept (defense-in-depth, false-positive preferred)."""
+    """A malformed (non-numeric) doc_id cannot be looked up by fileid, so it is
+    kept (defense-in-depth, false-positive preferred)."""
     _patch_excluded(mocker)
     client = _file_client(mocker, tagged=[])
 
@@ -751,6 +953,158 @@ async def test_verify_files_non_numeric_id_keeps(mocker):
     )
 
     assert result == {"not-a-file-id"}
+
+
+# ---------------------------------------------------------------------------
+# File verifier: Collectives tags (EXCLUDED_TAGS / ALLOWED_TAGS)
+# ---------------------------------------------------------------------------
+
+
+def _collectives_file_client(mocker, files: dict[int, str]):
+    """A file client on which each of *files* ({id: path}) is index-tagged."""
+    return _file_client(
+        mocker, tagged=[_tagged_file(i, f"/{p}") for i, p in files.items()]
+    )
+
+
+@pytest.mark.unit
+async def test_verify_files_drops_a_page_with_an_excluded_collectives_tag(mocker):
+    """EXCLUDED_TAGS only: the file of a leaf page whose Collectives tags carry
+    an excluded name is dropped and evicted; an untagged sibling page stays."""
+    set_tag_settings(mocker, excluded="no-ai")
+    _patch_excluded(mocker)
+    install_collectives(mocker, [onboarding([NO_AI_TAG]), holiday_plan([])])
+    evict = mocker.patch.object(verification, "delete_document_points", AsyncMock())
+    client = _collectives_file_client(mocker, {100: ONBOARDING, 200: HOLIDAY_PLAN})
+
+    kept, dropped = await verify_search_results(
+        client,
+        [_make_result(100, doc_type="file"), _make_result(200, doc_type="file")],
+    )
+
+    assert [r.id for r in kept] == ["200"]
+    assert dropped == 1
+    evict.assert_awaited_once_with("100", "file", "alice")
+
+
+@pytest.mark.unit
+async def test_verify_files_drops_a_subpage_of_an_excluded_page_folder(mocker):
+    """A page with subpages (``<Page>/Readme.md``) covers its folder, so a
+    subpage's file under ``<Page>/`` is dropped too."""
+    set_tag_settings(mocker, excluded="no-ai")
+    _patch_excluded(mocker)
+    install_collectives(mocker, [projects([NO_AI_TAG]), holiday_plan([])])
+    client = _collectives_file_client(
+        mocker, {100: ROADMAP, 101: PROJECTS_README, 200: HOLIDAY_PLAN}
+    )
+
+    result = await _verify_files(
+        client, [_make_result(i, doc_type="file") for i in (100, 101, 200)], _sem()
+    )
+
+    assert result == {"200"}
+
+
+@pytest.mark.unit
+async def test_verify_files_allowlist_withholds_collectives_page_without_eviction(
+    mocker,
+):
+    """ALLOWED_TAGS set: a file of a page with an excluded Collectives tag is
+    withheld by the allowlist check, not evicted, and the collectives are
+    listed once for the whole search."""
+    set_tag_settings(mocker, excluded="no-ai", allowed="ai-ok")
+    collectives = install_collectives(
+        mocker, [onboarding([NO_AI_TAG]), holiday_plan([])]
+    )
+    evict = mocker.patch.object(verification, "delete_document_points", AsyncMock())
+    tags = {"vector-index": 1, "keyword-index": 2, "ai-ok": 3}
+    files_by_tag = {
+        1: [_tagged_file(100, f"/{ONBOARDING}"), _tagged_file(200, f"/{HOLIDAY_PLAN}")],
+        2: [],
+        # The system tag allows the whole collective folder.
+        3: [{"id": 5, "path": f"/{COLLECTIVE_PATH}", "is_directory": True}],
+    }
+    client = SimpleNamespace(
+        webdav=SimpleNamespace(
+            get_tag_by_name=AsyncMock(
+                side_effect=lambda name: (
+                    {"id": tags[name], "name": name} if name in tags else None
+                )
+            ),
+            get_files_by_tag=AsyncMock(side_effect=lambda tag_id: files_by_tag[tag_id]),
+            find_files_by_ids=AsyncMock(
+                return_value=[_tree_row(100, ONBOARDING), _tree_row(200, HOLIDAY_PLAN)]
+            ),
+        ),
+        username="alice",
+    )
+
+    kept, dropped = await verify_search_results(
+        client,
+        [_make_result(100, doc_type="file"), _make_result(200, doc_type="file")],
+    )
+
+    assert [r.id for r in kept] == ["200"]
+    assert dropped == 0
+    evict.assert_not_called()
+    assert collectives.get_collectives.await_count <= 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("error", [RuntimeError("collectives down"), not_found()])
+async def test_verify_files_collectives_lookup_failure_keeps_system_tag_result(
+    mocker, error
+):
+    """EXCLUDED_TAGS only: a failed Collectives lookup fails open, and a 404
+    (no Collectives app) adds nothing; the system-tag exclusion still holds."""
+    set_tag_settings(mocker, excluded="no-ai")
+    _patch_excluded(mocker, {"Secret"})
+    collectives = install_collectives(mocker, [onboarding([NO_AI_TAG])])
+    collectives.get_collectives.side_effect = error
+    client = _collectives_file_client(
+        mocker, {100: ONBOARDING, 200: HOLIDAY_PLAN, 300: "Secret/a.pdf"}
+    )
+
+    result = await _verify_files(
+        client, [_make_result(i, doc_type="file") for i in (100, 200, 300)], _sem()
+    )
+
+    assert result == {"100", "200"}
+    collectives.get_collectives.assert_awaited_once()
+
+
+@pytest.mark.unit
+async def test_verify_files_policy_error_keeps_system_tag_result(mocker):
+    """An exception escaping ``file_access_policy`` is logged, and the
+    verifier keeps what the system tags alone would keep."""
+    set_tag_settings(mocker, excluded="no-ai")
+    _patch_excluded(mocker, {"Secret"})
+    mocker.patch(
+        "nextcloud_mcp_server.server.tag_exclusion.file_access_policy",
+        AsyncMock(side_effect=RuntimeError("policy blew up")),
+    )
+    client = _collectives_file_client(mocker, {100: ONBOARDING, 300: "Secret/a.pdf"})
+
+    result = await _verify_files(
+        client, [_make_result(i, doc_type="file") for i in (100, 300)], _sem()
+    )
+
+    assert result == {"100"}
+
+
+@pytest.mark.unit
+async def test_verify_files_no_tag_settings_makes_no_collectives_request(mocker):
+    """With neither EXCLUDED_TAGS nor ALLOWED_TAGS set, no Collectives call."""
+    set_tag_settings(mocker)
+    _patch_excluded(mocker)
+    collectives = install_collectives(mocker, [onboarding([NO_AI_TAG])])
+    client = _collectives_file_client(mocker, {100: ONBOARDING})
+
+    result = await _verify_files(client, [_make_result(100, doc_type="file")], _sem())
+
+    assert result == {"100"}
+    collectives.get_collectives.assert_not_called()
+    collectives.get_pages.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -1070,8 +1424,8 @@ async def test_verify_evicts_cross_user_file_under_querying_user_id(mocker):
     mocker.patch.object(verification, "delete_document_points", spy_evict)
     _patch_excluded(mocker)
 
-    # The shared file is no longer in bob's tagged set (share revoked → absent
-    # from his vector-index tag REPORT), so the file verifier drops it.
+    # The shared file is no longer in bob's tree (share revoked → absent from
+    # his tag REPORT), so the file verifier drops it.
     client = _file_client(mocker, tagged=[], username="bob")
 
     kept, dropped_count = await verify_search_results(
@@ -1199,8 +1553,8 @@ async def test_verify_search_results_no_eviction_when_disabled(mocker):
 
 
 @pytest.mark.unit
-async def test_verify_search_results_unknown_doc_type_passes_through(mocker, caplog):
-    """No verifier registered for doc_type → keep, log a warning."""
+async def test_verify_search_results_unknown_doc_type_keeps_own_only(mocker):
+    """No verifier registered for doc_type → keep only the caller's own."""
     spy_evict = mocker.AsyncMock()
     mocker.patch.object(verification, "delete_document_points", spy_evict)
     # Ensure no verifier for "calendar"
@@ -1210,35 +1564,125 @@ async def test_verify_search_results_unknown_doc_type_passes_through(mocker, cap
         clear=True,
     )
 
-    results = [_make_result(1, doc_type="calendar")]
+    results = [
+        _make_result(1, doc_type="calendar", user_id="alice"),
+        _make_result(2, doc_type="calendar", user_id="bob"),
+    ]
     client = SimpleNamespace(username="alice")
 
     kept, dropped_count = await verify_search_results(client, results)
 
-    assert len(kept) == 1
+    assert [r.id for r in kept] == ["1"]
     assert dropped_count == 0
     spy_evict.assert_not_awaited()
 
 
 @pytest.mark.unit
-async def test_verify_search_results_verifier_blowup_keeps_all(mocker):
-    """A verifier raising an unexpected exception must not silently drop results."""
+async def test_verify_search_results_verifier_blowup_keeps_own_only(mocker):
+    """A verifier crash keeps the caller's results and withholds the rest."""
     spy_evict = mocker.AsyncMock()
     mocker.patch.object(verification, "delete_document_points", spy_evict)
     note_verifier = mocker.AsyncMock(side_effect=RuntimeError("qdrant down"))
     mocker.patch.dict(verification._VERIFIERS, {"note": note_verifier}, clear=False)
 
     results = [
-        _make_result(1, doc_type="note"),
-        _make_result(2, doc_type="note"),
+        _make_result(1, user_id="alice", owner_id="alice"),
+        # Alice's document, first indexed by a user she shared it with.
+        _make_result(2, user_id="bob", owner_id="alice"),
+        _make_result(3, user_id="bob", owner_id="bob"),
+        _make_result(4),  # owner unknown
     ]
     client = SimpleNamespace(username="alice")
 
     kept, dropped_count = await verify_search_results(client, results)
 
     assert [r.id for r in kept] == ["1", "2"]
-    assert dropped_count == 0  # fail-open: nothing dropped
+    assert dropped_count == 0
     spy_evict.assert_not_awaited()
+
+
+_DOC_METADATA = {
+    "deck_card": {"board_id": 1, "stack_id": 2},
+    "mail_message": {"mailbox_id": 10},
+    "collective_page": {"collective_id": 5},
+}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("doc_type", sorted(get_supported_doc_types()))
+@pytest.mark.parametrize(
+    "error", [_http_error(503), _http_error(401), RuntimeError("connection reset")]
+)
+async def test_backend_error_withholds_other_users_documents(mocker, doc_type, error):
+    """Nextcloud failing must not expose a candidate from another user's corpus,
+    nor evict it. Covers every registered verifier."""
+    spy_evict = mocker.AsyncMock()
+    mocker.patch.object(verification, "delete_document_points", spy_evict)
+    failing = mocker.AsyncMock(side_effect=error)
+    client = SimpleNamespace(
+        username="alice",
+        notes=SimpleNamespace(get_note=failing),
+        deck=SimpleNamespace(get_card=failing),
+        news=SimpleNamespace(get_items=failing),
+        collectives=SimpleNamespace(get_pages=failing),
+        mail=SimpleNamespace(list_messages=failing),
+        webdav=SimpleNamespace(
+            get_tag_by_name=failing,
+            get_files_by_tag=failing,
+            find_files_by_ids=failing,
+        ),
+    )
+    metadata = _DOC_METADATA.get(doc_type)
+    results = [
+        _make_result(1, doc_type, metadata=metadata, user_id="alice"),
+        _make_result(2, doc_type, metadata=metadata, user_id="bob", owner_id="bob"),
+    ]
+
+    kept, dropped_count = await verify_search_results(client, results)
+
+    assert failing.await_count >= 1
+    assert [r.id for r in kept] == ["1"]
+    assert dropped_count == 0
+    spy_evict.assert_not_awaited()
+
+
+@pytest.mark.unit
+async def test_shared_note_files_check_error_withholds_other_users_note(mocker):
+    """Notes API 404, then the Files fallback fails: still unverified."""
+    spy_evict = mocker.AsyncMock()
+    mocker.patch.object(verification, "delete_document_points", spy_evict)
+    client = SimpleNamespace(
+        username="alice",
+        notes=SimpleNamespace(get_note=mocker.AsyncMock(side_effect=_http_error(404))),
+        webdav=SimpleNamespace(
+            file_accessible_by_id=mocker.AsyncMock(side_effect=_http_error(503))
+        ),
+    )
+    results = [_make_result(1, user_id="alice"), _make_result(2, user_id="bob")]
+
+    kept, _ = await verify_search_results(client, results)
+
+    assert [r.id for r in kept] == ["1"]
+    spy_evict.assert_not_awaited()
+
+
+@pytest.mark.unit
+def test_exact_search_fetches_the_ownership_fields():
+    """Without them every result looks like someone else's when a check fails."""
+    assert {"user_id", "owner_id"} <= set(exact._PAYLOAD)
+
+
+@pytest.mark.unit
+def test_search_result_carries_the_ownership_fields():
+    point = ScoredPoint(
+        id=1,
+        version=1,
+        score=0.5,
+        payload={"doc_id": "7", "user_id": "bob", "owner_id": "carol"},
+    )
+    result = build_search_result_from_point(point)
+    assert result is not None
+    assert (result.user_id, result.owner_id) == ("bob", "carol")
 
 
 @pytest.mark.unit

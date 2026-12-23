@@ -100,9 +100,9 @@ from nextcloud_mcp_server.search.algorithms import SearchResult
 # semaphore caps concurrent Nextcloud round-trips across all verifier types.
 #
 # - Definitive 403/404 → omit the id from the returned set (drop the result).
-# - Transient error (5xx, network, parse) → include the id (fail-open keep).
-# - Verifier crash → caught by the dispatcher and treated as transient
-#   (all results for that type are kept; logged distinctly).
+# - Transient error (5xx, network, parse) → include the id and mark the result
+#   unverified: kept only when it is the caller's own, withheld otherwise.
+# - Verifier crash → caught by the dispatcher and treated as transient.
 BatchVerifier = Callable[
     ["NextcloudClientProtocol", list[SearchResult], anyio.Semaphore],
     Awaitable[set[int | str]],
@@ -200,10 +200,7 @@ async with anyio.create_task_group() as tg:
             continue
         tg.start_soon(_run_verifier, verifier, dtype, items, accessible_by_type)
 
-return [
-    r for r in results
-    if r.id in accessible_by_type.get(r.doc_type, set())
-]
+return [r for r in results if r.id in accessible_by_type.get(r.doc_type, set())]
 ```
 
 A verifier crash maps to "keep all" for that type — we do not want a flaky network blip to silently shrink results.
@@ -219,7 +216,7 @@ Eviction is fire-and-forget from the verification path — wrap it in a backgrou
 In `server/semantic.py::nc_semantic_search`, after the existing dedup and `[:limit]` slice, but **before** context expansion (which is expensive and pointless on inaccessible results):
 
 ```python
-search_results = all_results[:limit * 2]  # fetch extra to absorb evictions
+search_results = all_results[: limit * 2]  # fetch extra to absorb evictions
 search_results = await verify_search_results(client, search_results)
 search_results = search_results[:limit]
 ```

@@ -17,33 +17,29 @@ Shared helper functions for other API modules are also exported from here:
 
 import logging
 import time
-from importlib.metadata import version
 from typing import Any
 
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from nextcloud_mcp_server.auth.scope_authorization import _get_stored_scopes
 from nextcloud_mcp_server.config import Settings, get_settings
 from nextcloud_mcp_server.config_validators import AuthMode, detect_auth_mode
-from nextcloud_mcp_server.search.rerank import rerank_available
-from nextcloud_mcp_server.vector.metrics_publisher import (
-    count_indexed,
-    estimate_hybrid_vector_bytes,
-)
-from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
+from nextcloud_mcp_server.features import rerank_available
+from nextcloud_mcp_server.observability.middleware import inbound_path
+from nextcloud_mcp_server.plugins import load_plugins
+from nextcloud_mcp_server.user_agent import __version__
 
 logger = logging.getLogger(__name__)
 
-
-# Get package version from metadata
-__version__ = version("nextcloud-mcp-server")
 
 # Track server start time for uptime calculation
 _server_start_time = time.time()
 
 # The search algorithms astrolabe's McpServerClient understands (the ``algorithm``
 # request param to /api/v1/search and /api/v1/vector-viz/search): ``semantic``
-# (dense only), ``bm25``, ``hybrid``.
+# (dense only), ``bm25``, ``hybrid``, and ``exact`` (every document containing
+# the query as a phrase, unranked; see search/exact.py).
 # Single source of truth, also consumed by api/visualization.py for validation.
 #
 # CAVEAT — ``bm25`` and ``hybrid`` are currently BEHAVIOURALLY IDENTICAL. Both are
@@ -59,7 +55,18 @@ _server_start_time = time.time()
 # fused score, bounded by ``2/VECTOR_SEARCH_RRF_K``, or an unbounded DBSF score.
 # Either giving ``bm25`` a genuinely sparse-only path or dropping it from the
 # advertised set is a behaviour change and is tracked on Deck #958, not here.
-SUPPORTED_SEARCH_ALGORITHMS: tuple[str, ...] = ("semantic", "bm25", "hybrid")
+SUPPORTED_SEARCH_ALGORITHMS: tuple[str, ...] = ("semantic", "bm25", "hybrid", "exact")
+
+
+def _image_search_ready(settings: Settings) -> bool:
+    if not settings.vector_sync_enabled:
+        return False
+    # Deferred: the vector stack is only importable when vector sync is on.
+    from nextcloud_mcp_server.vector.qdrant_client import (  # noqa: PLC0415
+        image_vector_ready,
+    )
+
+    return image_vector_ready()
 
 
 def supported_search_types(settings: Settings) -> list[str]:
@@ -69,10 +76,11 @@ def supported_search_types(settings: Settings) -> list[str]:
     it offers:
 
     - vector sync disabled → ``[]`` (no Qdrant-backed search at all)
-    - vector sync enabled  → all three (``semantic``, ``bm25``, ``hybrid``). The
-      collection is always dense-capable; keyword-only documents
-      (``keyword-index`` tag) simply contribute to ``bm25``/``hybrid`` via their
-      sparse vector.
+    - vector sync enabled  → all four (``semantic``, ``bm25``, ``hybrid``,
+      ``exact``). The collection is always dense-capable; keyword-only
+      documents (``keyword-index`` tag) simply contribute to ``bm25``/``hybrid``
+      via their sparse vector. ``exact`` is a different mechanism: a filtered
+      scroll over chunk text, needing no vectors at all.
 
     Order follows ``SUPPORTED_SEARCH_ALGORITHMS`` for a stable contract.
     """
@@ -163,8 +171,8 @@ async def validate_token_and_get_user(
 ) -> tuple[str, dict[str, Any]]:
     """Validate OAuth bearer token and extract user ID.
 
-    Uses verify_token_for_management_api which accepts any valid Nextcloud OIDC
-    token (not just MCP-audience tokens). This is needed because Astrolabe
+    Uses verify_token_for_management_api which accepts tokens of the clients in
+    ALLOWED_MGMT_CLIENT (not just MCP-audience tokens). This is needed because Astrolabe
     (NC PHP app) uses its own OAuth client, separate from MCP server's client.
 
     Security Model:
@@ -197,8 +205,8 @@ async def validate_token_and_get_user(
     token_verifier = request.app.state.oauth_context["token_verifier"]
 
     # Validate token for management API (handles both JWT and opaque tokens)
-    # Uses verify_token_for_management_api which accepts any valid Nextcloud token
-    # without requiring MCP audience - needed for Astrolabe integration (ADR-018)
+    # Uses verify_token_for_management_api which accepts tokens of the
+    # ALLOWED_MGMT_CLIENT clients without requiring MCP audience - needed for Astrolabe integration (ADR-018)
     access_token = await token_verifier.verify_token_for_management_api(token)
 
     if not access_token:
@@ -237,6 +245,85 @@ async def require_admin_scope(request: Request) -> str:
     if "admin" not in scopes:
         raise AdminScopeRequired("admin scope required")
     return user_id
+
+
+async def authenticate(request: Request, *scopes: str) -> str | JSONResponse:
+    """The bearer token's user, or the response to return instead: a 401 (no
+    valid token) or a 403 (the token, or under Login Flow v2 the user's stored
+    app-password scopes, lack one of ``scopes``), as ``{"error", "message"}``.
+    For plugin routes, which authenticate their own
+    requests; authorizing access to a particular resource stays the caller's
+    job (see :func:`validate_token_and_get_user`)."""
+    try:
+        user_id, validated = await validate_token_and_get_user(request)
+    except Exception as e:
+        logger.warning(
+            "Unauthorized access to %s: %s", inbound_path(request.url.path), e
+        )
+        return JSONResponse(
+            {
+                "error": "Unauthorized",
+                "message": _sanitize_error_for_client(e, request.url.path),
+            },
+            status_code=401,
+        )
+    granted = validated.get("scopes") or []
+    if scopes and get_settings().enable_login_flow:
+        # Second layer, as in require_scopes: the scopes stored with the user's
+        # app password narrow the token's ("all" adds no restriction).
+        stored = await _get_stored_scopes(user_id)
+        if stored is None:
+            return JSONResponse(
+                {
+                    "error": "not_provisioned",
+                    "message": "Nextcloud access is not provisioned for this user",
+                },
+                status_code=403,
+            )
+        if stored != "all":
+            granted = [s for s in granted if s in stored]
+    if missing := [s for s in scopes if s not in granted]:
+        return JSONResponse(
+            {
+                "error": "insufficient_scope",
+                "message": f"this needs the {', '.join(missing)} scope",
+            },
+            status_code=403,
+        )
+    return user_id
+
+
+async def search_scope_refusal(
+    request: Request, user_id: str, validated: dict[str, Any]
+) -> JSONResponse | None:
+    """The 403 for a caller who may not search the index, or None.
+
+    The search routes need ``semantic.read``, as ``nc_semantic_search`` does.
+    Under Login Flow v2 a stored app-password scope list without it refuses. A
+    user with no stored app password is let through: those routes serve them a
+    search of their own documents.
+    """
+    if "semantic.read" not in (validated.get("scopes") or []):
+        # shortcut: logged, not refused, because released Astrolabe versions
+        # request no extra scopes for search. Refuse once they ask for it.
+        logger.info(
+            "%s: the token of client %s lacks semantic.read; a later version "
+            "will refuse it",
+            inbound_path(request.url.path),
+            validated.get("client_id"),
+        )
+    if not get_settings().enable_login_flow:
+        return None
+    stored = await _get_stored_scopes(user_id)
+    if stored is None or stored == "all" or "semantic.read" in stored:
+        return None
+    return JSONResponse(
+        {
+            "error": "insufficient_scope",
+            "message": "this needs the semantic.read scope",
+        },
+        status_code=403,
+    )
 
 
 def _sanitize_error_for_client(error: Exception, context: str = "") -> str:
@@ -311,6 +398,27 @@ def _validate_query_string(query: str, max_length: int = 10000) -> None:
         raise ValueError(f"Query too long: maximum {max_length} characters")
 
 
+def _plugin_availability(settings: Settings, served: bool) -> dict[str, bool]:
+    """``<name>_available`` for every installed plugin, e.g. ``sar_available``
+    for subject access requests (ADR-040). Present even when false, like
+    ``rerank_available``, so Astrolabe can hide a plugin's UI.
+
+    Unlike the startup callers (DCR scopes, tool registration), which let a
+    raising ``available()`` fail the server once, this one reports the plugin
+    unavailable: Astrolabe polls this endpoint, and one faulty plugin must not
+    take the whole status down.
+    """
+    flags = {}
+    for plugin in load_plugins():
+        try:
+            available = plugin.available(settings)
+        except Exception:
+            logger.exception("Plugin %s: available() raised", plugin.name)
+            available = False
+        flags[f"{plugin.name}_available"] = served and available
+    return flags
+
+
 async def get_server_status(request: Request) -> JSONResponse:
     """GET /api/v1/status - Server status and version.
 
@@ -341,7 +449,7 @@ async def get_server_status(request: Request) -> JSONResponse:
     else:
         auth_mode = "unknown"
 
-    response_data = {
+    response_data: dict[str, Any] = {
         "version": __version__,
         "auth_mode": auth_mode,
         "vector_sync_enabled": settings.vector_sync_enabled,
@@ -362,6 +470,13 @@ async def get_server_status(request: Request) -> JSONResponse:
         # when unconfigured, so a client can distinguish "server says no" from
         # "server too old to know about reranking".
         "rerank_available": rerank_available(settings),
+        # ADR-042 §7: hybrid search also matches images. The effective
+        # capability (image_vector_ready), not the configured model, so a client
+        # renders image results only when the server can produce them. Settled
+        # before the first request (starlette_lifespan initialises Qdrant before
+        # it yields, and aborts startup if that fails), so a client may cache it
+        # until the server restarts.
+        "image_search": _image_search_ready(settings),
         "uptime_seconds": uptime_seconds,
         "management_api_version": "1.0",
     }
@@ -376,6 +491,13 @@ async def get_server_status(request: Request) -> JSONResponse:
     oauth_provisioning_available = auth_mode == "oauth" or (
         mode == AuthMode.MULTI_USER_BASIC and settings.enable_offline_access
     )
+    # Plugin routes mount alongside the authenticated management API, hence
+    # the provisioning gate.
+    response_data |= _plugin_availability(settings, oauth_provisioning_available)
+    # Always false, whatever the plugin says: Astrolabe up to 0.61 opens its own
+    # SAR page when this is true, over routes this server no longer has, and
+    # hides it when false. Newer versions read the plugin's launch tool instead.
+    response_data["sar_available"] = False
     if oauth_provisioning_available:
         # Provide IdP discovery information for NC PHP app
         oidc_config = {}
@@ -413,8 +535,19 @@ async def get_vector_sync_status(request: Request) -> JSONResponse:
     try:
         # Outstanding-work view depends on the queue backend (Deck #183):
         # memory → stream buffer depth; postgres → procrastinate job counts.
+        # Deferred, like everything below: the vector stack is optional and
+        # only importable when vector sync is on.
         from nextcloud_mcp_server.vector.ingest_status import (  # noqa: PLC0415
             get_ingest_pending,
+        )
+        from nextcloud_mcp_server.vector.metrics_publisher import (  # noqa: PLC0415
+            ImageCounts,
+            count_images_or_zero,
+            count_indexed,
+            estimate_hybrid_vector_bytes,
+        )
+        from nextcloud_mcp_server.vector.qdrant_client import (  # noqa: PLC0415
+            get_qdrant_client,
         )
 
         pending = await get_ingest_pending(
@@ -432,6 +565,7 @@ async def get_vector_sync_status(request: Request) -> JSONResponse:
         indexed_chunks = 0
         hybrid_chunks = 0
         estimated_vector_bytes = 0
+        images = ImageCounts()
         try:
             qdrant_client = await get_qdrant_client()
             indexed_documents, indexed_chunks = await count_indexed(
@@ -445,8 +579,17 @@ async def get_vector_sync_status(request: Request) -> JSONResponse:
                 settings.get_collection_name(),
                 settings.vector_ram_hnsw_overhead_factor,
             )
+            # Last, and zeros on its own failure: the image figures can't take
+            # the text ones down with them. Image-only files have no
+            # chunk_index == 0 point to be counted by. Shared with the MCP tool.
+            images = await count_images_or_zero(
+                qdrant_client, settings.get_collection_name()
+            )
+            indexed_documents += images.image_only
         except Exception as e:
-            logger.warning("Failed to query Qdrant for indexed counts: %s", e)
+            logger.warning(
+                "Failed to query Qdrant for indexed counts: %s", e, exc_info=True
+            )
             # Continue with zeroed counts
 
         # Determine status
@@ -467,6 +610,11 @@ async def get_vector_sync_status(request: Request) -> JSONResponse:
             "estimated_vector_bytes": estimated_vector_bytes,
             "pending_documents": pending.pending,
             "ingest_queue": settings.ingest_queue,
+            # ADR-042: image files queued for, holding, or skipped from an image
+            # embedding.
+            "image_pending": images.pending,
+            "image_embedded": images.embedded,
+            "image_skipped": images.skipped,
         }
         if pending.job_counts is not None:
             # Per-status breakdown (todo/doing/failed/…) on the postgres backend.
@@ -646,22 +794,36 @@ async def revoke_user_access(request: Request) -> JSONResponse:
 
         # CRITICAL: Invalidate all cached tokens for this user
         await token_broker.cache.invalidate(token_user_id)
-
-        logger.info(
-            "Revoked background access for user %s (cache and storage cleared)",
-            token_user_id,
-        )
-
-        return JSONResponse(
-            {
-                "success": True,
-                "message": f"Background access revoked for {token_user_id}",
-            }
-        )
-
     except Exception as e:
         error_msg = _sanitize_error_for_client(e, "revoke_user_access")
         return JSONResponse(
             {"success": False, "error": error_msg},
             status_code=500,
         )
+
+    # Drop the verifier's cached verification results for this user, so an
+    # opaque token revoked at the IdP is introspected again on its next use.
+    # Its own try: the refresh token is already deleted, so a failure here
+    # must not turn the revoke into an error.
+    token_verifier = oauth_context.get("token_verifier")
+    if token_verifier is not None:
+        try:
+            token_verifier.invalidate_user(token_user_id)
+        except Exception:
+            logger.warning(
+                "Could not clear the token verifier cache for user %s",
+                token_user_id,
+                exc_info=True,
+            )
+
+    logger.info(
+        "Revoked background access for user %s (cache and storage cleared)",
+        token_user_id,
+    )
+
+    return JSONResponse(
+        {
+            "success": True,
+            "message": f"Background access revoked for {token_user_id}",
+        }
+    )

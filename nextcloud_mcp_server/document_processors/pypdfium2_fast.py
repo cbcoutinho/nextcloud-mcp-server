@@ -20,11 +20,13 @@ from collections.abc import Awaitable, Callable
 from typing import Any
 
 import anyio
+from nextcloud_client.log_safety import describe_file
 
 from nextcloud_mcp_server.config import get_settings
+from nextcloud_mcp_server.document_source import DocumentSource, resolve_path
 
+from ._text_normalize import normalize_zero_width
 from .base import DocumentProcessor, ProcessingResult
-from .source import DocumentSource, resolve_path
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +46,11 @@ def _extract_window(
             try:
                 textpage = page.get_textpage()
                 try:
-                    page_texts.append(textpage.get_text_bounded() or "")
+                    # Length-preserving, so page_boundaries built from these
+                    # lengths stay exact (see normalize_zero_width).
+                    page_texts.append(
+                        normalize_zero_width(textpage.get_text_bounded() or "")
+                    )
                 finally:
                     textpage.close()
             finally:
@@ -56,7 +62,7 @@ def _extract_window(
 
 
 def _extract(
-    content: bytes | str, page_window: int = 100
+    content: bytes | str, page_window: int = 100, max_pages: int | None = None
 ) -> tuple[str, dict[str, Any]]:
     """Extract concatenated text + metadata from a PDF (runs in a worker thread).
 
@@ -77,6 +83,9 @@ def _extract(
     caps that at one window's worth; the freed arena is reused by the next
     window, so peak stays flat (100 pages -> 63 MB, unchanged output). Pass 0 to
     disable and extract in a single open.
+
+    ``max_pages`` stops after that many pages; ``page_count`` in the metadata is
+    then the number of pages read.
     """
     import pypdfium2 as pdfium  # noqa: PLC0415 -- keep the native import lazy
 
@@ -97,6 +106,8 @@ def _extract(
             doc_meta = pdf.get_metadata_dict() or {}
         finally:
             pdf.close()
+    if max_pages is not None:
+        page_count = min(page_count, max_pages)
 
     page_texts: list[str] = []
     window = page_window if page_window > 0 else page_count
@@ -188,7 +199,7 @@ class Pypdfium2FastProcessor(DocumentProcessor):
             await progress_callback(0, 100, "Extracting text (pypdfium2)")
         settings = get_settings()
         try:
-            full_text, metadata = await anyio.to_thread.run_sync(  # type: ignore[attr-defined]  # ty: ignore[unresolved-attribute]
+            full_text, metadata = await anyio.to_thread.run_sync(  # type: ignore[attr-defined]
                 _extract, content, settings.document_parse_page_window
             )
         except Exception as e:
@@ -196,7 +207,9 @@ class Pypdfium2FastProcessor(DocumentProcessor):
             # crashing the pipeline. pypdfium2 has no O(n^2) bomb, so this is a
             # genuinely malformed PDF, not a resource blowup.
             logger.warning(
-                "pypdfium2 fast extract failed for %s: %s", filename or "<bytes>", e
+                "pypdfium2 fast extract failed for %s: %s",
+                describe_file(None, filename),
+                e,
             )
             return ProcessingResult(
                 text="",

@@ -44,12 +44,12 @@ import uuid
 from typing import Any, AsyncGenerator
 
 import anyio
-import httpx
+import httpx2
 import pytest
 from mcp import ClientSession
 from mcp.types import ElicitRequestParams, ElicitResult
+from nextcloud_client import NextcloudClient
 
-from nextcloud_mcp_server.client import NextcloudClient
 from tests.conftest import (
     create_mcp_client_session,
 )
@@ -108,7 +108,7 @@ async def _nextcloud_uid_for_bearer(token: str) -> str | None:
     """
     host = os.getenv("NEXTCLOUD_HOST")
     assert host, "NEXTCLOUD_HOST must be set for the keycloak lane"
-    async with httpx.AsyncClient(timeout=30.0) as http:
+    async with httpx2.AsyncClient(timeout=30.0) as http:
         response = await http.get(
             f"{host.rstrip('/')}/ocs/v2.php/cloud/user",
             headers={"Authorization": f"Bearer {token}", "OCS-APIRequest": "true"},
@@ -157,6 +157,19 @@ async def divergent_email_user(
         "the browser leg have to be the same user."
     )
 
+    # Every bearer request makes user_oidc (--bearer-provisioning=1) re-sync
+    # the account's email from the Keycloak claim, and mcp-keycloak sends one
+    # the first time it sees a token, to resolve its Nextcloud UID (#1326).
+    # Let that happen now, while the token is cached server-side, rather than
+    # after the alias is set: it would reset the alias before the browser
+    # logs in with it.
+    async with create_mcp_client_session(
+        url=KEYCLOAK_MCP_URL,
+        token=keycloak_service_oauth_token,
+        client_name="Keycloak MCP (token warm-up)",
+    ):
+        pass
+
     original_email = (await nc_client.users.get_user_details(uid)).email
     email = f"divprincipal_{uuid.uuid4().hex[:8]}@example.com"
 
@@ -188,14 +201,14 @@ async def keycloak_service_oauth_token(anyio_backend) -> str:
     the one that completes the Login Flow leg, or the grant is refused. That is
     what ``divergent_email_user`` asserts before anything else runs.
     """
-    async with httpx.AsyncClient(timeout=30.0) as http:
+    async with httpx2.AsyncClient(timeout=30.0) as http:
         discovery = await http.get(
             f"{KEYCLOAK_BASE_URL}/realms/{KEYCLOAK_REALM}"
             "/.well-known/openid-configuration"
         )
         try:
             discovery.raise_for_status()
-        except httpx.HTTPStatusError as e:
+        except httpx2.HTTPStatusError as e:
             pytest.skip(f"Keycloak realm not available: {e}")
         token_endpoint = discovery.json()["token_endpoint"]
 

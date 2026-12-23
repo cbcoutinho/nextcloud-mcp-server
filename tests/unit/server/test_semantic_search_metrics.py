@@ -96,7 +96,7 @@ def _run(
         patch(f"{mod}.allowed_doc_types", new=AsyncMock(return_value=allowed)),
         patch(f"{mod}.normalize_path_prefixes", return_value=[]),
         patch(f"{mod}.resolve_prefix_folder_ids", new=AsyncMock(return_value=[])),
-        patch(f"{mod}.BM25HybridSearchAlgorithm", return_value=algo),
+        patch(f"{mod}.build_search_algorithm", return_value=algo),
         patch(f"{mod}.verify_search_results", new=AsyncMock(return_value=([], 0))),
         patch(f"{mod}.record_search_usage", new=AsyncMock()),
         patch(f"{mod}.record_search_request", new=spy),
@@ -180,7 +180,7 @@ def test_arbitrary_fusion_cannot_reach_the_metric_label():
     assert spy.call_count == 1
     assert spy.call_args.kwargs["algorithm"] == "bm25_hybrid_rrf"
 
-    # This harness stubs BM25HybridSearchAlgorithm, so it cannot show that the
+    # This harness stubs the algorithm, so it cannot show that the
     # bad mode still fails the request — asserting that here would only be
     # testing the mock. The real rejection is pinned one layer down, below.
 
@@ -198,3 +198,24 @@ def test_valid_fusion_is_reported_verbatim():
     spy, _ = _run(fusion="dbsf")
 
     assert spy.call_args.kwargs["algorithm"] == "bm25_hybrid_dbsf"
+
+
+def test_unavailable_query_embedding_is_a_tool_error_naming_keyword_search():
+    """nc_semantic_search has no status code to fail with, so the message is
+    the contract: it must say what happened and that keyword search works."""
+    from nextcloud_mcp_server.search.algorithms import (  # noqa: PLC0415
+        QueryEmbeddingUnavailable,
+    )
+
+    spy, err = _run(
+        search_side_effect=QueryEmbeddingUnavailable(
+            "The search query could not be embedded (TimeoutError; search limit "
+            '10s). Keyword search (algorithm "bm25") does not need the embedding '
+            "service."
+        )
+    )
+
+    assert isinstance(err, MCPError)
+    assert "could not be embedded" in str(err)
+    assert '"bm25"' in str(err)
+    assert spy.call_args.kwargs["status"] == "error"

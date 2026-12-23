@@ -68,7 +68,7 @@ If the user names a different base (e.g. `main`, a stacked branch), use that ins
 |---|---|
 | `nextcloud_mcp_server/auth/`, `*scope*`, `*token*`, `*verifier*` | **security-sensitive** (escalate B, J, K to blocking) |
 | `nextcloud_mcp_server/server/*.py` (new `@mcp.tool`) | **MCP surface** (D4, I1 mandatory) |
-| `nextcloud_mcp_server/client/*.py` | **client layer** (B1–B4, H1, retry/backoff) |
+| `packages/nextcloud-client/src/nextcloud_client/*.py` | **client layer** (B1–B4, H1, retry/backoff) |
 | `nextcloud_mcp_server/models/*.py` | **schema** (D1–D3, validators for PHP quirks) |
 | `nextcloud_mcp_server/search/`, `nextcloud_mcp_server/vector/` | **vector subsystem** (E*, F3, latency budget) |
 | Webhooks, `nextcloud_mcp_server/auth/webhook_*` | **webhook handler** (J3, J4, K1) |
@@ -85,15 +85,34 @@ run concurrently:
 ```bash
 uv run ruff check                                                    # lint
 uv run ruff format --check                                           # formatting
-uv run ty check -- nextcloud_mcp_server                              # types
-uv run pytest -m unit -n auto -x --no-header -q                      # unit tests (marker, not dir)
+uv run ty check -- nextcloud_mcp_server packages/nextcloud-client/src  # types
 ```
 
-If the diff touches `nextcloud_mcp_server/server/` or `tests/server/`, also run:
+**Run only the tests related to the change — never the whole suite.** GitHub CI is
+the authoritative runner for the full unit/smoke/integration suites; locally we only
+want fast feedback on what the diff touches.
+
+Pick the tests yourself from the diff — it's a judgment call, not a mechanical rule.
+Start with test files the diff adds or modifies, then the tests that exercise the
+changed *behaviour*: the test module mirroring the changed file, and tests that call
+the changed functions/classes/tools (grep for the symbol names, not the module path).
+Search all of `tests/` — many unit-marked tests live outside `tests/unit/`
+(`tests/client/`, `tests/test_models.py`, …).
+Narrow with `-k` or `file::test` node IDs when only part of a large test file is
+relevant. Run them under the `unit` marker (smoke/integration need the Docker stack —
+leave them to CI):
 
 ```bash
-uv run pytest -m smoke -x --no-header -q
+uv run pytest -m unit -x --no-header -q <selected files or node IDs>
 ```
+
+- **Nothing relevant found** → do **not** invoke pytest (no path args = whole suite).
+  Report "no related unit tests; relying on CI", and consider an F4 finding if the
+  diff adds behaviour without tests.
+- **Change is broad** (`tests/conftest.py`, pytest config, a widely used base class)
+  → run the changed tests plus a representative handful; don't widen to the suite.
+  Say in the report which tests you chose and that CI covers the rest.
+- Do **not** run `pytest -m unit` unscoped, `-m smoke`, or integration lanes here.
 
 **If any automated check fails: stop and report.** Don't run the checklist on top of a
 broken build — fixing the failures may eliminate findings or change the diff.
@@ -205,7 +224,7 @@ PRs #733, #734, #735, #736, #737, #741, #745, #746, #747, #750.
 - **F2** — Fail-open paths have a test: any verifier or handler with a fail-open branch (non-numeric id, malformed payload) has a unit test that exercises it. (#750-r5, #750-r6)
 - **F3** — CI guard tests for registries: registries (e.g. `INDEXED_DOC_TYPES → verifier`) should have a test that the registry is exhaustive. (#750-r2)
 - **F4** — New public functions have tests: any new MCP tool, client method, or Pydantic model without a unit test is a 🟡 finding (or 🟢 if integration-only).
-- **F5** — `caplog` is logger-scoped: prefer `caplog.set_level(logging.WARNING, logger="nextcloud_mcp_server.client.notes")` over plain `caplog.at_level("WARNING")` to avoid false positives from other loggers. (#736)
+- **F5** — `caplog` is logger-scoped: prefer `caplog.set_level(logging.WARNING, logger="nextcloud_client.notes")` over plain `caplog.at_level("WARNING")` to avoid false positives from other loggers. (#736)
 - **F6** — Wire-through tests at the right layer: pure-unit tests on the leaf class are great, but a test that the parent (`NextcloudClient.from_env`) actually threads the param through is a common gap. (#734)
 - **F7** — Production-evidence regressions get a unit test: any bug found via CloudWatch / production logs (not in tests) needs a unit test added in the fix PR. (#746)
 - **F8** — Test docstring consistency: if 4 of 5 new tests have docstrings, give the 5th one too. (#735)
@@ -290,8 +309,7 @@ If a category has zero applicable findings, omit it from the punch list. Don't p
 - ruff: ✅ / ❌
 - format: ✅ / ❌
 - ty: ✅ / ❌
-- unit tests: ✅ / ❌ (X passed, Y failed)
-- smoke (if run): ✅ / ❌
+- related unit tests: ✅ / ❌ (X passed, Y failed)
 
 [If any check failed, stop here and report. Otherwise continue.]
 
@@ -299,9 +317,9 @@ If a category has zero applicable findings, omit it from the punch list. Don't p
 
 ### 🔴 Blocking (<count>)
 
-1. **[J1]** `nextcloud_mcp_server/client/talk.py:42` — Token interpolated into
+1. **[J1]** `packages/nextcloud-client/src/nextcloud_client/talk.py:42` — Token interpolated into
    URL before validation; path-traversal risk. Move `_validate_token(token)`
-   above the `httpx.URL(...)` call.
+   above the `httpx2.URL(...)` call.
 
 ### 🟡 Important (<count>)
 
@@ -350,7 +368,7 @@ If a category has zero applicable findings, omit it from the punch list. Don't p
 - ruff: ✅
 - format: ✅
 - ty: ✅
-- unit tests: ✅ (412 passed)
+- related unit tests: ✅ (412 passed)
 
 ## Findings
 

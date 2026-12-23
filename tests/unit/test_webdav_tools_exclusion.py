@@ -21,8 +21,19 @@ import pytest
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
-from nextcloud_mcp_server.models.webdav import WriteFileResponse
+from nextcloud_mcp_server.models.webdav import FileEdit, WriteFileResponse
 from nextcloud_mcp_server.server.webdav import configure_webdav_tools
+from tests.unit._collectives_policy_fakes import (
+    AI_OK_TAG,
+    COLLECTIVE_PATH,
+    HOLIDAY_PLAN,
+    NO_AI_TAG,
+    ONBOARDING,
+    holiday_plan,
+    install_collectives,
+    onboarding,
+    set_tag_settings,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -135,6 +146,9 @@ def _settings(**overrides) -> SimpleNamespace:
         "document_spool_dir": None,
         "document_max_pdf_size_mb": 50.0,
         "document_markdown_max_pages": 150,
+        "document_parse_timeout_seconds": 120.0,
+        "document_parse_mem_limit_mb": 1536,
+        "document_parse_process_slots": 2,
         "webdav_write_max_mb": 50.0,
     }
     values.update(overrides)
@@ -194,6 +208,44 @@ async def test_read_file_raises_when_path_excluded(
         await fn(path="/Secret.txt", ctx=_mock_ctx(fake_client))
 
     fake_client.webdav.stream_to_file.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("tool", "client_method", "path", "extra"),
+    [
+        ("nc_webdav_read_file", "stream_to_file", "./Private/x.txt", {}),
+        ("nc_webdav_read_file", "stream_to_file", "Public//secret.txt", {}),
+        ("nc_webdav_read_file", "stream_to_file", "\\Private\\x.txt", {}),
+        ("nc_webdav_grep_file", "stream_to_file", "/Secret.txt", {"query": "x"}),
+        ("nc_webdav_grep_file", "stream_to_file", "./Private/x.txt", {"query": "x"}),
+        ("nc_webdav_grep_file", "stream_to_file", "Public//secret.txt", {"query": "x"}),
+        ("nc_webdav_grep_file", "stream_to_file", "\\Private\\x.txt", {"query": "x"}),
+        ("nc_webdav_list_directory", "list_directory", "./Private", {}),
+        ("nc_webdav_write_file", "write_file", "./Private/w.txt", {"content": "x"}),
+        ("nc_webdav_delete_resource", "delete_resource", "./Private/del.txt", {}),
+    ],
+)
+async def test_non_canonical_path_spelling_is_still_refused(
+    webdav_tools,
+    fake_client,
+    patch_get_client,
+    patch_excluded,
+    tool,
+    client_method,
+    path,
+    extra,
+):
+    """GHSA-xg6j-v24f-jv8q: a `./`, `//` or backslash spelling of an excluded
+    path resolves to the same file, so the guard must refuse it before any
+    request reaches Nextcloud."""
+    patch_get_client(fake_client)
+    patch_excluded({"Private", "Public/secret.txt", "Secret.txt"})
+
+    fn = webdav_tools[tool].fn
+    with pytest.raises(ToolError, match="excluded tag"):
+        await fn(path=path, ctx=_mock_ctx(fake_client), **extra)
+
+    getattr(fake_client.webdav, client_method).assert_not_called()
 
 
 async def test_read_file_passes_through_when_not_excluded(
@@ -793,7 +845,7 @@ async def test_read_file_rejects_a_download_past_the_transfer_ceiling(
 ):
     """An aborted transfer leaves nothing to describe, so it is an error rather
     than an empty response that reads like an empty document."""
-    from nextcloud_mcp_server.client.webdav import OversizeDownload
+    from nextcloud_client.webdav import OversizeDownload
 
     patch_get_client(fake_client)
     patch_excluded(set())
@@ -834,6 +886,313 @@ async def test_read_file_streams_instead_of_buffering(
     assert fake_client.webdav.stream_to_file.await_args.kwargs["max_bytes"] == int(
         50.0 * 1024 * 1024 * 2
     )
+
+
+# ── Page-range reads (Deck #1337) ───────────────────────────────────────
+
+
+def _pdf_pages(n: int) -> bytes:
+    import pymupdf
+
+    doc = pymupdf.open()
+    for i in range(n):
+        doc.new_page().insert_text((72, 72), f"Page {i + 1}")
+    data: bytes = doc.tobytes()
+    doc.close()
+    return data
+
+
+@pytest.fixture
+def in_process_slicing(mocker):
+    """Run the real slice worker in-process instead of in a subprocess.
+
+    mem_limit_mb=0 keeps ``_apply_mem_limit`` a no-op, so the test process is
+    never rlimited.
+    """
+    from nextcloud_mcp_server.document_processors import _isolation
+
+    async def _slice(source_path, target_path, first, last, **_kwargs):
+        return _isolation._slice_pdf_worker(source_path, target_path, first, last, 0)
+
+    return mocker.patch.object(_isolation, "slice_pdf_pages", side_effect=_slice)
+
+
+async def test_read_file_page_range_parses_only_those_pages(
+    webdav_tools,
+    fake_client,
+    patch_get_client,
+    patch_excluded,
+    parsing,
+    in_process_slicing,
+):
+    """The pipeline sees a document holding only the requested pages, and the
+    page numbers it reports come back as the real ones."""
+    import pymupdf
+
+    patch_get_client(fake_client)
+    patch_excluded(set())
+    body = _pdf_pages(5)
+    _spool(fake_client, body, "application/pdf", "etag-5")
+    seen = {}
+
+    async def _parse(source, **_kwargs):
+        doc = pymupdf.open(str(source.path()), filetype="pdf")
+        seen["texts"] = [page.get_text().strip() for page in doc]
+        doc.close()
+        return _result(
+            text="Page 2Page 3",
+            metadata={
+                "pipeline_tier": "fast",
+                "page_count": 2,
+                "page_boundaries": [
+                    {"page": 1, "start_offset": 0, "end_offset": 6},
+                    {"page": 2, "start_offset": 6, "end_offset": 12},
+                ],
+            },
+        )
+
+    parsing(side_effect=_parse)
+
+    fn = webdav_tools["nc_webdav_read_file"].fn
+    result = await fn(
+        path="/doc.pdf", ctx=_read_ctx(fake_client), page_start=2, page_end=3
+    )
+
+    assert seen["texts"] == ["Page 2", "Page 3"]
+    assert result.parse_status == "parsed"
+    assert (result.page_count, result.page_start, result.page_end) == (5, 2, 3)
+    pages = [b["page"] for b in result.parsing_metadata["page_boundaries"]]
+    assert pages == [2, 3]
+    assert result.parse_notes == []
+    # The whole file is what was downloaded, and is what size/etag describe.
+    assert result.size == len(body)
+    assert result.etag == "etag-5"
+
+
+async def test_read_file_page_end_past_the_end_is_clamped_and_noted(
+    webdav_tools,
+    fake_client,
+    patch_get_client,
+    patch_excluded,
+    parsing,
+    in_process_slicing,
+):
+    patch_get_client(fake_client)
+    patch_excluded(set())
+    _spool(fake_client, _pdf_pages(3), "application/pdf")
+    parsing(_result(metadata={"pipeline_tier": "fast"}))
+
+    fn = webdav_tools["nc_webdav_read_file"].fn
+    result = await fn(
+        path="/doc.pdf", ctx=_read_ctx(fake_client), page_start=2, page_end=10
+    )
+
+    assert (result.page_count, result.page_start, result.page_end) == (3, 2, 3)
+    assert any("page_end=10 is past the end" in n for n in result.parse_notes)
+
+
+async def test_read_file_page_start_alone_reads_to_the_end(
+    webdav_tools,
+    fake_client,
+    patch_get_client,
+    patch_excluded,
+    parsing,
+    in_process_slicing,
+):
+    patch_get_client(fake_client)
+    patch_excluded(set())
+    _spool(fake_client, _pdf_pages(4), "application/pdf")
+    parsing(_result(metadata={"pipeline_tier": "fast"}))
+
+    fn = webdav_tools["nc_webdav_read_file"].fn
+    result = await fn(path="/doc.pdf", ctx=_read_ctx(fake_client), page_start=3)
+
+    assert (result.page_count, result.page_start, result.page_end) == (4, 3, 4)
+    assert result.parse_notes == []
+
+
+async def test_read_file_page_start_past_the_end_is_an_error(
+    webdav_tools,
+    fake_client,
+    patch_get_client,
+    patch_excluded,
+    parsing,
+    in_process_slicing,
+):
+    patch_get_client(fake_client)
+    patch_excluded(set())
+    _spool(fake_client, _pdf_pages(3), "application/pdf")
+    parse = parsing(_result())
+
+    fn = webdav_tools["nc_webdav_read_file"].fn
+    with pytest.raises(ToolError, match="page_start=5 is past the end.*3 page"):
+        await fn(path="/doc.pdf", ctx=_read_ctx(fake_client), page_start=5)
+
+    parse.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("page_start", "page_end", "reason"),
+    [
+        (0, None, "page_start=0, but pages are numbered from 1"),
+        (None, 0, "page_end=0, but pages are numbered from 1"),
+        (-1, 4, "page_start=-1, but pages are numbered from 1"),
+        (3, 2, "page_end=2 precedes page_start=3"),
+    ],
+)
+async def test_read_file_rejects_an_invalid_page_range(
+    webdav_tools,
+    fake_client,
+    patch_get_client,
+    patch_excluded,
+    page_start,
+    page_end,
+    reason,
+):
+    """Rejected before anything is downloaded, saying which value is wrong."""
+    patch_get_client(fake_client)
+    patch_excluded(set())
+
+    fn = webdav_tools["nc_webdav_read_file"].fn
+    with pytest.raises(ToolError, match=f"Invalid page range: {reason}"):
+        await fn(
+            path="/doc.pdf",
+            ctx=_read_ctx(fake_client),
+            page_start=page_start,
+            page_end=page_end,
+        )
+
+    fake_client.webdav.stream_to_file.assert_not_called()
+
+
+async def test_read_file_page_range_cannot_be_combined_with_raw(
+    webdav_tools, fake_client, patch_get_client, patch_excluded
+):
+    patch_get_client(fake_client)
+    patch_excluded(set())
+
+    fn = webdav_tools["nc_webdav_read_file"].fn
+    with pytest.raises(ToolError, match="parse_document='raw'"):
+        await fn(
+            path="/doc.pdf",
+            ctx=_read_ctx(fake_client),
+            parse_document="raw",
+            page_start=1,
+        )
+
+    fake_client.webdav.stream_to_file.assert_not_called()
+
+
+async def test_read_file_page_range_is_pdf_only(
+    webdav_tools, fake_client, patch_get_client, patch_excluded, parsing
+):
+    patch_get_client(fake_client)
+    patch_excluded(set())
+    _spool(fake_client, b"hello", "text/plain")
+    parse = parsing(_result())
+
+    fn = webdav_tools["nc_webdav_read_file"].fn
+    with pytest.raises(ToolError, match="PDFs only"):
+        await fn(path="/notes.txt", ctx=_read_ctx(fake_client), page_start=1)
+
+    parse.assert_not_called()
+
+
+async def test_read_file_unsliceable_pdf_returns_the_raw_file(
+    webdav_tools, fake_client, patch_get_client, patch_excluded, parsing, mocker
+):
+    """A slice failure is reported like a parse failure, not raised."""
+    from nextcloud_mcp_server.document_processors import _isolation
+
+    patch_get_client(fake_client)
+    patch_excluded(set())
+    _spool(fake_client, b"%PDF-1.7", "application/pdf")
+    parse = parsing(_result())
+    mocker.patch.object(
+        _isolation,
+        "slice_pdf_pages",
+        side_effect=_isolation.PdfParseFailed("error", "FzErrorFormat: no objects"),
+    )
+
+    fn = webdav_tools["nc_webdav_read_file"].fn
+    result = await fn(path="/doc.pdf", ctx=_read_ctx(fake_client), page_start=1)
+
+    parse.assert_not_called()
+    assert result.parse_status == "failed"
+    assert result.encoding == "base64"
+    assert any(
+        "requested pages could not be extracted" in n for n in result.parse_notes
+    )
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param({"side_effect": RuntimeError("boom")}, id="parse-raises"),
+        pytest.param(
+            {
+                "result": _result(
+                    text="",
+                    metadata={"parse_failed_reason": "timeout"},
+                    processor="pymupdf",
+                    success=False,
+                )
+            },
+            id="parse-reports-failure",
+        ),
+    ],
+)
+async def test_read_file_failed_parse_of_a_range_returns_only_those_pages(
+    webdav_tools,
+    fake_client,
+    patch_get_client,
+    patch_excluded,
+    parsing,
+    in_process_slicing,
+    failure,
+):
+    """The raw fallback after a successful slice is the slice, not the whole
+    document, and the range survives into the response (review round 1)."""
+    import pymupdf
+
+    patch_get_client(fake_client)
+    patch_excluded(set())
+    _spool(fake_client, _pdf_pages(5), "application/pdf")
+    parsing(**failure)
+
+    fn = webdav_tools["nc_webdav_read_file"].fn
+    result = await fn(
+        path="/doc.pdf", ctx=_read_ctx(fake_client), page_start=2, page_end=3
+    )
+
+    assert result.parse_status == "failed"
+    assert result.encoding == "base64"
+    raw = pymupdf.open(stream=base64.b64decode(result.content), filetype="pdf")
+    assert [p.get_text().strip() for p in raw] == ["Page 2", "Page 3"]
+    raw.close()
+    assert (result.page_count, result.page_start, result.page_end) == (5, 2, 3)
+    assert any("pages 2-3 only" in n for n in result.parse_notes)
+
+
+async def test_read_file_whole_document_reports_its_page_count(
+    webdav_tools, fake_client, patch_get_client, patch_excluded, parsing
+):
+    patch_get_client(fake_client)
+    patch_excluded(set())
+    _spool(fake_client, b"%PDF-1.7", "application/pdf")
+    parsing(_result(metadata={"pipeline_tier": "fast", "page_count": 7}))
+
+    fn = webdav_tools["nc_webdav_read_file"].fn
+    result = await fn(path="/doc.pdf", ctx=_read_ctx(fake_client))
+
+    assert (result.page_count, result.page_start, result.page_end) == (7, None, None)
+
+
+async def test_read_file_schema_offers_a_page_range(webdav_tools):
+    properties = webdav_tools["nc_webdav_read_file"].parameters["properties"]
+
+    assert "page_start" in properties
+    assert "page_end" in properties
 
 
 # ── Write conflict handling (etag / lock) and size gate ─────────────────
@@ -1029,10 +1388,16 @@ async def test_write_file_raises_toolerror_when_content_exceeds_configured_max_s
 
     fn = webdav_tools["nc_webdav_write_file"].fn
     ctx = _mock_ctx(fake_client)
-    with pytest.raises(ToolError, match="WEBDAV_WRITE_MAX_MB"):
+    with pytest.raises(ToolError, match="WEBDAV_WRITE_MAX_MB") as exc_info:
         await fn(path="/Public/notes.md", content="hi", ctx=ctx)
 
     fake_client.webdav.write_file.assert_not_called()
+    # Writing into a desktop-client sync folder bypasses the etag guard,
+    # excluded tags and permission scoping (GH #1831), so the error must not
+    # suggest it as the alternative.
+    message = str(exc_info.value)
+    assert "web UI" in message
+    assert "sync" not in message.lower()
 
 
 async def test_write_file_size_gate_disabled_when_max_mb_is_zero(
@@ -1114,3 +1479,262 @@ async def test_move_copy_report_conflicts_as_unsuccessful(
     assert result.success is False
     assert result.status_code == status
     assert result.message == "nope"
+
+
+# ── Without the ``documents`` extra ─────────────────────────────────────
+
+
+@pytest.fixture
+def no_documents_extra(mocker):
+    """An install without PDF/Office parsing: the parser modules must not even
+    be imported, so make importing them fail the test."""
+    mocker.patch(
+        "nextcloud_mcp_server.server.webdav.documents_installed", return_value=False
+    )
+    mocker.patch(
+        "nextcloud_mcp_server.server.webdav.get_settings", return_value=_settings()
+    )
+    mocker.patch.dict(
+        "sys.modules",
+        {
+            "nextcloud_mcp_server.utils.document_parser": None,
+            "nextcloud_mcp_server.document_processors._isolation": None,
+        },
+    )
+
+
+async def test_read_without_documents_extra_returns_a_pdf_raw_with_a_hint(
+    webdav_tools, fake_client, patch_get_client, patch_excluded, no_documents_extra
+):
+    patch_get_client(fake_client)
+    patch_excluded(set())
+    _spool(fake_client, b"%PDF-1.7 body", "application/pdf")
+
+    result = await webdav_tools["nc_webdav_read_file"].fn(
+        path="/report.pdf", ctx=_mock_ctx(fake_client)
+    )
+
+    assert result.parsed is False
+    assert result.parse_status == "not_applicable"
+    assert any("nextcloud-mcp-server[documents]" in n for n in result.parse_notes)
+
+
+async def test_read_without_documents_extra_still_reads_text(
+    webdav_tools, fake_client, patch_get_client, patch_excluded, no_documents_extra
+):
+    patch_get_client(fake_client)
+    patch_excluded(set())
+    _spool(fake_client, b"hello", "text/plain")
+
+    result = await webdav_tools["nc_webdav_read_file"].fn(
+        path="/notes.txt", ctx=_mock_ctx(fake_client)
+    )
+
+    assert result.content == "hello"
+    assert result.parse_notes == []
+
+
+def test_install_hint_covers_every_type_a_processor_parses():
+    """The hint's static type list must not drift from the processors: a type
+    they parse but the list misses would come back raw with no hint."""
+    from nextcloud_mcp_server.document_processors import get_registry
+    from nextcloud_mcp_server.server.webdav import _DOCUMENT_TYPE_PREFIXES
+
+    missed = {
+        mime
+        for mime in get_registry().supported_mime_types()
+        if not mime.startswith("text/") and not mime.startswith(_DOCUMENT_TYPE_PREFIXES)
+    }
+    assert not missed, f"add to _DOCUMENT_TYPE_PREFIXES: {sorted(missed)}"
+
+
+async def test_page_range_without_documents_extra_says_what_to_install(
+    webdav_tools, fake_client, patch_get_client, patch_excluded, no_documents_extra
+):
+    patch_get_client(fake_client)
+    patch_excluded(set())
+
+    with pytest.raises(ToolError, match=r"\[documents\]"):
+        await webdav_tools["nc_webdav_read_file"].fn(
+            path="/report.pdf", ctx=_mock_ctx(fake_client), page_start=2
+        )
+    fake_client.webdav.stream_to_file.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("tool", "method", "kwargs"),
+    [
+        ("nc_webdav_delete_resource", "delete_resource", {"path": "/Work"}),
+        (
+            "nc_webdav_move_resource",
+            "move_resource",
+            {"source_path": "Work", "destination_path": "Elsewhere"},
+        ),
+        (
+            "nc_webdav_copy_resource",
+            "copy_resource",
+            {"source_path": "Work/", "destination_path": "Work-backup"},
+        ),
+        # Overwriting the destination would delete what is inside it.
+        (
+            "nc_webdav_move_resource",
+            "move_resource",
+            {"source_path": "Empty", "destination_path": "Work", "overwrite": True},
+        ),
+        (
+            "nc_webdav_copy_resource",
+            "copy_resource",
+            {"source_path": "Empty", "destination_path": "Work", "overwrite": True},
+        ),
+        # The root is above every path.
+        (
+            "nc_webdav_copy_resource",
+            "copy_resource",
+            {"source_path": "/", "destination_path": "Backup"},
+        ),
+    ],
+)
+async def test_subtree_ops_refuse_folder_with_excluded_descendant(
+    webdav_tools, fake_client, patch_get_client, patch_excluded, tool, method, kwargs
+):
+    """An untagged folder holding an excluded one cannot be copied, moved or
+    deleted: a copy gets new file ids without the tags, so the excluded files
+    would come back readable at the new path."""
+    patch_get_client(fake_client)
+    patch_excluded({"Work/Private"})
+
+    fn = webdav_tools[tool].fn
+    with pytest.raises(ToolError, match="contains a path tagged"):
+        await fn(**kwargs, ctx=_mock_ctx(fake_client))
+
+    getattr(fake_client.webdav, method).assert_not_called()
+
+
+@pytest.mark.parametrize("source", ["Work/notes.txt", "Workshop"])
+async def test_copy_resource_allows_source_beside_excluded_folder(
+    webdav_tools, fake_client, patch_get_client, patch_excluded, source
+):
+    """A sibling of the excluded folder, or a name sharing its prefix, is
+    not above it and still copies."""
+    patch_get_client(fake_client)
+    patch_excluded({"Work/Private"})
+    fake_client.webdav.copy_resource.return_value = {"status_code": 201}
+
+    fn = webdav_tools["nc_webdav_copy_resource"].fn
+    await fn(source_path=source, destination_path="Copy", ctx=_mock_ctx(fake_client))
+
+    fake_client.webdav.copy_resource.assert_called_once()
+
+
+# ── Collectives tags (GHSA-595j-6r48-4344) ──────────────────────────────
+
+
+@pytest.fixture
+def collectives_tagged(mocker, fake_client, patch_get_client, patch_excluded):
+    """``EXCLUDED_TAGS=no-ai``; only a Collectives tag marks ``Onboarding``.
+
+    No system tag exists, so the page is denied by its Collectives tag alone.
+    """
+    patch_get_client(fake_client)
+    patch_excluded(set())
+    fake_client.webdav.get_tag_by_name = AsyncMock(return_value=None)
+    set_tag_settings(mocker, excluded="no-ai")
+    install_collectives(mocker, [onboarding([NO_AI_TAG]), holiday_plan([])])
+    return fake_client
+
+
+async def test_list_directory_omits_collectives_tagged_page(
+    webdav_tools, collectives_tagged
+):
+    collectives_tagged.webdav.list_directory = AsyncMock(
+        return_value=[
+            {"path": f"/{ONBOARDING}", "name": "Onboarding.md", "is_directory": False},
+            {
+                "path": f"/{HOLIDAY_PLAN}",
+                "name": "Holiday Plan.md",
+                "is_directory": False,
+            },
+        ]
+    )
+
+    fn = webdav_tools["nc_webdav_list_directory"].fn
+    result = await fn(path=f"/{COLLECTIVE_PATH}", ctx=_mock_ctx(collectives_tagged))
+
+    assert [f.path for f in result.files] == [f"/{HOLIDAY_PLAN}"]
+
+
+@pytest.mark.parametrize(
+    ("tool", "client_method", "kwargs"),
+    [
+        ("nc_webdav_read_file", "stream_to_file", {"path": f"/{ONBOARDING}"}),
+        (
+            "nc_webdav_edit_file",
+            "stream_to_file",
+            {
+                "path": f"/{ONBOARDING}",
+                "edits": [FileEdit(old_string="a", new_string="b")],
+            },
+        ),
+        (
+            "nc_webdav_write_file",
+            "write_file",
+            {"path": f"/{ONBOARDING}", "content": "x"},
+        ),
+        ("nc_webdav_delete_resource", "delete_resource", {"path": f"/{ONBOARDING}"}),
+        (
+            "nc_webdav_move_resource",
+            "move_resource",
+            {"source_path": f"/{ONBOARDING}", "destination_path": "/Public/x.md"},
+        ),
+        (
+            "nc_webdav_move_resource",
+            "move_resource",
+            {"source_path": "/Public/x.md", "destination_path": f"/{ONBOARDING}"},
+        ),
+        (
+            "nc_webdav_copy_resource",
+            "copy_resource",
+            {"source_path": f"/{ONBOARDING}", "destination_path": "/Public/x.md"},
+        ),
+    ],
+)
+async def test_file_tools_refuse_collectives_tagged_page(
+    webdav_tools, collectives_tagged, tool, client_method, kwargs
+):
+    fn = webdav_tools[tool].fn
+    with pytest.raises(ToolError, match="excluded tag"):
+        await fn(ctx=_mock_ctx(collectives_tagged), **kwargs)
+
+    getattr(collectives_tagged.webdav, client_method).assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("tags", "readable"),
+    [([AI_OK_TAG], True), ([AI_OK_TAG, NO_AI_TAG], False)],
+)
+async def test_allowed_collectives_tag_admits_a_page_to_read(
+    mocker,
+    webdav_tools,
+    fake_client,
+    patch_get_client,
+    patch_excluded,
+    parsing,
+    tags,
+    readable,
+):
+    patch_get_client(fake_client)
+    patch_excluded(set())
+    fake_client.webdav.get_tag_by_name = AsyncMock(return_value=None)
+    set_tag_settings(mocker, excluded="no-ai", allowed="ai-ok")
+    install_collectives(mocker, [onboarding(tags)])
+    parsing(parseable=False)
+    _spool(fake_client, b"welcome", "text/markdown", "e1")
+
+    fn = webdav_tools["nc_webdav_read_file"].fn
+    if readable:
+        result = await fn(path=f"/{ONBOARDING}", ctx=_mock_ctx(fake_client))
+        assert result.content == "welcome"
+    else:
+        with pytest.raises(ToolError, match="excluded tag"):
+            await fn(path=f"/{ONBOARDING}", ctx=_mock_ctx(fake_client))
+        fake_client.webdav.stream_to_file.assert_not_called()

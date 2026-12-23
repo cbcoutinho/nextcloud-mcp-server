@@ -6,8 +6,7 @@ without Pretty URLs (issue #732).
 """
 
 import pytest
-
-from nextcloud_mcp_server.client.base import BaseNextcloudClient
+from nextcloud_client.base import BaseNextcloudClient
 
 pytestmark = pytest.mark.unit
 
@@ -23,6 +22,19 @@ def test_apps_path_is_prefixed_with_index_php():
     assert (
         BaseNextcloudClient._resolve_url("/apps/deck/api/v1.0/boards/1/stacks/2/cards")
         == "/index.php/apps/deck/api/v1.0/boards/1/stacks/2/cards"
+    )
+
+
+def test_bare_core_path_gets_index_php_prefix():
+    """Core routes (``/core/preview.png``) use the same front controller as
+    app routes, so without pretty URLs they need ``/index.php`` too."""
+    assert (
+        BaseNextcloudClient._resolve_url("/core/preview.png")
+        == "/index.php/core/preview.png"
+    )
+    assert (
+        BaseNextcloudClient._resolve_url("/index.php/core/preview.png")
+        == "/index.php/core/preview.png"
     )
 
 

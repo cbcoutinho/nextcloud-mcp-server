@@ -19,11 +19,13 @@ import logging
 import threading
 import time
 from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from typing import Any
 
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.context import CallNext, ServerRequestContext
 from mcp.server.mcpserver import MCPServer
+from nextcloud_client import instrumentation as _nc_instrumentation
 from prometheus_client import (
     REGISTRY,
     Counter,
@@ -34,7 +36,14 @@ from prometheus_client import (
 from prometheus_client.core import GaugeHistogramMetricFamily
 from prometheus_client.registry import Collector
 
-from nextcloud_mcp_server.observability.tracing import trace_operation
+from nextcloud_mcp_server.observability.tracing import (
+    add_span_attribute,
+    trace_nextcloud_api_call,
+    trace_operation,
+)
+from nextcloud_mcp_server.observability.tracing import (
+    sanitize_tool_args as _sanitize_tool_args,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -189,7 +198,7 @@ oauth_token_validations_total = Counter(
     # UnifiedTokenVerifier._OUR_FAULT_REASONS (which decides `result`) and
     # docs/observability.md (which carries the alert queries). Do not re-list
     # them in docstrings: a third copy drifted out of sync inside a single PR.
-    # method: jwt | introspect | userinfo | allowlist | unknown
+    # method: jwt | introspect | allowlist | unknown
     # result: valid | invalid (caller's token) | error (ours) — derived from
     #         reason in _reject(), never set independently
     # reason: none (valid) | expired | inactive | bad_signature | bad_issuer
@@ -295,6 +304,25 @@ vector_sync_indexed_chunks = Gauge(
 vector_sync_dead_lettered_documents = Gauge(
     "mcp_vector_sync_dead_lettered_documents",
     "Documents parked as permanently-failed (dead-letter tombstones in Qdrant)",
+)
+
+# ADR-042 §6: a score floor that is too high silently removes every image from
+# every result. These separate "floor too high" (image points indexed, hits flat
+# at zero) from "no images indexed" (both zero). Labelled by image model only,
+# never per query or per user.
+vector_sync_image_points = Gauge(
+    "mcp_vector_sync_image_points",
+    "Files with an image embedding in the vector store (ADR-042)",
+)
+image_search_queries_total = Counter(
+    "mcp_image_search_queries_total",
+    "Hybrid search calls that ran the image prefetch, one per doc_type searched",
+    ["model"],
+)
+image_search_hits_total = Counter(
+    "mcp_image_search_hits_total",
+    "Image results returned (cleared the floor and made the cut), summed",
+    ["model"],
 )
 
 # Dense-vector RAM footprint of the collection — the real cost driver for hybrid
@@ -444,7 +472,7 @@ document_parse_mode_total = Counter(
 document_escalation_total = Counter(
     "astrolabe_document_escalation_total",
     "Total document parse escalations between tiers",
-    # reason: low_confidence | empty_text | corrupt_glyphs | unsupported | error | forced
+    # reason: low_confidence | empty_text | corrupt_glyphs | image | unsupported | error | forced
     ["from_tier", "to_tier", "reason"],
 )
 
@@ -474,7 +502,8 @@ document_escalation_suppressed_total = Counter(
 document_parse_failed_total = Counter(
     "astrolabe_document_parse_failed_total",
     "Document parses that failed in the isolated worker (process killed)",
-    ["reason"],  # reason: timeout | oom | error | unreadable
+    # reason: timeout | oom | worker_died | interrupted | error | unreadable
+    ["reason"],
 )
 
 # Documents dead-lettered after a terminal parse failure: the failing tier had
@@ -489,8 +518,8 @@ document_dead_lettered_total = Counter(
     "astrolabe_document_dead_lettered_total",
     "Documents dead-lettered by a terminal parse failure (no escalation tier) "
     "or by repeated index failures",
-    # reason: a parse-failure reason (timeout | oom | error | oversize |
-    # unreadable | unsupported_type) OR a vector.processor._drop_reason value
+    # reason: a parse-failure reason (timeout | oom | worker_died | interrupted |
+    # error | oversize | unreadable | unsupported_type) OR a vector.processor._drop_reason value
     # (timeout | connection | rate_limit | server | qdrant | other) for the
     # repeated-index-failure path. Keep in step with record_document_dead_lettered's
     # docstring below and with _drop_reason.
@@ -787,7 +816,8 @@ document_download_truncated_total = Counter(
 search_requests_total = Counter(
     "astrolabe_search_requests_total",
     "Total semantic searches, by entrypoint and configuration",
-    # surface: mcp | http — algorithm: bm25_hybrid_rrf | bm25_hybrid_dbsf | semantic
+    # surface: mcp | http — algorithm: bm25_hybrid_rrf | bm25_hybrid_dbsf | bm25
+    #   | semantic (bm25 = keyword-only, HTTP surfaces)
     # granularity: chunk | document — reranked: true | false | unavailable
     # status: success | error
     ["surface", "algorithm", "granularity", "reranked", "status"],
@@ -929,6 +959,16 @@ dependency_health = Gauge(
     "mcp_dependency_health",
     "External dependency health status (1=up, 0=down)",
     ["dependency"],  # dependency: nextcloud | keycloak | qdrant | unstructured
+)
+
+#: States of startup OIDC discovery (Deck card #2451). ``not_applicable`` is
+#: a mode without startup discovery (single-user BasicAuth).
+OIDC_DISCOVERY_STATES = ("pending", "ok", "error", "not_applicable")
+
+oidc_discovery_state = Gauge(
+    "mcp_oidc_discovery_state",
+    "Startup OIDC discovery state (1 on the current state, 0 on the others)",
+    ["state"],
 )
 
 dependency_check_duration_seconds = Histogram(
@@ -1213,64 +1253,12 @@ def record_elicitation(prompt: str, outcome: str, reason: str = "none") -> None:
             are exactly the strings ``_run_elicit`` returns, so the metric and
             that function's contract cannot drift apart.
         reason: Why a message_only fallback happened — "no_elicit_attr" (the
-            context exposes no elicit()), "not_implemented" (the client declined
+            context exposes no elicit()), "not_declared" (the client does not
+            list elicitation), "not_implemented" (the client declined
             the capability), or "error" (elicit raised). "none" for the three
             real outcomes. mcp 2.x adds "no_back_channel".
     """
     mcp_elicitation_total.labels(prompt=prompt, outcome=outcome, reason=reason).inc()
-
-
-# Redaction is by key *substring*, case-insensitively: the arguments reaching
-# the CallToolRequest handler are unvalidated client input (MCPServer registers it
-# with validate_input=False), so a caller can send "password" to a tool that
-# declares no such parameter, and a tool that does take one may call it
-# "access_token" or "clientSecret".
-_SENSITIVE_ARG_SUBSTRINGS = (
-    "password",
-    "token",
-    "secret",
-    "api_key",
-    "apikey",
-    "credential",
-    "authorization",
-    "cookie",
-)
-
-# Arguments that say nothing about how the tool is being used: the injected
-# MCPServer Context and the concurrency etag every update tool carries.
-_UNINTERESTING_ARGS = ("ctx", "etag")
-
-# Per value first, so one huge argument (a file body, a note) cannot fill the
-# whole budget and hide every other argument.
-_MAX_ARG_VALUE_CHARS = 200
-_MAX_ARGS_CHARS = 1000
-
-
-def _sanitize_tool_args(arguments: Mapping[str, Any] | None) -> str | None:
-    """Render tool arguments for a log line or a span attribute.
-
-    Returns ``None`` when there is nothing worth recording, so callers omit the
-    field entirely — OTel rejects None-valued attributes, logging a warning and
-    dropping them.
-    """
-    if not arguments:
-        return None
-
-    parts = []
-    for key, value in arguments.items():
-        if key in _UNINTERESTING_ARGS:
-            continue
-        if any(s in key.lower() for s in _SENSITIVE_ARG_SUBSTRINGS):
-            rendered = repr("[redacted]")
-        else:
-            rendered = repr(value)
-            if len(rendered) > _MAX_ARG_VALUE_CHARS:
-                rendered = rendered[:_MAX_ARG_VALUE_CHARS] + "…"
-        parts.append(f"{key!r}: {rendered}")
-
-    if not parts:
-        return None
-    return ("{" + ", ".join(parts) + "}")[:_MAX_ARGS_CHARS]
 
 
 def _log_tool_call(
@@ -1322,6 +1310,19 @@ def _log_tool_call(
         fields["duration_ms"],
         extra=fields,
     )
+
+
+def _is_tool_error(result: Any) -> bool:
+    """Whether a ``tools/call`` result is a tool error, in either shape.
+
+    The runner serializes the handler's result to the wire dict INSIDE the
+    middleware chain, so what a middleware sees is normally ``{"isError": true}``,
+    not a ``CallToolResult`` — reading only ``.is_error`` logged every failure as
+    success. Both shapes are accepted, as the SDK's own ``_otel.py`` does.
+    """
+    if isinstance(result, Mapping):
+        return result.get("isError") is True
+    return getattr(result, "is_error", False) is True
 
 
 def instrument_call_tool_outcomes(mcp: MCPServer) -> None:
@@ -1382,7 +1383,7 @@ def instrument_call_tool_outcomes(mcp: MCPServer) -> None:
             ).inc()
             _log_tool_call(requested, arguments, tool_name, "protocol_error", started)
             raise
-        outcome = "tool_error" if getattr(result, "is_error", False) else "success"
+        outcome = "tool_error" if _is_tool_error(result) else "success"
         mcp_tool_outcomes_total.labels(tool_name=tool_name, outcome=outcome).inc()
         _log_tool_call(requested, arguments, tool_name, outcome, started)
         return result
@@ -1528,6 +1529,12 @@ def set_dependency_health(dependency: str, is_healthy: bool) -> None:
     dependency_health.labels(dependency=dependency).set(1 if is_healthy else 0)
 
 
+def set_oidc_discovery_state(state: str) -> None:
+    """Put 1 on ``state`` and 0 on every other OIDC discovery state."""
+    for name in OIDC_DISCOVERY_STATES:
+        oidc_discovery_state.labels(state=name).set(1 if name == state else 0)
+
+
 def record_dependency_check(dependency: str, duration: float) -> None:
     """
     Record a dependency health check duration.
@@ -1622,6 +1629,17 @@ def update_vector_sync_indexed_chunks(count: int) -> None:
 def update_vector_sync_dead_lettered_documents(count: int) -> None:
     """Set the dead-lettered-documents gauge."""
     vector_sync_dead_lettered_documents.set(count)
+
+
+def update_vector_sync_image_points(count: int) -> None:
+    """Set the indexed-image-points gauge."""
+    vector_sync_image_points.set(count)
+
+
+def record_image_search(model: str, hits: int) -> None:
+    """Count one image-prefetch search and the image results it returned."""
+    image_search_queries_total.labels(model=model).inc()
+    image_search_hits_total.labels(model=model).inc(hits)
 
 
 def update_vector_sync_estimated_vector_bytes(byte_estimate: float) -> None:
@@ -1732,7 +1750,7 @@ def record_document_escalation(from_tier: str, to_tier: str, reason: str) -> Non
     Args:
         from_tier: Tier that could not satisfactorily parse the document
         to_tier: Tier the document was escalated to
-        reason: low_confidence | empty_text | corrupt_glyphs | unsupported | error | forced
+        reason: low_confidence | empty_text | corrupt_glyphs | image | unsupported | error | forced
     """
     document_escalation_total.labels(
         from_tier=from_tier, to_tier=to_tier, reason=reason
@@ -1757,7 +1775,8 @@ def record_document_parse_failed(reason: str) -> None:
     """Record a hard parse failure from the isolated worker.
 
     Args:
-        reason: ``timeout`` | ``oom`` | ``error`` (from the isolated worker);
+        reason: ``timeout`` | ``oom`` | ``worker_died`` | ``interrupted`` |
+            ``error`` (from the isolated worker);
             ``unreadable`` -- the engine could not open the bytes as a document
             at all, i.e. the file's content does not match the mime type its
             extension claimed. Distinguished from ``error`` on purpose: it means
@@ -1818,7 +1837,8 @@ def record_document_dead_lettered(reason: str) -> None:
 
     Args:
         reason: for a **terminal parse failure** — ``timeout`` | ``oom`` |
-            ``error`` (the reason carried from the isolated worker),
+            ``worker_died`` | ``interrupted`` | ``error`` (the reason carried
+            from the isolated worker),
             ``oversize`` (rejected by the pre-parse size guard, which no tier can
             ever parse), ``unreadable`` (the bytes are not a document the engine
             can open -- no tier will do better, so it is terminal on the first
@@ -1842,7 +1862,13 @@ def record_ingest_dropped(reason: str) -> None:
 
     Args:
         reason: ``connection`` | ``timeout`` | ``rate_limit`` | ``server`` |
-            ``qdrant`` | ``other`` (classified from the terminal exception).
+            ``qdrant`` | ``other`` (classified from the terminal exception),
+            or a pre-index skip: ``admin_disabled`` (source disabled by the
+            admin) | ``collective_unresolved`` (a Collectives page whose
+            collective could not be found) | ``tag_policy_denied`` (a
+            Collectives page EXCLUDED_TAGS / ALLOWED_TAGS deny) |
+            ``tag_policy_unavailable`` (that policy could not be resolved, for a
+            Collectives page or a file from a webhook).
     """
     vector_ingest_dropped_total.labels(reason=reason).inc()
 
@@ -2160,3 +2186,38 @@ def instrument_tool(func):
                 raise
 
     return wrapper
+
+
+class _ServerInstrumentation(_nc_instrumentation.Instrumentation):
+    """Feeds the Nextcloud clients' hooks into the server's metrics and traces.
+
+    The clients call only no-op hooks, which keeps them free of prometheus and
+    OpenTelemetry. The instance is installed below at import, because every
+    server entrypoint imports this module, as the clients did before the hooks
+    existed.
+    """
+
+    def on_api_call(
+        self, app: str, method: str, status_code: int, duration: float
+    ) -> None:
+        record_nextcloud_api_call(app, method, status_code, duration)
+        # Called inside the trace_api_call span; 0 means no response arrived.
+        if status_code:
+            add_span_attribute("http.response.status_code", status_code)
+
+    def on_api_retry(self, app: str, reason: str) -> None:
+        record_nextcloud_api_retry(app, reason)
+
+    def on_download_truncated(self) -> None:
+        document_download_truncated_total.inc()
+
+    def on_scan_truncated(self) -> None:
+        document_scan_truncated_total.inc()
+
+    def trace_api_call(
+        self, app: str, method: str, path: str | None = None
+    ) -> AbstractContextManager[object]:
+        return trace_nextcloud_api_call(app, method, path)
+
+
+_nc_instrumentation.hooks = _ServerInstrumentation()
