@@ -24,7 +24,7 @@ from urllib.parse import quote
 import pytest
 from cryptography.fernet import Fernet
 
-from nextcloud_mcp_server.auth import oauth_routes
+from nextcloud_mcp_server.auth import client_registry, oauth_routes
 from nextcloud_mcp_server.auth.oauth_routes import (
     _REFRESH_GRANT_DEFAULT_TTL,
     ProxyCodeEntry,
@@ -241,7 +241,8 @@ async def _refresh(storage, refresh_token, client_id=None, headers=None):
     return await oauth_routes.oauth_token_endpoint(_request(storage, form, headers))
 
 
-async def test_authorization_code_grant_binds_the_refresh_token(storage):
+async def _exchange_code(storage, client_id: str, client_secret: str | None = None):
+    """Drive a full authorization_code exchange as *client_id*."""
     verifier = "v" * 43
     challenge = (
         base64.urlsafe_b64encode(hashlib.sha256(verifier.encode("ascii")).digest())
@@ -249,25 +250,27 @@ async def test_authorization_code_grant_binds_the_refresh_token(storage):
         .rstrip("=")
     )
     oauth_routes._proxy_codes["code-1"] = ProxyCodeEntry(
-        client_id=_CLIENT,
+        client_id=client_id,
         client_redirect_uri="https://claude.ai/api/mcp/auth_callback",
         client_state="state",
         code_challenge=challenge,
         code_challenge_method="S256",
         nc_token_response={"access_token": "a", "refresh_token": "issued-refresh"},
     )
-    response = await oauth_routes.oauth_token_endpoint(
-        _request(
-            storage,
-            {
-                "grant_type": "authorization_code",
-                "code": "code-1",
-                "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
-                "code_verifier": verifier,
-                "client_id": _CLIENT,
-            },
-        )
-    )
+    form = {
+        "grant_type": "authorization_code",
+        "code": "code-1",
+        "redirect_uri": "https://claude.ai/api/mcp/auth_callback",
+        "code_verifier": verifier,
+        "client_id": client_id,
+    }
+    if client_secret is not None:
+        form["client_secret"] = client_secret
+    return await oauth_routes.oauth_token_endpoint(_request(storage, form))
+
+
+async def test_authorization_code_grant_binds_the_refresh_token(storage):
+    response = await _exchange_code(storage, _CLIENT)
 
     assert response.status_code == 200
     assert await _client_of(storage, "issued-refresh") == _CLIENT
@@ -422,3 +425,147 @@ async def test_concurrent_exchange_of_one_token_has_one_winner(storage, idp):
     assert b"invalid_grant" in response.body
     assert await _client_of(storage, "rotated-refresh") is None
     assert await _client_of(storage, "winner") == _CLIENT
+
+
+# ---------------------------------------------------------------------------
+# Client authentication
+# ---------------------------------------------------------------------------
+
+_SECRET = "CLIENT-SECRET-SECRET-9c8b7a6d5e4f3a2b"
+
+
+@pytest.fixture
+def registry(monkeypatch):
+    registry = client_registry.ClientRegistry(allow_dynamic_registration=True)
+    monkeypatch.setattr(client_registry, "_registry", registry)
+    return registry
+
+
+def _basic(client_id: str, secret: str) -> dict[str, str]:
+    credentials = f"{quote(client_id, safe='')}:{quote(secret, safe='')}"
+    return {"Authorization": f"Basic {base64.b64encode(credentials.encode()).decode()}"}
+
+
+async def _bind_confidential(storage) -> None:
+    await storage.bind_refresh_token_client(
+        _sha256("rt"), "dcr", ttl_seconds=3600, client_secret_hash=_sha256(_SECRET)
+    )
+
+
+@pytest.mark.parametrize(
+    ("form", "headers"),
+    [
+        ({"client_id": "dcr", "client_secret": _SECRET}, None),
+        ({}, _basic("dcr", _SECRET)),
+        ({"client_id": "dcr"}, _basic("dcr", _SECRET)),
+    ],
+    ids=["post", "basic", "basic-and-form-id"],
+)
+async def test_confidential_client_refreshes_with_its_secret(
+    storage, idp, registry, form, headers
+):
+    """The registry is empty, as after a restart: the grant has the hash."""
+    await _bind_confidential(storage)
+    form = {"grant_type": "refresh_token", "refresh_token": "rt", **form}
+
+    response = await oauth_routes.oauth_token_endpoint(_request(storage, form, headers))
+
+    assert response.status_code == 200
+    assert len(idp.calls) == 1
+    # The secret is still required for the rotated token.
+    rotated = await storage.get_refresh_token_client(_sha256("rotated-refresh"))
+    assert rotated.client_secret_hash == _sha256(_SECRET)
+
+
+@pytest.mark.parametrize(
+    ("form", "headers"),
+    [
+        ({"client_id": "dcr"}, None),
+        ({"client_id": "dcr", "client_secret": "wrong"}, None),
+        ({}, _basic("dcr", "wrong")),
+        ({"client_id": "dcr"}, _basic("someone-else", _SECRET)),
+    ],
+    ids=["missing", "wrong-post", "wrong-basic", "basic-for-another-client"],
+)
+async def test_confidential_client_without_its_secret_is_refused_before_the_idp(
+    storage, idp, registry, form, headers
+):
+    await _bind_confidential(storage)
+    form = {"grant_type": "refresh_token", "refresh_token": "rt", **form}
+
+    response = await oauth_routes.oauth_token_endpoint(_request(storage, form, headers))
+
+    assert response.status_code == 401
+    assert b"invalid_client" in response.body
+    assert "WWW-Authenticate" in response.headers
+    assert idp.calls == []
+    assert (await storage.get_refresh_token_client(_sha256("rt"))).consumed_at is None
+
+
+@pytest.mark.parametrize(("secret", "status"), [(_SECRET, 200), ("wrong", 401)])
+async def test_registered_client_authenticates_to_claim_an_unbound_token(
+    storage, idp, registry, secret, status
+):
+    registry.register_proxy_client("dcr", [], client_secret_hash=_sha256(_SECRET))
+    form = {
+        "grant_type": "refresh_token",
+        "refresh_token": "legacy-rt",
+        "client_id": "dcr",
+        "client_secret": secret,
+    }
+
+    response = await oauth_routes.oauth_token_endpoint(_request(storage, form))
+
+    assert response.status_code == status
+    assert len(idp.calls) == (1 if status == 200 else 0)
+
+
+@pytest.mark.parametrize(("secret", "status"), [(_SECRET, 200), (None, 401)])
+async def test_code_grant_authenticates_a_confidential_client(
+    storage, registry, secret, status
+):
+    registry.register_proxy_client("dcr", [], client_secret_hash=_sha256(_SECRET))
+
+    response = await _exchange_code(storage, "dcr", client_secret=secret)
+
+    assert response.status_code == status
+    binding = await storage.get_refresh_token_client(_sha256("issued-refresh"))
+    if status == 200:
+        assert binding.client_secret_hash == _sha256(_SECRET)
+    else:
+        assert binding is None
+
+
+@pytest.mark.parametrize(
+    ("requested", "response", "confidential"),
+    [
+        ({}, {"client_secret": _SECRET}, True),
+        (
+            {},
+            {
+                "client_secret": _SECRET,
+                "token_endpoint_auth_method": "client_secret_post",
+            },
+            True,
+        ),
+        (
+            {"token_endpoint_auth_method": "none"},
+            {
+                "client_secret": _SECRET,
+                "token_endpoint_auth_method": "client_secret_basic",
+            },
+            False,
+        ),
+        (
+            {},
+            {"client_secret": _SECRET, "token_endpoint_auth_method": "none"},
+            False,
+        ),
+        ({"token_endpoint_auth_method": "none"}, {"client_secret": _SECRET}, False),
+        ({}, {}, False),
+        ({}, {"client_secret": ""}, False),
+    ],
+)
+def test_which_registrations_require_a_secret(requested, response, confidential):
+    expected = _sha256(_SECRET) if confidential else None
+    assert oauth_routes._issued_secret_hash(requested, response) == expected
