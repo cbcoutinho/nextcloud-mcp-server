@@ -569,3 +569,95 @@ async def test_code_grant_authenticates_a_confidential_client(
 def test_which_registrations_require_a_secret(requested, response, confidential):
     expected = _sha256(_SECRET) if confidential else None
     assert oauth_routes._issued_secret_hash(requested, response) == expected
+
+
+# ---------------------------------------------------------------------------
+# Reuse of a rotated token
+# ---------------------------------------------------------------------------
+
+
+async def _rotate_long_ago(storage, seconds: int) -> None:
+    """Exchange ``rt`` for ``newest``, *seconds* ago."""
+    await storage.rotate_refresh_token_client(
+        _sha256("rt"), _sha256("newest"), 3600, client_id=_CLIENT
+    )
+    async with storage.acquire() as db:
+        await db.execute(
+            "UPDATE refresh_grant_tokens SET consumed_at = consumed_at - ? "
+            "WHERE consumed_at IS NOT NULL",
+            (seconds,),
+        )
+        await db.commit()
+
+
+@pytest.mark.parametrize("bound", [True, False], ids=["bound", "claimed"])
+async def test_reuse_of_a_rotated_token_revokes_the_grant(storage, idp, bound):
+    if bound:
+        await storage.bind_refresh_token_client(
+            _sha256("rt"), _CLIENT, ttl_seconds=3600
+        )
+    await _rotate_long_ago(storage, oauth_routes._REFRESH_REUSE_GRACE_SECONDS + 5)
+
+    replayed = await _refresh(storage, "rt", client_id=_CLIENT)
+    newest = await _refresh(storage, "newest", client_id=_CLIENT)
+
+    for response in (replayed, newest):
+        assert response.status_code == 400
+        assert b"invalid_grant" in response.body
+    assert idp.calls == []
+
+
+async def test_retry_within_the_grace_period_keeps_the_grant(storage, idp):
+    await storage.bind_refresh_token_client(_sha256("rt"), _CLIENT, ttl_seconds=3600)
+    await _rotate_long_ago(storage, 5)
+
+    retried = await _refresh(storage, "rt", client_id=_CLIENT)
+    assert retried.status_code == 400
+    assert idp.calls == []
+
+    newest = await _refresh(storage, "newest", client_id=_CLIENT)
+    assert newest.status_code == 200
+
+
+async def test_another_client_cannot_revoke_a_grant_with_a_used_token(storage, idp):
+    await storage.bind_refresh_token_client(_sha256("rt"), _CLIENT, ttl_seconds=3600)
+    await _rotate_long_ago(storage, oauth_routes._REFRESH_REUSE_GRACE_SECONDS + 5)
+
+    await _refresh(storage, "rt", client_id=_OTHER_CLIENT)
+
+    response = await _refresh(storage, "newest", client_id=_CLIENT)
+    assert response.status_code == 200
+
+
+async def test_unauthenticated_reuse_does_not_revoke(storage, idp, registry):
+    """A used token alone must not log a confidential client out."""
+    await _bind_confidential(storage)
+    await storage.rotate_refresh_token_client(
+        _sha256("rt"), _sha256("newest"), 3600, client_id="dcr"
+    )
+    async with storage.acquire() as db:
+        await db.execute(
+            "UPDATE refresh_grant_tokens SET consumed_at = 1 "
+            "WHERE consumed_at IS NOT NULL"
+        )
+        await db.commit()
+
+    response = await _refresh(storage, "rt", client_id="dcr")
+
+    assert response.status_code == 401
+    newest = await storage.get_refresh_token_client(_sha256("newest"))
+    assert newest.revoked_at is None
+
+
+async def test_revoked_grant_does_not_affect_another_grant_of_the_client(storage):
+    await storage.bind_refresh_token_client("h1", _CLIENT, ttl_seconds=3600)
+    await storage.bind_refresh_token_client("h2", _CLIENT, ttl_seconds=3600)
+    first = await storage.get_refresh_token_client("h1")
+
+    await storage.revoke_refresh_grant(first.grant_id)
+
+    assert (await storage.get_refresh_token_client("h1")).revoked_at is not None
+    assert (await storage.get_refresh_token_client("h2")).revoked_at is None
+    assert not await storage.rotate_refresh_token_client(
+        "h1", "h3", 3600, client_id=_CLIENT
+    )

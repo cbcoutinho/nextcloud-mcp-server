@@ -1411,6 +1411,11 @@ def _verify_pkce_s256(code_verifier: str, code_challenge: str) -> bool:
 # this long has to authorize again.
 _REFRESH_GRANT_DEFAULT_TTL = 90 * 24 * 3600
 
+# A refresh token presented again this soon after it was exchanged is refused,
+# but not treated as stolen: clients retry when they lose a response, and
+# processes that share credentials race each other.
+_REFRESH_REUSE_GRACE_SECONDS = 60
+
 
 def _sha256(value: str) -> str:
     """Hash a credential, so that it can be recognised without storing it."""
@@ -1729,6 +1734,10 @@ def _client_authentication_error(
 
 def _refresh_binding_error(binding: RefreshTokenBinding) -> str | None:
     """Why the refresh token can no longer be used, or None if it can."""
+    if binding.revoked_at is not None:
+        return "refresh_token has been revoked"
+    if binding.consumed_at is not None:
+        return "refresh_token has already been used"
     if binding.expires_at < time.time():
         return "refresh_token has expired"
     return None
@@ -1831,6 +1840,18 @@ async def _token_refresh(request: Request, form) -> JSONResponse:
             client_id,
             error,
         )
+        if (
+            binding.consumed_at is not None
+            and binding.revoked_at is None
+            and time.time() - binding.consumed_at > _REFRESH_REUSE_GRACE_SECONDS
+        ):
+            # RFC 9700 §4.14.2: either the client or someone else holds a stolen
+            # token, and there is no telling which, so neither may go on.
+            logger.warning(
+                "AS proxy refresh: refresh token reuse, revoked the grant of client %s",
+                client_id,
+            )
+            await storage.revoke_refresh_grant(binding.grant_id)
         return _invalid_grant(error)
 
     oauth_config = oauth_ctx["config"]
