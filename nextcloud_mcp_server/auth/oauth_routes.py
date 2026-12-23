@@ -32,6 +32,7 @@ from urllib.parse import unquote, urlencode, urlsplit
 from urllib.parse import urlparse as parse_url
 
 import httpx2
+from starlette.datastructures import FormData
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse
 
@@ -1445,7 +1446,7 @@ async def oauth_token_endpoint(request: Request) -> JSONResponse:
         redirect_uri: Must match the original redirect_uri
         code_verifier: PKCE verifier (for authorization_code grant)
         client_id: Client identifier
-        client_secret: Client secret (optional for public clients)
+        client_secret: Client secret (required if the client was issued one)
         refresh_token: Refresh token (for refresh_token grant)
     """
     # Parse form body
@@ -1594,6 +1595,11 @@ async def _token_authorization_code(request: Request, form) -> JSONResponse:
             status_code=400,
         )
 
+    # RFC 6749 §4.1.3: a client that was issued credentials must authenticate
+    secret_hash = _registered_secret_hash(client_id)
+    if response := _client_authentication_error(request, form, client_id, secret_hash):
+        return response
+
     # Validate redirect_uri (required per RFC 6749 Section 4.1.3)
     if not redirect_uri:
         logger.warning("AS proxy token: Missing 'redirect_uri' parameter")
@@ -1659,6 +1665,7 @@ async def _token_authorization_code(request: Request, form) -> JSONResponse:
             _sha256(entry.nc_token_response["refresh_token"]),
             entry.client_id,
             _refresh_grant_ttl(entry.nc_token_response),
+            client_secret_hash=secret_hash,
         )
 
     logger.info(
@@ -1677,10 +1684,51 @@ async def _token_authorization_code(request: Request, form) -> JSONResponse:
     return JSONResponse(_without_id_token(entry.nc_token_response))
 
 
-def _refresh_binding_error(binding: RefreshTokenBinding, client_id: str) -> str | None:
-    """Why *client_id* may not use the refresh token, or None if it may."""
-    if binding.client_id != client_id:
-        return "refresh_token was not issued to this client"
+def _registered_secret_hash(client_id: str) -> str | None:
+    """Hash of the secret *client_id* registered with, or None if it has none."""
+    client = get_client_registry().get_client(client_id)
+    return client.client_secret_hash if client else None
+
+
+def _client_authentication_error(
+    request: Request, form: FormData, client_id: str, secret_hash: str | None
+) -> JSONResponse | None:
+    """Check the client's secret, or return the RFC 6749 §5.2 refusal.
+
+    ``secret_hash`` is None for a client that was issued no secret: a public
+    one, which has nothing to authenticate with. Whether the secret comes in
+    the form or in HTTP Basic does not matter, whichever the client registered.
+    """
+    if secret_hash is None:
+        return None
+    presented = form.get("client_secret")
+    if not presented:
+        basic_client_id, basic_secret = _extract_basic_auth(request)
+        # The header must authenticate the client the form names.
+        presented = basic_secret if basic_client_id == client_id else None
+    # A multipart form can hold a file where the secret belongs.
+    if isinstance(presented, str) and secrets.compare_digest(
+        _sha256(presented).encode(), secret_hash.encode()
+    ):
+        return None
+
+    logger.warning(
+        "AS proxy token: client authentication failed for %s (secret %s)",
+        client_id,
+        "wrong" if presented else "missing",
+    )
+    return JSONResponse(
+        {
+            "error": "invalid_client",
+            "error_description": "Client authentication failed",
+        },
+        status_code=401,
+        headers={"WWW-Authenticate": 'Basic realm="mcp"'},
+    )
+
+
+def _refresh_binding_error(binding: RefreshTokenBinding) -> str | None:
+    """Why the refresh token can no longer be used, or None if it can."""
     if binding.expires_at < time.time():
         return "refresh_token has expired"
     return None
@@ -1737,6 +1785,24 @@ async def _token_refresh(request: Request, form) -> JSONResponse:
     storage: RefreshTokenStorage = oauth_ctx["storage"]
     token_hash = _sha256(refresh_token)
     binding = await storage.get_refresh_token_client(token_hash)
+    if binding and binding.client_id != client_id:
+        logger.warning(
+            "AS proxy refresh: client_id mismatch for refresh token %s "
+            "(got=%s, expected=%s)",
+            _fingerprint(refresh_token),
+            client_id,
+            binding.client_id,
+        )
+        return _invalid_grant("refresh_token was not issued to this client")
+
+    # The grant carries the secret's hash, because the client registry is in
+    # memory and forgets the client on restart.
+    secret_hash = (
+        binding.client_secret_hash if binding else _registered_secret_hash(client_id)
+    )
+    if response := _client_authentication_error(request, form, client_id, secret_hash):
+        return response
+
     if binding is None:
         # Issued before bindings were recorded, or never by this proxy.
         if not await storage.accepts_unbound_refresh_tokens():
@@ -1758,7 +1824,7 @@ async def _token_refresh(request: Request, form) -> JSONResponse:
             _fingerprint(refresh_token),
             client_id,
         )
-    elif error := _refresh_binding_error(binding, client_id):
+    elif error := _refresh_binding_error(binding):
         logger.warning(
             "AS proxy refresh: refused refresh token %s for client %s: %s",
             _fingerprint(refresh_token),
@@ -1868,6 +1934,7 @@ async def _token_refresh(request: Request, form) -> JSONResponse:
         _sha256(refreshed.get("refresh_token") or refresh_token),
         _refresh_grant_ttl(refreshed),
         client_id=client_id,
+        client_secret_hash=secret_hash,
     ):
         # Another request exchanged the same token while this one was at the
         # IdP. That one's client has the grant's current token.
@@ -1919,6 +1986,24 @@ def _with_native_application_type(body: dict[str, Any]) -> dict[str, Any]:
     ):
         return body
     return {**body, "application_type": "native"}
+
+
+def _issued_secret_hash(
+    registration: dict[str, Any], response: dict[str, Any]
+) -> str | None:
+    """Hash of the secret a new client must authenticate with, or None.
+
+    A client is public if it asked for ``none`` or the IdP registered it so,
+    even if the IdP issued a secret as well: it may never send that. Without a
+    method, a client with a secret has to use it (RFC 7591 §2).
+    """
+    methods = {
+        source.get("token_endpoint_auth_method") for source in (registration, response)
+    }
+    secret = response.get("client_secret")
+    if "none" in methods or not isinstance(secret, str) or not secret:
+        return None
+    return _sha256(secret)
 
 
 async def oauth_register_proxy(request: Request) -> JSONResponse:
@@ -2075,6 +2160,7 @@ async def oauth_register_proxy(request: Request) -> JSONResponse:
             client_id=new_client_id,
             redirect_uris=redirect_uris,
             name=client_name,
+            client_secret_hash=_issued_secret_hash(body, nc_response),
         )
         logger.info("DCR proxy: Registered client %s in local registry", new_client_id)
 
