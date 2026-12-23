@@ -20,6 +20,8 @@ Requires the `mail` + `single-user` compose profiles:
 """
 
 import base64
+import email
+import email.policy
 import imaplib
 import io
 import json
@@ -617,6 +619,200 @@ async def test_save_draft_follows_editor_mode_and_appends_signature(
         await nc_client.mail._api_write(
             "PUT", f"/accounts/{account_id}/signature", json_data={"signature": None}
         )
+
+
+async def _drafts_mailbox(nc_client, account_id: int) -> tuple[int, str] | None:
+    """``(databaseId, name)`` of the account's Drafts mailbox, if it has one."""
+    accounts = await nc_client.mail.list_accounts()
+    drafts_id = next(a for a in accounts if a["id"] == account_id).get(
+        "draftsMailboxId"
+    )
+    if drafts_id is None:
+        return None
+    mailboxes = await nc_client.mail.get_mailboxes(account_id)
+    return drafts_id, next(m["name"] for m in mailboxes if m["databaseId"] == drafts_id)
+
+
+def _drafts_on_imap(drafts_name: str, token: str) -> list[EmailMessage]:
+    """The messages in the Drafts mailbox whose subject contains ``token``.
+
+    Read over IMAP, not through the Mail app, so a draft that only exists in
+    Mail's database (or was only flagged deleted there) does not count.
+    """
+    imap = imaplib.IMAP4("localhost", 3143)
+    try:
+        imap.login(ADMIN_EMAIL, "greenmail-test-pw")
+        typ, _ = imap.select(drafts_name, readonly=True)
+        assert typ == "OK", f"IMAP SELECT {drafts_name} failed"
+        _, found = imap.search(None, "SUBJECT", token)
+        messages = []
+        for num in found[0].split():
+            _, data = imap.fetch(num, "(BODY.PEEK[])")
+            messages.append(
+                email.message_from_bytes(
+                    data[0][1], _class=EmailMessage, policy=email.policy.default
+                )
+            )
+        return messages
+    finally:
+        imap.logout()
+
+
+def _attachment_names(message: EmailMessage) -> list[str | None]:
+    return [part.get_filename() for part in message.iter_attachments()]
+
+
+def _tool_error(result) -> str:
+    assert result.is_error, f"expected the tool to fail: {result.content}"
+    return result.content[0].text if result.content else ""
+
+
+async def test_draft_with_files_attachment_can_be_revised(
+    nc_mcp_client, nc_client, provisioned_mail_account
+):
+    """Save a draft with a Files attachment, then revise it with
+    nc_mail_update_draft: the attachment and body are carried over from IMAP,
+    the revision is itself AI-marked (so it can be revised again), and the
+    old draft leaves the Drafts mailbox."""
+    token = uuid.uuid4().hex[:8]
+    file_name = f"draft-attachment-{token}.pdf"
+    await nc_client.webdav.write_file(
+        file_name, _minimal_pdf_bytes(), "application/pdf"
+    )
+    try:
+        account_id = await _first_account_id(nc_mcp_client)
+        saved = _tool_payload(
+            await nc_mcp_client.call_tool(
+                "nc_mail_save_draft",
+                {
+                    "account_id": account_id,
+                    "to": [{"email": f"attach-probe-{token}@example.org"}],
+                    "subject": f"Attach probe {token}",
+                    "body": f"first version {token}",
+                    "attachments": [f"/{file_name}"],
+                    "include_signature": False,
+                },
+            )
+        )
+        assert saved["attachments"] == [file_name]
+        old_id = saved["message_id"]
+        assert old_id is not None, f"draft id not found: {saved['message']}"
+
+        drafts = await _drafts_mailbox(nc_client, account_id)
+        assert drafts is not None
+        _, drafts_name = drafts
+        [stored] = _drafts_on_imap(drafts_name, token)
+        assert _attachment_names(stored) == [file_name]
+
+        revised = _tool_payload(
+            await nc_mcp_client.call_tool(
+                "nc_mail_update_draft",
+                {"message_id": old_id, "subject": f"Attach probe {token} v2"},
+            )
+        )
+        assert revised["old_draft_deleted"] is True, revised["warnings"]
+        assert revised["warnings"] == []
+        assert revised["attachments"] == [file_name]
+        assert revised["message_id"] not in (None, old_id), revised["message"]
+
+        # Only the revision is left in Drafts, and it kept what was not passed.
+        [new] = _drafts_on_imap(drafts_name, token)
+        assert new["Subject"] == f"Attach probe {token} v2"
+        assert new["X-AI-Generated"] == "1", "revision lost the AI marker"
+        assert _attachment_names(new) == [file_name]
+        body = new.get_body(preferencelist=("html", "plain"))
+        assert body is not None and f"first version {token}" in body.get_content()
+        assert f"attach-probe-{token}@example.org" in str(new["To"])
+    finally:
+        await nc_client.webdav.delete_resource(file_name)
+
+
+async def test_save_draft_with_a_missing_files_path_saves_nothing(
+    nc_mcp_client, nc_client, provisioned_mail_account
+):
+    """Mail drops an unreadable Files attachment without an error; the tool
+    must notice, discard the staged draft, and leave IMAP untouched."""
+    token = uuid.uuid4().hex[:8]
+    missing = f"/no-such-file-{token}.pdf"
+    account_id = await _first_account_id(nc_mcp_client)
+
+    error = _tool_error(
+        await nc_mcp_client.call_tool(
+            "nc_mail_save_draft",
+            {
+                "account_id": account_id,
+                "to": [],
+                "subject": f"Missing attachment probe {token}",
+                "body": "never saved",
+                "attachments": [missing],
+            },
+        )
+    )
+    assert missing in error
+    assert "Nothing was sent" in error
+
+    drafts = await _drafts_mailbox(nc_client, account_id)
+    if drafts is not None:  # no Drafts mailbox yet means nothing was saved
+        assert _drafts_on_imap(drafts[1], token) == []
+
+
+async def test_update_draft_refuses_a_draft_the_user_wrote(
+    nc_mcp_client, nc_client, provisioned_mail_account
+):
+    """mail.draft may only replace drafts an assistant saved. A draft without
+    the X-AI-Generated marker is the user's own and must stay untouched."""
+    token = uuid.uuid4().hex[:8]
+    account_id = await _first_account_id(nc_mcp_client)
+    # Makes sure the account has a Drafts mailbox on a fresh stack.
+    _tool_payload(
+        await nc_mcp_client.call_tool(
+            "nc_mail_save_draft",
+            {
+                "account_id": account_id,
+                "to": [],
+                "subject": f"Drafts mailbox seed {token}",
+                "body": "seed",
+            },
+        )
+    )
+    drafts = await _drafts_mailbox(nc_client, account_id)
+    assert drafts is not None
+    drafts_id, drafts_name = drafts
+
+    # A draft as another mail client would store it: no AI marker. Multipart,
+    # because GreenMail fails a BODY fetch on a single-part message (see
+    # _seed_inbox_message).
+    human = EmailMessage()
+    human["From"] = ADMIN_EMAIL
+    human["Subject"] = f"Human draft {token}"
+    human.set_content("written by a person")
+    human.add_alternative("<p>written by a person</p>", subtype="html")
+    imap = imaplib.IMAP4("localhost", 3143)
+    try:
+        imap.login(ADMIN_EMAIL, "greenmail-test-pw")
+        typ, _ = imap.append(drafts_name, r"(\Draft)", None, human.as_bytes())
+        assert typ == "OK", "IMAP APPEND failed"
+    finally:
+        imap.logout()
+
+    await nc_client.mail.sync_mailbox(drafts_id)
+    listed = await nc_client.mail.list_messages(drafts_id, limit=100)
+    human_id = next(
+        (m["databaseId"] for m in listed if m.get("subject") == human["Subject"]),
+        None,
+    )
+    assert human_id is not None, f"appended draft not listed: {listed}"
+
+    error = _tool_error(
+        await nc_mcp_client.call_tool(
+            "nc_mail_update_draft",
+            {"message_id": human_id, "subject": "taken over"},
+        )
+    )
+    assert "not marked as AI-generated" in error
+    assert "Nothing was changed" in error
+    subjects = [m["Subject"] for m in _drafts_on_imap(drafts_name, token)]
+    assert subjects.count(human["Subject"]) == 1, subjects
 
 
 # --- Write operations -------------------------------------------------------

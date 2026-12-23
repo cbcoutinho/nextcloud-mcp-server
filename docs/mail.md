@@ -16,7 +16,8 @@ and managing message state (flags, tags, move, delete).
 | `nc_mail_get_attachment` | Download one attachment (base64; capped at 5 MB inline) |
 | `nc_mail_view_attachment` | Show an image attachment to a vision model as an image, scaled to a useful size |
 | `nc_mail_send_message` | Send a message via the account's outbox |
-| `nc_mail_save_draft` | Save a message to the account's Drafts mailbox **without sending it** |
+| `nc_mail_save_draft` | Save a message, optionally with files from Nextcloud Files attached, to the account's Drafts mailbox **without sending it** |
+| `nc_mail_update_draft` | Revise a saved draft (subject, body, recipients, attachments) by replacing it, **without sending it** |
 | `nc_mail_set_flags` | Mark read/unread, star, mark answered or junk |
 | `nc_mail_create_tag` | Create a tag, or look up an existing one by name |
 | `nc_mail_set_tag` / `nc_mail_remove_tag` | Add / remove a tag on a message |
@@ -30,17 +31,34 @@ and managing message state (flags, tags, move, delete).
 | `mail.read` | The listing, reading and attachment tools |
 | `mail.write` | Flags, tags, move, delete |
 | `mail.send` | `nc_mail_send_message` |
-| `mail.draft` | `nc_mail_save_draft` |
+| `mail.draft` | `nc_mail_save_draft`, `nc_mail_update_draft` |
 
 The scopes are independent: none implies another. In particular `mail.draft`
 does not grant sending, and `mail.send` does not grant saving drafts. Granting
 `mail.read` + `mail.draft` while withholding `mail.send` lets an agent read mail
 and prepare replies that a person reviews and sends.
 
+`mail.draft` does include one deletion: `nc_mail_update_draft` moves the draft
+it replaces to trash. This is deliberate, since replacing is the only way to
+change an IMAP draft, and it is limited to drafts an assistant wrote. The tool
+refuses any message that is not both:
+
+- in its account's Drafts mailbox, so it cannot be used to delete other mail,
+  and
+- marked as AI-generated (`X-AI-Generated: 1`), which every draft
+  `nc_mail_save_draft` saves carries. A draft the user wrote, or one where they
+  unticked "Mark as AI generated", is theirs: `mail.draft` cannot change or
+  trash it. Mail reports the marker since 5.12; on older versions every draft
+  is refused.
+
+Revising a draft therefore never needs `mail.write`, and granting `mail.draft`
+never exposes the user's own drafts to deletion. The replaced draft goes to the
+account's trash, not straight to expunge.
+
 ### Recipients
 
-`to`, `cc` and `bcc` on `nc_mail_send_message` and `nc_mail_save_draft` are
-arrays of `{"label", "email"}` objects; `label` is optional:
+`to`, `cc` and `bcc` on `nc_mail_send_message`, `nc_mail_save_draft` and
+`nc_mail_update_draft` are arrays of `{"label", "email"}` objects; `label` is optional:
 
 ```json
 [{"label": "John Doe", "email": "john@example.com"}]
@@ -75,15 +93,22 @@ Things worth knowing:
 
 - **No Drafts mailbox?** Mail creates one named `Drafts` on the first save and
   assigns it as the account's drafts mailbox.
-- **Find the draft in the Drafts mailbox.** Writing the draft to IMAP deletes
-  the staging record, so the tool returns no id for it. Look for the draft in
-  the Drafts mailbox (`nc_mail_list_mailboxes` → `specialUse` contains
-  `drafts`).
-- **No update or delete tool.** The Mail app's draft update and delete routes
-  only reach the staging record, which no longer exists once the draft is on
-  IMAP. To revise a draft, save a new one and discard the old one in the mail
-  client. (`nc_mail_delete_message` can remove a saved draft, but it needs
-  `mail.write`.)
+- **The draft's id is looked up, conservatively.** Writing the draft to IMAP
+  deletes the staging record, and the Mail app returns no id for the IMAP
+  copy. The tool therefore lists the Drafts mailbox before the save, syncs and
+  lists it again afterwards, and returns as `message_id` the one new message
+  with the draft's subject. If there is not exactly one (another draft with
+  that subject was saved meanwhile, the listing is sorted oldest first and
+  full, or a request failed), `message_id` is null and `message` says why.
+  The draft is saved either way; find it in the Drafts mailbox
+  (`nc_mail_list_mailboxes` → `specialUse` contains `drafts`).
+- **Attachments come from Nextcloud Files.** `attachments` takes paths from
+  the user's Files root (`["/Documents/offer.pdf"]`); each file is attached
+  under its own name, and the response lists the names attached. The Mail app
+  silently leaves out a path that does not exist, is a folder, or is a share
+  without download permission. The tool checks the staged draft against the
+  request, and if a file is missing it discards the draft and fails, naming
+  the paths. Nothing reaches the Drafts mailbox in that case.
 - **Replies are not linked by headers.** Mail does not write
   `In-Reply-To`/`References` into drafts it saves to IMAP, so the tool has no
   reply-reference parameter. Set the subject (`Re: ...`) and recipients
@@ -99,8 +124,8 @@ Things worth knowing:
   otherwise keep it, marked failed, where nothing lists it.
 
 **Operators with a fixed OIDC client:** `mail.draft` must be in that client's
-allowed scopes. Otherwise no token can carry it, the tool is hidden from
-`list_tools`, and every call is refused. For Nextcloud's `oidc` app, add it in
+allowed scopes. Otherwise no token can carry it, the draft tools are hidden
+from `list_tools`, and every call is refused. For Nextcloud's `oidc` app, add it in
 Nextcloud → Administration → OpenID Connect (the app's `occ` commands can set
 `--allowed_scopes` only when creating a client); for an external IdP, add the
 scope to the client there. Users then have to re-authorize to get a token that
@@ -108,6 +133,57 @@ carries it. On Login Flow v2 deployments, a user whose stored app-password
 grant is an explicit list also needs `mail.draft` added via
 `nc_auth_update_scopes`. See [Scope Enforcement](login-flow-v2.md#scope-enforcement)
 for how the two layers combine.
+
+### Revising drafts
+
+`nc_mail_update_draft` changes a saved draft. IMAP messages cannot be edited
+in place, and the Mail app's own draft update route only reaches the staging
+record, so the tool replaces the draft the way mail clients save an edit:
+
+1. Load the message (`GET /apps/mail/api/messages/{id}/body`) and check that
+   it is in the Drafts mailbox of its account (`mailboxId` equals the
+   account's `draftsMailboxId`) and carries the AI-generated marker
+   (`hasAiGeneratedHeader`, Mail 5.12+). Anything else is refused before any
+   change, so the tool cannot delete other mail or a draft the user wrote,
+   even though `mail.draft` does not include `mail.write` (see
+   [Scopes](#scopes)).
+2. Save a new draft with the changes, through the same two calls as
+   `nc_mail_save_draft`.
+3. Only once the new draft is on IMAP, delete the old one
+   (`DELETE /apps/mail/api/messages/{id}`, which moves it to the account's
+   trash). If that fails, the call still succeeds: `old_draft_deleted` is
+   false and `warnings` names both ids, so the duplicate can be removed by
+   hand.
+
+What you omit is kept from the old draft:
+
+- **Body.** Taken from the draft's stored RFC 2822 source, not from the
+  display-ready body the message routes return (sanitized HTML, plain text
+  with links turned into anchors and the signature split off). A body that
+  cannot be carried over faithfully is refused, and you pass `body` instead:
+  an encrypted draft, plain text in `format=flowed`, or HTML that embeds
+  inline images (`cid:`). A new `body` keeps the draft's format unless
+  `is_html` says otherwise; plain text for an HTML draft is converted.
+  `include_signature` defaults to false here, since a kept body already
+  contains its signature.
+- **Recipients.** `to`, `cc` and `bcc` replace their list when passed (`[]`
+  clears it).
+- **Attachments.** Copied from the old draft on IMAP (Mail's
+  `message-attachment` type), except those whose file name is in
+  `remove_attachments`. A name the draft has no attachment of is refused.
+  `add_attachments` adds files from Nextcloud Files, checked as in
+  `nc_mail_save_draft`: if one is missing, the new draft is discarded and the
+  old one stays as it was. Inline images of an HTML draft are not carried
+  over; `warnings` says so.
+
+The new draft gets a new id, looked up as for `nc_mail_save_draft`
+(`message_id`, null when not certain). Like every draft these tools save, it is
+marked as AI-generated.
+
+The tool never passes Mail's `draftId` parameter, which is how the web UI
+replaces a draft. On create, Mail flags that UID as deleted in the account's
+Drafts mailbox without checking that the message is there, and does so before
+the new draft is stored. A failed save would then lose the old draft.
 
 ### Viewing Image Attachments
 
