@@ -150,3 +150,47 @@ async def test_new_fields_are_refused_on_old_deck(
         board_data["id"], stack_data["id"], card_data["id"]
     )
     assert card.title == card_data["title"]
+
+
+async def test_get_card_without_stack_id_finds_active_and_archived_card(
+    nc_mcp_client: ClientSession, temporary_board_with_stack: tuple
+):
+    """deck_get_card opens a card from its board and card ids alone (the stack
+    is looked up on the board) and from its card id alone, before and after
+    the card is archived."""
+    board_data, stack_data = temporary_board_with_stack
+    board_id, stack_id = board_data["id"], stack_data["id"]
+
+    created = await nc_mcp_client.call_tool(
+        "deck_create_card",
+        {
+            "board_id": board_id,
+            "stack_id": stack_id,
+            "title": f"Lookup {uuid.uuid4().hex[:8]}",
+        },
+    )
+    assert created.is_error is False, created.content
+    card_id = json.loads(created.content[0].text)["id"]
+    short_ref = {"board_id": board_id, "card_id": card_id}
+
+    async def get_card(ref: dict) -> dict:
+        result = await nc_mcp_client.call_tool("deck_get_card", ref)
+        assert result.is_error is False, result.content
+        return json.loads(result.content[0].text)
+
+    for ref in (short_ref, {"card_id": card_id}):
+        card = await get_card(ref)
+        assert card["id"] == card_id
+        assert card["stackId"] == stack_id
+        assert card["archived"] is False
+
+    archived = await nc_mcp_client.call_tool(
+        "deck_archive_card", {**short_ref, "stack_id": stack_id}
+    )
+    assert archived.is_error is False, archived.content
+
+    for ref in (short_ref, {"card_id": card_id}):
+        card = await get_card(ref)
+        assert card["id"] == card_id
+        assert card["stackId"] == stack_id
+        assert card["archived"] is True

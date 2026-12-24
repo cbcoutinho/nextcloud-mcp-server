@@ -459,6 +459,22 @@ class DeckClient(BaseNextcloudClient):
         )
         return DeckCard(**response.json())
 
+    async def get_card_by_id(self, card_id: int) -> DeckCard:
+        """Get a card from its id alone, archived cards included.
+
+        Uses Deck's internal ``/apps/deck/cards/{cardId}`` route (the one its
+        web UI reads, and the target of its ``/card/{cardId}`` links). Like the
+        v1.1 API route, ``CardController::read`` checks read permission on the
+        card and returns ``CardService::find``, so every attachment type is
+        included; unlike it, no board or stack id is needed.
+        """
+        response = await self._make_request(
+            "GET",
+            f"/apps/deck/cards/{card_id}",
+            headers=self._get_deck_headers(),
+        )
+        return DeckCard(**response.json())
+
     async def create_card(
         self,
         board_id: int,
