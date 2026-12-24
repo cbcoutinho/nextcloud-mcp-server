@@ -773,8 +773,13 @@ async def _provision_login_flow_mcp_client(
     browser,
     username: str,
     password: str,
+    scopes: list[str] | None = None,
 ) -> AsyncGenerator[ClientSession, Any]:
-    """Connect to login-flow MCP server, complete Login Flow v2 provisioning, yield session."""
+    """Connect to login-flow MCP server, complete Login Flow v2 provisioning, yield session.
+
+    ``scopes`` is passed to ``nc_auth_provision_access``; ``None`` asks for no
+    additional restriction.
+    """
     login_url_holder: dict[str, str] = {}
 
     async def elicitation_callback(
@@ -803,7 +808,7 @@ async def _provision_login_flow_mcp_client(
     ) as session:
         # Provision access
         provision_result = await session.call_tool(
-            "nc_auth_provision_access", {"scopes": None}
+            "nc_auth_provision_access", {"scopes": scopes}
         )
         provision_data = json.loads(provision_result.content[0].text)
 

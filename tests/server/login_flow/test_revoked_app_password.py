@@ -11,9 +11,12 @@ user:auth-tokens:delete``, then
 
 - ``nc_auth_check_status`` reports ``revoked`` and, being read-only, keeps doing
   so: it deletes nothing;
-- ``nc_auth_provision_access`` removes the rejected password and starts a new
-  Login Flow, after which the status is ``provisioned`` again with a new
-  password in Nextcloud.
+- ``nc_auth_provision_access`` keeps the rejected password and starts a new
+  Login Flow, whose completion replaces it; the status is then ``provisioned``
+  again with a new password in Nextcloud.
+
+A restricted grant keeps its scope list through the revocation: ``revoked``
+carries it, and re-provisioning without ``scopes`` asks for the same list.
 """
 
 import json
@@ -80,6 +83,32 @@ async def revocable_user(anyio_backend, nc_client):
         await nc_client.users.delete_user(username)
 
 
+async def _wait_for_revoked(session) -> dict:
+    """Poll until Nextcloud rejects the revoked password.
+
+    occ runs in its own process and cannot clear the token cache of the web
+    server, so Nextcloud keeps accepting the password for a while (measured on
+    Nextcloud 32: still accepted after 5 s, rejected after 35 s).
+    """
+    for _ in range(_REJECTION_ATTEMPTS):
+        status = await _call(session, "nc_auth_check_status")
+        if status["status"] == "revoked":
+            return status
+        assert status["status"] == "provisioned", status
+        await anyio.sleep(2)
+    pytest.fail(f"Nextcloud kept accepting the revoked password: {status}")
+
+
+async def _wait_for_provisioned(session) -> dict:
+    for _ in range(15):
+        status = await _call(session, "nc_auth_check_status")
+        if status["status"] == "provisioned":
+            return status
+        assert status["status"] == "pending", status
+        await anyio.sleep(2)
+    pytest.fail(f"Login Flow did not complete after revocation: {status}")
+
+
 async def test_revoked_app_password_is_reported_then_replaced(
     browser, login_flow_oauth_client_credentials, oauth_callback_server, revocable_user
 ):
@@ -95,17 +124,7 @@ async def test_revoked_app_password_is_reported_then_replaced(
         old_ids = _app_password_ids(username)
         _revoke_app_passwords(username)
 
-        # occ runs in its own process and cannot clear the token cache of the
-        # web server, so Nextcloud keeps accepting the password for a while
-        # (measured on Nextcloud 32: still accepted after 5 s, rejected after 35 s).
-        for _ in range(_REJECTION_ATTEMPTS):
-            status = await _call(session, "nc_auth_check_status")
-            if status["status"] == "revoked":
-                break
-            assert status["status"] == "provisioned", status
-            await anyio.sleep(2)
-        else:
-            pytest.fail(f"Nextcloud kept accepting the revoked password: {status}")
+        status = await _wait_for_revoked(session)
         assert "nc_auth_provision_access" in status["message"]
 
         # Read-only: it deleted nothing, so a second call sees the same stored
@@ -113,20 +132,47 @@ async def test_revoked_app_password_is_reported_then_replaced(
         status = await _call(session, "nc_auth_check_status")
         assert status["status"] == "revoked", status
 
-        # Provisioning removes the rejected password and starts a new flow;
-        # the session's elicitation callback completes it in the browser.
+        # Provisioning keeps the rejected password and starts a new flow, whose
+        # completion replaces it; the session's elicitation callback completes
+        # it in the browser.
         provision = await _call(session, "nc_auth_provision_access", {"scopes": None})
         assert provision["status"] != "already_provisioned", provision
 
-        for _ in range(15):
-            status = await _call(session, "nc_auth_check_status")
-            if status["status"] == "provisioned":
-                break
-            assert status["status"] == "pending", status
-            await anyio.sleep(2)
-        else:
-            pytest.fail(f"Login Flow did not complete after revocation: {status}")
+        await _wait_for_provisioned(session)
 
         new_ids = _app_password_ids(username)
         assert new_ids, "no new app password in Nextcloud"
         assert not set(new_ids) & set(old_ids)
+
+
+#: An invented restriction for the restricted-grant case.
+_RESTRICTED = ["notes.read", "calendar.read"]
+
+
+async def test_revoked_restricted_grant_keeps_its_scopes(
+    browser, login_flow_oauth_client_credentials, oauth_callback_server, revocable_user
+):
+    username, password = revocable_user
+    auth_states, _ = oauth_callback_server
+    token = await _get_login_flow_token_for_user(
+        browser, login_flow_oauth_client_credentials, auth_states, username, password
+    )
+
+    async for session in _provision_login_flow_mcp_client(
+        token=token,
+        browser=browser,
+        username=username,
+        password=password,
+        scopes=_RESTRICTED,
+    ):
+        _revoke_app_passwords(username)
+
+        status = await _wait_for_revoked(session)
+        assert status["scopes"] == _RESTRICTED, status
+
+        provision = await _call(session, "nc_auth_provision_access")
+        assert provision["status"] != "already_provisioned", provision
+        assert provision["requested_scopes"] == _RESTRICTED, provision
+
+        status = await _wait_for_provisioned(session)
+        assert status["scopes"] == _RESTRICTED, status

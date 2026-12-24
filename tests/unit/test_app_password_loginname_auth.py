@@ -18,9 +18,12 @@ uses the UID for DAV paths because its app-password store is keyed on the UID
 and the sync layer already knows the Nextcloud UID from the provisioning record.
 """
 
+import logging
 import tempfile
 from pathlib import Path
 
+import anyio
+import anyio.abc
 import httpx2
 import pytest
 from cryptography.fernet import Fernet
@@ -357,3 +360,131 @@ async def test_deleting_a_password_clears_cached_scopes(temp_storage):
     await temp_storage.delete_app_password("alice")
 
     assert "alice" not in _scope_cache
+
+
+# ── Total budget of the check (Deck card #2579) ──
+
+
+async def test_sweep_check_timeout_deletes_nothing(temp_storage, mocker):
+    """A Nextcloud that never answers bounds the sweep's check, not its delete."""
+    await temp_storage.store_app_password_with_scopes(
+        "alice", _APP_PW, username="alice"
+    )
+
+    async def hang():
+        await anyio.sleep_forever()
+
+    fake = _FakeAsyncClient(status_code=401, json=_OCS_UNAUTHORISED, on_get=hang)
+    mocker.patch("nextcloud_mcp_server.auth.storage.httpx2.AsyncClient", fake)
+    mocker.patch("nextcloud_mcp_server.auth.storage.APP_PASSWORD_CHECK_TIMEOUT", 0.05)
+    delete = mocker.spy(temp_storage, "delete_app_password")
+
+    with anyio.fail_after(5):
+        removed = await temp_storage.remove_app_password_if_rejected(
+            "alice", "https://cloud.example.org"
+        )
+
+    assert removed is False
+    delete.assert_not_called()
+    assert await temp_storage.get_app_password("alice") == _APP_PW
+
+
+async def test_check_leaves_no_per_phase_timeout(temp_storage, mocker):
+    """httpx2 applies a 5 s default when no timeout is passed, which would cut
+    a throttled answer off before the 30 s provisioning budget runs out."""
+    await temp_storage.store_app_password_with_scopes(
+        "alice", _APP_PW, username="alice"
+    )
+    fake = _FakeAsyncClient(status_code=200)
+    factory = mocker.patch(
+        "nextcloud_mcp_server.auth.storage.nextcloud_httpx_client", side_effect=fake
+    )
+    app_data = await temp_storage.get_app_password_with_scopes("alice")
+
+    assert await temp_storage.check_app_password("https://nc", app_data) == "valid"
+    assert "timeout" in factory.call_args.kwargs
+    assert factory.call_args.kwargs["timeout"] is None
+
+
+async def test_slow_answer_within_budget_is_valid(temp_storage, mocker):
+    """A real request answered after the (scaled-down) httpx2 default timeout,
+    but within the caller's budget, still counts as valid."""
+    from nextcloud_mcp_server.auth import storage as storage_module  # noqa: PLC0415
+
+    scaled_default = httpx2.Timeout(0.1)
+    real_factory = storage_module.nextcloud_httpx_client
+
+    def factory(**kwargs):
+        # Stand-in for httpx2's 5 s default, scaled down with the delay.
+        kwargs.setdefault("timeout", scaled_default)
+        return real_factory(**kwargs)
+
+    mocker.patch.object(storage_module, "nextcloud_httpx_client", factory)
+
+    async def answer_late(stream):
+        async with stream:
+            received = b""
+            while b"\r\n\r\n" not in received:
+                received += await stream.receive()
+            await anyio.sleep(0.4)
+            await stream.send(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                b"Content-Length: 2\r\nConnection: close\r\n\r\n{}"
+            )
+
+    await temp_storage.store_app_password_with_scopes(
+        "alice", _APP_PW, username="alice"
+    )
+    app_data = await temp_storage.get_app_password_with_scopes("alice")
+    listener = await anyio.create_tcp_listener(local_host="127.0.0.1")
+    port = listener.extra(anyio.abc.SocketAttribute.local_port)
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(listener.serve, answer_late)
+        with anyio.fail_after(5):
+            check = await temp_storage.check_app_password(
+                f"http://127.0.0.1:{port}", app_data
+            )
+        tg.cancel_scope.cancel()
+    await listener.aclose()
+
+    assert check == "valid"
+
+
+async def test_check_failure_logs_traceback(temp_storage, mocker, caplog):
+    await temp_storage.store_app_password_with_scopes(
+        "alice", _APP_PW, username="alice"
+    )
+    mocker.patch(
+        "nextcloud_mcp_server.auth.storage.nextcloud_httpx_client",
+        side_effect=OSError("connection refused"),
+    )
+    app_data = await temp_storage.get_app_password_with_scopes("alice")
+
+    with caplog.at_level(logging.WARNING, logger="nextcloud_mcp_server.auth.storage"):
+        check = await temp_storage.check_app_password("https://nc", app_data)
+
+    assert check == "unknown"
+    [record] = [r for r in caplog.records if "Could not validate" in r.message]
+    assert record.levelno == logging.WARNING
+    assert record.exc_info is not None
+    assert isinstance(record.exc_info[1], OSError)
+
+
+async def test_sweep_failure_logs_traceback(temp_storage, mocker, caplog):
+    await temp_storage.store_app_password_with_scopes(
+        "alice", _APP_PW, username="alice"
+    )
+    mocker.patch.object(
+        temp_storage, "check_app_password", side_effect=RuntimeError("boom")
+    )
+
+    with caplog.at_level(logging.WARNING, logger="nextcloud_mcp_server.auth.storage"):
+        removed = await temp_storage.remove_app_password_if_rejected(
+            "alice", "https://nc"
+        )
+
+    assert removed is False
+    [record] = [r for r in caplog.records if "Could not validate" in r.message]
+    assert record.levelno == logging.WARNING
+    assert record.exc_info is not None
+    assert isinstance(record.exc_info[1], RuntimeError)

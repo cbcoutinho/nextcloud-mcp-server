@@ -76,7 +76,9 @@ logger = logging.getLogger(__name__)
 #: Outcome of ``RefreshTokenStorage.check_app_password``.
 AppPasswordCheck = Literal["valid", "rejected", "unknown"]
 
-#: Default wait for Nextcloud when checking a stored app password.
+#: Total budget, in seconds, of the background sweep's check of one stored app
+#: password (``remove_app_password_if_rejected``). Interactive callers bound
+#: ``check_app_password`` with their own ``anyio.move_on_after``.
 APP_PASSWORD_CHECK_TIMEOUT = 10.0
 
 
@@ -1919,7 +1921,6 @@ class RefreshTokenStorage:
         self,
         nextcloud_host: str,
         app_data: dict[str, Any],
-        timeout: float = APP_PASSWORD_CHECK_TIMEOUT,
     ) -> AppPasswordCheck:
         """Ask Nextcloud whether a stored app password still works.
 
@@ -1934,10 +1935,12 @@ class RefreshTokenStorage:
           the loginName, so probing with the UID would reject a working
           password of every user whose loginName differs from the UID (#980).
 
+        The request has no timeout of its own: callers bound the whole call
+        with ``anyio.move_on_after`` and treat a timeout as ``"unknown"``.
+
         Args:
             nextcloud_host: Nextcloud base URL
             app_data: Result of ``get_app_password_with_scopes``
-            timeout: Seconds to wait for Nextcloud
 
         Returns:
             ``"valid"``, ``"rejected"`` or ``"unknown"``
@@ -1949,14 +1952,23 @@ class RefreshTokenStorage:
             async with nextcloud_httpx_client(
                 base_url=nextcloud_host,
                 auth=httpx2.BasicAuth(login_name, app_data["app_password"]),
-                timeout=timeout,
+                # No per-phase limit: the caller's anyio budget bounds the whole
+                # request. Omitting the argument is not the same — httpx2 then
+                # applies its 5 s default, which would cut a throttled answer
+                # off before a 30 s provisioning budget runs out.
+                timeout=None,
             ) as client:
                 response = await client.get(
                     "/ocs/v2.php/cloud/user",
                     headers=dict(OCS_REQUEST_HEADERS),
                 )
         except Exception as e:
-            logger.warning("Could not validate app password of %s: %s", login_name, e)
+            logger.warning(
+                "Could not validate app password of %s: %s",
+                login_name,
+                e,
+                exc_info=True,
+            )
             return "unknown"
 
         if response.is_success:
@@ -1980,19 +1992,19 @@ class RefreshTokenStorage:
         user_id: str,
         nextcloud_host: str,
         app_data: dict[str, Any] | None = None,
-        timeout: float = APP_PASSWORD_CHECK_TIMEOUT,
     ) -> bool:
         """Validate one stored app password, removing it if Nextcloud rejects it.
 
         See ``check_app_password`` for what counts as a rejection. The delete is
         conditional on the ciphertext that was checked, so a password stored
-        while the check was in flight is kept.
+        while the check was in flight is kept. The check is bounded by
+        ``APP_PASSWORD_CHECK_TIMEOUT``; a timeout counts as ``"unknown"`` and
+        removes nothing. The delete itself is never cancelled by that budget.
 
         Args:
             user_id: MCP user ID
             nextcloud_host: Nextcloud base URL
             app_data: Result of ``get_app_password_with_scopes`` if already read
-            timeout: Seconds to wait for Nextcloud
 
         Returns:
             True if the password was rejected and removed
@@ -2005,7 +2017,9 @@ class RefreshTokenStorage:
                 app_data = await self.get_app_password_with_scopes(user_id)
             if not app_data:
                 return False
-            check = await self.check_app_password(nextcloud_host, app_data, timeout)
+            check: AppPasswordCheck = "unknown"
+            with anyio.move_on_after(APP_PASSWORD_CHECK_TIMEOUT):
+                check = await self.check_app_password(nextcloud_host, app_data)
             if check != "rejected":
                 return False
             removed = await self.delete_app_password(
@@ -2018,7 +2032,12 @@ class RefreshTokenStorage:
             )
             return removed
         except Exception as e:
-            logger.warning("Could not validate app password for %s: %s", user_id, e)
+            logger.warning(
+                "Could not validate app password for %s: %s",
+                user_id,
+                e,
+                exc_info=True,
+            )
             return False
 
     async def cleanup_invalid_app_passwords(self, nextcloud_host: str) -> list[str]:
