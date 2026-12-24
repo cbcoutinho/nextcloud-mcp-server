@@ -145,7 +145,7 @@ async def test_deck_get_board(mocker):
 
 
 async def test_deck_update_board(mocker):
-    """Test that update_board makes the correct API call."""
+    """All fields given: one PUT carrying all three, no GET needed."""
     mock_response = create_mock_response(status_code=200, json_data={})
 
     mock_client = mocker.AsyncMock(spec=httpx2.AsyncClient)
@@ -154,13 +154,81 @@ async def test_deck_update_board(mocker):
     )
 
     client = DeckClient(mock_client, "testuser")
-    await client.update_board(board_id=123, title="Updated Board", color="00FF00")
+    await client.update_board(
+        board_id=123, title="Updated Board", color="00FF00", archived=False
+    )
 
     mock_make_request.assert_called_once()
     call_args = mock_make_request.call_args
     assert call_args[0][0] == "PUT"
     assert "/boards/123" in call_args[0][1]
-    assert call_args[1]["json"]["title"] == "Updated Board"
+    assert call_args[1]["json"] == {
+        "title": "Updated Board",
+        "color": "00FF00",
+        "archived": False,
+    }
+
+
+async def test_deck_update_board_archive_only_carries_title_and_color(mocker):
+    """Archive-only: title and colour come from the fetched board."""
+    current = create_mock_deck_board_response(
+        board_id=123, title="Kept Title", color="ABCDEF"
+    )
+    put_response = create_mock_response(status_code=200, json_data={})
+
+    mock_client = mocker.AsyncMock(spec=httpx2.AsyncClient)
+    mock_make_request = mocker.patch.object(
+        DeckClient, "_make_request", side_effect=[current, put_response]
+    )
+
+    client = DeckClient(mock_client, "testuser")
+    await client.update_board(board_id=123, archived=True)
+
+    assert mock_make_request.call_count == 2
+    get_call, put_call = mock_make_request.call_args_list
+    assert get_call[0][0] == "GET"
+    assert put_call[0][0] == "PUT"
+    assert put_call[1]["json"] == {
+        "title": "Kept Title",
+        "color": "ABCDEF",
+        "archived": True,
+    }
+    assert put_call[1]["json"]["archived"] is True
+
+
+async def test_deck_update_board_rename_keeps_archived(mocker):
+    """Renaming an archived board carries archived=True over."""
+    current = create_mock_deck_board_response(
+        board_id=123, title="Old", color="112233", archived=True
+    )
+    put_response = create_mock_response(status_code=200, json_data={})
+
+    mock_client = mocker.AsyncMock(spec=httpx2.AsyncClient)
+    mock_make_request = mocker.patch.object(
+        DeckClient, "_make_request", side_effect=[current, put_response]
+    )
+
+    client = DeckClient(mock_client, "testuser")
+    await client.update_board(board_id=123, title="Renamed board")
+
+    put_call = mock_make_request.call_args_list[1]
+    assert put_call[1]["json"] == {
+        "title": "Renamed board",
+        "color": "112233",
+        "archived": True,
+    }
+
+
+async def test_deck_update_board_no_fields_raises_without_request(mocker):
+    """No fields given: ValueError and no request at all."""
+    mock_client = mocker.AsyncMock(spec=httpx2.AsyncClient)
+    mock_make_request = mocker.patch.object(DeckClient, "_make_request")
+
+    client = DeckClient(mock_client, "testuser")
+    with pytest.raises(ValueError):
+        await client.update_board(board_id=123)
+
+    mock_make_request.assert_not_called()
 
 
 async def test_deck_get_board_nonexistent(mocker):

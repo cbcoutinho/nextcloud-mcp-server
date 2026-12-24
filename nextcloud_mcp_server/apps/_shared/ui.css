@@ -1,0 +1,53 @@
+/* The look of a plugin page. Colours, font and corners come from the host
+   when it sends them (hostContext.styles.variables, MCP Apps spec; ui.js applies
+   them), else the fallbacks here. The spec has no brand colour or control
+   height: the --host-* names are ours ("nextcloud-mcp/styles"). Sizes follow
+   Nextcloud's own components. */
+:root {
+  --fg: var(--color-text-primary, #222); --muted: var(--color-text-secondary, #6b6b6b);
+  --bg: var(--color-background-primary, #fff); --soft: var(--color-background-secondary, #f5f5f5);
+  --line: var(--color-border-secondary, #ededed); --line-strong: var(--color-border-primary, #7d7d7d);
+  --accent: var(--host-accent, #00679e); --on-accent: var(--host-on-accent, #fff); --accent-hover: var(--host-accent-hover, #00507a);
+  --accent-soft: var(--host-accent-soft, #e5eff5); --on-accent-soft: var(--host-on-accent-soft, #00293f);
+  --ok: var(--color-text-success, #066e03); --bad: var(--color-text-danger, #bf0000); --warn: var(--color-text-warning, #664700);
+  --bad-bg: var(--color-background-danger, #ffe7e7); --r: var(--border-radius-md, 8px); --r-lg: var(--border-radius-lg, 12px);
+  --control: var(--host-control-height, 34px); --small: var(--font-text-sm-size, 13px);
+}
+:root.dark {
+  --fg: var(--color-text-primary, #ebebeb); --muted: var(--color-text-secondary, #999);
+  --bg: var(--color-background-primary, #171717); --soft: var(--color-background-secondary, #212121);
+  --line: var(--color-border-secondary, #292929); --line-strong: var(--color-border-primary, #7d7d7d);
+  --accent: var(--host-accent, #3fa9f5); --on-accent: var(--host-on-accent, #000); --accent-hover: var(--host-accent-hover, #6bbdf8);
+  --accent-soft: var(--host-accent-soft, #14232e); --on-accent-soft: var(--host-on-accent-soft, #99cfee);
+  --ok: var(--color-text-success, #46ba61); --bad: var(--color-text-danger, #ff5566); --warn: var(--color-text-warning, #ffcc00);
+  --bad-bg: var(--color-background-danger, #552121);
+}
+* { box-sizing: border-box; }
+html { color-scheme: light; } html.dark { color-scheme: dark; }
+body { margin: 0; display: flow-root; font: var(--font-text-md-size, 15px)/1.5 var(--font-sans, system-ui, sans-serif); color: var(--fg); background: var(--bg); }
+h1 { font-size: 20px; font-weight: 600; margin: 0 0 4px; } h2 { font-size: 18px; font-weight: 600; margin: 28px 0 8px; } h3 { font-size: inherit; font-weight: 600; margin: 16px 0 8px; }
+button, input, select, textarea { font: inherit; }
+button { min-height: var(--control); padding: 0 12px; border: 0; border-radius: var(--r); background: var(--accent-soft); color: var(--on-accent-soft); font-weight: 600; cursor: pointer; }
+button:hover:not(:disabled) { filter: brightness(.96); } button:disabled { opacity: .5; cursor: default; }
+button.primary { background: var(--accent); color: var(--on-accent); } button.primary:hover:not(:disabled) { background: var(--accent-hover); filter: none; }
+button.plain { background: none; color: var(--fg); } button.plain:hover:not(:disabled) { background: var(--soft); filter: none; }
+input:not([type=checkbox]), select, textarea { min-height: var(--control); padding: 4px 10px; border: 1px solid var(--line-strong); border-radius: var(--r); background: var(--bg); color: var(--fg); }
+input[type=checkbox] { width: 16px; height: 16px; accent-color: var(--accent); vertical-align: -2px; }
+input[type=range] { padding: 0; accent-color: var(--accent); }
+:focus-visible { outline: 2px solid var(--fg); outline-offset: 1px; }
+.muted { color: var(--muted); } .small { font-size: var(--small); } .ok { color: var(--ok); } .bad { color: var(--bad); } .warn { color: var(--warn); }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; } .grow { flex: 1 1 200px; min-width: 0; }
+.card, .box { border: 1px solid var(--line); border-radius: var(--r-lg); padding: 12px 16px; margin: 8px 0; }
+.list { list-style: none; margin: 12px 0; padding: 0; }
+.list > li > button { display: block; width: 100%; padding: 8px 12px; background: none; color: var(--fg); text-align: start; } .list > li > button:hover { background: var(--soft); filter: none; }
+.list .small { font-weight: 400; }
+table { width: 100%; border-collapse: collapse; } th, td { text-align: start; padding: 8px; border-bottom: 1px solid var(--line); vertical-align: top; overflow-wrap: anywhere; } th { color: var(--muted); font-weight: 400; }
+progress { width: 260px; vertical-align: middle; accent-color: var(--accent); }
+.spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid var(--line); border-top-color: var(--accent); border-radius: 50%; animation: spin 1s linear infinite; vertical-align: -2px; }
+@keyframes spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) { .spinner { animation-duration: 4s; } }
+/* One screen at a time, list or detail: the host already has a sidebar. */
+.row + .row { margin-top: 8px; }
+.page { padding: 0 24px 48px var(--control); max-width: 1200px; } body[data-screen=list] #detail, body[data-screen=detail] #list { display: none; }
+#ui-status { position: fixed; bottom: 12px; inset-inline-end: 16px; max-width: 460px; padding: 8px 14px; border-radius: var(--r); background: var(--bg); color: var(--fg); border-inline-start: 3px solid var(--accent); box-shadow: 0 0 6px rgba(77, 77, 77, .5); }
+#ui-status.error { border-color: var(--bad); }

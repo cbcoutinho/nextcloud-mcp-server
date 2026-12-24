@@ -29,6 +29,7 @@ from typing import Any
 
 import httpx2
 
+from nextcloud_mcp_server.user_agent import service_httpx_client
 from nextcloud_mcp_server.utils.parsing import parse_retry_after
 
 from .gateway import TokenProvider
@@ -141,7 +142,7 @@ class GatewayBatchOcrClient:
                 }
             ],
         }
-        async with httpx2.AsyncClient(
+        async with service_httpx_client(
             timeout=httpx2.Timeout(
                 _BATCH_SUBMIT_TIMEOUT_SECONDS, connect=_BATCH_CONNECT_TIMEOUT_SECONDS
             )
@@ -187,7 +188,7 @@ class GatewayBatchOcrClient:
         # the auth fault. Only the poll request itself is eligible for the remap.
         headers = await self._headers()
         try:
-            async with httpx2.AsyncClient(
+            async with service_httpx_client(
                 timeout=httpx2.Timeout(
                     _BATCH_REQUEST_TIMEOUT_SECONDS,
                     connect=_BATCH_CONNECT_TIMEOUT_SECONDS,

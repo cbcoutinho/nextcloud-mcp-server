@@ -214,7 +214,7 @@ class BenchmarkMetrics:
 
 
 @asynccontextmanager
-async def create_mcp_session(url: str):
+async def mcp_client_session(url: str):
     """Create an MCP client session with proper cleanup."""
     logger.info("Creating MCP client session for %s", url)
     streamable_context = streamable_http_client(
@@ -251,7 +251,7 @@ async def wait_for_mcp_server(url: str, max_attempts: int = 10) -> bool:
 
     for attempt in range(1, max_attempts + 1):
         try:
-            async with create_mcp_session(url) as session:
+            async with mcp_client_session(url) as session:
                 # Try to get capabilities
                 await session.read_resource("nc://capabilities")
                 logger.info("MCP server is ready")
@@ -278,7 +278,7 @@ async def benchmark_worker(
     logger.info("Worker %s starting...", worker_id)
 
     try:
-        async with create_mcp_session(url) as session:
+        async with mcp_client_session(url) as session:
             ops = WorkloadOperations(session)
             workload = MixedWorkload(ops)
 

@@ -1,8 +1,10 @@
 """MCP tools for Nextcloud Mail app (read, send, drafts, flags, tags, move, delete)."""
 
+import html
 import logging
 import mimetypes
-from collections.abc import Generator
+import re
+from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from typing import Annotated
 
@@ -10,7 +12,12 @@ from httpx2 import HTTPStatusError, RequestError
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.shared.exceptions import MCPError
 from mcp.types import CallToolResult, ToolAnnotations
-from nextcloud_client.mail import DEFAULT_TAG_COLOR
+from nextcloud_client import NextcloudClient
+from nextcloud_client.mail import (
+    DEFAULT_TAG_COLOR,
+    InvalidSearchFilter,
+    MailboxNotCachedError,
+)
 from pydantic import Field
 
 from nextcloud_mcp_server.auth import require_scopes
@@ -22,6 +29,7 @@ from nextcloud_mcp_server.models.mail import (
     ListAccountsResponse,
     ListMailboxesResponse,
     ListMessagesResponse,
+    ListSyncStatus,
     MailAccount,
     MailActionResponse,
     MailMailbox,
@@ -53,6 +61,13 @@ logger = logging.getLogger(__name__)
 # address, or a list encoded twice fails that validation with an error naming
 # the parameter, before any request reaches the Mail app.
 Recipients = list[MailRecipient]
+
+# How long nc_mail_list_messages waits for Mail to fetch a mailbox's changes
+# from IMAP before it answers from the cache. Long enough for an ordinary
+# mailbox, short enough that a slow IMAP server does not stall the agent.
+SYNC_TIMEOUT_SECONDS = 5.0
+# The same with force_sync=true: for the first load of a large mailbox.
+FORCE_SYNC_TIMEOUT_SECONDS = 120.0
 
 
 @contextmanager
@@ -102,6 +117,103 @@ def _cap_attachment_content(content: str | None) -> str | None:
             f"(> {MAX_ATTACHMENT_CONTENT_BYTES})]"
         )
     return content
+
+
+_HTML_TAG = re.compile(r"</?[a-zA-Z][^>]*>")
+_BLOCK_END = re.compile(r"(?i)<br\s*/?>|</(?:p|div|li|tr|h[1-6])\s*>")
+_SIG_SEPARATOR = re.compile(r"-- ?\r?\n")
+# shortcut: matches the <a href="..."> form Mail's editor writes, with plain
+# link text; other forms lose the URL (text kept). Linear, no backtracking.
+_LINK = re.compile(r'(?i)<a href="([^"]*)"[^>]*>([^<]*)</a>')
+
+
+def _looks_like_html(text: str) -> bool:
+    """Whether ``text`` contains an actual tag.
+
+    Stricter than the Mail composer's ``detect()`` (any ``>``), so a plain
+    ``a > b`` or a ``> quoted`` line stays plain text. Used for signatures
+    instead of ``signatureMode``: Mail's settings UI never writes that field,
+    so it stays 0 (plain) even for the HTML it saves.
+    """
+    return _HTML_TAG.search(text) is not None
+
+
+def _plain_to_html(text: str) -> str:
+    return html.escape(text.replace("\r\n", "\n")).replace("\n", "<br>")
+
+
+def _link_to_text(m: re.Match[str]) -> str:
+    href, label = m[1], m[2]
+    return label if label.strip() == href else f"{label} ({href})"
+
+
+def _html_to_text(text: str) -> str:
+    # shortcut: list bullets and other formatting are dropped; use a real
+    # converter if that matters. markdownify is an optional extra, so not here.
+    text = _LINK.sub(_link_to_text, text)
+    text = _HTML_TAG.sub("", _BLOCK_END.sub("\n", text))
+    return re.sub(r"\n{3,}", "\n\n", html.unescape(text)).strip()
+
+
+def _append_signature(body: str, is_html: bool, signature: str) -> str:
+    """Append ``signature`` to ``body``, converted to the body's format.
+
+    Mirrors the Mail composer: the RFC 3676 ``-- `` separator goes only into
+    plain-text bodies; an HTML body gets the signature without one.
+    """
+    sig_html = _looks_like_html(signature)
+    if is_html:
+        if not sig_html:
+            signature = _plain_to_html(signature)
+        # The <br> keeps the signature off the body's last line when the body
+        # does not end in a block element; an extra blank line is harmless.
+        return f'{body}<br><div class="signature">{signature}</div>'
+    if sig_html:
+        signature = _html_to_text(signature)
+    # Some users store the separator in the signature itself; don't double it.
+    if not _SIG_SEPARATOR.match(signature):
+        signature = f"-- \n{signature}"
+    return f"{body}\n\n{signature}"
+
+
+async def _compose_body(
+    client: NextcloudClient,
+    account_id: int,
+    body: str,
+    is_html: bool | None,
+    include_signature: bool,
+) -> tuple[str, bool]:
+    """Resolve the body format and signature the Mail composer would apply.
+
+    ``is_html=None`` follows the account's ``editorMode`` (``richtext`` is
+    HTML); a plain-text body is then converted, so its line breaks survive.
+    An account the listing does not return falls back to plain text without
+    a signature. A failed listing raises rather than falling back, so a mail
+    never goes out silently missing the signature the user configured.
+    """
+    if is_html is not None and not include_signature:
+        return body, is_html
+    account = next(
+        (a for a in await client.mail.list_accounts() if a.get("id") == account_id),
+        None,
+    )
+    if account is None:
+        # Mail rejects an unknown account on the write itself; this only picks
+        # the defaults the request goes out with.
+        logger.warning(
+            "Mail account %s not in the account list; using plain text, no signature",
+            account_id,
+        )
+        account = {}
+    if is_html is None:
+        is_html = account.get("editorMode") == "richtext"
+        if is_html and not _looks_like_html(body):
+            body = _plain_to_html(body)
+    signature = account.get("signature")
+    signature = signature.strip() if isinstance(signature, str) else ""
+    if include_signature and signature:
+        body = _append_signature(body, is_html, signature)
+    return body, is_html
 
 
 @require_scopes("mail.read")
@@ -158,11 +270,35 @@ async def nc_mail_list_messages(
     cursor: int | None = None,
     search_filter: str | None = None,
     limit: int = 20,
+    sync: bool = True,
+    force_sync: bool = False,
 ) -> ListMessagesResponse:
     """List message envelopes in a mailbox, newest first (requires mail.read scope).
 
-    Reads cached envelope metadata (fast). Does not fetch bodies. Use
-    nc_mail_get_message to fetch a full body.
+    Reads envelope metadata from Nextcloud Mail's cache. Does not fetch
+    bodies. Use nc_mail_get_message to fetch a full body.
+
+    Mail fills its cache from IMAP in the background, for INBOX and the
+    mailboxes set to sync in the background, and only every 15 minutes to
+    6 hours. So before the first page is read, this tool asks Mail to fetch
+    the mailbox's changes from IMAP, as the Mail web UI does when a mailbox
+    is opened: new messages appear, and messages of the page that were
+    deleted or changed elsewhere are updated. ``sync_status`` in the answer
+    says how that went:
+
+    * ``synced`` -- the results are current.
+    * ``initial_sync`` -- the mailbox had no cache yet and was loaded now.
+    * ``timed_out`` / ``busy`` / ``failed`` -- Mail did not finish in time,
+      another sync was running, or the sync failed. The results come from the cache and may be behind,
+      ``notice`` says what to do.
+    * ``skipped`` -- ``sync`` was false, or a later page was read (only the
+      first page syncs, so paging stays consistent).
+
+    A mailbox Mail has never cached has no results to fall back on. If its
+    first load does not finish in time, the call fails with an error saying
+    so instead of returning an empty list. Call again with
+    ``force_sync=true`` to wait longer. Mail keeps what it loaded, so a
+    retry continues where the last one stopped.
 
     Args:
         mailbox_id: Numeric mailbox id (``database_id`` from nc_mail_list_mailboxes)
@@ -178,7 +314,10 @@ async def nc_mail_list_messages(
               IMAP server-side and is slower)
             * ``tags:`` — comma-separated tag *database ids* (not names,
               get one from nc_mail_create_tag)
-            * ``start:``, ``end:`` — date bounds
+            * ``start:``, ``end:`` — sent-date bounds, as an ISO date or
+              datetime (``2026-11-01``, ``2026-11-01T09:00+01:00``), or Unix
+              seconds. Without an offset the time is taken as UTC. A bare
+              ``end:`` date includes that whole day.
             * ``flags:`` — comma-separated ``read``/``unread``/``starred``/
               ``answered``/``important``/``attachments``
             * ``match:anyof`` — OR the from/to/cc/bcc/subject/body terms
@@ -186,6 +325,11 @@ async def nc_mail_list_messages(
 
             Example: ``is:unread from:alice subject:invoice``
         limit: Max messages to return (1-100, default 20)
+        sync: Fetch the mailbox's changes from IMAP before reading the first
+            page (default true, waits up to 5 seconds). False reads the cache
+            only.
+        force_sync: Wait up to 120 seconds instead, for the first load of a
+            large mailbox or after ``timed_out``. Implies ``sync``.
 
     Returns:
         ListMessagesResponse with message summaries. ``has_more`` is a
@@ -198,19 +342,47 @@ async def nc_mail_list_messages(
     # heuristic compares against the limit actually applied (a caller passing
     # limit<=0 otherwise gets a misleading count).
     effective_limit = min(max(1, limit), 100)
-    try:
-        messages_data = await client.mail.list_messages(
+    budget = FORCE_SYNC_TIMEOUT_SECONDS if force_sync else SYNC_TIMEOUT_SECONDS
+
+    async def read_page(*, sync_if_uncached: bool) -> list[dict]:
+        return await client.mail.list_messages(
             mailbox_id,
             cursor=cursor,
             search_filter=search_filter,
             limit=effective_limit,
+            sync_if_uncached=sync_if_uncached,
         )
+
+    sync_status: ListSyncStatus = "skipped"
+    notice: str | None = None
+    try:
+        if cursor is not None or not (sync or force_sync):
+            messages_data = await read_page(sync_if_uncached=True)
+            if cursor is not None and force_sync:
+                notice = (
+                    "force_sync applies to the first page only; later pages "
+                    "read the cache the first page synced."
+                )
+        else:
+            messages_data, sync_status, notice = await _read_first_page_synced(
+                client, mailbox_id, read_page, budget, force_sync
+            )
         messages = [MailMessageSummary(**m) for m in messages_data]
         return ListMessagesResponse(
             results=messages,
             total_count=len(messages),
             has_more=len(messages) == effective_limit,
+            sync_status=sync_status,
+            notice=notice,
         )
+    except MailboxNotCachedError as e:
+        # The mailbox was cached a moment ago and is gone from the cache now
+        # (reset by Mail). Rare; report it like a failed first load.
+        raise MCPError(
+            code=-1, message=_not_cached_message(mailbox_id, budget, force_sync)
+        ) from e
+    except InvalidSearchFilter as e:
+        raise MCPError(code=-1, message=f"Invalid search_filter: {e}") from e
     except RequestError as e:
         raise MCPError(code=-1, message=f"Network error listing messages: {str(e)}")
     except HTTPStatusError as e:
@@ -218,6 +390,106 @@ async def nc_mail_list_messages(
             code=-1,
             message=f"Failed to list messages: {e.response.status_code}",
         )
+
+
+async def _read_first_page_synced(
+    client: NextcloudClient,
+    mailbox_id: int,
+    read_page: Callable[..., Awaitable[list[dict]]],
+    budget: float,
+    force_sync: bool,
+) -> tuple[list[dict], ListSyncStatus, str | None]:
+    """Read the first page after asking Mail to fetch the mailbox's changes.
+
+    Returns the page, its ``sync_status`` and ``notice``.
+    """
+    try:
+        messages_data = await read_page(sync_if_uncached=False)
+    except MailboxNotCachedError:
+        if not await client.mail.sync_mailbox(mailbox_id, deadline=budget):
+            raise MCPError(
+                code=-1,
+                message=_not_cached_message(mailbox_id, budget, force_sync),
+            ) from None
+        return await read_page(sync_if_uncached=False), "initial_sync", None
+
+    known_ids = [
+        m["databaseId"] for m in messages_data if isinstance(m.get("databaseId"), int)
+    ]
+    result = await _sync_changes(client, mailbox_id, known_ids, budget)
+    if result == "synced":
+        return await read_page(sync_if_uncached=False), "synced", None
+    sync_status, notice = _stale_notice(result, budget, force_sync)
+    return messages_data, sync_status, notice
+
+
+async def _sync_changes(
+    client: NextcloudClient, mailbox_id: int, known_ids: list[int], budget: float
+) -> str:
+    """``sync_mailbox_changes``, with any failure reported as ``"failed"``."""
+    try:
+        return await client.mail.sync_mailbox_changes(
+            mailbox_id, known_ids, deadline=budget
+        )
+    except (HTTPStatusError, RequestError):
+        # The cached page is still an answer: a failed sync (IMAP unreachable,
+        # Mail 5xx) must not turn it into an error.
+        logger.warning(
+            "Sync of mailbox %s failed; answering from the cache",
+            mailbox_id,
+            exc_info=True,
+        )
+        return "failed"
+
+
+def _not_cached_message(mailbox_id: int, budget: float, force_sync: bool) -> str:
+    """The error for a mailbox whose first load did not finish in time."""
+    retry = (
+        "Call again later; Mail keeps what it loaded and continues from there."
+        if force_sync
+        else "Call again with force_sync=true to wait up to "
+        f"{FORCE_SYNC_TIMEOUT_SECONDS:.0f} seconds; Mail keeps what it loaded "
+        "and continues from there."
+    )
+    return (
+        f"Mailbox {mailbox_id} has no cached messages yet, and loading it from "
+        f"IMAP did not finish within {budget:.0f} seconds, so there is nothing "
+        f"to list. This is not an empty mailbox. {retry}"
+    )
+
+
+def _stale_notice(
+    result: str, budget: float, force_sync: bool
+) -> tuple[ListSyncStatus, str]:
+    """``sync_status`` and ``notice`` for results served from a stale cache."""
+    if result == "failed":
+        return (
+            "failed",
+            "Mail could not fetch changes from IMAP, so these results come "
+            "from its cache and may miss recent changes. Call again later.",
+        )
+    if result == "busy":
+        return (
+            "busy",
+            "Another sync of this mailbox was running, so these results come "
+            "from Mail's cache and may miss the latest changes. Call again in "
+            "a moment for current results.",
+        )
+    # "timed_out", or "not_cached": listing found a cache and the sync did
+    # not, because Mail reset the mailbox in between. Either way, what was
+    # listed is all there is for now.
+    hint = (
+        "Call again later."
+        if force_sync
+        else "Call again, or with force_sync=true to wait up to "
+        f"{FORCE_SYNC_TIMEOUT_SECONDS:.0f} seconds."
+    )
+    return (
+        "timed_out",
+        f"Mail did not finish fetching changes from IMAP within {budget:.0f} "
+        "seconds, so these results come from its cache and may miss recent "
+        f"changes. Mail continues in the background. {hint}",
+    )
 
 
 @require_scopes("mail.read")
@@ -269,10 +541,11 @@ async def nc_mail_send_message(
     subject: str,
     body: str,
     ctx: Context,
-    is_html: bool = False,
+    is_html: bool | None = None,
     cc: Recipients | None = None,
     bcc: Recipients | None = None,
     references: str | None = None,
+    include_signature: bool = True,
 ) -> SendMessageResponse:
     """Send an email through a configured Nextcloud Mail account (requires mail.send scope).
 
@@ -286,12 +559,18 @@ async def nc_mail_send_message(
         account_id: Mail account ID to send from (from nc_mail_list_accounts)
         to: Array of To recipients (``[]`` when sending only to cc/bcc)
         subject: Email subject
-        body: Email body (plain text unless is_html is true)
-        is_html: Whether body contains HTML (default false)
+        body: Email body without a signature (plain text unless is_html
+            is true)
+        is_html: Whether body contains HTML. Omit to follow the account's
+            editor mode (see nc_mail_list_accounts), as the Mail app does.
+            Pass false for plain text that contains literal tags like <div>.
         cc: Optional array of CC recipients
         bcc: Optional array of BCC recipients. At least one recipient is
             needed across to, cc and bcc.
         references: Optional RFC 2822 Message-ID for reply threading
+        include_signature: Append the account's signature, converted to the
+            body format, as the Mail app does (default true). No-op when the
+            account has none.
 
     Returns:
         SendMessageResponse with success status and optional message
@@ -307,6 +586,9 @@ async def nc_mail_send_message(
 
     client = await get_client(ctx)
     try:
+        body, is_html = await _compose_body(
+            client, account_id, body, is_html, include_signature
+        )
         await client.mail.send_message(
             account_id=account_id,
             to=to_list,
@@ -348,9 +630,10 @@ async def nc_mail_save_draft(
     subject: str,
     body: str,
     ctx: Context,
-    is_html: bool = False,
+    is_html: bool | None = None,
     cc: Recipients | None = None,
     bcc: Recipients | None = None,
+    include_signature: bool = True,
 ) -> SaveDraftResponse:
     """Save an email as a draft WITHOUT sending it (requires mail.draft scope).
 
@@ -384,10 +667,16 @@ async def nc_mail_save_draft(
         account_id: Mail account ID to save the draft in (from nc_mail_list_accounts)
         to: Array of To recipients (``[]`` for none yet)
         subject: Email subject
-        body: Email body (plain text unless is_html is true)
-        is_html: Whether body contains HTML (default false)
+        body: Email body without a signature (plain text unless is_html
+            is true)
+        is_html: Whether body contains HTML. Omit to follow the account's
+            editor mode (see nc_mail_list_accounts), as the Mail app does.
+            Pass false for plain text that contains literal tags like <div>.
         cc: Optional array of CC recipients
         bcc: Optional array of BCC recipients
+        include_signature: Append the account's signature, converted to the
+            body format, as the Mail app does (default true). No-op when the
+            account has none.
 
     Returns:
         SaveDraftResponse confirming the draft was saved. Find the draft in
@@ -399,6 +688,9 @@ async def nc_mail_save_draft(
 
     client = await get_client(ctx)
     try:
+        body, is_html = await _compose_body(
+            client, account_id, body, is_html, include_signature
+        )
         result = await client.mail.save_draft(
             account_id=account_id,
             to=to_list,

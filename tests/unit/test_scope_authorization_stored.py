@@ -19,6 +19,7 @@ from nextcloud_mcp_server.auth.scope_authorization import (
     ProvisioningRequiredError,
     _get_stored_scopes,
     _scope_cache,
+    check_scopes,
     require_scopes,
 )
 
@@ -537,3 +538,77 @@ async def test_decorator_does_not_elicit_when_scopes_only_partially_missing():
         await fake_tool_missing_scope(ctx=ctx)
 
     elicit_mock.assert_not_awaited()
+
+
+# --- check_scopes applies the stored layer too -----------------------------------
+
+
+@pytest.mark.parametrize(
+    ("stored", "expected_missing"),
+    [
+        (["notes.read"], {"mail.read"}),
+        (["notes.read", "mail.read"], set()),
+        ("all", set()),
+    ],
+)
+async def test_check_scopes_applies_stored_scopes(mocker, stored, expected_missing):
+    """A scope the token carries is still missing when the stored list omits it."""
+    mocker.patch(
+        "nextcloud_mcp_server.auth.scope_authorization._get_stored_scopes",
+        AsyncMock(return_value=stored),
+    )
+    with _settings(), _token_scopes("notes.read", "mail.read"):
+        result = await check_scopes(_make_login_flow_ctx(), "mail.read")
+
+    assert result == (not expected_missing, expected_missing)
+
+
+async def test_check_scopes_stored_scopes_never_widen_the_token(mocker):
+    mocker.patch(
+        "nextcloud_mcp_server.auth.scope_authorization._get_stored_scopes",
+        AsyncMock(return_value=["mail.read"]),
+    )
+    with _settings(), _token_scopes("notes.read"):
+        result = await check_scopes(_make_login_flow_ctx(), "mail.read")
+
+    assert result == (False, {"mail.read"})
+
+
+async def test_check_scopes_unprovisioned_user_is_refused(mocker):
+    mocker.patch(
+        "nextcloud_mcp_server.auth.scope_authorization._get_stored_scopes",
+        AsyncMock(return_value=None),
+    )
+    ctx = _make_login_flow_ctx()
+    with _settings(), _token_scopes("mail.read"):
+        with pytest.raises(ProvisioningRequiredError, match="nc_auth_provision_access"):
+            await check_scopes(ctx, "mail.read")
+
+
+async def test_check_scopes_ignores_stored_scopes_outside_login_flow(mocker):
+    lookup = mocker.patch(
+        "nextcloud_mcp_server.auth.scope_authorization._get_stored_scopes",
+        AsyncMock(return_value=["notes.read"]),
+    )
+    with _settings(login_flow=False), _token_scopes("mail.read"):
+        result = await check_scopes(_make_login_flow_ctx(), "mail.read")
+
+    assert result == (True, set())
+    lookup.assert_not_awaited()
+
+
+async def test_open_record_honours_stored_scopes(mocker):
+    """The real any_scope floor and per-type check, with a token wider than the list."""
+    from nextcloud_mcp_server.apps.record_viewer import tools as rv
+
+    mocker.patch(
+        "nextcloud_mcp_server.auth.scope_authorization._get_stored_scopes",
+        AsyncMock(return_value=["notes.read"]),
+    )
+    get_client = mocker.patch.object(rv, "get_client", AsyncMock())
+    ctx = _make_login_flow_ctx()
+    with _settings(), _token_scopes("notes.read", "mail.read"):
+        with pytest.raises(InsufficientScopeError, match="mail.read"):
+            await rv.open_record(ctx=ctx, doc_type="mail_message", doc_id=1)
+
+    get_client.assert_not_awaited()

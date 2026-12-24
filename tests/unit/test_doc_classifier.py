@@ -510,3 +510,43 @@ def test_classify_pdf_glyph_corrupt_routes_structured():
     assert "corrupt_glyphs" in c.flags
     assert c.mean_control_ratio > clf.GLYPH_CORRUPTION_RATIO
     assert c.mean_text_quality >= clf.MIN_TEXT_QUALITY  # control signal, not quality
+
+
+# --- zero-width characters ---------------------------------------------------
+# Some born-digital PDFs separate words with U+200B instead of U+0020.
+
+_ZW_PROSE = (
+    "the committee reviewed the annual budget and agreed to fund two new "
+    "projects in the coming spring, subject to a final vote next month"
+)
+
+
+def test_text_quality_zero_width_space_separated_matches_spaces():
+    spaced = clf._text_quality(_ZW_PROSE)
+    zw = clf._text_quality(_ZW_PROSE.replace(" ", "\u200b"))
+    assert spaced >= 0.9
+    assert zw == pytest.approx(spaced)
+    # Junk with no separators of any kind still scores below the floor.
+    mashed = "01322234567mobileoutstandingresilienceacademicachievementhurdles"
+    assert clf._text_quality(mashed) < clf.MIN_TEXT_QUALITY
+
+
+@pytest.mark.parametrize("joiner", ["\u200c", "\u200d", "\u2060", "\ufeff"])
+def test_text_quality_ignores_joiners_inside_words(joiner):
+    base = "ab" + "cd efg " + _ZW_PROSE
+    with_joiner = "ab" + joiner + "cd efg " + _ZW_PROSE
+    assert clf._text_quality(with_joiner) == pytest.approx(clf._text_quality(base))
+
+
+def test_text_quality_joiners_do_not_mask_junk():
+    mashed = "01322234567mobileoutstandingresilienceacademicachievementhurdles"
+    assert clf._text_quality("\u200d".join(mashed)) < clf.MIN_TEXT_QUALITY
+
+
+def test_classify_from_text_zero_width_separated_routes_fast():
+    page = _ZW_PROSE.replace(" ", "\u200b") + "\n"
+    full, bounds = _two_page(page, page)
+    c = clf.classify_from_text(full, bounds)
+    assert c.recommended_tier == "fast"
+    assert "bad_text_layer" not in c.flags
+    assert c.mean_text_quality >= 0.9

@@ -7,10 +7,13 @@ normalized bounding boxes only.
 
 from __future__ import annotations
 
+import functools
 import logging
 
 import pymupdf
 import pytest
+from hypothesis import example, given
+from hypothesis import strategies as st
 
 from nextcloud_mcp_server.search.pdf_highlighter import PDFHighlighter
 
@@ -414,26 +417,44 @@ def _many_page_fixture(n_pages: int) -> tuple[bytes, list[dict], str, list[tuple
     return pdf_bytes, boundaries, full_text, chunks
 
 
+@functools.cache
+def _many_page_pdf(n_pages: int) -> tuple[bytes, list[dict], str, list[tuple]]:
+    return _many_page_fixture(n_pages)
+
+
+@st.composite
+def windowed_chunks(draw) -> tuple[int, list[int], int]:
+    """A page count, the pages carrying a chunk, and a window over those pages:
+    dividing their number, leaving a remainder, or larger than it."""
+    n_pages = draw(st.integers(1, 13))
+    # Any non-empty subset: one page always, each other page in or out. A
+    # fixed number of draws per page count, unlike st.sets, so Hypothesis's
+    # mutations never outgrow the example and discard it.
+    first = draw(st.integers(0, n_pages - 1))
+    pages = [p for p in range(n_pages) if draw(st.booleans()) or p == first]
+    return n_pages, pages, draw(st.integers(1, len(pages) + 3))
+
+
 @pytest.mark.unit
-@pytest.mark.parametrize("window", [1, 2, 3, 5, 12, 13, 100])
-def test_windowed_bboxes_identical_to_unwindowed(window):
+@given(windowed_chunks())
+@example((12, list(range(12)), 5))  # a remainder
+@example((12, list(range(12)), 13))  # larger than the document
+def test_windowed_bboxes_identical_to_unwindowed(case):
     """Windowing bounds MuPDF page retention; it must NOT change results.
 
     MuPDF keeps parsed page objects alive for the lifetime of the Document, so
     a single open across a long document accumulates ~0.154 MB/page (+617 MB
     measured on a real 4003-page file, which OOMKilled the ingest workers).
     Reopening every `page_window` pages fixes that, but only if the output is
-    identical -- otherwise it silently moves highlight rectangles.
-
-    12 pages exercises windows that divide the count exactly (1, 2, 3, 12), one
-    that leaves a remainder (5), and ones larger than the document (13, 100).
-    Off-by-one at the window boundary is the obvious failure mode.
+    identical -- otherwise it silently moves highlight rectangles. Off-by-one at
+    the window boundary is the obvious failure mode.
     """
-    pdf_bytes, boundaries, full_text, chunks = _many_page_fixture(12)
+    n_pages, pages, window = case
+    pdf_bytes, boundaries, full_text, chunks = _many_page_pdf(n_pages)
 
     kwargs = {
         "pdf_bytes": pdf_bytes,
-        "chunks": chunks,
+        "chunks": [chunks[p] for p in pages],
         "page_boundaries": boundaries,
         "full_text": full_text,
     }
@@ -442,7 +463,7 @@ def test_windowed_bboxes_identical_to_unwindowed(window):
 
     assert windowed == unwindowed
     # Guard against the degenerate pass where both are empty and "identical".
-    assert len(unwindowed) == 12
+    assert len(unwindowed) == len(pages)
 
 
 @pytest.mark.unit
@@ -578,3 +599,115 @@ def test_compute_chunk_bboxes_from_a_bin_spool_path(tmp_path, caplog):
     rects, page = results[0]
     assert page == 1
     assert len(rects) >= 1
+
+
+# --- Rotated pages (Deck card #1598) ------------------------------------------
+#
+# ``get_text("words")`` reports unrotated page coordinates, while ``page.rect`` and
+# the viewers that draw ``chunk_bbox`` work in displayed (rotated) space. The stored
+# boxes must be mapped through ``page.rotation_matrix`` before normalisation.
+
+_ROT_TEXT = "Invented sample line for rotation"
+
+
+def _make_rotated_pdf(rotation: int, cropbox: pymupdf.Rect | None = None) -> bytes:
+    """One A4 page with ``_ROT_TEXT`` near the unrotated top-left, then rotated."""
+    doc = pymupdf.open()
+    page = doc.new_page(width=595, height=842)
+    if cropbox is not None:
+        page.set_cropbox(cropbox)
+    page.insert_text((50, 100), _ROT_TEXT)
+    page.set_rotation(rotation)
+    pdf_bytes = doc.tobytes()
+    doc.close()
+    return pdf_bytes
+
+
+def _rotated_bbox(pdf_bytes: bytes) -> list[tuple[float, float, float, float]]:
+    boundaries, full_text = _page_boundaries([_ROT_TEXT])
+    results = PDFHighlighter.compute_chunk_bboxes_batch(
+        pdf_bytes=pdf_bytes,
+        chunks=[(0, 0, len(_ROT_TEXT), 1, _ROT_TEXT)],
+        page_boundaries=boundaries,
+        full_text=full_text,
+    )
+    assert 0 in results, "chunk on the rotated page was not located"
+    bboxes, page_num = results[0]
+    assert page_num == 1
+    return bboxes
+
+
+def _expected_displayed_bbox(pdf_bytes: bytes) -> tuple[float, float, float, float]:
+    """Union of the page's word rects, mapped to displayed space and normalised."""
+    with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+        page = doc[0]
+        union = pymupdf.Rect()
+        for w in page.get_text("words"):
+            union |= pymupdf.Rect(w[:4])
+        shown = union * page.rotation_matrix
+        width, height = page.rect.width, page.rect.height
+        return (
+            shown.x0 / width,
+            shown.y0 / height,
+            shown.x1 / width,
+            shown.y1 / height,
+        )
+
+
+def _assert_normalised(bboxes: list[tuple[float, float, float, float]]) -> None:
+    assert bboxes
+    for x0, y0, x1, y1 in bboxes:
+        assert x0 < x1
+        assert y0 < y1
+        for v in (x0, y0, x1, y1):
+            assert 0.0 <= v <= 1.0
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+def test_chunk_bbox_is_in_displayed_space_on_rotated_pages(rotation: int):
+    """The stored box covers where the text is shown, at every page rotation."""
+    pdf_bytes = _make_rotated_pdf(rotation)
+    bboxes = _rotated_bbox(pdf_bytes)
+    _assert_normalised(bboxes)
+    assert len(bboxes) == 1  # one text line -> one rect
+
+    x0, y0, x1, y1 = bboxes[0]
+    assert (x0, y0, x1, y1) == pytest.approx(
+        _expected_displayed_bbox(pdf_bytes), abs=1e-3
+    )
+
+    # Independent check: text near the unrotated top-left of the page is shown...
+    if rotation == 0:  # ...at the top-left
+        assert x1 < 0.5
+        assert y0 < 0.5
+    elif rotation == 90:  # ...at the top-right
+        assert x0 > 0.5
+        assert y0 < 0.5
+    elif rotation == 180:  # ...at the bottom-right
+        assert x0 > 0.5
+        assert y0 > 0.5
+    else:  # 270: ...at the bottom-left
+        assert x1 < 0.5
+        assert y0 > 0.5
+
+
+@pytest.mark.unit
+def test_chunk_bbox_on_cropped_page_rotated_90():
+    """A cropbox offset from the mediabox, rotated 90, still lands on the text."""
+    pdf_bytes = _make_rotated_pdf(90, cropbox=pymupdf.Rect(40, 60, 440, 660))
+    bboxes = _rotated_bbox(pdf_bytes)
+    _assert_normalised(bboxes)
+    assert len(bboxes) == 1
+
+    x0, y0, x1, y1 = bboxes[0]
+    assert (x0, y0, x1, y1) == pytest.approx(
+        _expected_displayed_bbox(pdf_bytes), abs=1e-3
+    )
+    # Displayed page is 600 wide x 400 high; text near the cropbox's unrotated
+    # top-left is shown near the displayed top-right.
+    with pymupdf.open(stream=pdf_bytes, filetype="pdf") as doc:
+        assert doc[0].rect.width == pytest.approx(600)
+        assert doc[0].rect.height == pytest.approx(400)
+    assert x0 > 0.5
+    assert y0 < 0.5

@@ -1,6 +1,7 @@
 """Unit coverage for DAV current-user-principal path discovery."""
 
 from types import SimpleNamespace
+from typing import Any
 
 import httpx2
 import pytest
@@ -247,6 +248,109 @@ async def test_webdav_missing_principal_href_falls_back_without_caching(mocker):
     ]
 
 
+def _text_response(content: bytes) -> httpx2.Response:
+    response = _http_response(content, status_code=200)
+    response.headers["content-type"] = "text/plain"
+    return response
+
+
+@pytest.mark.parametrize(
+    "principal_id",
+    [
+        ".",
+        "..",
+        "a\\b",
+        "%2E",
+        "%2E%2E",
+        "a%2F..%2F..",
+        "a%5Cb",
+        "..%3Fx",
+        "..%23x",
+    ],
+)
+async def test_webdav_refuses_unsafe_principal_id(mocker, principal_id):
+    client = WebDAVClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "alice")
+    client._make_request = mocker.AsyncMock(
+        side_effect=[
+            _http_response(_principal_body(principal_id)),
+            _text_response(b"fallback"),
+        ]
+    )
+
+    content, _, _ = await client.read_file("docs/notes.txt")
+
+    assert content == b"fallback"
+    assert client._principal_id is None
+    assert client._principal_discovered is False
+    calls = client._make_request.await_args_list
+    assert [call.args[:2] for call in calls] == [
+        ("PROPFIND", "/remote.php/dav/"),
+        ("GET", "/remote.php/dav/files/alice/docs/notes.txt"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("principal_href_id", "expected_id"),
+    [
+        ("alice%20smith", "alice smith"),
+        ("alice%40example.com", "alice@example.com"),
+        ("first.last", "first.last"),
+        ("a..b", "a..b"),
+        (".hidden", ".hidden"),
+        (
+            "0f8fad5b-d9cb-469f-a165-70867728950e",
+            "0f8fad5b-d9cb-469f-a165-70867728950e",
+        ),
+    ],
+    ids=["space", "at-sign", "inner-dot", "inner-double-dot", "leading-dot", "uuid"],
+)
+async def test_webdav_accepts_valid_principal_id(
+    mocker, principal_href_id, expected_id
+):
+    client = WebDAVClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "alice")
+    client._make_request = mocker.AsyncMock(
+        side_effect=[
+            _http_response(_principal_body(principal_href_id)),
+            _text_response(b"discovered"),
+        ]
+    )
+
+    await client.read_file("notes.txt")
+
+    assert client._principal_id == expected_id
+    assert client._principal_discovered is True
+    assert client._make_request.await_args_list[1].args[:2] == (
+        "GET",
+        f"/remote.php/dav/files/{expected_id}/notes.txt",
+    )
+
+
+async def test_webdav_refused_principal_id_is_not_cached(mocker):
+    client = WebDAVClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "alice")
+    client._make_request = mocker.AsyncMock(
+        side_effect=[
+            _http_response(_principal_body("%2E%2E")),
+            _text_response(b"fallback"),
+            _http_response(_principal_body("alice_1234")),
+            _text_response(b"discovered"),
+        ]
+    )
+
+    first_content, _, _ = await client.read_file("one.txt")
+    second_content, _, _ = await client.read_file("two.txt")
+
+    assert first_content == b"fallback"
+    assert second_content == b"discovered"
+    assert client._principal_id == "alice_1234"
+    calls = client._make_request.await_args_list
+    assert [call.args[:2] for call in calls] == [
+        ("PROPFIND", "/remote.php/dav/"),
+        ("GET", "/remote.php/dav/files/alice/one.txt"),
+        ("PROPFIND", "/remote.php/dav/"),
+        ("GET", "/remote.php/dav/files/alice_1234/two.txt"),
+    ]
+
+
 async def test_carddav_public_method_discovers_divergent_principal(mocker):
     client = ContactsClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "alice")
     client._make_request = mocker.AsyncMock(
@@ -265,6 +369,58 @@ async def test_carddav_public_method_discovers_divergent_principal(mocker):
         "PROPFIND",
         "/remote.php/dav/addressbooks/users/alice_1234",
     )
+
+
+def _addressbook_response(href: str, displayname: str) -> str:
+    return f"""
+    <d:response>
+        <d:href>{href}</d:href>
+        <d:propstat>
+            <d:prop>
+                <d:displayname>{displayname}</d:displayname>
+                <d:getctag>ctag-{displayname}</d:getctag>
+            </d:prop>
+            <d:status>HTTP/1.1 200 OK</d:status>
+        </d:propstat>
+    </d:response>"""
+
+
+@pytest.mark.parametrize(
+    ("username", "home"),
+    [
+        ("alice", "/remote.php/dav/addressbooks/users/alice"),
+        ("alice", "/nextcloud/remote.php/dav/addressbooks/users/alice"),
+        ("alice", "https://cloud.example/remote.php/dav/addressbooks/users/alice"),
+        (
+            "alice@example.com",
+            "/remote.php/dav/addressbooks/users/alice%40example.com",
+        ),
+    ],
+    ids=["exact", "subdirectory", "absolute-url", "percent-encoded"],
+)
+async def test_carddav_lists_addressbook_named_after_user(mocker, username, home):
+    """GH #1998: only the home collection is skipped, not a same-named child."""
+    recent = "z-app-generated--contactsinteraction--recent"
+    body = (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<d:multistatus xmlns:d="DAV:" xmlns:cs="http://calendarserver.org/ns/">'
+        + _addressbook_response(f"{home}/", "Home")
+        + _addressbook_response(f"{home}/alice/", "Alice")
+        + _addressbook_response(f"{home}/{recent}/", "Recent")
+        + "\n</d:multistatus>"
+    ).encode()
+    client = ContactsClient(mocker.AsyncMock(spec=httpx2.AsyncClient), username)
+    client._make_request = mocker.AsyncMock(
+        side_effect=[
+            _http_response(_principal_body(username)),
+            _http_response(body),
+        ]
+    )
+
+    addressbooks = await client.list_addressbooks()
+
+    assert [a["name"] for a in addressbooks] == ["alice", recent]
+    assert [a["display_name"] for a in addressbooks] == ["Alice", "Recent"]
 
 
 def _calendar_client_with_principal(
@@ -398,6 +554,20 @@ async def test_caldav_discovery_failure_falls_back_to_username(mocker):
     )
 
 
+async def test_caldav_refused_principal_id_falls_back_to_username(mocker):
+    client, dav_client = _calendar_client_with_principal(mocker, "..")
+    dav_client.propfind.return_value = mocker.Mock(raw=_calendar_multistatus("alice"))
+
+    calendars = await client.list_calendars()
+
+    assert [calendar["name"] for calendar in calendars] == ["personal"]
+    dav_client.get_principal.assert_awaited_once()
+    assert (
+        dav_client.propfind.await_args.args[0]
+        == "https://cloud.example.org/remote.php/dav/calendars/alice/"
+    )
+
+
 async def test_caldav_discovery_failure_retries_on_next_call(mocker):
     client, dav_client = _calendar_client_with_principal(mocker, "alice_1234")
     principal = dav_client.get_principal.return_value
@@ -436,9 +606,17 @@ async def test_caldav_create_calendar_uses_discovered_home_url(mocker):
     )
 
 
-async def test_caldav_delete_calendar_uses_discovered_home_url(mocker):
+async def test_caldav_delete_calendar_uses_discovered_home_url(mocker: Any) -> None:
     client, dav_client = _calendar_client_with_principal(mocker, "alice_1234")
     dav_client.delete = mocker.AsyncMock()
+
+    async def list_calendars() -> list[dict[str, str]]:
+        await client._ensure_calendar_home()
+        return [{"name": "team"}]
+
+    mocker.patch.object(
+        client, "list_calendars", mocker.AsyncMock(side_effect=list_calendars)
+    )
 
     await client.delete_calendar("team")
 
@@ -450,6 +628,9 @@ async def test_caldav_delete_calendar_uses_discovered_home_url(mocker):
 
 async def test_caldav_event_operations_use_discovered_home_url(mocker):
     client, dav_client = _calendar_client_with_principal(mocker, "alice_1234")
+    mocker.patch.object(
+        client, "list_calendars", mocker.AsyncMock(return_value=[{"name": "team"}])
+    )
     fake_calendar = mocker.Mock()
     fake_calendar.save_event = mocker.AsyncMock(
         # ``etag`` mirrors the real caldav object, whose ``etag`` property is

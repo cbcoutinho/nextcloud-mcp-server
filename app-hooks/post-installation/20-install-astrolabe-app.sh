@@ -2,6 +2,9 @@
 
 set -euox pipefail
 
+# shellcheck source=../lib/occ.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../lib/occ.sh"
+
 echo "Installing Astrolabe app..."
 
 # Check if development astrolabe app is mounted at /opt/apps/astrolabe
@@ -20,14 +23,14 @@ if [ -d /opt/apps/astrolabe ]; then
     ln -sf /opt/apps/astrolabe /var/www/html/custom_apps/astrolabe
 
     echo "Enabling astrolabe app from /opt/apps (development mode via symlink)"
-    php /var/www/html/occ app:enable astrolabe
+    occ_retry app:enable astrolabe
 elif [ -d /var/www/html/custom_apps/astrolabe ]; then
     echo "astrolabe app directory found in custom_apps (already installed)"
-    php /var/www/html/occ app:enable astrolabe
+    occ_retry app:enable astrolabe
 else
     echo "astrolabe app not found, installing from app store..."
-    php /var/www/html/occ app:install astrolabe
-    php /var/www/html/occ app:enable astrolabe
+    occ_retry app:install astrolabe
+    occ_retry app:enable astrolabe
 fi
 
 echo "Astrolabe app installed successfully"

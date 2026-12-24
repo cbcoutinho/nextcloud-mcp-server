@@ -31,6 +31,9 @@ env:
   PACT_BROKER: ${{ secrets.PACT_BROKER }}
   PACT_USERNAME: ${{ secrets.PACT_USERNAME }}
   PACT_PASSWORD: ${{ secrets.PACT_PASSWORD }}
+  # Pact FFI/CLI phones home to Google Analytics after each run; that stalls
+  # ~30s per IP where egress is filtered. Off fleet-wide (Deck #1735).
+  PACT_DO_NOT_TRACK: "true"
 
 jobs:
   consumer:
@@ -127,7 +130,7 @@ jobs:
           echo "TOKEN_ENCRYPTION_KEY=${KEY}" >> "$GITHUB_ENV"
 
       - name: Start MCP server
-        uses: hoverkraft-tech/compose-action@b659c744ee9bed25aea2307c017ad849bd104433 # v3.2.0
+        uses: hoverkraft-tech/compose-action@a4b672ca720989a20a43ebbca654fda8a6aed0c7 # v3.2.4
         with:
           compose-file: "./docker-compose.yml"
           compose-flags: "--profile single-user"
@@ -176,6 +179,21 @@ jobs:
           uv run --no-build --no-sync pytest -v -m contract tests/contract/test_mcp_provider_verification.py && exit 0
           echo "::warning title=Retrying provider verification::First attempt failed; retrying once to rule out a transient broker/tailnet error."
           uv run --no-build --no-sync pytest -v -m contract tests/contract/test_mcp_provider_verification.py
+
+      # The /mcp JSON-RPC surface (provider nextcloud-mcp-server-mcp, Deck #1769)
+      # verifies against an in-process server with faked provider states, so it
+      # needs no stack, only the broker. Retried once like the step above.
+      - name: Verify /mcp provider against broker pacts
+        if: ${{ env.PACT_BROKER != '' }}
+        env:
+          PACT_VERIFY_MCP: "true"
+          PACT_PROVIDER_VERSION: ${{ github.sha }}
+          PACT_PROVIDER_BRANCH: ${{ github.head_ref || github.ref_name }}
+          PACT_PUBLISH_RESULTS: "true"
+        run: |
+          uv run --no-build --no-sync pytest -v -m contract tests/contract/test_mcp_jsonrpc_provider_verification.py && exit 0
+          echo "::warning title=Retrying /mcp provider verification::First attempt failed; retrying once to rule out a transient broker/tailnet error."
+          uv run --no-build --no-sync pytest -v -m contract tests/contract/test_mcp_jsonrpc_provider_verification.py
 
   can-i-deploy:
     name: can-i-deploy

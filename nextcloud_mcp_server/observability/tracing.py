@@ -15,6 +15,7 @@ from contextlib import contextmanager
 from importlib.metadata import version
 from typing import Any
 
+from nextcloud_client.log_safety import sanitize_url_path
 from opentelemetry import trace
 from opentelemetry.exporter.otlp.proto.grpc.trace_exporter import OTLPSpanExporter
 from opentelemetry.instrumentation.logging import LoggingInstrumentor
@@ -231,6 +232,116 @@ def trace_operation(
             raise
 
 
+# =============================================================================
+# Tool-argument rendering (C6, Deck card #2362)
+# =============================================================================
+#
+# One renderer for the ``mcp_tool_args`` log field and the ``mcp.tool.args``
+# span attribute: ``_log_tool_call`` and ``instrument_tool`` (metrics.py) and
+# ``trace_mcp_tool`` below all call :func:`sanitize_tool_args`.
+#
+# Redaction is by key *substring*, case-insensitively: the arguments reaching
+# the CallToolRequest handler are unvalidated client input (MCPServer registers it
+# with validate_input=False), so a caller can send "password" to a tool that
+# declares no such parameter, and a tool that does take one may call it
+# "access_token" or "clientSecret".
+_SENSITIVE_ARG_SUBSTRINGS = (
+    "password",
+    "token",
+    "secret",
+    "api_key",
+    "apikey",
+    "credential",
+    "authorization",
+    "cookie",
+)
+
+# Arguments that say nothing about how the tool is being used: the injected
+# MCPServer Context and the concurrency etag every update tool carries.
+_UNINTERESTING_ARGS = ("ctx", "etag")
+
+# Names, paths, titles, queries and addresses are tenant data: a file name is
+# often the most sensitive thing in a call. They are logged by length only,
+# quoted (``'<N chars>'``) so they read as the string they stand for.
+_NAME_ARG_SUBSTRINGS = (
+    "path",
+    "name",
+    "title",
+    "query",
+    "folder",
+    "dest",
+    "source",
+    "url",
+    "email",
+)
+
+# Free-text bodies (note/file content, mail and Talk messages) are logged by
+# size only (#1644): logs often have other readers and retention than the
+# Nextcloud data they came from. Substring match, for the same reason as above.
+_BODY_ARG_SUBSTRINGS = (
+    "content",
+    "body",
+    "message",
+    "text",
+    "description",
+    "comment",
+    "instructions",
+    "ingredients",
+    "notes",
+    "value",
+)
+
+# Per value first, so one huge argument (a file body, a note) cannot fill the
+# whole budget and hide every other argument.
+_MAX_ARG_VALUE_CHARS = 200
+_MAX_ARGS_CHARS = 1000
+
+
+def _render_arg(key: str, value: Any) -> str:
+    """One argument value: redacted, length-only for a name or body, else a repr."""
+    lowered = key.lower()
+    if any(s in lowered for s in _SENSITIVE_ARG_SUBSTRINGS):
+        return repr("[redacted]")
+    # None, bools and numbers pass through, so "message_id": 42 stays useful.
+    if value is None or isinstance(value, int | float):
+        return repr(value)
+    if any(s in lowered for s in _NAME_ARG_SUBSTRINGS):
+        return f"'<{len(str(value))} chars>'"
+    if any(s in lowered for s in _BODY_ARG_SUBSTRINGS):
+        size = len(value) if isinstance(value, str) else len(repr(value))
+        return f"<{size} chars>"
+    if isinstance(value, Mapping):
+        # A nested object gets the same rules, so {"meta": {"path": ...}} does
+        # not slip a path through under a harmless outer key.
+        inner = ", ".join(f"{k!r}: {_render_arg(str(k), v)}" for k, v in value.items())
+        rendered = "{" + inner + "}"
+    else:
+        rendered = repr(value)
+    if len(rendered) > _MAX_ARG_VALUE_CHARS:
+        rendered = rendered[:_MAX_ARG_VALUE_CHARS] + "…"
+    return rendered
+
+
+def sanitize_tool_args(arguments: Mapping[str, Any] | None) -> str | None:
+    """Render tool arguments for a log line or a span attribute (C6).
+
+    Returns ``None`` when there is nothing worth recording, so callers omit the
+    field entirely — OTel rejects None-valued attributes, logging a warning and
+    dropping them.
+    """
+    if not arguments:
+        return None
+
+    parts = [
+        f"{key!r}: {_render_arg(key, value)}"
+        for key, value in arguments.items()
+        if key not in _UNINTERESTING_ARGS
+    ]
+    if not parts:
+        return None
+    return ("{" + ", ".join(parts) + "}")[:_MAX_ARGS_CHARS]
+
+
 def trace_mcp_tool(tool_name: str, tool_args: dict[str, Any] | None = None):
     """
     Create a span for an MCP tool invocation.
@@ -242,7 +353,7 @@ def trace_mcp_tool(tool_name: str, tool_args: dict[str, Any] | None = None):
 
     Args:
         tool_name: Name of the MCP tool
-        tool_args: Optional tool arguments (sensitive data will be sanitized)
+        tool_args: Optional tool arguments, rendered by :func:`sanitize_tool_args`
 
     Returns:
         Context manager for the span
@@ -251,16 +362,10 @@ def trace_mcp_tool(tool_name: str, tool_args: dict[str, Any] | None = None):
         "mcp.tool.name": tool_name,
     }
 
-    # Add sanitized tool args (avoid logging sensitive data)
-    if tool_args:
-        # Only include non-sensitive arguments
-        safe_args = {
-            k: v
-            for k, v in tool_args.items()
-            if k not in ("password", "token", "secret", "api_key", "etag")
-        }
-        if safe_args:
-            attributes["mcp.tool.args"] = str(safe_args)
+    # The one shared renderer (C6): names and paths by length, secrets redacted.
+    rendered = sanitize_tool_args(tool_args)
+    if rendered:
+        attributes["mcp.tool.args"] = rendered
 
     return trace_operation(f"mcp.tool.{tool_name}", attributes)
 
@@ -281,7 +386,7 @@ def trace_nextcloud_api_call(
     Args:
         app: Nextcloud app name (notes, calendar, contacts, etc.)
         method: HTTP method (GET, POST, PUT, DELETE, etc.)
-        path: Optional API path
+        path: Optional request URL or path; only its templated path is recorded
 
     Returns:
         Context manager for the span
@@ -293,7 +398,9 @@ def trace_nextcloud_api_call(
     }
 
     if path:
-        attributes["http.path"] = path
+        # The templated path only (C4/C0.4): a WebDAV URL holds the user id
+        # and the file path, and any URL may carry a query (Deck card #2362).
+        attributes["http.path"] = sanitize_url_path(path)
 
     return trace_operation(f"nextcloud.api.{app}.{method}", attributes)
 

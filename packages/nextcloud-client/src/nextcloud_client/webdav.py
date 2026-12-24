@@ -2,7 +2,9 @@
 
 import logging
 import mimetypes
+import re
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -13,8 +15,9 @@ import anyio
 from httpx2 import HTTPStatusError, RemoteProtocolError, Response
 
 from . import instrumentation
-from .base import BaseNextcloudClient
+from .base import BaseNextcloudClient, ResponseTooLarge, _expected_content_length
 from .dav_urls import encode_dav_path
+from .log_safety import describe_file
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +28,28 @@ logger = logging.getLogger(__name__)
 # Sabre answers in XML, so its ``Accept: application/json`` would be a lie.
 _XML_CONTENT_TYPE = "text/xml"
 
+# XML 1.0's Char production, as code-point ranges. ``xml_escape`` handles
+# markup characters but cannot make anything outside these representable; sent
+# anyway, such a character produces a body the server rejects unexplained.
+# Spelled as integers, not a regex character class: formatters rewrite \uXXXX
+# escapes into literal (often invisible) characters.
+_XML_CHAR_RANGES = (
+    (0x09, 0x0A),
+    (0x0D, 0x0D),
+    (0x20, 0xD7FF),
+    (0xE000, 0xFFFD),
+    (0x10000, 0x10FFFF),
+)
+
+
+def xml_text_problem(text: str) -> str | None:
+    """Why ``text`` cannot be sent as XML character data, or None if it can."""
+    for char in text:
+        code = ord(char)
+        if not any(low <= code <= high for low, high in _XML_CHAR_RANGES):
+            return f"it contains the character U+{code:04X}, which XML cannot carry"
+    return None
+
 
 class OversizeDownload(Exception):
     """A streamed download exceeded its byte budget and was aborted.
@@ -32,7 +57,34 @@ class OversizeDownload(Exception):
     Distinct from the pre-flight size gate: that acts on the size the server
     advertised at scan time, this acts on what actually arrives, so it still
     holds when ``Content-Length`` is absent or untrue.
+
+    ``size`` is the advertised length, or the bytes received when the transfer
+    was aborted (a lower bound), when the raiser knows it.
     """
+
+    def __init__(self, message: str, size: int | None = None) -> None:
+        super().__init__(message)
+        self.size = size
+
+
+class UnexpectedContentType(Exception):
+    """A download was refused because of the content type the server reported."""
+
+
+class VersionLabelRejected(Exception):
+    """The server answered a version-label PROPPATCH but refused the update."""
+
+
+_RANGE_TOTAL = re.compile(r"[0-9]+")
+
+
+def _range_total(response: Response) -> int | None:
+    """The total size from ``Content-Range: bytes <range>/<total>``, if given.
+
+    ASCII digits only: ``str.isdigit`` accepts "²", which ``int`` rejects.
+    """
+    total = response.headers.get("content-range", "").rpartition("/")[2].strip()
+    return int(total) if _RANGE_TOTAL.fullmatch(total) else None
 
 
 def _read_complete_body(response: Response, label: str) -> bytes:
@@ -60,33 +112,6 @@ def _read_complete_body(response: Response, label: str) -> bytes:
     content = response.content
     _verify_content_length(response, len(content), label)
     return content
-
-
-def _expected_content_length(response: Response) -> int | None:
-    """The comparable ``Content-Length``, or ``None`` when the check can't apply.
-
-    Returns ``None`` for a compressed response (the header describes the
-    compressed size on the wire, not the decompressed bytes httpx2 hands back --
-    see #1099), a missing header (e.g. ``Transfer-Encoding: chunked``), a
-    malformed one, or a degenerate negative length.
-    """
-    content_encoding = response.headers.get("content-encoding")
-    if content_encoding is not None and content_encoding.lower() != "identity":
-        return None
-    declared = response.headers.get("content-length")
-    if declared is None:
-        return None
-    try:
-        expected = int(declared)
-    except ValueError:
-        # Malformed header — nothing reliable to compare against, so don't
-        # raise spuriously; let the (possibly fine) body through.
-        return None
-    if expected < 0:
-        # Degenerate header (negative length) — can't be a real short-read
-        # signal and would always trip the check below; ignore it.
-        return None
-    return expected
 
 
 def _verify_content_length(response: Response, received: int, label: str) -> None:
@@ -136,6 +161,7 @@ WEBDAV_SEARCH_MAX_RESULTS = 50000
 # ids OR-ed into one ``find_files_by_ids`` SEARCH. A search page verifies at most
 # a few hundred files, so this is usually a single request.
 FILE_ID_BATCH = 100
+FILE_ID_HEADROOM = 8
 
 
 def _reject_path_traversal(path: str) -> str:
@@ -206,6 +232,22 @@ def normalize_etag(raw: Optional[str]) -> Optional[str]:
 
 #: Collection holding one file's comments, addressed by file id.
 _COMMENTS_PATH = "/remote.php/dav/comments/files"
+
+
+_EPOCH = datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _http_date(value: str | None) -> datetime | None:
+    """Parse a DAV ``getlastmodified`` (RFC 1123) value, or None if unusable."""
+    if not value:
+        return None
+    try:
+        parsed = parsedate_to_datetime(value)
+    except (TypeError, ValueError):
+        logger.debug("Unparseable getlastmodified %r", value)
+        return None
+    # A "-0000" zone parses naive; sorting must never mix naive and aware.
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
 
 def _dav_props_ok(response_elem: ET.Element) -> dict[str, str]:
@@ -280,7 +322,8 @@ def _destination_precondition_header(
       ``$node->getETag() == $token['etag']`` and Nextcloud's ``Node::getETag()``
       returns a quoted value;
     * the URI is resolved with ``calculateUri()``, so it must be the same
-      percent-encoded absolute DAV path used in ``Destination``.
+      percent-encoded absolute DAV path used in ``Destination``, including
+      the ``base_url`` subpath (see ``BaseNextcloudClient._dav_header_uri``).
     """
     return {"If": f'<{destination_webdav_path}> (["{if_destination_match}"])'}
 
@@ -369,9 +412,9 @@ def _write_conflict_result(
     if status_code == 412:
         if if_match is None:
             logger.debug(
-                "Precondition failed writing '%s': file already exists "
+                "Precondition failed writing %s: file already exists "
                 "(create-only If-None-Match)",
-                path,
+                describe_file(None, path),
             )
             return {
                 "status_code": 412,
@@ -381,9 +424,9 @@ def _write_conflict_result(
             }
         if if_match == "*":
             logger.debug(
-                "Precondition failed writing '%s': file does not exist "
+                "Precondition failed writing %s: file does not exist "
                 "(force-overwrite If-Match: *)",
-                path,
+                describe_file(None, path),
             )
             return {
                 "status_code": 412,
@@ -391,9 +434,8 @@ def _write_conflict_result(
                 "file; omit if_match to create it",
             }
         logger.debug(
-            "Precondition failed writing '%s': file changed since if_match etag "
-            "was read",
-            path,
+            "Precondition failed writing %s: file changed since if_match etag was read",
+            describe_file(None, path),
         )
         return {
             "status_code": 412,
@@ -401,7 +443,7 @@ def _write_conflict_result(
             "(concurrent edit) — re-read before writing",
         }
     if status_code == 423:
-        logger.debug("Resource locked writing '%s'", path)
+        logger.debug("Resource locked writing %s", describe_file(None, path))
         return {
             "status_code": 423,
             "message": "File is locked by another client (e.g. open in the "
@@ -446,7 +488,7 @@ class WebDAVClient(BaseNextcloudClient):
             path_with_slash = path
 
         webdav_path = self._webdav_path(path_with_slash)
-        logger.debug("Deleting WebDAV resource: %s", webdav_path)
+        logger.debug("Deleting WebDAV resource: %s", describe_file(None, webdav_path))
 
         try:
             # First try a PROPFIND to verify resource exists
@@ -461,25 +503,39 @@ class WebDAVClient(BaseNextcloudClient):
             except HTTPStatusError as e:
                 if e.response.status_code == 404:
                     logger.debug(
-                        "Resource '%s' doesn't exist, no deletion needed", path
+                        "Resource %s doesn't exist, no deletion needed",
+                        describe_file(None, path),
                     )
                     return {"status_code": 404}
                 # For other errors, continue with deletion attempt
 
             # Proceed with deletion
             response = await self._make_request("DELETE", webdav_path)
-            logger.debug("Successfully deleted WebDAV resource '%s'", path)
+            logger.debug(
+                "Successfully deleted WebDAV resource %s", describe_file(None, path)
+            )
             return {"status_code": response.status_code}
 
         except HTTPStatusError as e:
             if e.response.status_code == 404:
-                logger.debug("Resource '%s' not found, no deletion needed", path)
+                logger.debug(
+                    "Resource %s not found, no deletion needed",
+                    describe_file(None, path),
+                )
                 return {"status_code": 404}
             else:
-                logger.error("HTTP error deleting WebDAV resource '%s': %s", path, e)
+                logger.error(
+                    "HTTP error deleting WebDAV resource %s: %s",
+                    describe_file(None, path),
+                    e,
+                )
                 raise e
         except Exception as e:
-            logger.error("Unexpected error deleting WebDAV resource '%s': %s", path, e)
+            logger.error(
+                "Unexpected error deleting WebDAV resource %s: %s",
+                describe_file(None, path),
+                e,
+            )
             raise e
 
     async def cleanup_old_attachment_directory(
@@ -501,7 +557,8 @@ class WebDAVClient(BaseNextcloudClient):
         )
 
         logger.debug(
-            "Cleaning up old attachment directory: %s", old_attachment_dir_path
+            "Cleaning up old attachment directory: %s",
+            describe_file(None, old_attachment_dir_path),
         )
         try:
             try:
@@ -519,7 +576,7 @@ class WebDAVClient(BaseNextcloudClient):
                     "it still holds %d item(s), so the server has not relocated "
                     "them to the new category yet. Leaving it in place — deleting "
                     "it here would destroy those attachments.",
-                    old_attachment_dir_path,
+                    describe_file(None, old_attachment_dir_path),
                     note_id,
                     len(remaining),
                 )
@@ -548,9 +605,7 @@ class WebDAVClient(BaseNextcloudClient):
         cat_path_part = f"{category}/" if category else ""
         attachment_dir_path = f"Notes/{cat_path_part}.attachments.{note_id}/"
 
-        logger.debug(
-            "Cleaning up attachments for note %s in category '%s'", note_id, category
-        )
+        logger.debug("Cleaning up attachments for note %s", note_id)
         try:
             delete_result = await self.delete_resource(path=attachment_dir_path)
             logger.debug("Cleanup result for note %s: %s", note_id, delete_result)
@@ -579,7 +634,11 @@ class WebDAVClient(BaseNextcloudClient):
         parent_dir_path = self._webdav_path(parent_dir_webdav_rel_path)
         attachment_path = self._webdav_path(f"{parent_dir_webdav_rel_path}/{filename}")
 
-        logger.debug("Uploading attachment '%s' for note %s", filename, note_id)
+        logger.debug(
+            "Uploading attachment %s for note %s",
+            describe_file(None, filename),
+            note_id,
+        )
 
         if not mime_type:
             mime_type, _ = mimetypes.guess_type(filename)
@@ -626,31 +685,44 @@ class WebDAVClient(BaseNextcloudClient):
             )
             response.raise_for_status()
             logger.debug(
-                "Successfully uploaded attachment '%s' to note %s", filename, note_id
+                "Successfully uploaded attachment %s to note %s",
+                describe_file(None, filename),
+                note_id,
             )
             return {"status_code": response.status_code}
 
         except HTTPStatusError as e:
             logger.error(
-                "HTTP error uploading attachment '%s' to note %s: %s",
-                filename,
+                "HTTP error uploading attachment %s to note %s: %s",
+                describe_file(None, filename),
                 note_id,
                 e,
             )
             raise e
         except Exception as e:
             logger.error(
-                "Unexpected error uploading attachment '%s' to note %s: %s",
-                filename,
+                "Unexpected error uploading attachment %s to note %s: %s",
+                describe_file(None, filename),
                 note_id,
                 e,
             )
             raise e
 
     async def get_note_attachment(
-        self, note_id: int, filename: str, category: Optional[str] = None
+        self,
+        note_id: int,
+        filename: str,
+        category: Optional[str] = None,
+        *,
+        max_bytes: int | None = None,
     ) -> Tuple[bytes, str]:
-        """Fetch a specific attachment from a note via WebDAV GET."""
+        """Fetch a specific attachment from a note via WebDAV GET.
+
+        ``max_bytes`` streams the body instead of buffering it and raises
+        :class:`OversizeDownload` as soon as more than that many bytes are
+        advertised (``Content-Length``) or have arrived, so an oversized
+        attachment is never held in memory whole.
+        """
         await self._ensure_principal_id()
         category_path_part = f"{category}/" if category else ""
         attachment_dir_segment = f".attachments.{note_id}"
@@ -658,41 +730,105 @@ class WebDAVClient(BaseNextcloudClient):
             f"Notes/{category_path_part}{attachment_dir_segment}/{filename}"
         )
 
-        logger.debug("Fetching attachment '%s' for note %s", filename, note_id)
+        logger.debug(
+            "Fetching attachment %s for note %s", describe_file(None, filename), note_id
+        )
 
         try:
-            response = await self._make_request("GET", attachment_path)
+            if max_bytes is not None:
+                content, mime_type, _ = await self._read_capped(
+                    attachment_path, filename, max_bytes
+                )
+                logger.debug(
+                    "Successfully fetched attachment %s (%s bytes)",
+                    describe_file(None, filename),
+                    len(content),
+                )
+                return content, mime_type
+
+            # File content: no buffered-response limit (callers that need one
+            # pass ``max_bytes``, which streams with a cap above).
+            response = await self._make_request(
+                "GET", attachment_path, max_response_bytes=None
+            )
             response.raise_for_status()
 
             content = _read_complete_body(response, filename)
             mime_type = response.headers.get("content-type", "application/octet-stream")
 
             logger.debug(
-                "Successfully fetched attachment '%s' (%s bytes)",
-                filename,
+                "Successfully fetched attachment %s (%s bytes)",
+                describe_file(None, filename),
                 len(content),
             )
             return content, mime_type
 
         except HTTPStatusError as e:
             if e.response.status_code == 404:
-                logger.debug("Attachment '%s' not found for note %s", filename, note_id)
+                logger.debug(
+                    "Attachment %s not found for note %s",
+                    describe_file(None, filename),
+                    note_id,
+                )
             else:
                 logger.error(
-                    "HTTP error fetching attachment '%s' for note %s: %s",
-                    filename,
+                    "HTTP error fetching attachment %s for note %s: %s",
+                    describe_file(None, filename),
                     note_id,
                     e,
                 )
             raise e
+        except OversizeDownload:
+            logger.debug(
+                "Attachment %s for note %s exceeds %s bytes",
+                describe_file(None, filename),
+                note_id,
+                max_bytes,
+            )
+            raise
         except Exception as e:
             logger.error(
-                "Unexpected error fetching attachment '%s' for note %s: %s",
-                filename,
+                "Unexpected error fetching attachment %s for note %s: %s",
+                describe_file(None, filename),
                 note_id,
                 e,
             )
             raise e
+
+    async def _read_capped(
+        self, dav_path: str, label: str, max_bytes: int
+    ) -> Tuple[bytes, str, Optional[str]]:
+        """Stream a GET into memory, refusing more than ``max_bytes``.
+
+        Returns ``(content, content_type, etag)``; the etag is ``None`` when
+        the server sent no ``ETag``. Raises :class:`OversizeDownload`
+        before reading the body when ``Content-Length`` already exceeds the
+        limit, and mid-body when the bytes that arrive do (the header can be
+        absent or compressed), and :class:`httpx2.RemoteProtocolError` on a
+        short read (#965).
+        """
+        async with self._stream_request("GET", dav_path) as response:
+            content_type = response.headers.get(
+                "content-type", "application/octet-stream"
+            )
+            etag = normalize_etag(response.headers.get("etag"))
+            declared = _expected_content_length(response)
+            if declared is not None and declared > max_bytes:
+                raise OversizeDownload(
+                    f"{label!r} is {declared} bytes, over the {max_bytes} byte limit",
+                    size=declared,
+                )
+            buffer = bytearray()
+            async for chunk in response.aiter_bytes():
+                buffer.extend(chunk)
+                if len(buffer) > max_bytes:
+                    raise OversizeDownload(
+                        f"Download of {label!r} exceeded {max_bytes} bytes "
+                        f"(aborted after {len(buffer)})",
+                        size=len(buffer),
+                    )
+            _verify_content_length(response, len(buffer), label)
+        return bytes(buffer), content_type, etag
 
     async def list_directory(self, path: str = "") -> List[Dict[str, Any]]:
         """List files and directories in the specified path via WebDAV PROPFIND."""
@@ -701,7 +837,7 @@ class WebDAVClient(BaseNextcloudClient):
         if not webdav_path.endswith("/"):
             webdav_path += "/"
 
-        logger.debug("Listing directory: %s", path)
+        logger.debug("Listing directory: %s", describe_file(None, path))
 
         # oc:fileid is requested alongside the DAV properties because it is the
         # only stable identity a browser link can use (/index.php/f/<id>); paths
@@ -801,7 +937,7 @@ class WebDAVClient(BaseNextcloudClient):
                         logger.warning(
                             "Ignoring non-numeric oc:fileid %r for %s",
                             fileid_elem.text,
-                            name,
+                            describe_file(None, name),
                         )
 
                 items.append(
@@ -817,23 +953,38 @@ class WebDAVClient(BaseNextcloudClient):
                     }
                 )
 
-            logger.debug("Found %s items in directory: %s", len(items), path)
+            logger.debug(
+                "Found %s items in directory: %s", len(items), describe_file(None, path)
+            )
             return items
 
         except HTTPStatusError as e:
             # A missing directory is an expected outcome for callers that probe
             # before acting (see cleanup_old_attachment_directory), not a fault.
             if e.response.status_code == 404:
-                logger.debug("Directory '%s' not found", webdav_path)
+                logger.debug("Directory %s not found", describe_file(None, webdav_path))
             else:
-                logger.error("HTTP error listing directory '%s': %s", webdav_path, e)
+                logger.error(
+                    "HTTP error listing directory %s: %s",
+                    describe_file(None, webdav_path),
+                    e,
+                )
             raise e
         except Exception as e:
-            logger.error("Unexpected error listing directory '%s': %s", webdav_path, e)
+            logger.error(
+                "Unexpected error listing directory %s: %s",
+                describe_file(None, webdav_path),
+                e,
+            )
             raise e
 
     async def stream_to_file(
-        self, path: str, dest: Path, *, max_bytes: int | None = None
+        self,
+        path: str,
+        dest: Path,
+        *,
+        max_bytes: int | None = None,
+        expected_type: str | None = None,
     ) -> Tuple[int, str, Optional[str]]:
         """Stream a WebDAV GET straight to ``dest``, never holding the whole body.
 
@@ -848,24 +999,54 @@ class WebDAVClient(BaseNextcloudClient):
         the server advertised at scan time, whereas this acts on what actually
         arrives.
 
+        ``expected_type`` refuses any other media type once the response headers
+        are in, before the body is read. Parameters such as ``charset`` are
+        ignored.
+
         Returns ``(bytes_written, content_type, etag)`` -- the same triple
         :meth:`read_file` returns, so a caller that streams a document can still
         hand the etag back as ``write_file``'s ``if_match`` (or report it) without
         a second request. The etag is ``None`` if the server sent no ``ETag``.
-        Raises :class:`OversizeDownload` if ``max_bytes`` is exceeded, or
+        Raises :class:`OversizeDownload` if ``max_bytes`` is exceeded,
+        :class:`UnexpectedContentType` if the file is not of ``expected_type``, or
         :class:`httpx2.RemoteProtocolError` on a short read (#965).
         """
         await self._ensure_principal_id()
-        webdav_path = self._webdav_path(path)
+        return await self._stream_dav_to_file(
+            self._webdav_path(path),
+            path,
+            dest,
+            max_bytes=max_bytes,
+            expected_type=expected_type,
+        )
 
-        logger.debug("Streaming file to %s: %s", dest, path)
+    async def _stream_dav_to_file(
+        self,
+        dav_path: str,
+        path: str,
+        dest: Path,
+        *,
+        max_bytes: int | None = None,
+        expected_type: str | None = None,
+    ) -> Tuple[int, str, Optional[str]]:
+        """Shared body of :meth:`stream_to_file` and :meth:`stream_version_to_file`.
+
+        ``dav_path`` is the DAV URL path to GET; ``path`` is what the caller
+        knows the resource as, used only in log and error messages.
+        """
+        logger.debug("Streaming file to %s: %s", dest, describe_file(None, path))
 
         written = 0
         try:
-            async with self._stream_request("GET", webdav_path) as response:
+            async with self._stream_request("GET", dav_path) as response:
                 content_type = response.headers.get(
                     "content-type", "application/octet-stream"
                 )
+                media_type = content_type.split(";", 1)[0].strip().lower()
+                if expected_type is not None and media_type != expected_type:
+                    raise UnexpectedContentType(
+                        f"{path!r} is {media_type!r}, not {expected_type!r}"
+                    )
                 etag = normalize_etag(response.headers.get("etag"))
                 # anyio's async file wrapper, not pathlib.Path.open: the writes
                 # run on a worker thread, so streaming a multi-hundred-MB
@@ -889,7 +1070,9 @@ class WebDAVClient(BaseNextcloudClient):
             dest.unlink(missing_ok=True)
             raise
 
-        logger.debug("Streamed '%s' to %s (%s bytes)", path, dest, written)
+        logger.debug(
+            "Streamed %s to %s (%s bytes)", describe_file(None, path), dest, written
+        )
         return written, content_type, etag
 
     async def read_file(self, path: str) -> Tuple[bytes, str, Optional[str]]:
@@ -905,10 +1088,13 @@ class WebDAVClient(BaseNextcloudClient):
         await self._ensure_principal_id()
         webdav_path = self._webdav_path(path)
 
-        logger.debug("Reading file: %s", path)
+        logger.debug("Reading file: %s", describe_file(None, path))
 
         try:
-            response = await self._make_request("GET", webdav_path)
+            # File content: no buffered-response limit (see read_file_capped).
+            response = await self._make_request(
+                "GET", webdav_path, max_response_bytes=None
+            )
             response.raise_for_status()
 
             content = _read_complete_body(response, path)
@@ -917,15 +1103,79 @@ class WebDAVClient(BaseNextcloudClient):
             )
             etag = normalize_etag(response.headers.get("etag"))
 
-            logger.debug("Successfully read file '%s' (%s bytes)", path, len(content))
+            logger.debug(
+                "Successfully read file %s (%s bytes)",
+                describe_file(None, path),
+                len(content),
+            )
             return content, content_type, etag
 
         except HTTPStatusError as e:
-            logger.error("HTTP error reading file '%s': %s", path, e)
+            logger.error("HTTP error reading file %s: %s", describe_file(None, path), e)
             raise e
         except Exception as e:
-            logger.error("Unexpected error reading file '%s': %s", path, e)
+            logger.error(
+                "Unexpected error reading file %s: %s", describe_file(None, path), e
+            )
             raise e
+
+    async def read_file_capped(
+        self, path: str, max_bytes: int
+    ) -> Tuple[bytes, str, Optional[str]]:
+        """Read a file like :meth:`read_file`, but never more than ``max_bytes``.
+
+        The body is streamed and the transfer aborted with
+        :class:`OversizeDownload` as soon as ``Content-Length`` or the bytes
+        that arrive exceed the limit, so a wrong or missing listed size cannot
+        put the whole file in memory. Returns ``(content, content_type, etag)``
+        like :meth:`read_file`.
+        """
+        await self._ensure_principal_id()
+        logger.debug(
+            "Reading file (capped at %s bytes): %s",
+            max_bytes,
+            describe_file(None, path),
+        )
+        return await self._read_capped(self._webdav_path(path), path, max_bytes)
+
+    async def read_file_range(
+        self, path: str, offset: int, length: int
+    ) -> tuple[bytes, int | None, str | None]:
+        """Read ``length`` bytes of a file from ``offset`` with a ranged GET.
+
+        Returns ``(data, total_size, etag)``. ``data`` is shorter than
+        ``length`` at the end of the file, and empty at or past it (416).
+        ``total_size`` is None when the server doesn't say.
+
+        A server that ignores ``Range`` answers 200 with the whole file, and the
+        slice is cut from it: every page then costs a full download. Nextcloud's
+        WebDAV honours ``Range``, so this is logged as unexpected.
+        """
+        await self._ensure_principal_id()
+        try:
+            response = await self._make_request(
+                "GET",
+                self._webdav_path(path),
+                headers={"Range": f"bytes={offset}-{offset + length - 1}"},
+                # File content, and a server that ignores Range sends it all.
+                max_response_bytes=None,
+            )
+        except HTTPStatusError as e:
+            if e.response.status_code != 416:
+                raise
+            # Range Not Satisfiable: an empty file, or offset at/past the end.
+            # Content-Range: bytes */<total>
+            return b"", _range_total(e.response), None
+        data = _read_complete_body(response, path)
+        etag = normalize_etag(response.headers.get("etag"))
+        if response.status_code != 206:
+            logger.warning(
+                "Server ignored Range for %s (status %s); sliced the full body",
+                describe_file(None, path),
+                response.status_code,
+            )
+            return data[offset : offset + length], len(data), etag
+        return data, _range_total(response), etag
 
     async def get_preview(self, path: str, size: int) -> tuple[bytes, str]:
         """Fetch Nextcloud's preview of a file, scaled to fit ``size`` x ``size``.
@@ -955,6 +1205,7 @@ class WebDAVClient(BaseNextcloudClient):
         response = await self._make_request(
             "GET",
             "/core/preview.png",
+            max_response_bytes=None,  # Image content, not a listing.
             params={
                 "file": "/" + path.lstrip("/"),
                 "x": size,
@@ -1012,7 +1263,7 @@ class WebDAVClient(BaseNextcloudClient):
         await self._ensure_principal_id()
         webdav_path = self._webdav_path(path)
 
-        logger.debug("Writing file: %s", path)
+        logger.debug("Writing file: %s", describe_file(None, path))
 
         if not content_type:
             content_type, _ = mimetypes.guess_type(path)
@@ -1031,7 +1282,7 @@ class WebDAVClient(BaseNextcloudClient):
             )
             response.raise_for_status()
 
-            logger.debug("Successfully wrote file '%s'", path)
+            logger.debug("Successfully wrote file %s", describe_file(None, path))
             # Surface the new etag so a read-modify-write loop can chain writes
             # without a re-GET. Nextcloud also sends OC-ETag; prefer the standard
             # header and fall back. May be None if a proxy stripped both, in
@@ -1050,10 +1301,12 @@ class WebDAVClient(BaseNextcloudClient):
             conflict = _write_conflict_result(if_match, e.response.status_code, path)
             if conflict is not None:
                 return conflict
-            logger.error("HTTP error writing file '%s': %s", path, e)
+            logger.error("HTTP error writing file %s: %s", describe_file(None, path), e)
             raise e
         except Exception as e:
-            logger.error("Unexpected error writing file '%s': %s", path, e)
+            logger.error(
+                "Unexpected error writing file %s: %s", describe_file(None, path), e
+            )
             raise e
 
     async def create_directory(
@@ -1065,19 +1318,19 @@ class WebDAVClient(BaseNextcloudClient):
         if not webdav_path.endswith("/"):
             webdav_path += "/"
 
-        logger.debug("Creating directory: %s", path)
+        logger.debug("Creating directory: %s", describe_file(None, path))
 
         try:
             response = await self._make_request("MKCOL", webdav_path)
             response.raise_for_status()
 
-            logger.debug("Successfully created directory '%s'", path)
+            logger.debug("Successfully created directory %s", describe_file(None, path))
             return {"status_code": response.status_code}
 
         except HTTPStatusError as e:
             # Method Not Allowed - directory already exists
             if e.response.status_code == 405:
-                logger.debug("Directory '%s' already exists", path)
+                logger.debug("Directory %s already exists", describe_file(None, path))
                 return {"status_code": 405, "message": "Directory already exists"}
 
             # File Conflict - parent directory does not exist
@@ -1087,21 +1340,30 @@ class WebDAVClient(BaseNextcloudClient):
                 if len(path_parts) > 1:
                     parent_dir = "/".join(path_parts[:-1])
                     logger.debug(
-                        "Parent directory '%s' doesn't exist, creating recursively",
-                        parent_dir,
+                        "Parent directory %s doesn't exist, creating recursively",
+                        describe_file(None, parent_dir),
                     )
                     await self.create_directory(parent_dir, recursive)
                     # Now try to create the original directory again
                     return await self.create_directory(path, recursive)
                 else:
                     # This shouldn't happen for single-level directories under root
-                    logger.error("409 conflict for single-level directory '%s'", path)
+                    logger.error(
+                        "409 conflict for single-level directory %s",
+                        describe_file(None, path),
+                    )
                     raise e
 
-            logger.error("HTTP error creating directory '%s': %s", path, e)
+            logger.error(
+                "HTTP error creating directory %s: %s", describe_file(None, path), e
+            )
             raise e
         except Exception as e:
-            logger.error("Unexpected error creating directory '%s': %s", path, e)
+            logger.error(
+                "Unexpected error creating directory %s: %s",
+                describe_file(None, path),
+                e,
+            )
             raise e
 
     @staticmethod
@@ -1179,20 +1441,24 @@ class WebDAVClient(BaseNextcloudClient):
             source_webdav_path += "/"
 
         logger.debug(
-            "%s resource from '%s' to '%s'", method, source_path, destination_path
+            "%s resource from %s to %s",
+            method,
+            describe_file(None, source_path),
+            describe_file(None, destination_path),
         )
 
         _validate_destination_precondition(if_destination_match, overwrite)
 
+        # Destination and If: are headers, so httpx2 does not add the base_url
+        # subpath to them the way it does for the request URL.
+        destination_uri = self._dav_header_uri(destination_webdav_path)
         headers = {
-            "Destination": destination_webdav_path,
+            "Destination": destination_uri,
             "Overwrite": "T" if overwrite else "F",
         }
         if if_destination_match is not None:
             headers.update(
-                _destination_precondition_header(
-                    destination_webdav_path, if_destination_match
-                )
+                _destination_precondition_header(destination_uri, if_destination_match)
             )
 
         try:
@@ -1201,7 +1467,10 @@ class WebDAVClient(BaseNextcloudClient):
             )
             response.raise_for_status()
             logger.debug(
-                "%s succeeded from '%s' to '%s'", method, source_path, destination_path
+                "%s succeeded from %s to %s",
+                method,
+                describe_file(None, source_path),
+                describe_file(None, destination_path),
             )
             return {"status_code": response.status_code}
 
@@ -1211,27 +1480,27 @@ class WebDAVClient(BaseNextcloudClient):
             )
             if conflict is not None:
                 logger.debug(
-                    "%s conflict (%s) from '%s' to '%s'",
+                    "%s conflict (%s) from %s to %s",
                     method,
                     e.response.status_code,
-                    source_path,
-                    destination_path,
+                    describe_file(None, source_path),
+                    describe_file(None, destination_path),
                 )
                 return conflict
             logger.error(
-                "HTTP error on %s from '%s' to '%s': %s",
+                "HTTP error on %s from %s to %s: %s",
                 method,
-                source_path,
-                destination_path,
+                describe_file(None, source_path),
+                describe_file(None, destination_path),
                 e,
             )
             raise e
         except Exception as e:
             logger.error(
-                "Unexpected error on %s from '%s' to '%s': %s",
+                "Unexpected error on %s from %s to %s: %s",
                 method,
-                source_path,
-                destination_path,
+                describe_file(None, source_path),
+                describe_file(None, destination_path),
                 e,
             )
             raise e
@@ -1339,6 +1608,9 @@ class WebDAVClient(BaseNextcloudClient):
         Returns:
             List of file/directory dictionaries with requested properties
         """
+        # The scope goes into a <d:href>, not through _webdav_path, so it needs
+        # the same '..' guard here (GHSA-hm6h-w267-3m7j).
+        _reject_path_traversal(scope)
         await self._ensure_principal_id()
         # Default properties if not specified
         if properties is None:
@@ -1485,6 +1757,12 @@ class WebDAVClient(BaseNextcloudClient):
                     limit=page_size,
                     offset=offset,
                 )
+            except ResponseTooLarge:
+                # A page too large to buffer says nothing about offset support,
+                # and the single fetch would be larger still. Never fall back
+                # or return the rows so far: a partial listing would read as
+                # deleted files.
+                raise
             except Exception:
                 # A failure on the very first page is a real error, not a
                 # paging quirk -- surface it. A later page failing means offset
@@ -2045,7 +2323,7 @@ class WebDAVClient(BaseNextcloudClient):
         Batched form of :meth:`file_accessible_by_id`: one SEARCH over the
         user's whole files tree (incl. mounted shares) per ``FILE_ID_BATCH``
         ids, OR-ing an ``oc:fileid`` match per id. Each row carries ``file_id``,
-        the user-relative ``path`` and ``content_type``; an id absent from the
+        the user-relative ``path``, ``content_type`` and ``size``; an id absent from the
         result is not in the user's tree. Raises on transport/server errors,
         like ``file_accessible_by_id``.
         """
@@ -2058,14 +2336,15 @@ class WebDAVClient(BaseNextcloudClient):
                 for file_id in batch
             )
             # Headroom over len(batch): a file mounted at two paths (shared to
-            # the user twice) returns one row per path.
-            limit = 2 * len(batch)
+            # the user twice) returns one row per path. The constant is for small
+            # batches: a lone id with two paths must not fill the page.
+            limit = 2 * len(batch) + FILE_ID_HEADROOM
             page = await self.search_files(
                 scope="",
                 where_conditions=matches
                 if len(batch) == 1
                 else f"<d:or>{matches}</d:or>",
-                properties=["fileid", "getcontenttype"],
+                properties=["fileid", "getcontenttype", "getcontentlength"],
                 limit=limit,
             )
             if len(page) >= limit:
@@ -2303,7 +2582,7 @@ class WebDAVClient(BaseNextcloudClient):
             "file_id": file_id,
         }
 
-        logger.debug("Retrieved file info for ID %s: %s", file_id, name)
+        logger.debug("Retrieved file info for %s", describe_file(file_id, name))
         return file_info
 
     async def get_tag_by_name(self, tag_name: str) -> dict[str, Any] | None:
@@ -2626,7 +2905,7 @@ class WebDAVClient(BaseNextcloudClient):
             "is_directory": is_directory,
         }
 
-        logger.debug("Got file info for '%s': id=%s", path, file_info["id"])
+        logger.debug("Got file info for %s", describe_file(file_info["id"], path))
         return file_info
 
     async def create_tag(
@@ -2786,7 +3065,11 @@ class WebDAVClient(BaseNextcloudClient):
     _VERSION_PROPS = (
         ("size", "{DAV:}getcontentlength"),
         ("modified", "{DAV:}getlastmodified"),
+        ("content_type", "{DAV:}getcontenttype"),
+        # A version's ETag is its revision id, not the live file's ETag.
+        ("revision_etag", "{DAV:}getetag"),
         ("label", "{http://nextcloud.org/ns}version-label"),
+        ("author", "{http://nextcloud.org/ns}version-author"),
     )
 
     def _trashbin_base(self) -> str:
@@ -2871,15 +3154,30 @@ class WebDAVClient(BaseNextcloudClient):
             "MOVE",
             source,
             headers={
-                "Destination": self._resolve_url(destination),
+                "Destination": self._dav_header_uri(destination),
             },
         )
         return {"restored": entry_id}
 
     async def list_versions(
-        self, path: str, *, file_id: Optional[str | int] = None
+        self,
+        path: str,
+        *,
+        file_id: Optional[str | int] = None,
+        current_modified: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """List the stored previous versions of a file.
+        """List the versions of a file, newest first.
+
+        Nextcloud includes the *current* revision in this listing (keyed by
+        the live file's mtime), but its content cannot be fetched from the
+        versions endpoint -- only historical revisions can. Pass the live
+        file's ``getlastmodified`` as ``current_modified`` to have that entry
+        marked ``is_current=True``; the match is the one Nextcloud's own web
+        UI makes (version mtime == file mtime, at second precision). Without
+        it ``is_current`` is ``None`` (unknown).
+
+        Nextcloud returns the entries in database order (no ``ORDER BY``), so
+        they are sorted here by ``modified``, newest first.
 
         ``file_id`` lets a caller that already resolved the path (e.g. the
         MCP tool layer, which does so for the excluded-tag guard) skip a
@@ -2914,8 +3212,47 @@ class WebDAVClient(BaseNextcloudClient):
                 continue
             entry = self._read_props(response_elem, self._VERSION_PROPS)
             entry["version_id"] = version_id
+            entry["revision_etag"] = normalize_etag(entry.get("revision_etag"))
             versions.append(entry)
+
+        current = _http_date(current_modified)
+        for entry in versions:
+            entry["is_current"] = (
+                None
+                if current is None
+                else _http_date(entry.get("modified")) == current
+            )
+        versions.sort(
+            key=lambda v: _http_date(v.get("modified")) or _EPOCH, reverse=True
+        )
         return {"path": path, "file_id": file_id, "versions": versions}
+
+    async def stream_version_to_file(
+        self,
+        file_id: str | int,
+        version_id: str,
+        dest: Path,
+        *,
+        max_bytes: int | None = None,
+    ) -> Tuple[int, str, Optional[str]]:
+        """Stream one stored version of a file to ``dest``.
+
+        Same contract as :meth:`stream_to_file`, except that the returned etag
+        is the version's revision id, not the live file's ETag. Raises
+        ``HTTPStatusError`` (404) for a revision with no stored content --
+        including the *current* revision, which Nextcloud lists but serves only
+        from the files endpoint.
+        """
+        await self._ensure_principal_id()
+        dav_path = (
+            f"{self._versions_base()}/versions/{file_id}/{quote(version_id, safe='')}"
+        )
+        return await self._stream_dav_to_file(
+            dav_path,
+            f"version {version_id} of file {file_id}",
+            dest,
+            max_bytes=max_bytes,
+        )
 
     async def restore_version(
         self, path: str, version_id: str, *, file_id: Optional[str | int] = None
@@ -2941,10 +3278,100 @@ class WebDAVClient(BaseNextcloudClient):
             "MOVE",
             source,
             headers={
-                "Destination": self._resolve_url(destination),
+                "Destination": self._dav_header_uri(destination),
             },
         )
         return {"path": path, "restored_version": version_id}
+
+    async def set_version_label(
+        self,
+        path: str,
+        version_id: str,
+        label: str,
+        *,
+        file_id: Optional[str | int] = None,
+    ) -> Dict[str, Any]:
+        """Name a version, rename it, or (with ``label=""``) clear its name.
+
+        A ``PROPPATCH`` of ``nc:version-label`` on the version resource, as
+        Nextcloud's web UI sends it. The element is always written with an
+        explicit closing tag: Sabre parses a self-closing ``<nc:version-label/>``
+        as ``null``, which Nextcloud's ``string``-typed handler rejects with a
+        TypeError, so clearing must send an empty *string* instead.
+
+        Raises :class:`VersionLabelRejected` when the server answers the
+        multistatus with a non-2xx status for the property -- e.g. a storage
+        backend that cannot store version metadata -- or with a body that is
+        not a multistatus. Raises ``ValueError``, before any request, for a
+        label holding characters XML 1.0 cannot carry (see
+        :func:`xml_text_problem`).
+
+        ``file_id``: see :meth:`list_versions`.
+        """
+        problem = xml_text_problem(label)
+        if problem:
+            raise ValueError(f"Invalid version label: {problem}")
+        await self._ensure_principal_id()
+        if file_id is None:
+            file_id = await self.get_fileid(path)
+        if not file_id:
+            raise ValueError(f"No file id for path: {path}")
+
+        body = (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<d:propertyupdate xmlns:d="DAV:" xmlns:nc="http://nextcloud.org/ns">'
+            "<d:set><d:prop>"
+            f"<nc:version-label>{xml_escape(label)}</nc:version-label>"
+            "</d:prop></d:set>"
+            "</d:propertyupdate>"
+        )
+        response = await self._make_request(
+            "PROPPATCH",
+            f"{self._versions_base()}/versions/{file_id}/{quote(version_id, safe='')}",
+            content=body,
+            headers={"Content-Type": _XML_CONTENT_TYPE},
+        )
+
+        # A PROPPATCH succeeds at the HTTP level (207) even when the property
+        # update itself was refused; the verdict is in the propstat status.
+        # An empty 2xx body is RFC 8144's minimal success (204), with no
+        # propstat to read; _make_request has already raised on a non-2xx.
+        if not response.content.strip():
+            return {"path": path, "version_id": version_id, "label": label}
+        try:
+            root = ET.fromstring(response.content)
+        except ET.ParseError as e:
+            # Fail closed: the label may or may not have been applied, and only
+            # a listing can tell. Log the status so the ambiguity is debuggable.
+            logger.warning(
+                "Unparseable PROPPATCH response (HTTP %s) for version %s of %s",
+                response.status_code,
+                version_id,
+                describe_file(file_id, path),
+            )
+            raise VersionLabelRejected(
+                f"Nextcloud answered the label update of version {version_id!r} "
+                f"of {path!r} with a body that is not a DAV multistatus: {e}"
+            ) from e
+        # Success must be affirmed: a multistatus with no readable status line
+        # says nothing about whether the write landed, so it is not a success.
+        confirmed = False
+        for propstat in root.iter("{DAV:}propstat"):
+            status = (propstat.findtext("{DAV:}status") or "").split()
+            if len(status) < 2:
+                continue
+            if not status[1].startswith("2"):
+                raise VersionLabelRejected(
+                    f"Nextcloud refused to set the label of version {version_id!r} "
+                    f"of {path!r}: {' '.join(status[1:])}"
+                )
+            confirmed = True
+        if not confirmed:
+            raise VersionLabelRejected(
+                f"Nextcloud's answer to the label update of version {version_id!r} "
+                f"of {path!r} carried no property status, so success is unconfirmed"
+            )
+        return {"path": path, "version_id": version_id, "label": label}
 
     # -- File tags (systemtags) ---------------------------------------------
     #

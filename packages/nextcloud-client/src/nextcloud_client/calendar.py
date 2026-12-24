@@ -1,10 +1,12 @@
 """CalDAV client for Nextcloud calendar and task operations using caldav library."""
 
+import copy
 import datetime as dt
 import inspect
 import logging
 import re
 import ssl
+import time
 import uuid
 from typing import Any
 from urllib.parse import unquote, urlsplit, urlunsplit
@@ -19,7 +21,7 @@ from caldav.lib import error as caldav_error
 from icalendar import Alarm, Calendar, Timezone, vCalAddress, vDDDTypes, vRecur, vText
 from icalendar import Event as ICalEvent
 from icalendar import Todo as ICalTodo
-from lxml import etree  # type: ignore[import-untyped]  # ty: ignore[import-not-found]
+from lxml import etree  # type: ignore[import-untyped]  # ty: ignore[missing-module-member]
 
 from .availability import (
     Span,
@@ -32,7 +34,9 @@ from .availability import (
     to_aware,
 )
 from .dav_errors import DavPreconditionFailed, dav_error_from_response
-from .dav_urls import encode_dav_url
+from .dav_urls import encode_dav_url, is_valid_principal_id
+from .http import USER_AGENT
+from .log_safety import sanitize_url
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +59,26 @@ BULK_EVENT_LIMIT = 1000
 
 # The URI scheme RFC 6638 addresses attendees by.
 _MAILTO = "mailto:"
+
+
+class CalendarNotFoundError(LookupError):
+    """A ``calendar_name`` that addresses no existing calendar collection.
+
+    Raised instead of returning an empty listing: a misspelt or wrongly
+    encoded name used to read as a calendar with no events (GH #2023).
+    """
+
+    def __init__(
+        self,
+        calendar_name: str,
+        valid_names: set[str] | frozenset[str] = frozenset(),
+    ) -> None:
+        self.calendar_name = calendar_name
+        available = ", ".join(sorted(valid_names)) or "(none)"
+        super().__init__(
+            f"Calendar '{calendar_name}' not found. Use nc_calendar_list_calendars "
+            f"to see the available calendar names. Valid names: {available}."
+        )
 
 
 def _as_list(value: Any) -> list[Any]:
@@ -101,6 +125,15 @@ _TODO_DONE_STATUSES = frozenset({"COMPLETED", "CANCELLED"})
 # on DISPLAY and EMAIL alarms, so a reminder that omits it still needs wording.
 _EVENT_REMINDER_DESCRIPTION = "Event reminder"
 _TODO_REMINDER_DESCRIPTION = "Todo reminder"
+
+_TODO_CLEAR_DTSTART_OF_RECURRING = (
+    'cannot remove dtstart from a recurring todo; pass recurrence_rule="" '
+    "as well to remove the series"
+)
+_TODO_RRULE_NEEDS_DTSTART = (
+    "a recurring todo needs dtstart: RFC 5545 anchors the recurrence rule to "
+    "DTSTART, so pass dtstart (e.g. the same value as due) with recurrence_rule"
+)
 
 # The VALARM actions Nextcloud actually schedules (ReminderService::REMINDER_TYPES).
 # RFC 5545 permits other IANA/X- tokens, which it stores but silently ignores.
@@ -295,6 +328,83 @@ def _until_anchor(dtstart: Any, start_str: str | None) -> Any:
     return dtstart
 
 
+def _drop_recurrence(component: Any, data: dict[str, Any]) -> None:
+    """Remove the series for ``recurring=False``, saying what else it discards."""
+    if data.get("recurrence_end_date"):
+        logger.warning(
+            "recurring=False was passed in the same update that "
+            "set recurrence_end_date, so the series is removed "
+            "and the end date has nothing to bound"
+        )
+    if data.get("recurrence_rule"):
+        logger.warning(
+            "recurring=False was passed in the same update that "
+            "set recurrence_rule, so the series is removed and "
+            "the new rule is discarded"
+        )
+    if "RRULE" in component:
+        del component["RRULE"]
+
+
+def _apply_recurrence_update(
+    component: Any, data: dict[str, Any], start_str: str | None, kind: str
+) -> None:
+    """Apply the recurrence fields of a partial update to a VEVENT or VTODO.
+
+    ``recurring=False`` clears the series, which previously required passing
+    recurrence_rule="" instead — the flag itself did nothing. An end date may be
+    applied to a rule supplied now or to the one already stored.
+
+    Call this *after* the new DTSTART has been written: UNTIL's value type
+    follows DTSTART, and reading the replaced value would emit exactly the
+    mismatched RRULE that makes clients discard the recurrence set. ``start_str``
+    is DTSTART as the caller wrote it, for anchoring a date-only UNTIL, and
+    ``kind`` names the component in log messages.
+    """
+    if data.get("recurring") is False:
+        _drop_recurrence(component, data)
+        return
+
+    if "recurrence_rule" not in data and "recurrence_end_date" not in data:
+        return
+
+    caller_supplied_rule = "recurrence_rule" in data
+    rrule_str = (
+        data["recurrence_rule"]
+        if caller_supplied_rule
+        else _rrule_to_string(component.get("rrule"))
+    )
+    if rrule_str:
+        end_date = data.get("recurrence_end_date", "")
+        if end_date:
+            dtstart = component.get("dtstart")
+            rrule_str = _rrule_with_until(
+                rrule_str,
+                end_date,
+                _until_anchor(dtstart.dt if dtstart else None, start_str),
+                replace=not caller_supplied_rule,
+            )
+        component["RRULE"] = vRecur.from_ical(rrule_str)
+    elif "RRULE" in component:
+        if data.get("recurrence_end_date"):
+            logger.warning(
+                "recurrence_rule was cleared in the same update "
+                "that set recurrence_end_date, so the series is "
+                "removed and the end date has nothing to bound"
+            )
+        del component["RRULE"]
+    elif data.get("recurrence_end_date"):
+        # No stored rule and none supplied: there is nothing for the end date
+        # to bound, and inventing a series from an end date alone would be a
+        # guess.
+        logger.warning(
+            "recurrence_end_date was given but the %s has no "
+            "recurrence rule, so it has no effect; pass "
+            "recurrence_rule as well to make it recur",
+            kind,
+        )
+
+
 def _occurrence_is_done(component: Any) -> bool:
     """True when a VTODO occurrence is finished.
 
@@ -319,6 +429,82 @@ def _as_utc_datetime(value: dt.date) -> dt.datetime:
     return dt.datetime(value.year, value.month, value.day, tzinfo=dt.UTC)
 
 
+# Recurrence fields that describe a series, not one of its occurrences. An
+# override component (RFC 5545 3.8.4.4) must not carry its own rule.
+_SERIES_ONLY_FIELDS = ("recurring", "recurrence_rule", "recurrence_end_date")
+
+
+def _select_master_vevent(cal: Any) -> Any | None:
+    """Pick the series master VEVENT: the one without a RECURRENCE-ID.
+
+    A recurring event stores its modified occurrences in the same resource,
+    each tagged with a RECURRENCE-ID, in no guaranteed order. Taking the first
+    VEVENT in document order lets such an override stand in for the series on
+    read and receive a series-wide update. Mirrors ``_select_master_vtodo``.
+    """
+    components = list(cal.walk("VEVENT"))
+    for component in components:
+        if "recurrence-id" not in component:
+            return component
+    return components[0] if components else None
+
+
+def _occurrence_key(value: dt.date | dt.datetime) -> tuple[str, Any]:
+    """Comparable identity of an occurrence start.
+
+    Aware datetimes compare as instants (an ID reported in the event's zone
+    matches one sent in UTC), floating datetimes by wall time, dates by day.
+    """
+    if isinstance(value, dt.datetime):
+        if value.tzinfo is not None:
+            return ("instant", value.astimezone(dt.UTC))
+        return ("floating", value)
+    return ("date", value)
+
+
+def _parse_recurrence_id(text: str, master_start: dt.date | dt.datetime) -> Any:
+    """Parse a caller's ``recurrence_id`` into the value type of the series start.
+
+    RECURRENCE-ID must have the same value type as the master's DTSTART
+    (RFC 5545 3.8.4.4), and an EXDATE written in another form is ignored by
+    clients. So the caller's ISO string is coerced to the master's shape:
+    a date for an all-day series, the master's zone for a zoned one, a naive
+    wall time for a floating one.
+
+    Raises:
+        ValueError: If ``text`` is not an ISO 8601 date or date-time.
+    """
+    raw = text.strip()
+    try:
+        parsed: dt.date | dt.datetime = dt.datetime.fromisoformat(raw)
+    except ValueError:
+        try:
+            parsed = dt.date.fromisoformat(raw)
+        except ValueError:
+            raise ValueError(
+                f"recurrence_id {text!r} is not an ISO 8601 date or date-time; "
+                "pass the occurrence's original start as nc_calendar_list_events "
+                "reports it in recurrence_id"
+            ) from None
+
+    if not isinstance(master_start, dt.datetime):
+        # All-day series: the occurrence is a day.
+        return parsed.date() if isinstance(parsed, dt.datetime) else parsed
+
+    if not isinstance(parsed, dt.datetime):
+        # A bare date for a timed series: that day at the series' start time.
+        parsed = dt.datetime.combine(parsed, master_start.timetz())
+        return parsed
+
+    master_tz = master_start.tzinfo
+    if master_tz is None:
+        # Floating series: compare wall times; an offset on input is dropped.
+        return parsed.replace(tzinfo=None)
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=master_tz)
+    return parsed.astimezone(master_tz)
+
+
 class CalendarClient:
     """Client for Nextcloud CalDAV calendar and task operations."""
 
@@ -331,6 +517,7 @@ class CalendarClient:
         password: str | None = None,
         token: str | None = None,
         verify: bool | ssl.SSLContext = True,
+        user_agent: str = USER_AGENT,
     ):
         """Initialize CalendarClient with AsyncDAVClient.
 
@@ -350,6 +537,8 @@ class CalendarClient:
             token: OAuth bearer token — selects ``auth_type="bearer"``
             verify: TLS verification: False disables it, an SSLContext carries
                 a custom CA
+            user_agent: ``User-Agent`` for CalDAV requests
+                (``http.USER_AGENT`` unless given)
 
         Pass exactly one of ``password`` or ``token``. Passing neither leaves
         the underlying client unauthenticated.
@@ -380,15 +569,18 @@ class CalendarClient:
         # the same mechanism desktop clients (Evolution/KDE) rely on (issue #830).
         # list_calendars() overrides this header to "Off" on its own PROPFIND so
         # it can still detect subscriptions and flag them read-only.
+        dav_headers = {"X-NC-CalDAV-Webcal-Caching": "On", "User-Agent": user_agent}
         self._dav_client = AsyncDAVClient(
             url=f"{base_url}/remote.php/dav/",
             username=auth_username,
             ssl_verify_cert=verify,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]  # caldav types say bool|str but passes through to niquests which accepts SSLContext
-            headers={"X-NC-CalDAV-Webcal-Caching": "On"},
+            headers=dav_headers,
             **auth_kwargs,
         )
         self._calendar_home_url = f"{base_url}/remote.php/dav/calendars/{username}/"
         self._principal_resolved = False
+        self._calendar_names_cache: tuple[float, frozenset[str]] | None = None
+        self._calendar_names_lock = anyio.Lock()
 
     def _calendar_home_url_from_home_set(self, home_set: Any) -> str | None:
         """Normalize a caldav CalendarSet or URL into an absolute home URL."""
@@ -466,7 +658,7 @@ class CalendarClient:
             if principal_url is None:
                 raise ValueError("CalDAV principal discovery returned no URL")
             principal_id = unquote(str(principal_url).rstrip("/").split("/")[-1])
-            if principal_id:
+            if is_valid_principal_id(principal_id):
                 self._calendar_home_url = (
                     f"{self.base_url}/remote.php/dav/calendars/{principal_id}/"
                 )
@@ -579,18 +771,74 @@ class CalendarClient:
                 guest.params["RSVP"] = vText("TRUE")
             component.add("attendee", guest)
 
-    def _get_calendar_url(self, calendar_name: str) -> str:
-        """Get the full URL for a calendar.
+    def _get_calendar_url(self, calendar_uri: str) -> str:
+        """Full, encoded URL of the calendar stored under *calendar_uri*.
 
-        Names arrive decoded or percent-encoded (as they appear in hrefs), so
-        normalise to decoded before encoding once. Nextcloud calendar URIs never
-        contain a literal ``%``, so the ``unquote`` is lossless in practice.
+        *calendar_uri* is the decoded collection name -- the ``name``
+        :meth:`list_calendars` returns -- and is encoded exactly once, so a
+        literal ``%`` becomes ``%25``. No decoding happens here: callers with a
+        user-supplied name go through :meth:`_resolve_calendar_url`. Only
+        :meth:`create_calendar`, which addresses a collection that does not
+        exist yet, calls this directly.
         """
-        return encode_dav_url(f"{self._calendar_home_url}{unquote(calendar_name)}/")
+        return encode_dav_url(f"{self._calendar_home_url}{calendar_uri}/")
 
-    def _get_calendar(self, calendar_name: str) -> AsyncCalendar:
-        """Get an AsyncCalendar object for the given calendar name."""
-        calendar_url = self._get_calendar_url(calendar_name)
+    async def _resolve_calendar_url(self, calendar_name: str) -> str:
+        """Resolve a caller-supplied ``calendar_name`` to an existing calendar's URL.
+
+        The single place calendar names are interpreted. Names arrive in two
+        forms: decoded, as :meth:`list_calendars` hands them out, or
+        percent-encoded, as they appear in a raw href (``Ada%20Lovelace``).
+        Nextcloud calendar URIs *can* contain a literal ``%`` -- calendars
+        imported from Google are stored as e.g. ``My+Cal+%28import%29`` -- so
+        the encoded reading cannot simply be assumed (GH #2023).
+
+        Names are matched case-sensitively, literal first and then after one
+        percent-decoding pass. A calendar-list snapshot is always consulted;
+        if it misses, the list is refreshed once before rejecting.
+        """
+        cached_names = self._calendar_names_cache
+        names = await self._calendar_names()
+        used_fresh_cache = (
+            cached_names is not None
+            and self._calendar_names_cache is cached_names
+            and time.monotonic() - cached_names[0] < 5
+        )
+        for candidate in (calendar_name, unquote(calendar_name)):
+            if candidate in names:
+                return self._get_calendar_url(candidate)
+        if used_fresh_cache:
+            names = await self._calendar_names(refresh_after=cached_names)
+            for candidate in (calendar_name, unquote(calendar_name)):
+                if candidate in names:
+                    return self._get_calendar_url(candidate)
+        raise CalendarNotFoundError(calendar_name, names)
+
+    async def _calendar_names(
+        self,
+        *,
+        refresh_after: tuple[float, frozenset[str]] | None = None,
+    ) -> frozenset[str]:
+        """Return recent names, coalescing expiry and same-snapshot refreshes."""
+        now = time.monotonic()
+        cached = self._calendar_names_cache
+        if cached is not None and now - cached[0] < 5 and cached is not refresh_after:
+            return cached[1]
+        async with self._calendar_names_lock:
+            now = time.monotonic()
+            cached = self._calendar_names_cache
+            if (
+                cached is not None
+                and now - cached[0] < 5
+                and cached is not refresh_after
+            ):
+                return cached[1]
+            calendars = await self.list_calendars()
+            return frozenset(calendar["name"] for calendar in calendars)
+
+    async def _get_calendar(self, calendar_name: str) -> AsyncCalendar:
+        """Get an AsyncCalendar for *calendar_name* (see :meth:`_resolve_calendar_url`)."""
+        calendar_url = await self._resolve_calendar_url(calendar_name)
         return AsyncCalendar(
             client=self._dav_client,  # type: ignore[arg-type]  # ty: ignore[invalid-argument-type]  # AsyncDAVClient is valid for async mode
             url=calendar_url,
@@ -725,7 +973,7 @@ class CalendarClient:
             headers={"X-NC-CalDAV-Webcal-Caching": "Off"},
         )
 
-        result = []
+        result: list[dict[str, Any]] = []
 
         # Parse XML response
         tree = etree.fromstring(response.raw.encode("utf-8"))
@@ -811,6 +1059,10 @@ class CalendarClient:
             )
 
         logger.debug("Found %s calendars", len(result))
+        self._calendar_names_cache = (
+            time.monotonic(),
+            frozenset(calendar["name"] for calendar in result),
+        )
         return result
 
     async def create_calendar(
@@ -851,6 +1103,8 @@ class CalendarClient:
                 f"Failed to create calendar '{calendar_name}': HTTP {response.status}"
             )
 
+        self._calendar_names_cache = None
+
         logger.debug("Created calendar: %s", calendar_name)
 
         # Wait for calendar to be queryable (Nextcloud eventual consistency)
@@ -867,9 +1121,9 @@ class CalendarClient:
     async def delete_calendar(self, calendar_name: str) -> dict[str, Any]:
         """Delete a calendar."""
         await self._ensure_calendar_home()
-        # Use absolute URL for deletion
-        calendar_url = self._get_calendar_url(calendar_name)
+        calendar_url = await self._resolve_calendar_url(calendar_name)
         await self._dav_client.delete(calendar_url)
+        self._calendar_names_cache = None
 
         logger.debug("Deleted calendar: %s", calendar_name)
         return {"status_code": 204}
@@ -892,12 +1146,15 @@ class CalendarClient:
         events (GH #1774).
         """
         await self._ensure_calendar_home()
-        calendar = self._get_calendar(calendar_name)
+        calendar = await self._get_calendar(calendar_name)
 
         if start_datetime or end_datetime:
-            events = await self._search_events_by_date(
-                calendar, start_datetime, end_datetime
-            )
+            try:
+                events = await self._search_events_by_date(
+                    calendar, start_datetime, end_datetime
+                )
+            except caldav_error.NotFoundError as e:
+                raise CalendarNotFoundError(calendar_name) from e
             # Client-side recurrence expansion preserves DTSTART format
             # (floating / TZID / UTC). RFC 4791 <C:expand> would normalize
             # everything to UTC and erase the original timezone context.
@@ -905,7 +1162,10 @@ class CalendarClient:
             # The REPORT above asks for getetag, so the objects carry their own.
             fallback_etags: dict[str, str] = {}
         else:
-            events = await calendar.events()  # type: ignore[misc]  # ty: ignore[invalid-await]  # dual-mode
+            try:
+                events = await calendar.events()  # type: ignore[misc]  # ty: ignore[invalid-await]  # dual-mode
+            except caldav_error.NotFoundError as e:
+                raise CalendarNotFoundError(calendar_name) from e
             do_expand = False
             # caldav's events() asks for calendar-data only (verified: .etag is
             # None on every object it returns), so without this the unfiltered
@@ -972,16 +1232,11 @@ class CalendarClient:
         semantics are preserved on the wire (server-side ``<C:expand>`` would
         UTC-normalize every DTSTART per RFC 4791 §9.6.5).
         """
-        if not do_expand:
-            for component in cal.walk("VEVENT"):
-                return [self._extract_vevent_data(component)]
+        master = _select_master_vevent(cal)
+        if master is None:
             return []
-
-        has_rrule = any("rrule" in component for component in cal.walk("VEVENT"))
-        if not has_rrule:
-            for component in cal.walk("VEVENT"):
-                return [self._extract_vevent_data(component)]
-            return []
+        if not do_expand or "rrule" not in master:
+            return [self._extract_vevent_data(master)]
 
         if start_datetime is None or end_datetime is None:
             # Expansion needs a window. Checked before the try rather than
@@ -1049,6 +1304,10 @@ class CalendarClient:
         )
         assert calendar.client is not None
         response = await calendar.client.report(str(calendar.url), body, depth=1)  # type: ignore[misc]  # ty: ignore[invalid-await]  # dual-mode
+        # caldav's own queries raise on a 404; this hand-built REPORT has to
+        # check itself, or a missing collection reads as one with no events.
+        if response.status == 404:
+            raise caldav_error.NotFoundError(f"{calendar.url} not found on server")
 
         # Parse response (same pattern as AsyncCalendar.search)
         objects = []
@@ -1080,7 +1339,7 @@ class CalendarClient:
     ) -> dict[str, Any]:
         """Create a new calendar event."""
         await self._ensure_calendar_home()
-        calendar = self._get_calendar(calendar_name)
+        calendar = await self._get_calendar(calendar_name)
 
         event_uid = str(uuid.uuid4())
         organizer = (
@@ -1121,7 +1380,7 @@ class CalendarClient:
             DavPreconditionFailed: If the event changed since ``etag`` was read.
         """
         await self._ensure_calendar_home()
-        calendar = self._get_calendar(calendar_name)
+        calendar = await self._get_calendar(calendar_name)
 
         # Find the event by UID using caldav library
         event = await self._async_object_by_uid(
@@ -1202,7 +1461,7 @@ class CalendarClient:
             # An ETag is an optimisation for the caller, not a precondition for
             # returning the object they asked for. Failing the read because the
             # concurrency token could not be fetched would be a worse trade.
-            logger.debug("Could not fetch etag for %s: %s", obj.url, e)
+            logger.debug("Could not fetch etag for %s: %s", sanitize_url(obj.url), e)
             return ""
 
         return props.get(dav.GetEtag.tag) or ""
@@ -1235,7 +1494,11 @@ class CalendarClient:
                 if (etag := props.get(dav.GetEtag.tag))
             }
         except Exception as e:
-            logger.debug("Collection etag PROPFIND failed for %s: %s", calendar.url, e)
+            logger.debug(
+                "Collection etag PROPFIND failed for %s: %s",
+                sanitize_url(calendar.url),
+                e,
+            )
             return {}
 
     async def _conditional_put(
@@ -1294,7 +1557,7 @@ class CalendarClient:
         ``DAVError`` base would have masked exactly those.
         """
         await self._ensure_calendar_home()
-        calendar = self._get_calendar(calendar_name)
+        calendar = await self._get_calendar(calendar_name)
 
         try:
             obj = await self._async_object_by_uid(calendar, uid, comp_filter)
@@ -1350,12 +1613,96 @@ class CalendarClient:
             calendar_name, event_uid, cdav.CompFilter("VEVENT"), "event"
         )
 
+    async def _rewrite_event(
+        self,
+        calendar_name: str,
+        event_uid: str,
+        etag: str,
+        rewrite: Any,
+    ) -> dict[str, Any]:
+        """Read the event resource, apply ``rewrite(raw_ical)``, PUT it back guarded by ETag."""
+        await self._ensure_calendar_home()
+        calendar = await self._get_calendar(calendar_name)
+        event = await self._async_object_by_uid(
+            calendar, event_uid, cdav.CompFilter("VEVENT")
+        )
+        await _maybe_await(event.load(only_if_unloaded=True))
+        if not etag:
+            etag = await self._object_etag(event)
+        updated_ical = await _maybe_await(rewrite(str(event.data or "")))
+        new_etag = await self._conditional_put(
+            event, updated_ical, etag, kind="event", uid=event_uid
+        )
+        return {"uid": event_uid, "href": str(event.url), "etag": new_etag}
+
+    async def update_event_occurrence(
+        self,
+        calendar_name: str,
+        event_uid: str,
+        recurrence_id: str,
+        event_data: dict[str, Any],
+        etag: str = "",
+    ) -> dict[str, Any]:
+        """Change one occurrence of a recurring event, leaving the series as is.
+
+        Writes an override (RFC 5545 RECURRENCE-ID) that starts as a copy of
+        the occurrence, so only the fields in ``event_data`` change. Updating
+        the same occurrence again edits that override.
+
+        Raises:
+            ValueError: If the event does not repeat, ``recurrence_id`` names no
+                occurrence, or ``event_data`` carries series-only fields.
+            DavPreconditionFailed: If the event changed since ``etag`` was read.
+        """
+
+        async def rewrite(raw: str) -> str:
+            needs_organizer = bool(event_data.get("attendees")) or (
+                "ATTENDEE" in raw and "ORGANIZER" not in raw
+            )
+            organizer = await self._organizer_address() if needs_organizer else None
+            return self._override_occurrence(raw, recurrence_id, event_data, organizer)
+
+        result = await self._rewrite_event(calendar_name, event_uid, etag, rewrite)
+        logger.debug("Updated occurrence %s of event %s", recurrence_id, event_uid)
+        return {**result, "recurrence_id": recurrence_id, "status_code": 200}
+
+    async def delete_event_occurrence(
+        self,
+        calendar_name: str,
+        event_uid: str,
+        recurrence_id: str,
+        etag: str = "",
+    ) -> dict[str, Any]:
+        """Cancel one occurrence of a recurring event, leaving the series as is.
+
+        Adds an EXDATE for the occurrence to the series and removes any
+        override it had.
+
+        Raises:
+            ValueError: If the event does not repeat or ``recurrence_id`` names
+                no occurrence.
+            DavPreconditionFailed: If the event changed since ``etag`` was read.
+        """
+        result = await self._rewrite_event(
+            calendar_name,
+            event_uid,
+            etag,
+            lambda raw: self._exclude_occurrence(raw, recurrence_id),
+        )
+        logger.debug("Cancelled occurrence %s of event %s", recurrence_id, event_uid)
+        return {
+            **result,
+            "recurrence_id": recurrence_id,
+            "success": True,
+            "status_code": 200,
+        }
+
     async def get_event(
         self, calendar_name: str, event_uid: str
     ) -> tuple[dict[str, Any], str]:
         """Get detailed information about a specific event."""
         await self._ensure_calendar_home()
-        calendar = self._get_calendar(calendar_name)
+        calendar = await self._get_calendar(calendar_name)
 
         event = await self._async_object_by_uid(
             calendar, event_uid, cdav.CompFilter("VEVENT")
@@ -1472,6 +1819,30 @@ class CalendarClient:
             failures = []
         try:
             calendars = await self.list_calendars()
+            calendar_name = (filters or {}).get("calendar_name")
+            if calendar_name is not None:
+                normalized_name = None
+                for listing_attempt in range(2):
+                    names = frozenset(calendar["name"] for calendar in calendars)
+                    normalized_name = next(
+                        (
+                            candidate
+                            for candidate in (calendar_name, unquote(calendar_name))
+                            if candidate in names
+                        ),
+                        None,
+                    )
+                    if normalized_name is not None:
+                        break
+                    if listing_attempt == 0:
+                        calendars = await self.list_calendars()
+                if normalized_name is None:
+                    raise CalendarNotFoundError(calendar_name, names)
+                calendars = [
+                    calendar
+                    for calendar in calendars
+                    if calendar["name"] == normalized_name
+                ]
             slots: list[list[dict[str, Any]]] = [[] for _ in calendars]
             limiter = anyio.CapacityLimiter(CALENDAR_FANOUT)
 
@@ -1510,10 +1881,13 @@ class CalendarClient:
     ) -> list[dict[str, Any]]:
         """List todos/tasks in a calendar."""
         await self._ensure_calendar_home()
-        calendar = self._get_calendar(calendar_name)
+        calendar = await self._get_calendar(calendar_name)
 
         # Get all todos including completed ones (filtering is done client-side)
-        todos = await calendar.todos(include_completed=True)  # type: ignore[misc]  # ty: ignore[invalid-await]  # dual-mode
+        try:
+            todos = await calendar.todos(include_completed=True)  # type: ignore[misc]  # ty: ignore[invalid-await]  # dual-mode
+        except caldav_error.NotFoundError as e:
+            raise CalendarNotFoundError(calendar_name) from e
 
         # caldav's todos() REPORT asks for calendar-data only, so none of these
         # objects carry an etag and _object_etag would PROPFIND once per todo --
@@ -1549,21 +1923,89 @@ class CalendarClient:
     ) -> dict[str, Any]:
         """Create a new todo/task."""
         await self._ensure_calendar_home()
-        calendar = self._get_calendar(calendar_name)
+        calendar = await self._get_calendar(calendar_name)
 
         todo_uid = str(uuid.uuid4())
         ical_content = self._create_ical_todo(todo_data, todo_uid)
-
-        # caldav v3's _async_put raises PutError on HTTP failure
-        todo = await calendar.save_todo(ical=ical_content)  # type: ignore[misc]  # ty: ignore[invalid-await]  # dual-mode
+        # save_todo also rewrites the parent with a CHILD relation. Keep the
+        # hierarchy link solely on this child, without changing the parent's ETag.
+        href = f"{str(calendar.url).rstrip('/')}/{todo_uid}.ics"
+        response = await self._dav_client.put(
+            href,
+            ical_content,
+            {"Content-Type": "text/calendar; charset=utf-8"},
+        )
+        if response.status >= 400:
+            logger.warning(
+                "Creating todo %s refused with %s", todo_uid, response.status
+            )
+            raise dav_error_from_response(
+                response.status,
+                method="PUT",
+                url=href,
+                body=getattr(response, "raw", b"") or b"",
+            )
 
         logger.debug("Created todo %s", todo_uid)
 
         return {
             "uid": todo_uid,
-            "href": str(todo.url),
-            "etag": await self._object_etag(todo),
+            "href": href,
+            "etag": response.headers.get("etag", ""),
             "status_code": 201,
+        }
+
+    async def move_todo(
+        self, source_calendar_name: str, target_calendar_name: str, todo_uid: str
+    ) -> dict[str, Any]:
+        """Atomically move a VTODO with the server's CalDAV MOVE operation.
+
+        The UID and raw iCalendar data (including RELATED-TO links and unknown
+        properties) are preserved byte-for-byte. The source ETag prevents a
+        concurrent edit from being lost, and ``Overwrite: F`` preserves an
+        existing destination.
+        """
+        await self._ensure_calendar_home()
+        source = await self._get_calendar(source_calendar_name)
+        target = await self._get_calendar(target_calendar_name)
+        if source_calendar_name == target_calendar_name:
+            raise ValueError("Source and destination calendars must be different")
+        todo = await self._async_object_by_uid(
+            source, todo_uid, cdav.CompFilter("VTODO")
+        )
+        await _maybe_await(todo.load(only_if_unloaded=True))
+        if not todo.data:
+            raise ValueError(f"Todo {todo_uid} has no iCalendar data")
+        source_url = str(todo.url)
+        etag = await self._object_etag(todo)
+        if not etag:
+            raise ValueError(f"Cannot move todo {todo_uid} without its source ETag")
+        source_name = urlsplit(source_url).path.rsplit("/", 1)[-1]
+        if not source_name:
+            raise ValueError(f"Todo {todo_uid} has no resource name in its source URL")
+        destination_url = f"{str(target.url).rstrip('/')}/{source_name}"
+        response = await self._dav_client.request(
+            source_url,
+            "MOVE",
+            "",
+            {
+                "Destination": destination_url,
+                "Overwrite": "F",
+                "If-Match": etag,
+            },
+        )
+        if response.status >= 400:
+            logger.warning("Moving todo %s refused with %s", todo_uid, response.status)
+            raise dav_error_from_response(
+                response.status,
+                method="MOVE",
+                url=source_url,
+                body=getattr(response, "raw", b"") or b"",
+            )
+        return {
+            "uid": todo_uid,
+            "href": destination_url,
+            "calendar_name": target_calendar_name,
         }
 
     async def update_todo(
@@ -1584,7 +2026,7 @@ class CalendarClient:
             DavPreconditionFailed: If the todo changed since ``etag`` was read.
         """
         await self._ensure_calendar_home()
-        calendar = self._get_calendar(calendar_name)
+        calendar = await self._get_calendar(calendar_name)
 
         try:
             # Find the todo by UID
@@ -2288,13 +2730,13 @@ class CalendarClient:
         return event_data
 
     def _parse_ical_event(self, ical_text: str) -> dict[str, Any] | None:
-        """Parse iCalendar text and extract the first event."""
+        """Parse iCalendar text and extract the series master (or only) event."""
         try:
             cal = Calendar.from_ical(ical_text)
-            for component in cal.walk():
-                if component.name == "VEVENT":
-                    return self._extract_vevent_data(component)
-            return None
+            component = _select_master_vevent(cal)
+            if component is None:
+                return None
+            return self._extract_vevent_data(component)
         except Exception as e:
             logger.error("Error parsing iCalendar event: %s", e)
             return None
@@ -2488,160 +2930,246 @@ class CalendarClient:
         reporting success.
         """
         cal = Calendar.from_ical(raw_ical)
+        component = _select_master_vevent(cal)
+        if component is None:
+            raise ValueError("The stored object holds no VEVENT to update")
+        self._merge_into_vevent(cal, component, event_data, organizer)
+        return cal.to_ical().decode("utf-8")
 
-        for component in cal.walk():
-            if component.name == "VEVENT":
-                # Update only provided properties
-                if "title" in event_data:
-                    component["SUMMARY"] = event_data["title"]
-                if "description" in event_data:
-                    component["DESCRIPTION"] = event_data["description"]
-                if "location" in event_data:
-                    component["LOCATION"] = event_data["location"]
-                if "status" in event_data:
-                    component["STATUS"] = event_data["status"].upper()
-                if "priority" in event_data:
-                    component["PRIORITY"] = event_data["priority"]
-                if "privacy" in event_data:
-                    component["CLASS"] = event_data["privacy"].upper()
-                if "url" in event_data:
-                    component["URL"] = event_data["url"]
+    def _merge_into_vevent(
+        self,
+        cal: Any,
+        component: Any,
+        event_data: dict[str, Any],
+        organizer: vCalAddress | None = None,
+    ) -> None:
+        """Apply ``event_data`` to one VEVENT of ``cal`` in place.
 
-                # Handle categories
-                if "categories" in event_data:
-                    categories_str = event_data["categories"]
-                    if categories_str:
-                        component["CATEGORIES"] = [
-                            c.strip() for c in categories_str.split(",")
-                        ]
-                    elif "CATEGORIES" in component:
-                        del component["CATEGORIES"]
+        Shared by series updates (the master) and occurrence updates (an
+        override). ``cal`` is needed to add VTIMEZONE definitions for any zone
+        the update attaches.
+        """
+        # Update only provided properties
+        if "title" in event_data:
+            component["SUMMARY"] = event_data["title"]
+        if "description" in event_data:
+            component["DESCRIPTION"] = event_data["description"]
+        if "location" in event_data:
+            component["LOCATION"] = event_data["location"]
+        if "status" in event_data:
+            component["STATUS"] = event_data["status"].upper()
+        if "priority" in event_data:
+            component["PRIORITY"] = event_data["priority"]
+        if "privacy" in event_data:
+            component["CLASS"] = event_data["privacy"].upper()
+        if "url" in event_data:
+            component["URL"] = event_data["url"]
 
-                # Handle colour (RFC 7986 COLOR)
-                if "color" in event_data:
-                    color = event_data["color"]
-                    if color:
-                        _warn_if_hex_color(color)
-                        component["COLOR"] = color
-                    elif "COLOR" in component:
-                        del component["COLOR"]
+        # Handle categories
+        if "categories" in event_data:
+            categories_str = event_data["categories"]
+            if categories_str:
+                component["CATEGORIES"] = [c.strip() for c in categories_str.split(",")]
+            elif "CATEGORIES" in component:
+                del component["CATEGORIES"]
 
-                # Handle attendees
-                if "attendees" in event_data:
-                    self._apply_attendees(
-                        component, event_data["attendees"] or "", organizer
-                    )
-                elif (
-                    organizer is not None
-                    and "ATTENDEE" in component
-                    and "ORGANIZER" not in component
-                ):
-                    # Re-apply the stored guests: keeps their parameters and
-                    # adds the missing ORGANIZER + CHAIR.
-                    self._apply_attendees(
-                        component,
-                        ",".join(
-                            _address_key(a) for a in _as_list(component["ATTENDEE"])
-                        ),
-                        organizer,
-                    )
+        # Handle colour (RFC 7986 COLOR)
+        if "color" in event_data:
+            color = event_data["color"]
+            if color:
+                _warn_if_hex_color(color)
+                component["COLOR"] = color
+            elif "COLOR" in component:
+                del component["COLOR"]
 
-                # Handle reminders (VALARM). Omitting all reminder arguments
-                # preserves the stored alarms; ``reminders: []`` clears them.
-                self._apply_reminders(
-                    component,
-                    event_data,
-                    event_data.get("title") or str(component.get("summary", "")),
-                )
+        # Handle attendees
+        if "attendees" in event_data:
+            self._apply_attendees(component, event_data["attendees"] or "", organizer)
+        elif (
+            organizer is not None
+            and "ATTENDEE" in component
+            and "ORGANIZER" not in component
+        ):
+            # Re-apply the stored guests: keeps their parameters and
+            # adds the missing ORGANIZER + CHAIR.
+            self._apply_attendees(
+                component,
+                ",".join(_address_key(a) for a in _as_list(component["ATTENDEE"])),
+                organizer,
+            )
 
-                # Handle dates
-                used_timezones = self._apply_date_updates(component, event_data)
+        # Handle reminders (VALARM). Omitting all reminder arguments
+        # preserves the stored alarms; ``reminders: []`` clears them.
+        self._apply_reminders(
+            component,
+            event_data,
+            event_data.get("title") or str(component.get("summary", "")),
+        )
 
-                # Handle recurrence. ``recurring=False`` clears the series, which
-                # previously required passing recurrence_rule="" instead — the
-                # flag itself did nothing. An end date may be applied to a rule
-                # supplied now or to the one already stored.
-                #
-                # This must run *after* _apply_date_updates: UNTIL's value type
-                # follows DTSTART, so an update that flips all_day and sets
-                # recurrence_end_date in one call has to see the DTSTART being
-                # written, not the one being replaced. Reading the stored value
-                # here would emit exactly the mismatched RRULE that makes clients
-                # discard the recurrence set.
-                if event_data.get("recurring") is False:
-                    if event_data.get("recurrence_end_date"):
-                        logger.warning(
-                            "recurring=False was passed in the same update that "
-                            "set recurrence_end_date, so the series is removed "
-                            "and the end date has nothing to bound"
-                        )
-                    if event_data.get("recurrence_rule"):
-                        logger.warning(
-                            "recurring=False was passed in the same update that "
-                            "set recurrence_rule, so the series is removed and "
-                            "the new rule is discarded"
-                        )
-                    if "RRULE" in component:
-                        del component["RRULE"]
-                elif (
-                    "recurrence_rule" in event_data
-                    or "recurrence_end_date" in event_data
-                ):
-                    caller_supplied_rule = "recurrence_rule" in event_data
-                    rrule_str = (
-                        event_data["recurrence_rule"]
-                        if caller_supplied_rule
-                        else _rrule_to_string(component.get("rrule"))
-                    )
-                    if rrule_str:
-                        end_date = event_data.get("recurrence_end_date", "")
-                        if end_date:
-                            dtstart = component.get("dtstart")
-                            rrule_str = _rrule_with_until(
-                                rrule_str,
-                                end_date,
-                                _until_anchor(
-                                    dtstart.dt if dtstart else None,
-                                    event_data.get("start_datetime"),
-                                ),
-                                replace=not caller_supplied_rule,
-                            )
-                        component["RRULE"] = vRecur.from_ical(rrule_str)
-                    elif "RRULE" in component:
-                        if event_data.get("recurrence_end_date"):
-                            logger.warning(
-                                "recurrence_rule was cleared in the same update "
-                                "that set recurrence_end_date, so the series is "
-                                "removed and the end date has nothing to bound"
-                            )
-                        del component["RRULE"]
-                    elif event_data.get("recurrence_end_date"):
-                        # No stored rule and none supplied: there is nothing for
-                        # the end date to bound, and inventing a series from an
-                        # end date alone would be a guess.
-                        logger.warning(
-                            "recurrence_end_date was given for an event with no "
-                            "recurrence rule, so it has no effect; pass "
-                            "recurrence_rule as well to make the event recur"
-                        )
+        # Handle dates
+        used_timezones = self._apply_date_updates(component, event_data)
 
-                # Update timestamps
-                now = dt.datetime.now(dt.UTC)
-                component["LAST-MODIFIED"] = vDDDTypes(now)
-                component["DTSTAMP"] = vDDDTypes(now)
+        # Handle recurrence. This must run *after* _apply_date_updates: UNTIL's
+        # value type follows DTSTART, so an update that flips all_day and sets
+        # recurrence_end_date in one call has to see the DTSTART being written,
+        # not the one being replaced.
+        _apply_recurrence_update(
+            component, event_data, event_data.get("start_datetime"), "event"
+        )
 
-                # Ensure VTIMEZONE definitions exist for any TZID we just attached.
-                existing_tzids = {
-                    str(sub.get("TZID", ""))
-                    for sub in cal.subcomponents
-                    if sub.name == "VTIMEZONE"
-                }
-                for zi in used_timezones:
-                    if str(zi) not in existing_tzids:
-                        cal.add_component(Timezone.from_tzinfo(zi))
+        # Update timestamps
+        now = dt.datetime.now(dt.UTC)
+        component["LAST-MODIFIED"] = vDDDTypes(now)
+        component["DTSTAMP"] = vDDDTypes(now)
 
-                break
+        # Ensure VTIMEZONE definitions exist for any TZID we just attached.
+        existing_tzids = {
+            str(sub.get("TZID", ""))
+            for sub in cal.subcomponents
+            if sub.name == "VTIMEZONE"
+        }
+        for zi in used_timezones:
+            if str(zi) not in existing_tzids:
+                cal.add_component(Timezone.from_tzinfo(zi))
 
+    # ============= Helper Methods - Single occurrences =============
+
+    @staticmethod
+    def _find_override(cal: Any, key: tuple[str, Any]) -> Any | None:
+        """Return the override VEVENT whose RECURRENCE-ID matches ``key``."""
+        for component in cal.walk("VEVENT"):
+            rid = component.get("recurrence-id")
+            if rid is not None and _occurrence_key(rid.dt) == key:
+                return component
+        return None
+
+    @staticmethod
+    def _series_has_occurrence(cal: Any, master: Any, rid: Any) -> bool:
+        """Whether the series rule (minus its EXDATEs) produces an occurrence at ``rid``.
+
+        Only the master is expanded, so a cancelled occurrence (EXDATE) or one
+        that the rule never produced is reported as absent. That is what keeps a
+        mistyped ``recurrence_id`` from writing a stray EXDATE or an orphan
+        override.
+        """
+        series = Calendar()
+        for sub in cal.subcomponents:
+            if sub.name == "VTIMEZONE":
+                series.add_component(sub)
+        series.add_component(master)
+        step = (
+            dt.timedelta(seconds=1)
+            if isinstance(rid, dt.datetime)
+            else dt.timedelta(days=1)
+        )
+        key = _occurrence_key(rid)
+        try:
+            occurrences = recurring_ical_events.of(series).between(rid, rid + step)
+        except Exception:
+            logger.warning(
+                "Could not expand the series to check occurrence %s", rid, exc_info=True
+            )
+            return False
+        return any(_occurrence_key(occ["DTSTART"].dt) == key for occ in occurrences)
+
+    def _occurrence_target(
+        self, cal: Any, recurrence_id: str
+    ) -> tuple[Any, Any, Any | None]:
+        """Resolve ``recurrence_id`` to (master, parsed id, existing override).
+
+        Raises:
+            ValueError: If the event does not repeat, or no occurrence of the
+                series starts at ``recurrence_id``.
+        """
+        master = _select_master_vevent(cal)
+        if master is None or "recurrence-id" in master:
+            raise ValueError(
+                "The stored object holds no series to take an occurrence from"
+            )
+        if "rrule" not in master and "rdate" not in master:
+            raise ValueError(
+                "This event does not repeat; update or delete it without recurrence_id"
+            )
+        rid = _parse_recurrence_id(recurrence_id, master["DTSTART"].dt)
+        override = self._find_override(cal, _occurrence_key(rid))
+        if override is None and not self._series_has_occurrence(cal, master, rid):
+            raise ValueError(
+                f"No occurrence of this series starts at {recurrence_id}. Pass the "
+                "occurrence's original start, as nc_calendar_list_events reports it "
+                "in recurrence_id; an occurrence that was already cancelled cannot "
+                "be changed."
+            )
+        return master, rid, override
+
+    @staticmethod
+    def _new_override(master: Any, rid: Any) -> Any:
+        """Build an override for occurrence ``rid`` that starts as a copy of it.
+
+        Everything the master carries (summary, location, attendees, alarms,
+        custom properties) is kept, so an occurrence update changes only what
+        the caller passes. The series fields are dropped: an override is one
+        instance, not a rule.
+        """
+        override = copy.deepcopy(master)
+        for prop in ("RRULE", "RDATE", "EXDATE", "DTSTART", "DTEND", "DURATION"):
+            if prop in override:
+                del override[prop]
+        start = master["DTSTART"].dt
+        override.add("dtstart", rid)
+        if "DTEND" in master:
+            end = master["DTEND"].dt
+            new_end = rid + (end - start)
+            if isinstance(end, dt.datetime) and end.tzinfo is not None:
+                new_end = new_end.astimezone(end.tzinfo)
+            override.add("dtend", new_end)
+        elif "DURATION" in master:
+            override.add("duration", master["DURATION"].dt)
+        override.add("recurrence-id", rid)
+        return override
+
+    def _exclude_occurrence(self, raw_ical: str, recurrence_id: str) -> str:
+        """Cancel one occurrence: EXDATE on the master, and drop its override.
+
+        Raises:
+            ValueError: See :meth:`_occurrence_target`.
+        """
+        cal = Calendar.from_ical(raw_ical)
+        master, rid, override = self._occurrence_target(cal, recurrence_id)
+        if override is not None:
+            cal.subcomponents.remove(override)
+        # EXDATE takes the master DTSTART's value type and zone, which rid
+        # already has (_parse_recurrence_id).
+        master.add("exdate", rid)
+        now = dt.datetime.now(dt.UTC)
+        master["LAST-MODIFIED"] = vDDDTypes(now)
+        master["DTSTAMP"] = vDDDTypes(now)
+        return cal.to_ical().decode("utf-8")
+
+    def _override_occurrence(
+        self,
+        raw_ical: str,
+        recurrence_id: str,
+        event_data: dict[str, Any],
+        organizer: vCalAddress | None = None,
+    ) -> str:
+        """Change one occurrence by writing (or editing) its override VEVENT.
+
+        Raises:
+            ValueError: If ``event_data`` carries series-only fields, or see
+                :meth:`_occurrence_target`.
+        """
+        series_fields = [f for f in _SERIES_ONLY_FIELDS if f in event_data]
+        if series_fields:
+            raise ValueError(
+                f"{', '.join(series_fields)} describe the whole series, not one "
+                "occurrence; update the series without recurrence_id"
+            )
+        cal = Calendar.from_ical(raw_ical)
+        master, rid, override = self._occurrence_target(cal, recurrence_id)
+        if override is None:
+            override = self._new_override(master, rid)
+            cal.add_component(override)
+        self._merge_into_vevent(cal, override, event_data, organizer=organizer)
         return cal.to_ical().decode("utf-8")
 
     # ============= Helper Methods - Todo iCalendar =============
@@ -2704,6 +3232,10 @@ class CalendarClient:
         todo.add("uid", todo_uid)
         todo.add("summary", todo_data.get("summary", ""))
         todo.add("description", todo_data.get("description", ""))
+        if todo_data.get("parent_uid"):
+            related = vText(todo_data["parent_uid"])
+            related.params["RELTYPE"] = "PARENT"
+            todo.add("related-to", related)
 
         # Status
         status = todo_data.get("status", "NEEDS-ACTION").upper()
@@ -2728,11 +3260,27 @@ class CalendarClient:
         if due:
             todo.add("due", vDDDTypes(self._parse_todo_date(due, date_only=date_only)))
 
-        if dtstart:
-            todo.add(
-                "dtstart",
-                vDDDTypes(self._parse_todo_date(dtstart, date_only=date_only)),
-            )
+        dtstart_value = (
+            self._parse_todo_date(dtstart, date_only=date_only) if dtstart else None
+        )
+        if dtstart_value is not None:
+            todo.add("dtstart", vDDDTypes(dtstart_value))
+
+        # Recurrence. RFC 5545 §3.8.2.4 requires DTSTART on any component with
+        # an RRULE, and the read side anchors the expansion there; a rule
+        # without one would be stored but never resolve to an occurrence.
+        recurrence_rule = todo_data.get("recurrence_rule", "")
+        if recurrence_rule:
+            if dtstart_value is None:
+                raise ValueError(_TODO_RRULE_NEEDS_DTSTART)
+            recurrence_end_date = todo_data.get("recurrence_end_date", "")
+            if recurrence_end_date:
+                recurrence_rule = _rrule_with_until(
+                    recurrence_rule,
+                    recurrence_end_date,
+                    _until_anchor(dtstart_value, dtstart),
+                )
+            todo.add("rrule", vRecur.from_ical(recurrence_rule))
 
         # Completed timestamp
         completed = todo_data.get("completed", "")
@@ -2869,6 +3417,11 @@ class CalendarClient:
                 "priority": int(component.get("priority", 0)),
                 "percent_complete": int(component.get("percent-complete", 0)),
             }
+            related_values = component.get("related-to")
+            for related in _as_list(related_values):
+                if str(related.params.get("RELTYPE", "PARENT")).upper() == "PARENT":
+                    todo_data["parent_uid"] = str(related)
+                    break
 
             # Handle due date
             due = component.get("due")
@@ -2935,6 +3488,23 @@ class CalendarClient:
                     component["SUMMARY"] = todo_data["summary"]
                 if "description" in todo_data:
                     component["DESCRIPTION"] = todo_data["description"]
+                if "parent_uid" in todo_data:
+                    existing_relations = component.get("RELATED-TO")
+                    relations = _as_list(existing_relations)
+                    retained = [
+                        relation
+                        for relation in relations
+                        if str(relation.params.get("RELTYPE", "PARENT")).upper()
+                        != "PARENT"
+                    ]
+                    if relations:
+                        del component["RELATED-TO"]
+                    for relation in retained:
+                        component.add("RELATED-TO", relation)
+                    if todo_data["parent_uid"]:
+                        related = vText(todo_data["parent_uid"])
+                        related.params["RELTYPE"] = "PARENT"
+                        component.add("related-to", related)
                 if "status" in todo_data:
                     status_value = todo_data["status"].upper()
                     component["STATUS"] = status_value
@@ -2949,6 +3519,14 @@ class CalendarClient:
                 # Due / start dates, paired the same way as
                 # _create_ical_todo — except a side that isn't being
                 # updated votes with the value type already stored.
+                # An explicit empty string clears the property. Without
+                # this, "" was dropped by the truthiness filter below and
+                # a stored DUE/DTSTART could never be removed.
+                for prop in ("due", "dtstart"):
+                    if todo_data.get(prop) == "":
+                        component.pop(prop.upper(), None)
+                        logger.debug("Removed %s", prop.upper())
+
                 supplied = {
                     prop: todo_data[prop]
                     for prop in ("due", "dtstart")
@@ -2988,6 +3566,19 @@ class CalendarClient:
                     parsed = self._parse_todo_date(value, date_only=date_only)
                     component[prop.upper()] = vDDDTypes(parsed)
                     logger.debug("Set %s to %s", prop.upper(), parsed)
+
+                # Recurrence, after the dates so UNTIL follows the new DTSTART.
+                _apply_recurrence_update(
+                    component, todo_data, todo_data.get("dtstart"), "todo"
+                )
+                if todo_data.get("dtstart") == "" and "RRULE" in component:
+                    raise ValueError(_TODO_CLEAR_DTSTART_OF_RECURRING)
+                if (
+                    todo_data.get("recurrence_rule")
+                    and "RRULE" in component
+                    and "DTSTART" not in component
+                ):
+                    raise ValueError(_TODO_RRULE_NEEDS_DTSTART)
 
                 # Handle completed date
                 if "completed" in todo_data:

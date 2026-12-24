@@ -1,28 +1,59 @@
-FROM docker.io/library/python:3.14-slim-trixie@sha256:9aaa474097d094040649f2162a627c0049b408f52138d980916788d80f04802f
+FROM docker.io/library/python:3.14-slim-trixie@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0
 
-COPY --from=ghcr.io/astral-sh/uv:0.13.9@sha256:d3b601f0c7b118bc1753febf7c41cc80981df678445e0254284eecf84db79a7d /uv /uvx /bin/
+COPY --from=ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f /uv /uvx /bin/
 
 # Install dependencies
 # 1. curl (required for container healthcheck probes)
 # 2. git (required for caldav dependency from git)
 # 3. sqlite for development with token db
-RUN apt update && apt install --no-install-recommends --no-install-suggests -y \
+#
+# `apt-get upgrade` picks up Debian security fixes published after the pinned
+# base digest was built; the image scan (.github/workflows/image-scan.yml)
+# fails on any fixable High/Critical, and those land well before a new digest.
+#
+# The base image's pip is removed: nothing runs it (the app lives in
+# /opt/venv, managed by uv), and its vendored urllib3/msgpack/setuptools copies
+# lag upstream and show up as High CVEs in the scan.
+#
+# The base image ships its standard library uncompiled, so compile it here; see
+# UV_COMPILE_BYTECODE below for why.
+RUN apt-get update && apt-get upgrade -y \
+ && apt-get install --no-install-recommends --no-install-suggests -y \
     curl \
     git \
+    sqlite3 \
     tesseract-ocr \
-    sqlite3 && apt clean
+ && apt-get clean && rm -rf /var/lib/apt/lists/* \
+ && rm -rf /usr/local/bin/pip* /usr/local/lib/python3.*/site-packages/pip \
+    /usr/local/lib/python3.*/site-packages/pip-*.dist-info \
+    /usr/local/lib/python3.*/ensurepip/_bundled \
+ && python -m compileall -q /usr/local/lib/python3.*
 
 # Build in /src, run in /app, keep the venv in /opt/venv. The three have
 # different lifetimes: /opt/venv is immutable code, /app is mutable runtime
 # state (settings.toml, data/), /src is build-only. UV_PROJECT_ENVIRONMENT is
 # what stops uv defaulting the environment to <project>/.venv.
 ENV UV_PROJECT_ENVIRONMENT=/opt/venv
+# The runtime user cannot write bytecode caches into these root-owned paths, so
+# without this every new process, each PDF worker included, recompiles all it
+# imports.
+ENV UV_COMPILE_BYTECODE=1
 WORKDIR /src
 
 COPY pyproject.toml uv.lock README.md .
-# uv resolves the workspace from every member's pyproject.toml, so the
-# nextcloud-client member's metadata is needed before the dependency layer.
+# uv resolves the workspace from every member's pyproject.toml, so each
+# member's metadata is needed before the dependency layer.
 COPY packages/nextcloud-client/pyproject.toml packages/nextcloud-client/
+# One line per plugins/<name>: a member missing here fails `uv sync --locked`.
+COPY plugins/example/pyproject.toml plugins/example/
+COPY plugins/sar/pyproject.toml plugins/sar/
+
+# In-repo plugins to install (ADR-044 §6), space-separated names of
+# plugins/<name>, each its `plugin-<name>` dependency group: e.g.
+# --build-arg PLUGINS="example". Empty, the default, is core only. An unknown
+# name fails the build (uv: group not found). Plugins from other repositories
+# build FROM this image instead (docs/installation.md).
+ARG PLUGINS=""
 
 # --no-build: every third-party dependency must arrive as a wheel, so no
 # dependency's setup.py executes at image-build time (docker:S8541). The
@@ -30,15 +61,18 @@ COPY packages/nextcloud-client/pyproject.toml packages/nextcloud-client/
 # is uv_build, which runs inside uv, and --no-build only forbids *editable*
 # installs of them, so --no-editable keeps both syncs under the flag.
 RUN uv sync --locked --no-dev --no-install-workspace --no-build --no-cache \
-    --extra semantic --extra postgres --extra observability
+    --extra semantic --extra postgres --extra observability \
+    $(for p in $PLUGINS; do printf -- '--group plugin-%s ' "$p"; done)
 
 # Explicit sources rather than `COPY . .` (docker:S6470); .dockerignore is an
 # allowlist of the same paths.
 COPY nextcloud_mcp_server/ nextcloud_mcp_server/
 COPY packages/ packages/
+COPY plugins/ plugins/
 
 RUN uv sync --locked --no-dev --no-editable --no-build --no-cache \
-    --extra semantic --extra postgres --extra observability
+    --extra semantic --extra postgres --extra observability \
+    $(for p in $PLUGINS; do printf -- '--group plugin-%s ' "$p"; done)
 
 ENV PYTHONUNBUFFERED=1
 # Dump a Python + C-level traceback to stderr on a fatal native fault

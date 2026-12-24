@@ -65,9 +65,10 @@ class TestInstrumentToolDecorator:
         # Check span attributes
         attributes = call_args[1]["attributes"]
         assert attributes["mcp.tool.name"] == "example_tool"
-        assert "query" in attributes["mcp.tool.args"]
-        assert "test query" in attributes["mcp.tool.args"]
-        assert "limit" in attributes["mcp.tool.args"]
+        # A query is name-like (C6): rendered by length only, quoted.
+        assert "'query': '<10 chars>'" in attributes["mcp.tool.args"]
+        assert "test query" not in attributes["mcp.tool.args"]
+        assert "'limit': 5" in attributes["mcp.tool.args"]
 
         # Verify record_exception parameter
         assert call_args[1]["record_exception"] is True
@@ -112,23 +113,23 @@ class TestInstrumentToolDecorator:
         # The injected context is dropped entirely, not redacted
         assert "ctx" not in tool_args
 
-        # Check that non-sensitive field IS included
-        assert "query" in tool_args
-        assert "test" in tool_args
+        # The non-sensitive field is kept, by length only (C6: query is name-like)
+        assert "'query': '<4 chars>'" in tool_args
 
     async def test_decorator_limits_argument_string_length(
         self, mock_tracer, mock_metrics
     ):
         """One huge argument is capped so it cannot hide the others."""
 
+        # A key that is neither name-like, body-like nor secret keeps its
+        # repr, capped per value (name-like keys are length-only under C6).
         @instrument_tool
-        async def example_tool(query: str, limit: int):
+        async def example_tool(category: str, limit: int):
             return {"results": []}
 
-        # Create a very long query string
-        long_query = "x" * 1000
+        long_value = "x" * 1000
 
-        await example_tool(query=long_query, limit=5)
+        await example_tool(category=long_value, limit=5)
 
         # Verify arguments were truncated
         mock_tracer.assert_called_once()

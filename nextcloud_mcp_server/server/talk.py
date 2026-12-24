@@ -191,6 +191,12 @@ def configure_talk_tools(mcp: MCPServer) -> None:
         Does not move the user's read marker. Call
         ``talk_mark_as_read`` separately if desired.
 
+        Each message carries ``reactions`` (the number of reactions per
+        emoji) and, when the user reacted, ``reactionsSelf`` (their emoji).
+        A reply carries ``parent``, the message it answers, or only its
+        ``id`` with ``deleted`` set to true when that message was deleted or
+        is hidden from the user.
+
         Args:
             token: Conversation token.
             limit: Max messages per page. Valid range is 1-200 (spreed

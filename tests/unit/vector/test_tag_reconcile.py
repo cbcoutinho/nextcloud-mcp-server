@@ -10,6 +10,8 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from nextcloud_mcp_server.config import Settings
+from nextcloud_mcp_server.server.tag_exclusion import FileAccessPolicy
+from nextcloud_mcp_server.vector import processor
 from nextcloud_mcp_server.vector.processor import _reconcile_tag_event
 from nextcloud_mcp_server.vector.scanner import DocumentTask
 
@@ -123,3 +125,70 @@ async def test_reconcile_treats_absent_size_as_unknown():
     await _reconcile_tag_event(task, nc_client)
 
     assert task.size_bytes is None, "unknown size falls back to the post-download guard"
+
+
+# --- EXCLUDED_TAGS / ALLOWED_TAGS ------------------------------------------------
+
+
+@pytest.fixture
+def tag_policy(mocker):
+    """Set the policy the reconcile resolves."""
+
+    def _set(**kwargs) -> None:
+        mocker.patch(
+            "nextcloud_mcp_server.vector.scanner.get_excluded_file_paths",
+            AsyncMock(return_value=set()),
+        )
+        mocker.patch(
+            "nextcloud_mcp_server.vector.scanner.file_access_policy",
+            AsyncMock(return_value=FileAccessPolicy(**kwargs)),
+        )
+
+    return _set
+
+
+def _tagged_client(path: str) -> MagicMock:
+    nc_client = MagicMock()
+    nc_client.find_files_by_tag = AsyncMock(
+        return_value=[{"id": "478087", "path": path, "etag": "e"}]
+    )
+    return nc_client
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("policy", "path", "operation"),
+    [
+        ({"excluded": {"Projects/hr"}}, "/Projects/hr/pay.pdf", "delete"),
+        ({"excluded": {"Projects/hr"}}, "/Projects/plan.pdf", "index"),
+        ({"excluded": set(), "allowed": {"ai"}}, "/Projects/plan.pdf", "delete"),
+        ({"excluded": set(), "allowed": {"ai"}}, "/ai/plan.pdf", "index"),
+    ],
+)
+async def test_reconcile_applies_the_tag_policy(tag_policy, policy, path, operation):
+    """The scanner drops a denied file, so a webhook must not index it either."""
+    tag_policy(**policy)
+    task = _tag_task()
+
+    await _reconcile_tag_event(task, _tagged_client(path))
+
+    assert task.operation == operation
+    assert task.file_path == (path if operation == "index" else None)
+
+
+@pytest.mark.unit
+async def test_failed_allowlist_lookup_neither_indexes_nor_deletes(tag_policy, mocker):
+    tag_policy(excluded=set(), deny_all=True)
+    mocker.patch.object(processor, "get_qdrant_client", AsyncMock())
+    index = mocker.patch.object(processor, "_index_document", AsyncMock())
+    release = mocker.patch.object(processor, "release_document_for_user", AsyncMock())
+    dropped = mocker.patch.object(processor, "record_ingest_dropped")
+    unplace = mocker.patch.object(processor, "delete_placeholder_point", AsyncMock())
+
+    await processor.process_document(_tag_task(), _tagged_client("/ai/plan.pdf"))
+
+    index.assert_not_awaited()
+    release.assert_not_awaited()
+    dropped.assert_called_once_with("tag_policy_unavailable")
+    # A fresh placeholder left behind would make the next scans skip the file.
+    unplace.assert_awaited_once_with("478087", "file", "alice")

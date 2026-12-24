@@ -1,7 +1,91 @@
 # Contributing to Nextcloud MCP Server
 
 Thank you for your interest in contributing! This project is licensed under
-AGPL-3.0 and welcomes contributions from the community.
+AGPL-3.0 and welcomes contributions from the community: bug reports,
+documentation, fixes and new features.
+
+## How contributions work
+
+> **Security vulnerabilities are the exception.** Don't open a public issue
+> or pull request for them, including a fix. Report them privately as
+> described in [SECURITY.md](./SECURITY.md), through
+> [GitHub private vulnerability reporting](https://github.com/cbcoutinho/nextcloud-mcp-server/security/advisories/new)
+> or by email. The fix is then developed in the private advisory.
+
+1. **Start with an issue for anything non-trivial.** A typo or an obvious
+   one-line fix can go straight to a pull request. For a bug fix, a new tool
+   or a behaviour change, open or find an issue first so we can agree on the
+   approach before you put time into it.
+2. **Link the pull request from the issue.** Put `Fixes #<issue>` in the PR
+   description *and* leave a short comment on the issue pointing at your PR.
+   The maintainer sometimes picks up an issue directly, and that comment is
+   what stops two people from fixing the same thing.
+3. **Keep pull requests reviewable.** Smaller PRs get reviewed faster. If a
+   change has independent parts, such as a refactor, the fix that needs it,
+   and the new feature on top, split them into separate PRs, or at least
+   separate commits. We may ask you to split a very large PR. That is a
+   review request, not a hard rule.
+4. **Make the checks pass.** CI runs lint (`ruff`), type checks (`ty`), the
+   unit, integration and contract test suites, and a SonarCloud quality gate.
+   Before pushing, run at least:
+
+   ```bash
+   uv run ruff check && uv run ruff format --check
+   uv run ty check -- nextcloud_mcp_server packages/nextcloud-client/src
+   uv run pytest -m unit -q <tests related to your change>
+   ```
+
+   Read [docs/testing.md](docs/testing.md) to decide which test tier a new
+   test belongs in. A new or changed MCP tool or HTTP endpoint needs tests
+   that cover it. [CLAUDE.md](CLAUDE.md) lists the project's coding
+   conventions (async patterns, response models, tool annotations). It is
+   written for AI coding agents but works just as well for people.
+5. **Review.** The maintainer ([@cbcoutinho](https://github.com/cbcoutinho))
+   reviews every pull request. For branches in this repository an automated
+   Claude review also runs. Pull requests from forks are reviewed by a person
+   only. Expect questions and change requests. That is normal and not a
+   rejection.
+6. **Merge and release.** PRs are merged with a merge commit, so your
+   individual commits land on `master` as written. Use
+   [conventional commit](#commit-message-format) messages, because they drive
+   the version bump and the changelog. Releases are cut from `master`
+   regularly.
+
+## AI-assisted contributions
+
+**AI-assisted contributions are welcome**, whether you used an assistant for
+a few lines or had an agent write most of the change. The maintainer builds
+much of this project with AI tools as well. What we ask is the same thing we
+ask of any contribution: that a person stands behind it.
+
+- **You are the author and you are responsible.** Read and understand every
+  line you submit, and be ready to explain and change it during review.
+  "The AI wrote it" does not answer a review question.
+- **Test it for real.** Run the tests, and where you can, exercise the change
+  against a real Nextcloud: say in the PR what you tried and on which
+  versions. A tested, AI-assisted fix is far more useful than an untested
+  hand-written one.
+- **Say so in the PR description.** A line such as *"Written with Claude
+  Code; I directed the change and tested it on Nextcloud 35"* is enough. A
+  `Co-Authored-By:` or `Assisted-by:` commit trailer is also fine. This is not
+  a mark against the PR. It tells the reviewer where to look harder.
+- **No unreviewed bulk output.** Don't open PRs straight from an agent you
+  haven't checked, mass "cleanup" PRs nobody asked for, or issue and review
+  replies an AI wrote that you haven't read. We will close those.
+- **Watch for copied code.** If the tool reproduced recognisable code from
+  another project, find where it came from and say so in the PR, along with
+  its license (see the CLA, §5(c) and §8). If you can't establish the source,
+  don't submit that part.
+- **Keep secrets and personal data out of prompts and PRs.** Don't paste
+  tokens, passwords or other people's data into an AI tool, or into the PR.
+
+### AI and the CLA
+
+The [CLA](./CLA.md) asks that each contribution is "Your original creation".
+For an AI-assisted contribution, that holds when you directed the work,
+reviewed the result and chose to submit it, and you have the right to submit
+it under your AI tool's terms. You sign the CLA for the contribution as a
+whole, AI-assisted parts included. Section 5(b) of the CLA spells this out.
 
 ## Contributor License Agreement (CLA)
 

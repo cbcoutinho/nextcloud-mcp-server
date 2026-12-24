@@ -19,7 +19,7 @@ from nextcloud_mcp_server.utils.parsing import parse_bool, split_csv
 
 logger = logging.getLogger(__name__)
 
-# Below this, the PDF parse worker's imports barely fit under RLIMIT_AS (#1635).
+# Below this, the PDF parse worker has little room for the parse itself (#1635).
 _PARSE_MEM_LIMIT_WARN_MB = 1024
 
 # Sentinel for "key not in dynaconf at all" vs "explicitly set to None".
@@ -34,6 +34,67 @@ _UNSET = object()
 GATEWAY_MODEL_NAMESPACES = frozenset(
     {"local", "openrouter", "mistral", "bedrock", "vllm"}
 )
+
+# Languages BM25_LANGUAGES accepts, mapped to the Unicode script their words are
+# written in (the first word of ``unicodedata.name`` for a letter). This is
+# FastEmbed's ``Bm25`` supported-language list, kept here so config validation
+# does not import fastembed (tests/unit/test_core_import_boundary.py); a unit
+# test keeps the two in sync. The script decides which stemmer a word gets
+# when several languages are configured (providers/bm25.py).
+BM25_LANGUAGE_SCRIPTS: dict[str, str] = {
+    "arabic": "ARABIC",
+    "danish": "LATIN",
+    "dutch": "LATIN",
+    "english": "LATIN",
+    "finnish": "LATIN",
+    "french": "LATIN",
+    "german": "LATIN",
+    "greek": "GREEK",
+    "hungarian": "LATIN",
+    "italian": "LATIN",
+    "norwegian": "LATIN",
+    "portuguese": "LATIN",
+    "romanian": "LATIN",
+    "russian": "CYRILLIC",
+    "spanish": "LATIN",
+    "swedish": "LATIN",
+    "tamil": "TAMIL",
+    "turkish": "LATIN",
+}
+
+
+def parse_bm25_languages(raw: str | None) -> tuple[str, ...]:
+    """Parse BM25_LANGUAGES into a sorted, de-duplicated tuple of languages.
+
+    Raises ``ValueError`` for an empty value, an unsupported language, or two
+    languages written in the same script. Each word is stemmed by the language
+    of its script, so a second language in one script could never apply.
+    """
+    languages = tuple(sorted({lang.lower() for lang in split_csv(raw)}))
+    if not languages:
+        raise ValueError("BM25_LANGUAGES must name at least one language")
+    unknown = [lang for lang in languages if lang not in BM25_LANGUAGE_SCRIPTS]
+    if unknown:
+        raise ValueError(
+            f"BM25_LANGUAGES: unsupported language(s) {', '.join(unknown)}; "
+            f"supported: {', '.join(BM25_LANGUAGE_SCRIPTS)}"
+        )
+    by_script: dict[str, list[str]] = {}
+    for lang in languages:
+        by_script.setdefault(BM25_LANGUAGE_SCRIPTS[lang], []).append(lang)
+    clashes = [
+        f"{', '.join(langs)} ({script.lower()})"
+        for script, langs in by_script.items()
+        if len(langs) > 1
+    ]
+    if clashes:
+        raise ValueError(
+            "BM25_LANGUAGES: configure at most one language per script, because "
+            "a word's script decides which stemmer it gets. Conflicting: "
+            + "; ".join(clashes)
+        )
+    return languages
+
 
 # Built-in defaults — declared in Python so env vars work without any settings
 # file being present (e.g., `uvx` / `pip install` deployments). Mirrors the
@@ -77,7 +138,6 @@ _DEFAULTS: dict[str, Any] = {
     "oidc_issuer": None,
     "jwks_uri": None,
     "introspection_uri": None,
-    "userinfo_uri": None,
     "oidc_resource_server_id": None,
     # M2M / DCR / management — these MUST be declared here (lowercase) so dynaconf
     # reads the matching UPPERCASE env var; with ignore_unknown_envvars=True an
@@ -147,6 +207,9 @@ _DEFAULTS: dict[str, Any] = {
     "vector_sync_fast_concurrency": None,
     "vector_sync_structured_concurrency": None,
     "vector_sync_queue_max_size": 10000,
+    # Trailing-edge window that coalesces a burst of webhook saves to one
+    # Collectives page into one task; 0 disables (see vector/webhook_coalescer.py).
+    "vector_sync_webhook_coalesce_seconds": 5.0,
     "vector_sync_metrics_refresh_interval": 20,
     "vector_density_snapshot_enabled": True,
     "vector_density_snapshot_interval": 300,
@@ -198,6 +261,8 @@ _DEFAULTS: dict[str, Any] = {
     "qdrant_location": None,
     "qdrant_api_key": None,
     "qdrant_collection": "nextcloud_content",
+    # BM25 stemming/stopword languages, comma-separated (parse_bm25_languages).
+    "bm25_languages": "english",
     # Ollama
     "ollama_base_url": None,
     "ollama_embedding_model": "nomic-embed-text",
@@ -224,6 +289,15 @@ _DEFAULTS: dict[str, Any] = {
     # the model's full width). Provider-agnostic: only one provider is active
     # at a time, so a single knob covers openai/ollama/gateway.
     "embedding_dimensions": None,
+    # Image embeddings (ADR-042). Provider-agnostic: the image model is served
+    # by the same provider as text. Unset model = image embeddings off.
+    "image_embedding_model": None,
+    "image_embedding_dimensions": None,
+    # Image files larger than this are skipped, not embedded (ADR-042 §5).
+    "image_embedding_max_source_bytes": 50 * 1024 * 1024,
+    # Score floor for the image prefetch (ADR-042 §6). Required: no validated
+    # per-model defaults ship yet, and without a floor image search stays off.
+    "image_search_score_threshold": None,
     # Simple (fallback) embedding dimension
     "simple_embedding_dimension": 384,
     # Document chunking
@@ -315,32 +389,12 @@ _DEFAULTS: dict[str, Any] = {
     # else it serves, is its business. Raise it if yours has headroom — a CPU
     # cross-encoder almost certainly does not.
     "search_rerank_max_concurrency": 1,
-    # --- SAR export redaction (ADR-040) -------------------------------------
-    # Names are detected by the embedding gateway's ``POST /v1/ner``, so SAR
-    # export is available only with EMBEDDING_GATEWAY_URL set.
-    # NER model, addressed the gateway way (``<provider>/<model>``).
-    # Subject access request cases and redacted export (ADR-040). Off by
-    # default: a deployment opts in, since only some need it. Also requires
-    # vector sync and EMBEDDING_GATEWAY_URL (for name detection).
-    "sar_enabled": False,
     # TEXT index (with phrase matching) on chunk text, for algorithm="exact"
     # searches: every document containing a phrase. Built in the background on
     # startup; it costs disk and RAM roughly proportional to the indexed text.
     # Off: exact searches still work by scanning, slower, except on Qdrant in
     # strict mode, which refuses a filter on an unindexed field.
     "exact_match_index_enabled": True,
-    "ner_model": "local/urchade/gliner_multi_pii-v1",
-    # Per-request budget. Export runs in the background, so this only needs to
-    # cover one batch on the slowest backend (CPU GLiNER: ~570 chars/s).
-    "ner_timeout_seconds": 120.0,
-    # Texts (of up to 2,000 chars) per /v1/ner request. Small for CPU GLiNER,
-    # which must finish a batch inside the gateway's own upstream timeout; raise
-    # it (e.g. 32) on a GPU backend.
-    "ner_batch_size": 8,
-    # Minimum model confidence for a span to count as a person. Lower raises
-    # recall at the cost of over-redaction, which is the safe direction for a
-    # disclosure; 0.5 is GLiNER's customary operating point.
-    "ner_threshold": 0.5,
     # Chunking config generation. Bump whenever chunker behaviour changes (size,
     # overlap, page-aware, page-pack, split strategy) so the pricing model's
     # density reference can't silently go stale. Pinned in stripe-catalog.tf.
@@ -366,6 +420,12 @@ _DEFAULTS: dict[str, Any] = {
     # timing out or exhausting memory rather than failing predictably. 0
     # disables the guard.
     "webdav_write_max_mb": 50.0,
+    # Whole-file cap (MB) on a nc://Files/{file_id}/{etag} resource read, the
+    # original bytes that nc_webdav_download_file links to. The read holds the
+    # whole file in server memory, then about 4/3 of it again as base64 in one
+    # JSON response, so this bounds memory per concurrent read. Conservative
+    # until host limits on resources/read are measured (ADR-043 OQ 1 and 6).
+    "webdav_download_max_mb": 10.0,
     # Transport security (MCP SDK TransportSecuritySettings). Default False
     # preserves the behaviour hardcoded before these knobs existed: MCP 1.23+
     # auto-enables localhost-only host checking, which breaks k8s/Docker service
@@ -376,8 +436,8 @@ _DEFAULTS: dict[str, Any] = {
     # enabled. Empty means "the SDK's own defaults".
     "mcp_allowed_hosts": "",
     "mcp_allowed_origins": "",
-    # Comma-separated CORS origin allowlist. "*" preserves today's behaviour.
-    "cors_allow_origins": "*",
+    # Comma-separated CORS origin allowlist. Empty means no browser origin.
+    "cors_allow_origins": "",
     # Page ceiling for markdown reconstruction (see document_markdown_max_pages).
     "document_markdown_max_pages": 150,
     # Pages per pypdfium2 extraction window (see document_parse_page_window).
@@ -437,6 +497,10 @@ _DEFAULTS: dict[str, Any] = {
     # Seconds between batch-job polls (the procrastinate re-enqueue delay). Each
     # poll re-runs the tier; keep it well above a few seconds.
     "document_ocr_batch_poll_seconds": 120,
+    # OCR standalone PNG/JPEG/WebP images (screenshots, photos of documents) as
+    # well as scanned PDFs (#1882). Opt-in: every image becomes a paid/GPU OCR
+    # call. No effect unless DOCUMENT_OCR_ENABLED is also set.
+    "document_ocr_images": False,
     # Observability
     "metrics_enabled": True,
     "metrics_port": 9090,
@@ -541,6 +605,14 @@ _DEFAULTS: dict[str, Any] = {
     # Nextcloud system tag names. Files/folders carrying any of these tags
     # are hidden from WebDAV MCP tools. Empty = feature off.
     "excluded_tags": "",
+    # Tag-based allowlist (GH #2051): comma-separated system tag names. When
+    # set, the file tools only show files carrying one of these tags (directly
+    # or through an ancestor folder), failing closed. Empty = feature off.
+    "allowed_tags": "",
+    # Operator-level tool removal: comma-separated MCP tool names (or a TOML
+    # list) unregistered at startup on both transports. Empty = feature off.
+    # See server/disabled_tools.py.
+    "mcp_disabled_tools": "",
     # MCP decomposition hook points (design §10). Every default reproduces
     # the current monolithic behavior; self-hosters who set none are
     # unaffected. See docs/architecture/mcp-decomposition.md (sibling repo).
@@ -745,6 +817,7 @@ _dynaconf = Dynaconf(
             },
         ),
         Validator("VECTOR_SYNC_QUEUE_MAX_SIZE", gte=1),
+        Validator("VECTOR_SYNC_WEBHOOK_COALESCE_SECONDS", gte=0),
         Validator("VECTOR_SYNC_METRICS_REFRESH_INTERVAL", gte=1),
         Validator("VECTOR_DENSITY_SNAPSHOT_INTERVAL", gte=1),
         Validator("VECTOR_DENSITY_SNAPSHOT_MAX_DOCUMENTS", gte=1),
@@ -774,6 +847,9 @@ _dynaconf = Dynaconf(
         Validator("DOCUMENT_MARKDOWN_MAX_PAGES", gte=0),
         # At least one parse must be able to run.
         Validator("DOCUMENT_PARSE_PROCESS_SLOTS", gte=1),
+        # A download link needs some room. There is no "0 disables": the read
+        # holds the whole file in memory, so an unbounded one is never safe.
+        Validator("WEBDAV_DOWNLOAD_MAX_MB", gt=0),
         # >=1: pymupdf4llm treats graphics_limit=0 as "no cap", which would
         # re-expose the OOM this guards against.
         Validator("DOCUMENT_PDF_GRAPHICS_LIMIT", gte=1),
@@ -795,6 +871,24 @@ _dynaconf = Dynaconf(
             "EMBEDDING_DIMENSIONS",
             condition=lambda v: v is None or v >= 1,
             messages={"condition": "EMBEDDING_DIMENSIONS must be >= 1 when set"},
+        ),
+        Validator(
+            "IMAGE_EMBEDDING_DIMENSIONS",
+            condition=lambda v: v is None or v >= 1,
+            messages={"condition": "IMAGE_EMBEDDING_DIMENSIONS must be >= 1 when set"},
+        ),
+        Validator(
+            "IMAGE_EMBEDDING_MAX_SOURCE_BYTES",
+            condition=lambda v: v >= 1,
+            messages={"condition": "IMAGE_EMBEDDING_MAX_SOURCE_BYTES must be >= 1"},
+        ),
+        # Cosine similarity, so a floor outside [-1, 1] is a typo, not a choice.
+        Validator(
+            "IMAGE_SEARCH_SCORE_THRESHOLD",
+            condition=lambda v: v is None or -1 <= v <= 1,
+            messages={
+                "condition": "IMAGE_SEARCH_SCORE_THRESHOLD must be within [-1, 1]"
+            },
         ),
         Validator("SEARCH_RERANK_POOL_SIZE", gte=1),
         Validator("SEARCH_RERANK_MAX_CONCURRENCY", gte=1),
@@ -832,22 +926,37 @@ _dynaconf = Dynaconf(
 def _warn_low_parse_mem_limit(mem_limit_mb: int) -> None:
     """Warn when the parse cap leaves the worker too little room (#1635).
 
-    The parse worker spends ~600 MiB of address space on imports alone (its
-    share of the app plus pymupdf4llm, which loads onnxruntime even in classic
-    mode), before any page is read. At 640 the markdown promotion failed
-    intermittently with "failed to map segment". The validator's floor of 128
-    only rejects nonsense, so this warns instead of refusing to start.
+    The parse worker spends ~250 MiB of address space on imports alone
+    (pymupdf4llm loads onnxruntime even in classic mode), before any page is
+    read. When it also imported the app (~600 MiB), markdown promotion failed
+    intermittently at 640 with "failed to map segment". The validator's floor of
+    128 only rejects nonsense, so this warns instead of refusing to start.
     """
     if mem_limit_mb < _PARSE_MEM_LIMIT_WARN_MB:
         logger.warning(
             "DOCUMENT_PARSE_MEM_LIMIT_MB=%d is below %d. The PDF parse worker "
-            "needs ~600 MiB of address space for its imports alone, so markdown "
-            "promotion is likely to fail (ImportError: failed to map segment). "
+            "needs ~250 MiB of address space for its imports alone, so markdown "
+            "promotion may fail on larger documents. "
             "The default is %d.",
             mem_limit_mb,
             _PARSE_MEM_LIMIT_WARN_MB,
             _DEFAULTS["document_parse_mem_limit_mb"],
         )
+
+
+def plugin_setting(name: str, default: Any = None) -> Any:
+    """A plugin's setting ``name`` (UPPERCASE, e.g. ``SAR_ENABLED``): the env
+    var if set, else the settings file's value (honouring the
+    ``MCP_DEPLOYMENT_MODE`` section), else ``default``.
+
+    Plugins can't declare keys in ``_DEFAULTS``, and dynaconf drops env vars it
+    doesn't know (``ignore_unknown_envvars``), so the env var is read directly.
+    An empty env var (a bare ``NAME=`` from a compose passthrough) counts as
+    unset. Env values are strings; parse them (e.g. with a pydantic model).
+    """
+    if os.environ.get(name):
+        return os.environ[name]
+    return _dynaconf.get(name, default)
 
 
 def _reload_config():
@@ -1225,7 +1334,6 @@ class Settings:
     # Token verification endpoints
     jwks_uri: str | None = None
     introspection_uri: str | None = None
-    userinfo_uri: str | None = None
 
     # Progressive Consent settings (always enabled - no flag needed)
     enable_offline_access: bool = False
@@ -1287,6 +1395,8 @@ class Settings:
     vector_sync_fast_concurrency: int | None = None
     vector_sync_structured_concurrency: int | None = None
     vector_sync_queue_max_size: int = 10000
+    # Webhook coalescing window for collective_page tasks (seconds, 0 = off).
+    vector_sync_webhook_coalesce_seconds: float = 5.0
     # Cadence for the periodic gauge publisher (vector/metrics_publisher.py):
     # outstanding-work + indexed documents/chunks. Decoupled from the consumer
     # so the gauges are correct on every deployment mode and queue backend.
@@ -1347,8 +1457,16 @@ class Settings:
             from nextcloud_mcp_server.document_processors import (  # noqa: PLC0415
                 get_registry,
             )
+            from nextcloud_mcp_server.vector.image_ingest import (  # noqa: PLC0415
+                image_mime_types,
+            )
 
-            return tuple(sorted(get_registry().supported_mime_types()))
+            # Plus the image types the image model embeds (ADR-042 §5), so a
+            # tagged image is found even when no text processor reads it. An
+            # explicit list (below) is taken as given.
+            return tuple(
+                sorted(get_registry().supported_mime_types() | image_mime_types())
+            )
         return tuple(split_csv(self.vector_sync_indexable_mime_types))
 
     # Mail tag (an IMAP keyword) restricting which messages are indexed — the
@@ -1381,6 +1499,18 @@ class Settings:
     qdrant_location: str | None = None  # Local mode: :memory: or /path/to/data
     qdrant_api_key: str | None = None
     qdrant_collection: str = "nextcloud_content"
+
+    # Languages the BM25 sparse vectors are stemmed and stopword-filtered for,
+    # comma-separated (e.g. ``russian,english``). One language per script; with
+    # several, each word is stemmed by the language of its script. Changing it
+    # changes every sparse vector, so a non-default value is folded into the
+    # auto-generated collection name (get_collection_name).
+    bm25_languages: str = "english"
+
+    @property
+    def bm25_language_list(self) -> tuple[str, ...]:
+        """BM25_LANGUAGES parsed and validated (sorted, de-duplicated)."""
+        return parse_bm25_languages(self.bm25_languages)
 
     # Ollama settings
     ollama_base_url: str | None = None
@@ -1419,6 +1549,13 @@ class Settings:
     # non-MRL model, with silent recall loss), so it is the operator's call.
     embedding_dimensions: int | None = None
 
+    # Image embeddings (ADR-042 §7). The model id is resolved on the active
+    # provider and only enabled once that provider confirms it takes images.
+    image_embedding_model: str | None = None
+    image_embedding_dimensions: int | None = None
+    image_embedding_max_source_bytes: int = 50 * 1024 * 1024
+    image_search_score_threshold: float | None = None
+
     # Simple (fallback) provider — dimension when no real provider configured
     simple_embedding_dimension: int = 384
 
@@ -1453,13 +1590,7 @@ class Settings:
     search_rerank_timeout_seconds: float = 30.0
     search_embedding_timeout_seconds: float = 10.0
     search_rerank_max_concurrency: int = 1
-    # SAR export redaction (ADR-040; see _DEFAULTS for the semantics).
-    sar_enabled: bool = False
     exact_match_index_enabled: bool = True
-    ner_model: str = "local/urchade/gliner_multi_pii-v1"
-    ner_timeout_seconds: float = 120.0
-    ner_batch_size: int = 8
-    ner_threshold: float = 0.5
     # Greedy page-packing (Deck #636). When True, the page-aware chunker merges
     # consecutive sub-budget pages into one chunk (page-range citation via
     # page_number/page_end) instead of one-chunk-per-page — the density fix for
@@ -1501,12 +1632,14 @@ class Settings:
     # Pre-flight cap (MB) on nc_webdav_write_file's content (see _DEFAULTS
     # for rationale). 0 disables the guard.
     webdav_write_max_mb: float = 50.0
+    # Whole-file cap (MB) on a nc://Files resource read (see _DEFAULTS).
+    webdav_download_max_mb: float = 10.0
     # Transport security. See _DEFAULTS for why the protection defaults off.
     mcp_dns_rebinding_protection: bool = False
     mcp_allowed_hosts: str = ""
     mcp_allowed_origins: str = ""
-    # CORS origin allowlist; "*" is today's behaviour.
-    cors_allow_origins: str = "*"
+    # CORS origin allowlist; empty means no browser origin.
+    cors_allow_origins: str = ""
     # Page ceiling above which the structured tier skips pymupdf4llm.to_markdown
     # and returns the raw text layer instead. 0 disables markdown entirely
     # (every document takes the raw-text path), matching how
@@ -1597,6 +1730,9 @@ class Settings:
     # polled indefinitely — the gateway owns the OCR lifecycle (Deck #523), so
     # there is no worker-side give-up deadline.
     document_ocr_batch_poll_seconds: int = 120
+    # Also OCR standalone PNG/JPEG/WebP images (#1882). Requires
+    # document_ocr_enabled; opt-in because each image is a paid/GPU OCR call.
+    document_ocr_images: bool = False
     # OCR escalation triggers (tier-0), per-tenant tunable. A page is OCR-worthy
     # if near-empty (< min_page_chars) OR low text-quality (< min_text_quality)
     # OR (when detect_scanned, image-analysis only runs when OCR is enabled)
@@ -1667,6 +1803,15 @@ class Settings:
     # Nextcloud system tag names. Files/folders carrying any of these tags
     # are hidden from WebDAV MCP tools.
     excluded_tags: str = ""
+
+    # Tag-based allowlist (GH #2051, server/tag_exclusion.py): comma-separated
+    # system tag names. When set, the file tools fail closed to files carrying
+    # one of these tags, directly or through an ancestor folder.
+    allowed_tags: str = ""
+
+    # MCP_DISABLED_TOOLS: tool names removed at startup (server/disabled_tools.py).
+    # A string ("a, b") or, from TOML syntax, a list (["a", "b"]).
+    mcp_disabled_tools: str | list[str] = ""
 
     # MCP decomposition hook points (design §10, opt-in). All defaults
     # reproduce the current monolith; validated in __post_init__.
@@ -1739,6 +1884,9 @@ class Settings:
 
         _warn_low_parse_mem_limit(self.document_parse_mem_limit_mb)
 
+        # Fail at startup, not on the first BM25 encode deep inside ingest.
+        _ = self.bm25_language_list
+
         # Page-packing is a sub-mode of page-aware chunking (the packing logic
         # only runs inside the page-aware branch). Enabling it without page-aware
         # is a silent no-op, so surface the misconfiguration at startup.
@@ -1748,6 +1896,13 @@ class Settings:
                 "is disabled; page-packing only runs inside page-aware chunking, so "
                 "this setting has no effect. Enable DOCUMENT_CHUNK_PAGE_AWARE to "
                 "activate packing."
+            )
+
+        if self.document_ocr_images and not self.document_ocr_enabled:
+            logger.warning(
+                "DOCUMENT_OCR_IMAGES is enabled but DOCUMENT_OCR_ENABLED is "
+                "disabled; standalone images are only OCR'd when OCR is enabled, "
+                "so this setting has no effect."
             )
 
         # Surface the keep-alive opt-out at startup so an operator who set it to
@@ -1881,16 +2036,6 @@ class Settings:
                 "of a Cohere-protocol rerank endpoint — Infinity, vLLM, Cohere) "
                 "or EMBEDDING_GATEWAY_URL"
             )
-        # SAR cases search and read documents from the index and detect names
-        # through the gateway. Opting in without either would advertise nothing
-        # and look like the feature is broken: fail at startup instead.
-        if self.sar_enabled and not (
-            self.vector_sync_enabled and self.embedding_gateway_url
-        ):
-            raise ValueError(
-                "SAR_ENABLED requires semantic search (ENABLE_SEMANTIC_SEARCH) and "
-                "EMBEDDING_GATEWAY_URL (names are detected through its /v1/ner)"
-            )
         # The default model id is namespaced for the gateway's routing layer. A
         # direct endpoint has no such layer and will 404/422 on `local/...`,
         # which degrades to retrieval order with `reranked: false` — i.e. it
@@ -1910,21 +2055,6 @@ class Settings:
                     f"{_prefix}/",
                     _bare,
                 )
-        self.ner_threshold = float(self.ner_threshold)
-        if not 0.0 < self.ner_threshold <= 1.0:
-            raise ValueError(
-                f"NER_THRESHOLD must be in (0, 1]; got {self.ner_threshold!r}"
-            )
-        self.ner_batch_size = int(self.ner_batch_size)
-        if self.ner_batch_size < 1:
-            raise ValueError(f"NER_BATCH_SIZE must be >= 1; got {self.ner_batch_size}")
-        # 0 would give httpx2 no time budget: every NER call would time out at
-        # request time instead of failing here with a clear message.
-        self.ner_timeout_seconds = float(self.ner_timeout_seconds)
-        if self.ner_timeout_seconds <= 0:
-            raise ValueError(
-                f"NER_TIMEOUT_SECONDS must be > 0; got {self.ner_timeout_seconds}"
-            )
         # Optional interactive read-parse cap (nc_webdav_read_file). Unset / empty =
         # disabled; when set it must be a positive number of seconds. An empty string
         # (a bare `DOCUMENT_READ_TIMEOUT_SECONDS=` from a compose passthrough) is
@@ -2106,6 +2236,14 @@ class Settings:
             return model
         return f"{model}-{self.embedding_dimensions}"
 
+    def get_image_embedding_identity(self) -> str:
+        """``image_embedding_identity``: the image model, widened like the text
+        identity, so a width change re-embeds like a model change (ADR-042 §3)."""
+        model = self.image_embedding_model or ""
+        if self.image_embedding_dimensions is None:
+            return model
+        return f"{model}-{self.image_embedding_dimensions}"
+
     def get_embedding_provider_family(self) -> str:
         """
         Get the active dense-embedding provider family (a low-cardinality label).
@@ -2174,6 +2312,13 @@ class Settings:
         # Identity, not bare model name: a Matryoshka width change must land in
         # a different collection (the vectors are a different length).
         model_name = self.get_embedding_identity().replace("/", "-").replace(":", "-")
+
+        # BM25 languages change every sparse vector, so a change must land in a
+        # fresh collection (re-indexed from scratch) rather than mix old and new
+        # stems. The default adds nothing, keeping existing names stable.
+        languages = self.bm25_language_list
+        if languages != ("english",):
+            model_name += "-bm25-" + "-".join(languages)
 
         return f"{deployment_id}-{model_name}"
 

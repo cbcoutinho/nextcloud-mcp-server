@@ -4,6 +4,7 @@ import logging
 from typing import Any
 
 from .base import BaseNextcloudClient
+from .log_safety import describe_file
 from .models.sharing import ShareType
 from .ocs import OCS_REQUEST_HEADERS, describe_ocs_failure, parse_ocs_envelope
 
@@ -94,10 +95,17 @@ class SharingClient(BaseNextcloudClient):
     every other app client: that is what feeds the tracing spans and the
     ``mcp_nextcloud_api_requests_total`` metric, and it raises for status on
     the caller's behalf. It is also already decorated with ``@retry_on_429``,
-    which is why these methods no longer carry their own copy: a second,
-    outer copy is dead weight. It cannot extend the budget -- the inner loop
-    signals exhaustion with ``RuntimeError``, which ``retry_on_429`` does not
-    catch -- so it would only read as protection that is not there.
+    which is why these methods no longer carry their own copy. A second,
+    outer copy would not be harmless:
+
+    * for **429** it is dead weight -- the inner loop signals exhaustion with
+      ``RuntimeError``, which ``retry_on_429`` does not catch, so the budget
+      stays at ``MAX_RETRIES`` attempts;
+    * for **423** it would multiply the budget -- the inner loop re-raises the
+      original 423 ``HTTPStatusError`` once its lock retries run out, the outer
+      copy catches that and starts its own lock retries, so a persistently
+      locked call would cost ``(LOCK_MAX_RETRIES + 1) ** 2`` attempts instead
+      of ``LOCK_MAX_RETRIES + 1``.
     """
 
     app_name = "sharing"
@@ -182,7 +190,7 @@ class SharingClient(BaseNextcloudClient):
         logger.info(
             "Created share %s: %s -> %s (type=%s, permissions=%s)",
             share_data["id"],
-            path,
+            describe_file(share_data.get("file_source"), path),
             share_with,
             share_type,
             permissions,
@@ -245,11 +253,41 @@ class SharingClient(BaseNextcloudClient):
         logger.info(
             "Created public link %s: %s (permissions=%s, expire_date=%s)",
             share_data["id"],
-            path,
+            describe_file(share_data.get("file_source"), path),
             permissions,
             expire_date,
         )
         return share_data
+
+    async def search_sharees(
+        self, query: str, share_types: list[int], limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """Who a folder can be shared with, by name: ``{id, label, share_type}``,
+        exact matches first. Nextcloud's sharing settings decide who is found."""
+        response = await self._make_request(
+            "GET",
+            "/ocs/v2.php/apps/files_sharing/api/v1/sharees",
+            headers=self._OCS_HEADERS,
+            params={
+                "search": query,
+                "itemType": "folder",
+                "perPage": limit,
+                "shareType[]": share_types,
+            },
+        )
+        data = _ocs_data(response.json()) or {}
+        exact = data.pop("exact", None) or {}
+        return [
+            {
+                "id": str(row["value"]["shareWith"]),
+                "label": str(row.get("label") or row["value"]["shareWith"]),
+                "share_type": int(row["value"]["shareType"]),
+            }
+            for found in (exact, data)
+            for rows in found.values()
+            if isinstance(rows, list)
+            for row in rows
+        ]
 
     async def delete_share(self, share_id: int) -> None:
         """Delete a share by its ID.

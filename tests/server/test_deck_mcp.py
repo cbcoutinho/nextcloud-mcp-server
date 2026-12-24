@@ -610,6 +610,37 @@ async def test_deck_get_stacks_detail_full_keeps_card_fields_mcp(
     assert "type" in card
 
 
+async def test_deck_get_boards_summary_default_omits_full_board_fields_mcp(
+    nc_mcp_client: ClientSession, temporary_board: dict
+):
+    """deck_get_boards defaults to compact rows: id/title/color/archived/
+    deletedAt/url, without the nested owner/acl/users objects."""
+    result = await nc_mcp_client.call_tool("deck_get_boards", {})
+    assert result.is_error is False, f"deck_get_boards failed: {result.content}"
+    payload = json.loads(result.content[0].text)
+
+    board = next(b for b in payload["boards"] if b["id"] == temporary_board["id"])
+    assert board["title"] == temporary_board["title"]
+    for key in ("id", "title", "color", "archived", "deletedAt", "url"):
+        assert key in board
+    assert board["deletedAt"] == 0
+    for key in ("owner", "acl", "users"):
+        assert key not in board
+
+
+async def test_deck_get_boards_detail_full_keeps_board_fields_mcp(
+    nc_mcp_client: ClientSession, temporary_board: dict
+):
+    """detail="full" restores the complete board objects (owner/acl present)."""
+    result = await nc_mcp_client.call_tool("deck_get_boards", {"detail": "full"})
+    assert result.is_error is False, f"deck_get_boards(full) failed: {result.content}"
+    payload = json.loads(result.content[0].text)
+
+    board = next(b for b in payload["boards"] if b["id"] == temporary_board["id"])
+    assert "owner" in board
+    assert "acl" in board
+
+
 async def test_deck_get_board_overview_mcp(
     nc_mcp_client: ClientSession, temporary_board_with_card: tuple
 ):

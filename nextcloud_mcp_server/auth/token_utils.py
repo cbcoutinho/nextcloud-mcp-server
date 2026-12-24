@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 
 # OIDC discovery + JWKS caches keyed by URL → (expires_at, data). Single
-# source of truth for the codebase: oauth_routes / browser_oauth_routes both
+# source of truth for the codebase: callers in oauth_routes and elsewhere
 # go through ``get_oidc_discovery`` which reads/writes _discovery_cache, so
 # the first discovery fetch primes the cache for all later callers (PR #758
 # round-2 nit 3). 5-minute TTL.

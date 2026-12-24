@@ -172,12 +172,9 @@ class ClientRegistry:
         # Check if client exists
         client = self._clients.get(client_id)
         if not client:
-            if self.allow_dynamic_registration:
-                # In production, would attempt DCR here
-                logger.info("Unknown client %s, would attempt DCR", client_id)
-                return True, None
-            else:
-                return False, f"Unknown client_id: {client_id}"
+            # Unknown clients are refused even with ENABLE_DCR: they must register
+            # via /oauth/register first, or any redirect_uri would be accepted.
+            return False, f"Unknown client_id: {client_id}"
 
         # Validate redirect_uri if provided
         if redirect_uri:

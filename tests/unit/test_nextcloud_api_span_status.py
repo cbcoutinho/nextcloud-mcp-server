@@ -24,6 +24,8 @@ async def test_api_span_records_response_status_code(monkeypatch, status):
     provider = TracerProvider()
     provider.add_span_processor(SimpleSpanProcessor(exporter))
     monkeypatch.setattr(tracing, "_tracer", provider.get_tracer(__name__))
+    # One attempt only: a 5xx would otherwise be retried, one span per send.
+    monkeypatch.setattr("nextcloud_client.base.SERVER_ERROR_MAX_ATTEMPTS", 1)
 
     transport = httpx2.MockTransport(lambda request: httpx2.Response(status))
     async with httpx2.AsyncClient(

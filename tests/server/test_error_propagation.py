@@ -59,15 +59,13 @@ async def test_missing_file_error_is_llm_friendly(nc_mcp_client: ClientSession):
 
 
 async def test_search_with_empty_query(nc_mcp_client: ClientSession):
-    """Test search behavior with empty query."""
-    # Search with empty query
+    """An empty search query is rejected and points to nc_notes_list_notes."""
     response = await nc_mcp_client.call_tool("nc_notes_search_notes", {"query": ""})
 
     logger.info("Empty search query response: %s", response)
 
-    # Should return successful response with empty or valid results
-    assert response is not None
-    assert response.is_error is False
+    assert response.is_error is True
+    assert "nc_notes_list_notes" in response.content[0].text
 
 
 async def test_tool_missing_required_parameters(nc_mcp_client: ClientSession):

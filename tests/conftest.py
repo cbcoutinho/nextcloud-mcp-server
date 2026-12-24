@@ -25,7 +25,7 @@ from mcp.types import ElicitRequestParams, ElicitResult, ErrorData
 from nextcloud_client import NextcloudClient
 from playwright.async_api import TimeoutError as PlaywrightTimeoutError
 
-from nextcloud_mcp_server.http import nextcloud_client_from_env
+from nextcloud_mcp_server.http import nextcloud_client_from_env, nextcloud_client_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +66,12 @@ DEFAULT_FULL_SCOPES = (
     "news.read news.write "
     "collectives.read collectives.write "
     "shopping_list.read shopping_list.write "
+    "pantry.read pantry.write "
+    "whiteboard.read whiteboard.write "
+    "photos.read photos.write "
+    "lucarne.read lucarne.write "
+    "activity.read "
+    "search.read "
     "mail.read mail.write mail.send mail.draft "
     "talk.read talk.write "
     "semantic.read "
@@ -87,6 +93,12 @@ DEFAULT_READ_SCOPES = (
     "news.read "
     "collectives.read "
     "shopping_list.read "
+    "pantry.read "
+    "whiteboard.read "
+    "photos.read "
+    "lucarne.read "
+    "activity.read "
+    "search.read "
     "mail.read "
     "talk.read "
     "semantic.read "
@@ -108,6 +120,9 @@ DEFAULT_WRITE_SCOPES = (
     "news.write "
     "collectives.write "
     "shopping_list.write "
+    "pantry.write "
+    "whiteboard.write "
+    "lucarne.write "
     "mail.write mail.send mail.draft "
     "talk.write "
     "sar.write"
@@ -177,6 +192,7 @@ async def create_mcp_client_session(
     elicitation_callback: Any = None,
     sampling_callback: Any = None,
     headers: dict[str, str] | None = None,
+    max_sse_event_size: int | None = None,
 ) -> AsyncIterator[ClientSession]:
     """
     Factory function to create an MCP client session with proper lifecycle management.
@@ -200,6 +216,8 @@ async def create_mcp_client_session(
             Should match signature: async def callback(context: ClientRequestContext, params: CreateMessageRequestParams) -> CreateMessageResult | ErrorData
         headers: Optional custom headers (e.g., for BasicAuth). If both headers and token are provided,
             custom headers take precedence.
+        max_sse_event_size: Raise the SDK client's limit on one server-sent
+            event (1 MiB by default). None keeps the SDK default.
 
     Yields:
         Initialized MCP ClientSession
@@ -226,7 +244,12 @@ async def create_mcp_client_session(
         follow_redirects=True,
     )
     async with http_client:
-        async with streamable_http_client(url, http_client=http_client) as (
+        transport_kwargs: dict[str, Any] = {}
+        if max_sse_event_size is not None:
+            transport_kwargs["max_sse_event_size"] = max_sse_event_size
+        async with streamable_http_client(
+            url, http_client=http_client, **transport_kwargs
+        ) as (
             read_stream,
             write_stream,
         ):
@@ -263,10 +286,26 @@ async def nc_client(anyio_backend) -> AsyncGenerator[NextcloudClient, Any]:
         pytest.fail(f"Nextcloud server at {host} is not ready")
 
     logger.info("Creating session-scoped NextcloudClient from environment variables.")
-    client = nextcloud_client_from_env()
-
-    # Perform a quick check to ensure connection works
+    username = os.environ["NEXTCLOUD_USERNAME"]
+    password = os.environ["NEXTCLOUD_PASSWORD"]
+    client = login_client = app_password = None
     try:
+        app_password = await _exchange_for_app_password(host, username, password)
+        client = NextcloudClient(
+            base_url=host,
+            username=username,
+            auth=httpx2.BasicAuth(username, app_password or password),
+            password=app_password or password,
+            **nextcloud_client_kwargs(),
+        )
+        # User and group admin needs the login password: Nextcloud answers 403
+        # to an app password for actions that require password confirmation.
+        # Same user on both clients, so swapping the sub-clients is safe.
+        login_client = nextcloud_client_from_env()
+        client.users = login_client.users
+        client.groups = login_client.groups
+
+        # Perform a quick check to ensure connection works
         await client.capabilities()
         logger.info(
             "NextcloudClient session fixture initialized and capabilities checked."
@@ -276,7 +315,55 @@ async def nc_client(anyio_backend) -> AsyncGenerator[NextcloudClient, Any]:
         logger.error("Failed to initialize NextcloudClient session fixture: %s", e)
         pytest.fail(f"Failed to connect to Nextcloud or get capabilities: {e}")
     finally:
-        await client.close()
+        for c in (client, login_client):
+            if c is not None:
+                await c.close()
+        if app_password:
+            await _revoke_app_password(host, username, app_password)
+
+
+# Names the token in Nextcloud's device list, so one a killed session never
+# revoked is easy to find and prune.
+_TEST_TOKEN_AGENT = "nextcloud-mcp-server integration tests"
+
+
+async def _exchange_for_app_password(
+    host: str, username: str, password: str
+) -> str | None:
+    """Trade the login password for an app password; ``None`` if it is one.
+
+    The client strips cookies, so every request with the login password is a
+    full login: ~0.4 s each on the dev stack, against ~0.09 s with an app
+    password. nc_client does most of the integration tier's setup and cleanup.
+    """
+    async with httpx2.AsyncClient(base_url=host, auth=(username, password)) as http:
+        resp = await http.get(
+            "/ocs/v2.php/core/getapppassword",
+            headers={
+                "OCS-APIRequest": "true",
+                "Accept": "application/json",
+                "User-Agent": _TEST_TOKEN_AGENT,
+            },
+        )
+    if resp.status_code == 403:  # Nextcloud's answer when password is a token
+        logger.info("NEXTCLOUD_PASSWORD is already an app password; using it")
+        return None
+    resp.raise_for_status()
+    return resp.json()["ocs"]["data"]["apppassword"]
+
+
+async def _revoke_app_password(host: str, username: str, app_password: str) -> None:
+    """Revoke the session's token; never raises, so it can't mask a failure."""
+    try:
+        async with httpx2.AsyncClient(
+            base_url=host, auth=(username, app_password)
+        ) as http:
+            resp = await http.delete(
+                "/ocs/v2.php/core/apppassword", headers={"OCS-APIRequest": "true"}
+            )
+        resp.raise_for_status()
+    except httpx2.HTTPError:
+        logger.warning("Could not revoke the test app password", exc_info=True)
 
 
 @pytest.fixture(scope="session")

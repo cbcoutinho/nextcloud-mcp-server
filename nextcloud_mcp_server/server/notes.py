@@ -1,10 +1,17 @@
+import base64
 import logging
-from typing import Annotated
+from email.utils import parsedate_to_datetime
+from pathlib import PurePosixPath
+from typing import Annotated, Literal
 
 from httpx2 import HTTPStatusError, RequestError
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.shared.exceptions import MCPError
 from mcp.types import ToolAnnotations
+from nextcloud_client import NextcloudClient
+from nextcloud_client.log_safety import sanitize_url_path
+from nextcloud_client.unified_search import UnifiedSearchError
+from nextcloud_client.webdav import OversizeDownload
 from pydantic import Field
 
 from nextcloud_mcp_server.auth import require_scopes
@@ -16,6 +23,7 @@ from nextcloud_mcp_server.models.notes import (
     DeleteNoteResponse,
     ListNotesResponse,
     Note,
+    NoteAttachmentResponse,
     NoteSearchResult,
     NotesSettings,
     SearchNotesResponse,
@@ -23,8 +31,85 @@ from nextcloud_mcp_server.models.notes import (
 )
 from nextcloud_mcp_server.observability.metrics import instrument_tool
 from nextcloud_mcp_server.request_context import current_context
+from nextcloud_mcp_server.server.unified_search import note_id_from_url
+from nextcloud_mcp_server.server.webdav import RAW_CONTENT_MAX_BYTES
 
 logger = logging.getLogger(__name__)
+
+# The Notes app's own isNote() set (NotesService::isNote); an owner's custom
+# suffix is not known to the recipient, so such notes stay unreachable here.
+_NOTE_EXTENSIONS = frozenset({".md", ".txt", ".org", ".markdown", ".note"})
+
+
+def _modified_epoch(value: str | None, note_id: int) -> int:
+    """Unix seconds from a DAV ``getlastmodified`` value, 0 when unusable."""
+    if not value:
+        return 0
+    try:
+        return int(parsedate_to_datetime(value).timestamp())
+    except (TypeError, ValueError):
+        logger.debug("Unparseable getlastmodified %r for note %s", value, note_id)
+        return 0
+
+
+async def _try_read_shared_note(client: NextcloudClient, note_id: int) -> Note | None:
+    """:func:`_read_shared_note`, with a failed Files lookup reported as None."""
+    try:
+        return await _read_shared_note(client, note_id)
+    except (HTTPStatusError, RequestError) as e:
+        # RequestError includes the short-read RemoteProtocolError of read_file.
+        logger.warning(
+            "Shared-note lookup for note %s failed: %s", note_id, e, exc_info=True
+        )
+        return None
+
+
+async def _read_shared_note(client: NextcloudClient, note_id: int) -> Note | None:
+    """Read a note shared with the user that the Notes API cannot see.
+
+    Workaround for nextcloud/notes#1893 (Deck card #1667): the Notes API serves
+    only the user's Notes folder, but a received share of a note can be mounted
+    elsewhere (an older Deck attachment of the same file, a group share, a
+    custom share folder). Note ids are global file ids, so resolve the id across
+    the user's whole tree and read the file directly.
+
+    Returns None unless the id is a note-type file reached through a received
+    share (``mount-type`` ``shared``). That keeps ``notes.read`` from becoming a
+    way to read the user's own non-note files, or arbitrary files, by id.
+    """
+    rows = await client.webdav.search_files(
+        scope="",  # user's whole files tree, incl. mounted shares
+        where_conditions=(
+            "<d:eq><d:prop><oc:fileid/></d:prop>"
+            f"<d:literal>{int(note_id)}</d:literal></d:eq>"
+        ),
+        properties=["fileid", "mount-type", "getlastmodified"],
+        # One row per mount path. Headroom for a file reached through several
+        # shares (Deck + group + user), so the shared row is never cut off.
+        limit=5,
+    )
+    row = next(
+        (
+            r
+            for r in rows
+            if r.get("mount-type") == "shared"
+            and PurePosixPath(r["path"]).suffix.lower() in _NOTE_EXTENSIONS
+        ),
+        None,
+    )
+    if row is None:
+        return None
+    content, _, etag = await client.webdav.read_file(row["path"])
+    return Note(
+        id=note_id,
+        title=PurePosixPath(row["path"]).stem,
+        # Notes are UTF-8 text; a stray invalid byte must not fail a read-only view.
+        content=content.decode("utf-8", errors="replace"),
+        modified=_modified_epoch(row.get("last_modified"), note_id),
+        etag=etag or "",
+        # Outside the Notes folder the Notes API cannot write it either.
+        readonly=True,
+    )
 
 
 @require_scopes("notes.write")
@@ -169,26 +254,40 @@ async def nc_notes_append_content(
 @require_scopes("notes.read")
 @with_links
 @instrument_tool
-async def nc_notes_search_notes(query: str, ctx: Context) -> SearchNotesResponse:
-    """Search notes by title or content, returning only id, title, and category (requires notes.read scope)."""
+async def nc_notes_search_notes(
+    query: str,
+    ctx: Context,
+    limit: Annotated[int | None, Field(ge=0)] = None,
+) -> SearchNotesResponse:
+    """Search notes by title, category or content (requires notes.read scope).
+
+    Runs the Notes app's own search provider (Nextcloud Unified Search) as the
+    calling user. ``query`` is split on whitespace and a note matches only if
+    every term appears in its title, category or content, as a case-insensitive
+    substring. Results are ordered by last modified, newest first.
+
+    Results carry ``id`` and ``title`` only: ``category`` is always empty and
+    ``score`` always null, as the provider reports neither. ``total_found`` counts
+    every match. With ``limit`` set, ``results`` holds at most ``limit`` of them,
+    so it may be shorter than ``total_found``.
+
+    An empty or whitespace-only ``query`` is rejected with an error. Use
+    ``nc_notes_list_notes`` to list every note.
+    """
+    term = query.strip()
+    if not term:
+        raise MCPError(
+            code=-1,
+            message=(
+                "The search query must contain at least one non-whitespace "
+                "character. Use nc_notes_list_notes to list every note."
+            ),
+        )
     client = await get_client(ctx)
     try:
-        search_results_raw = await client.notes_search_notes(query=query)
-
-        # Convert to NoteSearchResult models, including the _score field
-        results = [
-            NoteSearchResult(
-                id=result["id"],
-                title=result["title"],
-                category=result["category"],
-                score=result.get("_score"),  # Include search score if available
-            )
-            for result in search_results_raw
-        ]
-
-        return SearchNotesResponse(
-            results=results, query=query, total_found=len(results)
-        )
+        payload = await client.unified_search.search("notes", term)
+    except UnifiedSearchError as e:
+        raise MCPError(code=-1, message=f"Search notes rejected: {e.message}")
     except RequestError as e:
         raise MCPError(code=-1, message=f"Network error searching notes: {str(e)}")
     except HTTPStatusError as e:
@@ -197,13 +296,40 @@ async def nc_notes_search_notes(query: str, ctx: Context) -> SearchNotesResponse
                 code=-1,
                 message="Access denied: insufficient permissions to search notes",
             )
-        elif e.response.status_code == 400:
-            raise MCPError(code=-1, message="Invalid search query format")
+        elif e.response.status_code == 404:
+            raise MCPError(
+                code=-1,
+                message=(
+                    "The Notes search provider is not available on this server "
+                    "(the Notes app is disabled or too old)"
+                ),
+            )
         else:
             raise MCPError(
                 code=-1,
                 message=f"Search failed: server error ({e.response.status_code})",
             )
+
+    entries = payload.get("entries")
+    found: list[NoteSearchResult] = []
+    for entry in entries if isinstance(entries, list) else []:
+        if not isinstance(entry, dict):
+            logger.warning("Dropping a Notes search entry that is not an object")
+            continue
+        url = entry.get("resourceUrl")
+        note_id = note_id_from_url(url)
+        if note_id is None:
+            logger.warning(
+                "Dropping a Notes search entry without a note id in its URL: %s",
+                sanitize_url_path(url),
+            )
+            continue
+        title = entry.get("title")
+        found.append(
+            NoteSearchResult(id=note_id, title=title if isinstance(title, str) else "")
+        )
+    results = found if limit is None else found[:limit]
+    return SearchNotesResponse(results=results, query=query, total_found=len(found))
 
 
 @require_scopes("notes.read")
@@ -260,7 +386,12 @@ async def nc_notes_list_notes(
 @with_links
 @instrument_tool
 async def nc_notes_get_note(note_id: int, ctx: Context) -> Note:
-    """Get a specific note by its ID (requires notes.read scope)"""
+    """Get a specific note by its ID (requires notes.read scope).
+
+    Also reads a note another user shared with you, even when Nextcloud placed
+    the share outside your Notes folder. Such a note is returned read-only, with
+    an empty category.
+    """
     client = await get_client(ctx)
     try:
         note_data = await client.notes.get_note(note_id)
@@ -271,6 +402,9 @@ async def nc_notes_get_note(note_id: int, ctx: Context) -> Note:
         )
     except HTTPStatusError as e:
         if e.response.status_code == 404:
+            shared = await _try_read_shared_note(client, note_id)
+            if shared is not None:
+                return shared
             raise MCPError(code=-1, message=f"Note {note_id} not found")
         elif e.response.status_code == 403:
             raise MCPError(code=-1, message=f"Access denied to note {note_id}")
@@ -281,43 +415,106 @@ async def nc_notes_get_note(note_id: int, ctx: Context) -> Note:
             )
 
 
-@require_scopes("notes.read")
-@instrument_tool
-async def nc_notes_get_attachment(
-    note_id: int, attachment_filename: str, ctx: Context
-) -> dict[str, str]:
-    """Get a specific attachment from a note"""
-    client = await get_client(ctx)
+def _attachment_uri(note_id: int, filename: str) -> str:
+    return f"nc://Notes/{note_id}/attachments/{filename}"
+
+
+async def _fetch_attachment(
+    client: NextcloudClient, note_id: int, filename: str
+) -> tuple[bytes, str]:
+    """Download an attachment, capped at :data:`RAW_CONTENT_MAX_BYTES`.
+
+    Shared by the tool and the resource so both report a missing attachment and
+    denied access the same way. :class:`OversizeDownload` propagates: the two
+    callers answer it differently.
+    """
     try:
-        content, mime_type = await client.webdav.get_note_attachment(
-            note_id=note_id, filename=attachment_filename
+        return await client.webdav.get_note_attachment(
+            note_id=note_id, filename=filename, max_bytes=RAW_CONTENT_MAX_BYTES
         )
-        return {  # type: ignore
-            "uri": f"nc://Notes/{note_id}/attachments/{attachment_filename}",
-            "mimeType": mime_type,
-            "data": content,
-        }
     except RequestError as e:
         raise MCPError(
             code=-1,
-            message=f"Network error getting attachment {attachment_filename} for note {note_id}: {str(e)}",
+            message=f"Network error getting attachment {filename} for note {note_id}: {str(e)}",
         )
     except HTTPStatusError as e:
         if e.response.status_code == 404:
             raise MCPError(
                 code=-1,
-                message=f"Attachment {attachment_filename} not found for note {note_id}",
+                message=f"Attachment {filename} not found for note {note_id}",
             )
         elif e.response.status_code == 403:
             raise MCPError(
                 code=-1,
-                message=f"Access denied to attachment {attachment_filename} for note {note_id}",
+                message=f"Access denied to attachment {filename} for note {note_id}",
             )
         else:
             raise MCPError(
                 code=-1,
                 message=f"Failed to retrieve attachment: {e.response.reason_phrase}",
             )
+
+
+def _too_large_message(filename: str) -> str:
+    limit_mb = RAW_CONTENT_MAX_BYTES // (1024 * 1024)
+    return (
+        f"Attachment {filename} is larger than the {limit_mb} MB that can be "
+        f"returned inline; download it from Nextcloud directly."
+    )
+
+
+def _encode_attachment(
+    content: bytes, mime_type: str
+) -> tuple[str, Literal["utf-8", "base64"]]:
+    """Text for valid UTF-8 ``text/*`` content, base64 for everything else.
+
+    Both decode back to the exact original bytes: a strict UTF-8 decode is
+    lossless, and anything it rejects (binary, or text in another charset)
+    goes out as base64.
+    """
+    if mime_type.lower().startswith("text/"):
+        try:
+            return content.decode("utf-8"), "utf-8"
+        except UnicodeDecodeError:
+            pass
+    return base64.b64encode(content).decode("ascii"), "base64"
+
+
+@require_scopes("notes.read")
+@instrument_tool
+async def nc_notes_get_attachment(
+    note_id: int, attachment_filename: str, ctx: Context
+) -> NoteAttachmentResponse:
+    """Get a specific attachment from a note.
+
+    ``content`` holds the file's exact bytes, encoded as ``encoding`` says:
+    ``utf-8`` (the text itself) for a ``text/*`` file that is valid UTF-8,
+    ``base64`` for anything else. A file over 5 MB is not returned inline:
+    ``content`` and ``encoding`` are then None and ``message`` says why.
+    """
+    client = await get_client(ctx)
+    uri = _attachment_uri(note_id, attachment_filename)
+    try:
+        content, mime_type = await _fetch_attachment(
+            client, note_id, attachment_filename
+        )
+    except OversizeDownload:
+        return NoteAttachmentResponse(
+            uri=uri,
+            note_id=note_id,
+            filename=attachment_filename,
+            message=_too_large_message(attachment_filename),
+        )
+    text, encoding = _encode_attachment(content, mime_type)
+    return NoteAttachmentResponse(
+        uri=uri,
+        note_id=note_id,
+        filename=attachment_filename,
+        mime_type=mime_type,
+        size=len(content),
+        encoding=encoding,
+        content=text,
+    )
 
 
 @require_scopes("notes.write")
@@ -364,27 +561,25 @@ def configure_notes_tools(mcp: MCPServer):
         settings_data = await client.notes.get_settings()
         return NotesSettings(**settings_data)
 
-    @mcp.resource("nc://Notes/{note_id}/attachments/{attachment_filename}")
+    # The SDK gives a template one MIME type for every read, so the resource
+    # declares the generic one; the file's real type is in the tool's
+    # ``mime_type``. Returning bytes makes the SDK send a base64 ``blob``.
+    @mcp.resource(
+        "nc://Notes/{note_id}/attachments/{attachment_filename}",
+        mime_type="application/octet-stream",
+    )
     @require_scopes("notes.read")
-    async def nc_notes_get_attachment_resource(note_id: int, attachment_filename: str):
-        """Get a specific attachment from a note"""
+    async def nc_notes_get_attachment_resource(
+        note_id: int, attachment_filename: str
+    ) -> bytes:
+        """Get a specific attachment from a note, as its raw bytes"""
         ctx = current_context(mcp)
         client = await get_client(ctx)
-        # Assuming a method get_note_attachment exists in the client
-        # This method should return the raw content and determine the mime type
-        content, mime_type = await client.webdav.get_note_attachment(
-            note_id=note_id, filename=attachment_filename
-        )
-        return {
-            "contents": [
-                {
-                    # Use uppercase 'Notes' to match the decorator
-                    "uri": f"nc://Notes/{note_id}/attachments/{attachment_filename}",
-                    "mimeType": mime_type,  # Client needs to determine this
-                    "data": content,  # Return raw bytes/data
-                }
-            ]
-        }
+        try:
+            content, _ = await _fetch_attachment(client, note_id, attachment_filename)
+        except OversizeDownload:
+            raise MCPError(code=-1, message=_too_large_message(attachment_filename))
+        return content
 
     @mcp.resource("nc://Notes/{note_id}")
     @require_scopes("notes.read")

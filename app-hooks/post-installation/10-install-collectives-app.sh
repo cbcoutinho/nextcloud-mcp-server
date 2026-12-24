@@ -2,11 +2,14 @@
 
 set -euox pipefail
 
+# shellcheck source=../lib/occ.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../lib/occ.sh"
+
 echo "Installing and configuring collectives app for testing..."
 
 # Collectives depends on Circles (teams) - ensure it's enabled
 # Circles is bundled with Nextcloud, so just enable it
-php /var/www/html/occ app:enable circles
+occ_retry app:enable circles
 
 # Check if development collectives app is mounted at /opt/apps/collectives
 if [ -d /opt/apps/collectives ]; then
@@ -24,12 +27,12 @@ if [ -d /opt/apps/collectives ]; then
     ln -sf /opt/apps/collectives /var/www/html/custom_apps/collectives
 
     echo "Enabling collectives app from /opt/apps (development mode via symlink)"
-    php /var/www/html/occ app:enable collectives
+    occ_retry app:enable collectives
 elif [ -d /var/www/html/custom_apps/collectives ]; then
     echo "collectives app directory found in apps (already installed)"
-    php /var/www/html/occ app:enable collectives
+    occ_retry app:enable collectives
 else
     echo "collectives app not found, installing from app store..."
-    php /var/www/html/occ app:install collectives
-    php /var/www/html/occ app:enable collectives
+    occ_retry app:install collectives
+    occ_retry app:enable collectives
 fi

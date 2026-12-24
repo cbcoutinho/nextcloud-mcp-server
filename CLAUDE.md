@@ -19,12 +19,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - **Type all function signatures** - Parameters and return types
 - **Type checker**: `ty` is configured for static type checking
   ```bash
-  uv run ty check -- nextcloud_mcp_server packages/nextcloud-client/src
+  uv run ty check -- nextcloud_mcp_server packages/nextcloud-client/src plugins/example/src plugins/sar/src
   ```
 
 ### Code Quality
 - **Before committing or pushing, invoke the `pre-push-review` skill**:
-  - Runs `ruff check`, `ruff format --check`, `ty check`, and unit tests, then audits the
+  - Runs `ruff check`, `ruff format --check`, `ty check`, and only the unit tests related to the
+    diff (GitHub CI is authoritative for the full suite), then audits the
     branch diff against this repo's recurring PR-review patterns (mined from PRs #733–#750).
   - Output is a labelled punch list (🔴 blocking / 🟡 important / 🟢 nit). The main loop
     fixes; the skill reports.
@@ -36,8 +37,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   ```bash
   uv run ruff check
   uv run ruff format
-  uv run ty check -- nextcloud_mcp_server packages/nextcloud-client/src
-  uv run pytest -m unit -n auto -q
+  uv run ty check -- nextcloud_mcp_server packages/nextcloud-client/src plugins/example/src plugins/sar/src
+  uv run pytest -m unit -q <tests related to the diff>  # skip if none — never unscoped; GitHub CI runs the full suite
   ```
 - **Ruff configuration** in pyproject.toml (extends select: ["I"] for import sorting)
 
@@ -96,6 +97,9 @@ Use the authenticated **SonarQube CLI** (`sonar`, on `PATH` via
   uses legacy `httpx`, and qdrant wraps it in `ResponseHandlingException`.
 
 ### Testing Patterns
+- **Read `docs/testing.md` before adding tests.** It has the tier costs, the
+  rule for which tier a test belongs in (push checks to the cheapest tier that
+  catches the bug), unit-tier speed rules, and how to benchmark the suite.
 - **Use existing fixtures** from `tests/conftest.py` (2888 lines of test infrastructure)
 - **Session-scoped fixtures** handle anyio/pytest-asyncio incompatibility
 - **Mocked unit tests** use `mocker.AsyncMock(spec=httpx2.AsyncClient)`
@@ -140,6 +144,14 @@ Use the authenticated **SonarQube CLI** (`sonar`, on `PATH` via
     `Content-Type`, …). `tests/unit/test_ocs_headers_are_shared.py` enforces
     both rules (GH #1664: the per-call opt-in left the Tables v1 routes without
     the header, and Nextcloud 33 answers those with an empty 404).
+  - **Outbound `User-Agent` is `Nextcloud MCP Server/<version>`**, spelled only
+    in `nextcloud_mcp_server/user_agent.py` (`USER_AGENT`). Nextcloud-bound
+    clients get it from `nextcloud_client_kwargs()` / the server's
+    `nextcloud_httpx_client` (the client package takes it as `user_agent=`;
+    without one it sends its own `nextcloud-client/<version>`). Build clients
+    for other services with `user_agent.service_httpx_client`, never a raw
+    `httpx2.AsyncClient`. `tests/unit/test_user_agent.py` and
+    `tests/unit/test_ocs_headers_are_shared.py` enforce this.
   - **Known exception**: `CalendarClient` talks CalDAV via its own `caldav` session,
     not the shared Nextcloud HTTP client, so it does not extend `BaseNextcloudClient`.
     This is intentional — do not "fix" it.
@@ -338,8 +350,8 @@ clients live under `providers/` (`bm25.py`, `gateway.py`, `gateway_batch.py`).
 # Select unit tests by MARKER, not by directory: ~250 unit-marked tests live
 # outside tests/unit/ (tests/client/, tests/test_models.py, ...), so
 # `pytest tests/unit/` silently skips them.
-uv run pytest -m unit -q                        # Unit tests (~5min)
-uv run pytest -m unit -n auto -q                # Same, across all cores (~2min)
+uv run pytest -m unit -q                        # Unit tests (~3min)
+uv run pytest -m unit -n auto -q                # Same, across all cores (~1.5min)
 uv run pytest -m smoke -v                       # Smoke tests (~30-60s)
 
 # Integration tests
@@ -358,10 +370,31 @@ uv run pytest tests/server/test_mcp.py -k "notes" -v
 uv run pytest tests/client/notes/test_notes_api.py -v
 ```
 
-**Important**: After code changes, rebuild the correct container:
+**Important**: With Docker available, rebuild the correct container after code
+changes before running integration tests against it:
 - Single-user tests: `docker compose up --build -d mcp`
 - Login Flow tests: `docker compose up --build -d mcp-login-flow`
 - Keycloak tests: `docker compose up --build -d mcp-keycloak`
+
+Without Docker, skip this step and follow *Working without Docker* below.
+
+### Working without Docker
+
+Coding agents and sandboxes often have no Docker daemon. There:
+
+- **Don't** try to start, build or rebuild containers, and don't run the
+  `integration`, `oauth`, `smoke` or other stack-backed tests: they need the
+  compose stack and will only error or time out.
+- **Do** run the unit tests related to your change: the test files for the
+  modules you touched (`uv run pytest -m unit <those test files> -q`), plus
+  the repository-wide guard tests at the root of `tests/`
+  (`uv run pytest -m unit tests/test_*.py tests/unit/test_*boundary*.py -q`).
+  Contract tests (`uv run pytest -m contract tests/contract/`) run without
+  Docker too; run them when you touch a pact.
+- Run the linters and the `pre-push-review` skill as usual (see *Code Quality*
+  above); none of them need Docker.
+- **Leave the full suite to CI**: the unit, integration and Pact workflows run
+  on every PR. Say in the PR which tests you ran locally and which you left to CI.
 
 ### Running the Server
 ```bash
@@ -594,8 +627,11 @@ required-changes finding (reviewers, including the Claude review bot, must flag 
 ## Testing Best Practices (MANDATORY)
 
 ### Always Run Tests
-- **Run tests to completion** before considering any task complete
-- **Rebuild the correct container** after code changes (see Development Commands above)
+- **Run tests to completion** before considering any task complete: the tests
+  your environment can run. Without Docker that is the related unit tests, and
+  CI runs the rest (see *Working without Docker* above)
+- **Rebuild the correct container** after code changes when Docker is available
+  (see Development Commands above); without Docker, skip it
 - **If tests require modifications**, ask for permission before proceeding
 
 ### End-to-end + contract coverage for API surface (MANDATORY — review gate)
@@ -614,9 +650,15 @@ This service participates in Pact contract tests (ADR-029) under
 
 - a **consumer** of `astrolabe-cloud-gateway` (sync `POST /v1/ocr` and batch
   `POST /v1/ocr/batch` + `GET /v1/ocr/batch/{job_id}`) and of `astrolabe` (OCS
-  capabilities + credentials-status), and
+  capabilities + credentials-status),
 - a **provider** of the `/api/v1/*` API that the `astrolabe` Nextcloud app
-  consumes (verified via `test_mcp_provider_verification.py`).
+  consumes (verified via `test_mcp_provider_verification.py`), and
+- a **provider** of the `POST /mcp` JSON-RPC surface astrolabe drives for the
+  MCP App viewer. It is a separate pacticipant, `nextcloud-mcp-server-mcp`,
+  verified by `test_mcp_jsonrpc_provider_verification.py` against an
+  in-process stateless server with faked provider states (ADR-043 §9A).
+  Locally: `PACT_MCP_PACT_DIR=<dir with astrolabe's pact> uv run pytest -m
+  contract tests/contract/test_mcp_jsonrpc_provider_verification.py`.
 
 **Upstream Nextcloud is not a Pact participant.** The Nextcloud server and its
 apps that we don't own (Mail, WebDAV, `/core/preview`, Notes, Deck, Tables, …)
@@ -634,7 +676,9 @@ card (Deck board 11) — never leave the gap silent.
 Known gaps (tracked on board 11):
 
 - Provider verification currently covers only the **public** endpoints
-  (`/api/v1/status`, `/api/v1/vector-sync/status`). The authenticated surface
+  (`/api/v1/status`, `/api/v1/vector-sync/status`) and the webhook ingress
+  (`POST /webhooks/nextcloud`, state `the webhook ingress is configured`; the
+  verifier sends `PACT_WEBHOOK_SECRET` as the bearer). The authenticated surface
   (`/search`, `/apps`, `/chunk-context`,
   `/vector-sync/purge`, per-user app-password/session routes) is **unverified**
   pending the ADR-029 phase-4 Bearer-token/provider-state hook.
@@ -642,7 +686,10 @@ Known gaps (tracked on board 11):
   request (`dimensions`), pinning the base64 wire format and the returned width
   (`test_gateway_embeddings_consumer.py`). The full-width request, batch input,
   and the 400 for an unsupported width are not pacted. (`/v1/models`, rerank and
-  OCR have their own consumer pacts.)
+  OCR have their own consumer pacts. Image embeddings are covered in
+  `test_gateway_image_embeddings_consumer.py`: catalogue confirmation, image
+  items, text into image space, and the coded `unsupported_mime_type` and
+  `invalid_image` 422s.)
 - There is **no dedicated `e2e` tier** (no `e2e` marker/dir); full-stack behavior
   is spread across `tests/integration/` + `tests/smoke/`.
 - `can-i-deploy` runs in non-blocking **shadow mode**.
@@ -701,8 +748,33 @@ parsers that raised on `Infinity` or an unknown XML encoding.
   not re-derive the answer. Examples: `transported_etags` in
   `tests/unit/client/test_webdav.py` and `statuscodes` in
   `tests/unit/client/test_ocs.py`.
-- **Filter input shapes with `assume()`** inside the test, rather than a bare
-  `return`. Use `.filter` only for a condition on a single strategy.
+- **Never discard an input with an early `return`.** Hypothesis counts a
+  returned example as a *pass*, so a `return` on an input the test does not
+  cover inflates the run with examples that checked nothing. Prefer, in order:
+  1. a strategy that only generates what the test covers (a composite, or
+     required keys in `fixed_dictionaries`);
+  2. `assume(...)` inside the test for a condition across several drawn values.
+     Hypothesis then discards the example and raises a `filter_too_much`
+     health check if it discards too many;
+  3. `.filter` only for a condition on a single strategy.
+
+  A `return` is fine only to **end a branch whose outcome was already
+  asserted**: `except InvalidBoardError: return` in a "raises only X"
+  property, or `pytest.raises(...)` followed by `return`.
+- **Check that generation reaches the asserted branch.** A branching property
+  (`if result is None: return`) is only as good as the share of draws reaching
+  the other branch. Mutation-style strategies (every key optional *and*
+  wrong-typed) can reach it on ~0% of draws, leaving those assertions run only
+  by `@example`s. When a new property branches, sample the strategy once, e.g.
+  by recording the branch in a counter over 500 draws. If one side is starved,
+  add a strategy for the well-formed shape, either mixed in with `|` or as its
+  own property. Example: `note_payloads` beside `webhook_payloads` in
+  `tests/unit/test_webhook_parser.py`. Use `hypothesis.event("…")` to make the
+  split visible in `--hypothesis-show-statistics`.
+- **Draw text that the code can encode.** `st.characters()` without
+  `codec="utf-8"` can yield lone surrogates, which raise `UnicodeEncodeError`
+  in `.encode()`. CI's derandomized `ci` profile can miss this for months, so
+  it surfaces only as a local flake.
 - **Pin every bug a property found as an `@example`** on that property. The
   regression is then replayed on every run, independent of generation.
 - **Parsers of untrusted input** (webhook payloads, OCS/DAV bodies, provider

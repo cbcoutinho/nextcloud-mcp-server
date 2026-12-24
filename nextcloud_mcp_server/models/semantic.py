@@ -1,5 +1,7 @@
 """Pydantic models for semantic search responses."""
 
+from typing import Literal
+
 from pydantic import BaseModel, Field
 
 from .base import BaseResponse
@@ -26,7 +28,18 @@ class SemanticSearchResult(BaseModel):
     category: str = Field(
         default="", description="Document category (notes) or location (calendar)"
     )
+    path: str | None = Field(
+        default=None, description="Where the file is, for `doc_type` `file`"
+    )
     excerpt: str = Field(description="Excerpt from matching chunk")
+    match: Literal["text", "image"] = Field(
+        default="text",
+        description=(
+            "What matched: a text passage, or (`image`) the file's picture, "
+            "when image embeddings are on (ADR-042). An image match has no "
+            "excerpt; view it with nc_webdav_view_image."
+        ),
+    )
     score: float = Field(
         description=(
             "Ranking score (≥ 0.0, higher is better). Orders results within "
@@ -116,6 +129,16 @@ class SemanticSearchResult(BaseModel):
             "None for every other doc_type (a note or deck card is not a file "
             "— follow `url`), and when the server has no browser-reachable "
             "Nextcloud base URL configured."
+        ),
+    )
+    app_url: str | None = Field(
+        default=None,
+        description=(
+            "Link that opens the item itself in its Nextcloud app, for results "
+            "whose `doc_type` is `collective_page` (the page in Collectives). "
+            "Offer it when the user wants the page rather than the quotation. "
+            "None for every other doc_type, and when the server has no "
+            "browser-reachable Nextcloud base URL configured."
         ),
     )
     # Context expansion fields (optional, populated when include_context=True)
@@ -225,6 +248,16 @@ class SemanticSearchResponse(BaseResponse):
             "verified_chunk_count is NOT a meaningful operation."
         ),
     )
+    consent_excluded_doc_types: list[str] | None = Field(
+        default=None,
+        description=(
+            "Requested doc_types that the Astrolabe consent allow-set removed "
+            "before searching (the source is disabled by the admin or the "
+            "user, or this Astrolabe predates the type). Set only when "
+            "doc_types was passed explicitly and some were removed; None "
+            "otherwise. Results are not affected by this field."
+        ),
+    )
 
 
 class VectorSyncStatusResponse(BaseResponse):
@@ -289,6 +322,33 @@ class VectorSyncStatusResponse(BaseResponse):
             "Chunks indexed in hybrid mode (dense + sparse). These carry a dense "
             "vector and so drive the vector-RAM footprint; keyword-index chunks "
             "(indexed_chunks - hybrid_chunks) are sparse-only and cost no dense RAM."
+        ),
+    )
+    image_pending: int = Field(
+        default=0,
+        description=(
+            "Queued image files that will get an image embedding (ADR-042). Tag a "
+            "folder and read this to see the paid-call volume before it is spent."
+        ),
+    )
+    image_embedded: int = Field(
+        default=0, description="Files with an image embedding (ADR-042)"
+    )
+    image_skipped: int = Field(
+        default=0,
+        description=(
+            "Image files permanently skipped: over IMAGE_EMBEDDING_MAX_SOURCE_BYTES, "
+            "undecodable, or rejected by the image model (ADR-042)"
+        ),
+    )
+    consent_excluded_doc_types: list[str] | None = Field(
+        default=None,
+        description=(
+            "Doc types this server indexes that the caller's Astrolabe consent "
+            "allow-set excludes, so they are neither indexed nor searched for "
+            "this user (sorted). [] when the allow-set excludes none; None when "
+            "there is no restriction (no Astrolabe capability, or the lookup "
+            "failed)."
         ),
     )
     estimated_vector_bytes: int = Field(

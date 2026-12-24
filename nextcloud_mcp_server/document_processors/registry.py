@@ -6,6 +6,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+from nextcloud_client.log_safety import describe_file
+
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.document_source import DocumentSource
 from nextcloud_mcp_server.observability.metrics import (
@@ -101,7 +103,7 @@ def _log_escalation_verdict(
     logger.info(
         "Classified %s as %s: mean_text_quality=%s ocr_page_fraction=%s "
         "mean_control_ratio=%s flags=%s pages=%s",
-        filename or "<bytes>",
+        describe_file(None, filename),
         classification.recommended_tier,
         classification.mean_text_quality,
         classification.ocr_page_fraction,
@@ -276,11 +278,14 @@ class ProcessorRegistry:
             processor, content, content_type, filename, options, progress_callback
         )
 
-    def _pdf_processor_for_tier(self, tier: str) -> DocumentProcessor | None:
-        """First registered processor of ``tier`` that handles PDFs."""
+    def _processor_for_tier(
+        self, tier: str, content_type: str = PDF_MIME_TYPE
+    ) -> DocumentProcessor | None:
+        """First registered processor of ``tier`` that handles ``content_type``
+        (PDFs by default; the OCR tier also takes standalone images, #1882)."""
         for name in self._priority_order:
             processor = self._processors[name][0]
-            if processor.tier == tier and processor.supports(PDF_MIME_TYPE):
+            if processor.tier == tier and processor.supports(content_type):
                 return processor
         return None
 
@@ -415,7 +420,7 @@ class ProcessorRegistry:
         if settings.document_tier1_engine == "pymupdf":
             return await self._run_rollback_engine(content_type, run)
 
-        fast = self._pdf_processor_for_tier("fast")
+        fast = self._processor_for_tier("fast")
         if fast is None:
             processor = self.find_processor(content_type)
             if processor is None:
@@ -441,7 +446,7 @@ class ProcessorRegistry:
         run: Callable[[DocumentProcessor, bool], Awaitable[ProcessingResult]],
     ) -> ProcessingResult:
         """``document_tier1_engine=pymupdf``: pin the structured engine, no ladder."""
-        processor = self._pdf_processor_for_tier("structured")
+        processor = self._processor_for_tier("structured")
         if processor is None:
             # The rollback was set to opt OUT of pypdfium2, so falling back
             # to it (the highest-priority PDF processor) silently would
@@ -488,7 +493,7 @@ class ProcessorRegistry:
         ):
             return
 
-        structured = self._pdf_processor_for_tier("structured")
+        structured = self._processor_for_tier("structured")
         if structured is None:
             # Structured isn't registered: mirror the external
             # next_available_tier, which skips the missing rung and lands on
@@ -497,7 +502,7 @@ class ProcessorRegistry:
             logger.debug(
                 "No structured processor registered; %s falls through to the "
                 "OCR gate (recommended_tier=%s)",
-                filename or "<bytes>",
+                describe_file(None, filename),
                 classification.recommended_tier,
             )
             return
@@ -510,7 +515,7 @@ class ProcessorRegistry:
         record_document_escalation("fast", "structured", reason)
         logger.info(
             "Escalating %s fast->structured (reason=%s)",
-            filename or "<bytes>",
+            describe_file(None, filename),
             reason,
         )
         structured_result = await run(structured, True)
@@ -522,7 +527,7 @@ class ProcessorRegistry:
         logger.warning(
             "structured escalation did not succeed for %s (%s); keeping "
             "the tier-1 result (OCR not attempted)",
-            filename or "<bytes>",
+            describe_file(None, filename),
             structured_result.metadata.get("parse_failed_reason", "error"),
         )
 
@@ -556,7 +561,7 @@ class ProcessorRegistry:
         if classification is not None and classification.total_chars == 0:
             return
 
-        structured = self._pdf_processor_for_tier("structured")
+        structured = self._processor_for_tier("structured")
         max_pages = settings.document_markdown_max_pages
         page_count = int(state.result.metadata.get("page_count", 0) or 0)
         if structured is None:
@@ -572,7 +577,7 @@ class ProcessorRegistry:
         record_document_escalation("fast", "structured", "markdown_requested")
         logger.info(
             "Escalating %s fast->structured (reason=markdown_requested)",
-            filename or "<bytes>",
+            describe_file(None, filename),
         )
         markdown_result = await run(structured, True)
         if markdown_result.success:
@@ -584,7 +589,7 @@ class ProcessorRegistry:
         state.result.metadata["markdown_skipped_reason"] = "parse_failed"
         logger.warning(
             "markdown promotion did not succeed for %s (%s); keeping the tier-1 text",
-            filename or "<bytes>",
+            describe_file(None, filename),
             markdown_result.metadata.get("parse_failed_reason", "error"),
         )
 
@@ -658,7 +663,7 @@ class ProcessorRegistry:
         # Inline (memory pool) path: no queues to hop, so resolve the OCR tier
         # via the same availability walk the queue path uses.
         ocr_tier = self.next_available_tier(state.from_tier, settings, minimum="ocr")
-        ocr = self._pdf_processor_for_tier(ocr_tier) if ocr_tier else None
+        ocr = self._processor_for_tier(ocr_tier) if ocr_tier else None
         # `ocr is not None` already implies `ocr_tier is not None` at runtime,
         # but the type checker can't infer that across the conditional above,
         # so the explicit guard narrows `ocr_tier` to `str` for the
@@ -670,7 +675,7 @@ class ProcessorRegistry:
         record_document_escalation(state.from_tier, ocr_tier, reason)
         logger.info(
             "Escalating %s %s->%s (reason=%s)",
-            filename or "<bytes>",
+            describe_file(None, filename),
             state.from_tier,
             ocr_tier,
             reason,
@@ -690,7 +695,7 @@ class ProcessorRegistry:
             "OCR escalation to %s did not succeed for %s (%s); keeping the "
             "tier-1 result",
             ocr_tier,
-            filename or "<bytes>",
+            describe_file(None, filename),
             ocr_result.metadata.get("parse_failed_reason", "error"),
         )
         return result
@@ -717,7 +722,7 @@ class ProcessorRegistry:
             size_mb = size_bytes / (1024 * 1024)
             logger.warning(
                 "Document %s is %.1f MB (> %.1f MB cap); failing fast as oversize",
-                filename or "<bytes>",
+                describe_file(None, filename),
                 size_mb,
                 max_size_mb,
             )
@@ -799,7 +804,7 @@ class ProcessorRegistry:
                     # OCR-enabled tenant is visible at LOG_LEVEL=INFO.
                     logger.warning(
                         "Scan detection failed for %s; using text-only signals",
-                        filename or "<bytes>",
+                        describe_file(None, filename),
                     )
             classification = classify_from_text(
                 result.text,
@@ -813,7 +818,7 @@ class ProcessorRegistry:
         except Exception:
             logger.warning(
                 "Tier-0 classification failed for %s",
-                filename or "<bytes>",
+                describe_file(None, filename),
                 exc_info=True,
             )
             return None
@@ -843,7 +848,7 @@ class ProcessorRegistry:
         suppressed-escalation signal. (The ``ocr`` tier has the
         ``document_ocr_enabled`` gate; non-OCR tiers have none.)
         """
-        if self._pdf_processor_for_tier(tier) is None:
+        if self._processor_for_tier(tier) is None:
             return False
         # The OCR tier is opt-in via ``document_ocr_enabled`` (unless we're computing
         # the what-if ideal target). Non-OCR tiers have no enabled gate.
@@ -939,10 +944,10 @@ class ProcessorRegistry:
         )
         if oversize is not None:
             return oversize
-        processor = self._pdf_processor_for_tier(tier)
+        processor = self._processor_for_tier(tier, source.content_type)
         if processor is None:
             raise ProcessorError(
-                f"No '{tier}'-tier PDF processor registered "
+                f"No '{tier}'-tier processor for {source.content_type} registered "
                 f"(available: {', '.join(self.list_processors())})"
             )
         return await self._run_processor_source(
@@ -975,10 +980,10 @@ class ProcessorRegistry:
         oversize = self._oversize_result(content, filename, get_settings())
         if oversize is not None:
             return oversize
-        processor = self._pdf_processor_for_tier(tier)
+        processor = self._processor_for_tier(tier, content_type)
         if processor is None:
             raise ProcessorError(
-                f"No '{tier}'-tier PDF processor registered "
+                f"No '{tier}'-tier processor for {content_type} registered "
                 f"(available: {', '.join(self.list_processors())})"
             )
         return await self._run_processor(
@@ -1197,7 +1202,7 @@ class ProcessorRegistry:
                 # records the exception itself via record_exception=True.
                 logger.warning(
                     "Parse failed for %s with '%s' after %.2fs",
-                    filename or "<bytes>",
+                    describe_file((options or {}).get("doc_id"), filename),
                     processor.name,
                     duration,
                     extra={
@@ -1246,7 +1251,7 @@ class ProcessorRegistry:
 
             logger.info(
                 "Parsed %s with '%s': %s pages, %s chars in %.2fs",
-                filename or "<bytes>",
+                describe_file((options or {}).get("doc_id"), filename),
                 processor.name,
                 pages,
                 chars,
@@ -1270,6 +1275,9 @@ _registry = ProcessorRegistry()
 
 def get_registry() -> ProcessorRegistry:
     """Get the global processor registry.
+
+    Import this from the ``document_processors`` package, not from this module:
+    only the package's public names register the built-in processors first.
 
     Returns:
         Singleton ProcessorRegistry instance

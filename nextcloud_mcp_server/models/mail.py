@@ -1,6 +1,8 @@
 """Pydantic models for Nextcloud Mail app responses."""
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from .base import BaseResponse, StatusResponse
 
@@ -53,6 +55,26 @@ class MailAccount(BaseModel):
     is_delegated: bool = Field(
         False, alias="isDelegated", description="Whether this is a delegated account"
     )
+    editor_mode: str | None = Field(
+        None,
+        alias="editorMode",
+        description="Composer mode, 'richtext' or 'plaintext'. Mail tools "
+        "write HTML for 'richtext' unless is_html is given.",
+    )
+    has_signature: bool = Field(
+        False,
+        description="Whether a signature is configured. Mail tools append it "
+        "unless include_signature is false.",
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _derive_has_signature(cls, data: Any) -> Any:
+        # The signature text itself stays out of the response.
+        if isinstance(data, dict) and "has_signature" not in data:
+            sig = data.get("signature")
+            data = {**data, "has_signature": isinstance(sig, str) and bool(sig.strip())}
+        return data
 
 
 class MailMailbox(BaseModel):
@@ -209,6 +231,12 @@ class ListMailboxesResponse(BaseResponse):
     total_count: int = Field(description="Total number of mailboxes")
 
 
+#: How fresh the results of nc_mail_list_messages are (see its docstring).
+ListSyncStatus = Literal[
+    "synced", "initial_sync", "timed_out", "busy", "failed", "skipped"
+]
+
+
 class ListMessagesResponse(BaseResponse):
     """Response model for listing message envelopes."""
 
@@ -219,6 +247,16 @@ class ListMessagesResponse(BaseResponse):
         "stop on an empty result"
     )
     has_more: bool = Field(False, description="Whether more messages may exist")
+    sync_status: ListSyncStatus | None = Field(
+        None,
+        description="How fresh the results are: synced (changes fetched from "
+        "IMAP first), initial_sync (mailbox loaded from IMAP for the first "
+        "time), timed_out, busy or failed (served from Mail's cache, which may be "
+        "behind; see notice), skipped (no sync was requested)",
+    )
+    notice: str | None = Field(
+        None, description="What to know about the freshness of these results"
+    )
 
 
 class GetMessageResponse(BaseResponse):

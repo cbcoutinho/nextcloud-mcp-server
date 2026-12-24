@@ -1,6 +1,10 @@
 """Reads what a Nextcloud instance advertises on its OCS capabilities endpoint.
 
-Two consumers, one cached lookup of ``/ocs/v2.php/cloud/capabilities``:
+Three consumers, one cached lookup of ``/ocs/v2.php/cloud/capabilities``:
+
+**Link form.** ``core["mod-rewrite-working"]`` says whether browser links to
+app pages must leave out ``/index.php`` (``mod_rewrite_working``, used by
+``links.py``).
 
 **Admin-approved searchable sources.** The Astrolabe Nextcloud app advertises,
 per user, which content sources an admin has approved for semantic search, under
@@ -149,6 +153,57 @@ async def allowed_doc_types(
         )
         return None
     return _parse_enabled_doc_types(payload)
+
+
+def _parse_source_doc_types(payload: Any) -> frozenset[str] | None:
+    """Every doc type that some entry of ``semantic_search.sources`` carries.
+
+    Astrolabe lists its installed sources as ``{app, doc_types, enabled}``
+    entries, disabled ones included. A doc type that no entry carries is one
+    this Astrolabe does not know about (it predates the type), or whose app is
+    not installed for the user. Returns ``None`` when the list is absent or
+    malformed, so callers cannot tell either way.
+    """
+    caps = _capabilities_block(payload)
+    block = caps.get("astrolabe") if caps is not None else None
+    semantic = block.get("semantic_search") if isinstance(block, dict) else None
+    sources = semantic.get("sources") if isinstance(semantic, dict) else None
+    if not isinstance(sources, list):
+        return None
+    found: set[str] = set()
+    for source in sources:
+        doc_types = source.get("doc_types") if isinstance(source, dict) else None
+        if isinstance(doc_types, list):
+            found.update(dt for dt in doc_types if isinstance(dt, str) and dt)
+    return frozenset(found)
+
+
+async def source_doc_types(
+    client: _CapabilitiesClientProtocol, user_id: str
+) -> frozenset[str] | None:
+    """Doc types Astrolabe's ``sources`` list knows about for ``user_id``.
+
+    Diagnostic only, never a gate: it tells "the admin or user disabled this
+    source" apart from "this Astrolabe predates the doc type". ``None`` when the
+    capability (or its ``sources`` list) is unavailable.
+    """
+    return _parse_source_doc_types(await _capabilities(client, user_id))
+
+
+async def mod_rewrite_working(
+    client: _CapabilitiesClientProtocol, user_id: str
+) -> bool | None:
+    """Whether the instance serves pretty URLs (no ``/index.php``), or ``None``.
+
+    Reads ``capabilities.core["mod-rewrite-working"]``, which Nextcloud computes
+    with the same expression as the frontend's ``modRewriteWorking``. ``None``
+    when the key is absent, not a bool, or the lookup failed; callers then keep
+    ``/index.php`` (see ``links.app_base``).
+    """
+    caps = _capabilities_block(await _capabilities(client, user_id))
+    core = caps.get("core") if caps is not None else None
+    value = core.get("mod-rewrite-working") if isinstance(core, dict) else None
+    return value if isinstance(value, bool) else None
 
 
 def is_doc_type_allowed(doc_type: str, allowed: frozenset[str] | None) -> bool:
@@ -322,6 +377,11 @@ async def filter_by_capability(mcp: Any, tools: list) -> list:
 
     try:
         client, user_id = await _gate_client(mcp)
+        # Fetch once up front. Failures are not cached, so without this a
+        # rejected credential cost one failed OCS login per gated tool, and
+        # each one feeds Nextcloud's brute-force throttle for this server's IP.
+        if await _capabilities(client, user_id) is None:
+            return tools
         hidden = {
             tool.name
             for tool, (app, min_version, feature) in gated

@@ -26,34 +26,65 @@ Failure policy (notes / deck_card / news_item — the per-access verifiers):
 
 - Definitive 403/404 from Nextcloud → drop the result and schedule eviction.
 - Transient errors (5xx, network blips, unexpected exceptions) → keep the
-  result and log a warning. We never silently shrink result sets due to
-  flakes; the next query will re-verify.
-- Unsupported doc_type (no registered verifier) → keep the result and log a
-  warning. Verification is opt-in per type; a missing verifier is a soft
-  failure, not a search failure.
+  caller's own results and log a warning; withhold everyone else's, without
+  eviction. The index alone does not prove access to another user's document.
+  The next query will re-verify.
+- Unsupported doc_type (no registered verifier), or a result that cannot be
+  looked up (malformed id, missing metadata) → same as a transient error.
+
+Verifiers report these cases with ``_keep_unverified``;
+``verify_search_results`` then applies the ownership rule in one place.
 
 The ``file`` verifier is the exception to the first rule: it gates on current
 index-tag membership (direct or via a tagged folder), so a file is
 dropped+evicted when it is not tagged, not in the user's tree (deleted or
 unshared), or under an ``EXCLUDED_TAGS`` folder — not on a per-file 403/404.
-A failed tag fetch still fails open. See ``_verify_files`` for the full
-contract.
+Without ``ALLOWED_TAGS``, a Collectives page's file (or a page folder with
+subpages) whose Collectives tags carry an ``EXCLUDED_TAGS`` name counts as
+excluded too. A failed tag fetch still fails open. See ``_verify_files`` for
+the full contract.
+
+``ALLOWED_TAGS`` is checked after the verifiers, and fails closed: a file
+result outside the allowlist, or every file result when the allowlist lookup
+fails, is withheld without eviction (``_allowlist_withheld_files``). Its
+policy includes the Collectives tags, so in this mode the file of a page with
+an excluded Collectives tag is withheld there, not evicted.
+
+Collectives pages take ``EXCLUDED_TAGS`` / ``ALLOWED_TAGS`` inside
+``_verify_collective_pages``, on the page path its listing reports and the
+page's Collectives tags: a denied page is dropped and its shared point set
+evicted for every reader, and a page is withheld without eviction when the
+policy or its collective's tag list cannot be resolved.
 """
 
 import logging
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
 
 import anyio
 from anyio.abc import TaskGroup
 from httpx2 import HTTPStatusError
 
 from nextcloud_mcp_server.config import Settings, get_settings
+from nextcloud_mcp_server.models.collectives import (
+    CollectiveTagNames,
+    CollectiveTagsUnavailable,
+    page_record_path,
+    page_tag_ids,
+)
 from nextcloud_mcp_server.search.algorithms import (
     NextcloudClientProtocol,
     SearchResult,
 )
 from nextcloud_mcp_server.utils.validation import is_valid_nextcloud_doc_id
-from nextcloud_mcp_server.vector.eviction import delete_document_points
+from nextcloud_mcp_server.vector.collective_content import (
+    CollectivePagePolicyUnavailable,
+    collective_page_policy,
+)
+from nextcloud_mcp_server.vector.eviction import (
+    delete_document_points,
+    evict_document_for_all_readers,
+)
 from nextcloud_mcp_server.vector.mail_content import (
     list_index_window,
     mail_index_filter,
@@ -86,6 +117,44 @@ def _is_definitive_404_or_403(exc: BaseException) -> bool:
     return False
 
 
+def _keep_unverified(*results: SearchResult) -> set[str]:
+    """Mark results whose access could not be checked; return their doc_ids.
+
+    The ids go in the verifier's accessible set, so nothing is evicted for a
+    failed check. ``verify_search_results`` then withholds the marked results
+    that are not the caller's own.
+    """
+    for r in results:
+        r.unverified = True
+    return {r.id for r in results}
+
+
+async def _note_reachable_via_files(
+    client: NextcloudClientProtocol, result: SearchResult, note_id: int
+) -> bool:
+    """Whether a note the Notes API 404s on is still in the user's Files tree.
+
+    A note shared with the user can be mounted outside their Notes folder
+    (nextcloud/notes#1893, Deck #1667). Note ids are file ids, so ask Files.
+    Plain accessibility suffices here, unlike ``nc_notes_get_note``'s fallback:
+    an indexed ``note`` point was indexed from its owner's Notes folder, so the
+    file is a note by construction. (The two disagree only for an owner's custom
+    note suffix, which the read path cannot recognise.) An error leaves the
+    result unverified, like every other transient error in this verifier.
+    """
+    try:
+        return await client.webdav.file_accessible_by_id(note_id)
+    except Exception as e:
+        logger.warning(
+            "Error checking shared note %s via Files: %s; keeping result",
+            note_id,
+            e,
+            exc_info=True,
+        )
+        _keep_unverified(result)
+        return True
+
+
 async def _verify_notes(
     client: NextcloudClientProtocol,
     results: list[SearchResult],
@@ -109,7 +178,7 @@ async def _verify_notes(
                 doc_id,
                 e,
             )
-            accessible.add(doc_id)
+            accessible.update(_keep_unverified(result))
             return
 
         async with semaphore:
@@ -118,6 +187,12 @@ async def _verify_notes(
                 accessible.add(doc_id)
             except HTTPStatusError as e:
                 if _is_definitive_404_or_403(e):
+                    # Only a 404 can mean "mounted outside the Notes folder";
+                    # a 403 drops, matching nc_notes_get_note's fallback.
+                    if e.response.status_code == 404 and (
+                        await _note_reachable_via_files(client, result, note_id_int)
+                    ):
+                        accessible.add(doc_id)
                     return
                 logger.warning(
                     "Transient error verifying note %s: %s %s; keeping result",
@@ -125,14 +200,14 @@ async def _verify_notes(
                     e.response.status_code,
                     e,
                 )
-                accessible.add(doc_id)
+                accessible.update(_keep_unverified(result))
             except Exception as e:
                 logger.warning(
                     "Unexpected error verifying note %s: %s; keeping result",
                     doc_id,
                     e,
                 )
-                accessible.add(doc_id)
+                accessible.update(_keep_unverified(result))
 
     async with anyio.create_task_group() as tg:
         for r in results:
@@ -205,6 +280,15 @@ async def _verify_files(
     folder — and it is not under an ``EXCLUDED_TAGS`` folder: parity with the
     scanner's indexing rules.
 
+    When ``ALLOWED_TAGS`` is not set, exclusion is decided by
+    ``FileAccessPolicy.is_excluded`` from ``file_access_policy``, which adds
+    the Collectives pages whose Collectives tags carry an ``EXCLUDED_TAGS``
+    name (a page with subpages as its folder). Such a file is dropped and
+    evicted like a system-tagged one. When ``ALLOWED_TAGS`` is set, the raw
+    system-tag set is used here, and ``_allowlist_withheld_files`` withholds
+    the Collectives-tagged files without eviction, so one search lists the
+    collectives at most once.
+
     This is the verify-on-read fix for stale tags (ADR-019): a file removed from
     both index tags (``vector-index``/``keyword-index``), moved out of a tagged
     folder, unshared or deleted is dropped and scheduled for eviction by the
@@ -219,16 +303,19 @@ async def _verify_files(
     search — tens of seconds on a large tenant, and past Astrolabe's timeout.)
 
     Failure policy mirrors ``_verify_news_items``: if a tag or file lookup
-    fails we keep every file result (fail-open, the next query re-verifies),
-    and malformed/non-numeric doc_ids are kept (defense-in-depth — producer-
-    side validation is the real boundary, so false-positive is preferred over
-    false-negative).
+    fails every file result is unverified (the next query re-verifies);
+    a failed ``EXCLUDED_TAGS`` or Collectives tag lookup falls back to the
+    exclusion that did resolve (none, or the system tags only),
+    and malformed/non-numeric doc_ids are unverified. Unverified results are
+    kept for their owner only (see ``_keep_unverified``).
     """
     # Lazy import to break an import cycle: ``server/__init__`` imports
     # ``server.semantic`` which imports this module, so importing
     # ``server.tag_exclusion`` at module load time would re-enter a
     # partially-initialised ``server`` package depending on import order.
     from nextcloud_mcp_server.server.tag_exclusion import (  # noqa: PLC0415
+        file_access_policy,
+        get_allowed_tag_names,
         get_excluded_file_paths,
         is_path_excluded,
     )
@@ -236,7 +323,7 @@ async def _verify_files(
     settings = get_settings()
     valid_ids = {r.id for r in results if is_valid_nextcloud_doc_id(r.id)}
     # Malformed ids cannot be looked up by fileid; keep them (see docstring).
-    accessible = {r.id for r in results} - valid_ids
+    accessible = _keep_unverified(*(r for r in results if r.id not in valid_ids))
     for doc_id in accessible:
         logger.warning(
             "Malformed file doc_id %r in verifier; keeping to avoid dropping a "
@@ -246,15 +333,18 @@ async def _verify_files(
 
     # One semaphore slot for the whole verification, as in _verify_news_items:
     # it caps how many *searches* verify files concurrently. The EXCLUDED_TAGS
-    # lookup fans out 2×len(EXCLUDED_TAGS) WebDAV calls within it — see
+    # lookup fans out 2×len(EXCLUDED_TAGS) WebDAV calls within it, plus the
+    # Collectives enumeration (collectives, their pages, tag lists) — see
     # configuration.md → "Files caveat".
     async with semaphore:
         try:
             tagged_files, tagged_folders = await _tagged_index_items(client, settings)
-            # {doc_id: path} of the results the user can reach. Directly-tagged
+            # {doc_id: paths} of the results the user can reach. Directly-tagged
             # files already carry their path, so only the rest — candidates for
             # folder inheritance — need the SEARCH, and none do without folders.
-            visible = {i: tagged_files[i] for i in valid_ids if i in tagged_files}
+            visible = {i: [tagged_files[i]] for i in valid_ids if i in tagged_files}
+            direct = sorted(int(i) for i in visible)
+            paths: dict[str, list[str]] = {}
             pending = sorted(int(i) for i in valid_ids - visible.keys())
             if tagged_folders and pending:
                 for row in await client.webdav.find_files_by_ids(pending):
@@ -262,21 +352,22 @@ async def _verify_files(
                     path = row.get("path", "")
                     # A row without a fileid is skipped rather than raising:
                     # a KeyError would fail the whole page open.
-                    if (
-                        file_id is not None
-                        and row.get("content_type", "").startswith(
-                            settings.indexable_mime_types
-                        )
-                        and _under_any(path, tagged_folders)
-                    ):
-                        visible[str(file_id)] = path
+                    if file_id is None:
+                        continue
+                    # Every path counts for the exclusion below, also one
+                    # outside the tagged folders.
+                    paths.setdefault(str(file_id), []).append(path)
+                    if row.get("content_type", "").startswith(
+                        settings.indexable_mime_types
+                    ) and _under_any(path, tagged_folders):
+                        visible[str(file_id)] = paths[str(file_id)]
         except Exception as e:
             logger.warning(
                 "Error checking index tags for file verification: %s; keeping "
                 "all file results",
                 e,
             )
-            return {r.id for r in results}
+            return _keep_unverified(*results)
 
         # Exclusion wins: a tagged file under an EXCLUDED_TAGS folder must not
         # surface, matching the scanner's defense-in-depth filter. A failure
@@ -291,14 +382,47 @@ async def _verify_files(
                     "EXCLUDED_TAGS lookup failed during verification (%s); "
                     "proceeding without exclusion filter",
                     e,
+                    exc_info=True,
                 )
+            # Without ALLOWED_TAGS, the policy adds the paths of Collectives
+            # pages whose Collectives tags carry an excluded name, so such a
+            # page's file is dropped and evicted like a system-tagged one.
+            # With ALLOWED_TAGS set, _allowlist_withheld_files builds the same
+            # policy and withholds it without eviction; skipping it here keeps
+            # the Collectives enumeration to one per search. A failure keeps
+            # the system-tag result above (fail open, as for EXCLUDED_TAGS).
+            if not get_allowed_tag_names():
+                try:
+                    policy = await file_access_policy(client.webdav, excluded_paths)
+                    excluded_paths = policy.excluded
+                except Exception as e:
+                    logger.warning(
+                        "Collectives tag lookup failed during verification "
+                        "(%s); proceeding with system tags only",
+                        e,
+                        exc_info=True,
+                    )
+            # The tag REPORT gave one path per directly-tagged file. Another
+            # mount of the same file may be under an excluded folder.
+            if excluded_paths and direct:
+                try:
+                    for row in await client.webdav.find_files_by_ids(direct):
+                        if str(row.get("file_id")) in visible:
+                            visible[str(row["file_id"])].append(row.get("path", ""))
+                except Exception as e:
+                    logger.warning(
+                        "Path lookup failed during verification (%s); checking "
+                        "EXCLUDED_TAGS against one path per file",
+                        e,
+                        exc_info=True,
+                    )
 
     # A valid id absent from `visible` is untagged/deleted/unshared — drop it
     # and let the caller schedule eviction.
     accessible.update(
         doc_id
-        for doc_id, path in visible.items()
-        if not is_path_excluded(path, excluded_paths)
+        for doc_id, file_paths in visible.items()
+        if not any(is_path_excluded(p, excluded_paths) for p in file_paths)
     )
     return accessible
 
@@ -329,7 +453,7 @@ async def _verify_deck_cards(
                 board_id,
                 stack_id,
             )
-            accessible.add(doc_id)
+            accessible.update(_keep_unverified(result))
             return
 
         # Parse defensively before the network call so a malformed payload
@@ -349,7 +473,7 @@ async def _verify_deck_cards(
                 stack_id,
                 e,
             )
-            accessible.add(doc_id)
+            accessible.update(_keep_unverified(result))
             return
 
         async with semaphore:
@@ -369,14 +493,14 @@ async def _verify_deck_cards(
                     e.response.status_code,
                     e,
                 )
-                accessible.add(doc_id)
+                accessible.update(_keep_unverified(result))
             except Exception as e:
                 logger.warning(
                     "Unexpected error verifying deck card %s: %s; keeping result",
                     doc_id,
                     e,
                 )
-                accessible.add(doc_id)
+                accessible.update(_keep_unverified(result))
 
     async with anyio.create_task_group() as tg:
         for r in results:
@@ -456,13 +580,13 @@ async def _verify_news_items(
                 e.response.status_code,
                 e,
             )
-            return set(doc_ids)
+            return _keep_unverified(*results)
         except Exception as e:
             logger.warning(
                 "Unexpected error fetching news items for verification: %s; keeping all results",
                 e,
             )
-            return set(doc_ids)
+            return _keep_unverified(*results)
 
     # Build present_ids from the API response. Granularity is intentionally
     # asymmetric with the per-item loop below:
@@ -486,14 +610,15 @@ async def _verify_news_items(
             items[:3] if items else items,
             e,
         )
-        return set(doc_ids)
+        return _keep_unverified(*results)
 
     # Per-item check: a single non-numeric *stored* doc_id is fail-open
     # for THAT item only — not the whole batch. Mirrors the per-item
     # shape of the notes/files/deck verifiers. See the granularity note
     # above for why this is narrower than the API-response failure path.
     accessible: set[str] = set()
-    for d in doc_ids:
+    for r in results:
+        d = r.id
         # SearchResult.id is always str (Qdrant payload doc_id is keyword-
         # indexed; producers stringify on write). Pass through verbatim.
         if not is_valid_nextcloud_doc_id(d):
@@ -511,14 +636,162 @@ async def _verify_news_items(
                 "of truth — false-positive preferred over false-negative)",
                 d,
             )
-            accessible.add(d)
+            accessible.update(_keep_unverified(r))
             continue
         try:
             if int(d) in present_ids:
                 accessible.add(d)
         except (TypeError, ValueError):
             logger.debug("Non-numeric news doc_id %r; keeping (cannot verify)", d)
-            accessible.add(d)
+            accessible.update(_keep_unverified(r))
+    return accessible
+
+
+@dataclass
+class PagePolicyOutcome:
+    """The Collectives pages the tag policy kept out of a verification.
+
+    Both sets are left out of the verifier's accessible set, so they are
+    dropped from the results; the caller then picks the eviction.
+
+    Attributes:
+        denied: Pages ``EXCLUDED_TAGS`` / ``ALLOWED_TAGS`` deny: their shared
+            point set is evicted for every reader.
+        withheld: Pages that could not be checked (policy unresolved, no page
+            path, listing failed): dropped without eviction.
+    """
+
+    denied: set[str] = field(default_factory=set)
+    withheld: set[str] = field(default_factory=set)
+
+
+async def _verify_collective_pages(
+    client: NextcloudClientProtocol,
+    results: list[SearchResult],
+    semaphore: anyio.Semaphore,
+    *,
+    outcome: PagePolicyOutcome | None = None,
+) -> set[str]:
+    """Verify Collectives pages with one page listing per collective.
+
+    Results are grouped by the ``collective_id`` carried in their metadata, and
+    each collective's live page ids are listed once. Failure policy mirrors
+    ``_verify_news_items``: a definitive 403/404 for a collective (deleted, or
+    the user left it) drops its pages, any other error keeps them. A result
+    without a usable ``collective_id`` cannot be checked and is kept, as the
+    other verifiers keep a malformed id.
+
+    With ``EXCLUDED_TAGS`` or ``ALLOWED_TAGS`` set, each live page from that
+    same listing must pass the policy too, on its file path and its
+    Collectives tags (the collective's tag list fetched once); the pages kept out are
+    recorded in *outcome* (see :class:`PagePolicyOutcome`). This fails closed:
+    a page that cannot be checked (the "keep" cases above included) is
+    withheld, and if the policy cannot be resolved every page is.
+    """
+    if outcome is None:
+        outcome = PagePolicyOutcome()
+    try:
+        policy = await collective_page_policy(client)
+    except CollectivePagePolicyUnavailable:
+        logger.warning(
+            "EXCLUDED_TAGS / ALLOWED_TAGS lookup failed during verification; "
+            "withholding all %d collective_page result(s) without eviction",
+            len(results),
+            exc_info=True,
+        )
+        outcome.withheld.update(r.id for r in results)
+        return set()
+
+    # One tag-list fetch per collective, for the pages that carry tags.
+    tag_names = CollectiveTagNames(client)
+
+    def keep_unchecked(unchecked: list[SearchResult]) -> None:
+        # Kept unverified without the policy; withheld when it is set.
+        (accessible if policy is None else outcome.withheld).update(
+            _keep_unverified(*unchecked)
+        )
+
+    accessible: set[str] = set()
+    by_collective: dict[int, list[SearchResult]] = {}
+    for r in results:
+        raw = (r.metadata or {}).get("collective_id")
+        if not is_valid_nextcloud_doc_id(r.id) or not is_valid_nextcloud_doc_id(
+            str(raw)
+        ):
+            logger.warning(
+                "collective_page %r has no usable collective_id (%r); keeping "
+                "unless EXCLUDED_TAGS / ALLOWED_TAGS are set",
+                r.id,
+                raw,
+            )
+            keep_unchecked([r])
+            continue
+        by_collective.setdefault(int(str(raw)), []).append(r)
+
+    async def check(collective_id: int, hits: list[SearchResult]) -> None:
+        async with semaphore:
+            try:
+                pages = await client.collectives.get_pages(collective_id)
+            except HTTPStatusError as e:
+                if _is_definitive_404_or_403(e):
+                    logger.debug(
+                        "Collective %s returned %s for %s; dropping %d page(s)",
+                        collective_id,
+                        e.response.status_code,
+                        client.username,
+                        len(hits),
+                    )
+                    return
+                logger.warning(
+                    "Transient error listing collective %s for verification: "
+                    "%s; keeping its pages",
+                    collective_id,
+                    e,
+                )
+                keep_unchecked(hits)
+                return
+            except Exception as e:
+                logger.warning(
+                    "Unexpected error listing collective %s for verification: "
+                    "%s; keeping its pages",
+                    collective_id,
+                    e,
+                    exc_info=True,
+                )
+                keep_unchecked(hits)
+                return
+        live = {
+            str(p.get("id")): p
+            for p in pages
+            if isinstance(p, dict) and not p.get("trashTimestamp")
+        }
+        for d in (r.id for r in hits):
+            if d not in live:
+                continue  # deleted or trashed: dropped and released as before
+            if policy is None:
+                accessible.add(d)
+                continue
+            path = page_record_path(live[d])
+            if path is None:
+                outcome.withheld.add(d)
+                continue
+            try:
+                names = await tag_names.names(collective_id, page_tag_ids(live[d]))
+            except CollectiveTagsUnavailable:
+                # The collective's tag list is unavailable: fail closed for
+                # its pages, without eviction.
+                outcome.withheld.add(d)
+                continue
+            if policy.permits_page(path, names):
+                accessible.add(d)
+            else:
+                outcome.denied.add(d)
+
+    # Distinct keys per task, and anyio tasks only interleave at awaits, so the
+    # shared set needs no lock.
+    async with anyio.create_task_group() as tg:
+        for collective_id, hits in by_collective.items():
+            tg.start_soon(check, collective_id, hits)
     return accessible
 
 
@@ -562,7 +835,7 @@ async def _verify_mail_messages(
                 "skipped)",
                 r.id,
             )
-            accessible.add(r.id)
+            accessible.update(_keep_unverified(r))
             continue
         try:
             mailbox_int = int(mailbox_id)
@@ -573,7 +846,7 @@ async def _verify_mail_messages(
                 r.id,
                 mailbox_id,
             )
-            accessible.add(r.id)
+            accessible.update(_keep_unverified(r))
             continue
         by_mailbox.setdefault(mailbox_int, []).append(r)
 
@@ -591,7 +864,7 @@ async def _verify_mail_messages(
             e,
             len(results),
         )
-        return {r.id for r in results}
+        return _keep_unverified(*results)
 
     async def check_mailbox(mailbox_id: int, mb_results: list[SearchResult]) -> None:
         async with semaphore:
@@ -611,8 +884,7 @@ async def _verify_mail_messages(
                     e,
                     len(mb_results),
                 )
-                for r in mb_results:
-                    accessible.add(r.id)
+                accessible.update(_keep_unverified(*mb_results))
                 return
             except Exception as e:
                 logger.warning(
@@ -622,8 +894,7 @@ async def _verify_mail_messages(
                     e,
                     len(mb_results),
                 )
-                for r in mb_results:
-                    accessible.add(r.id)
+                accessible.update(_keep_unverified(*mb_results))
                 return
 
         present_ids = {
@@ -642,7 +913,7 @@ async def _verify_mail_messages(
                     "Malformed mail_message doc_id %r in verifier; keeping",
                     r.id,
                 )
-                accessible.add(r.id)
+                accessible.update(_keep_unverified(r))
             # else: genuinely absent (deleted or aged out) -> drop + evict.
 
     async with anyio.create_task_group() as tg:
@@ -652,12 +923,56 @@ async def _verify_mail_messages(
     return accessible
 
 
+async def _allowlist_withheld_files(
+    client: NextcloudClientProtocol, results: list[SearchResult]
+) -> set[str]:
+    """doc_ids of the file results ``ALLOWED_TAGS`` does not permit.
+
+    Empty, with no request made, when ``ALLOWED_TAGS`` is not set. Otherwise
+    fails closed: if the allowlist or the path lookup fails, every file result
+    is withheld. A file reachable at several paths needs one allowed path and
+    no excluded one (``FileAccessPolicy.permits_any``). A malformed doc_id
+    cannot be looked up, so it is withheld too.
+    """
+    # Lazy import: same import cycle as in _verify_files.
+    from nextcloud_mcp_server.server.tag_exclusion import (  # noqa: PLC0415
+        get_allowed_tag_names,
+        get_file_access_policy,
+    )
+
+    if not get_allowed_tag_names():
+        return set()
+    file_ids = {r.id for r in results if r.doc_type == "file"}
+    if not file_ids:
+        return set()
+    valid = sorted(int(i) for i in file_ids if is_valid_nextcloud_doc_id(i))
+    try:
+        policy = await get_file_access_policy(client.webdav)
+        if policy.deny_all:
+            return file_ids
+        rows = await client.webdav.find_files_by_ids(valid) if valid else []
+    except Exception:
+        logger.warning(
+            "ALLOWED_TAGS check failed during verification; withholding all %d "
+            "file result(s) without eviction",
+            len(file_ids),
+            exc_info=True,
+        )
+        return file_ids
+    paths: dict[str, list[str]] = {}
+    for row in rows:
+        if row.get("file_id") is not None:
+            paths.setdefault(str(row["file_id"]), []).append(str(row.get("path", "")))
+    return {i for i in file_ids if not policy.permits_any(paths.get(i, []))}
+
+
 _VERIFIERS: dict[str, BatchVerifier] = {
     "note": _verify_notes,
     "file": _verify_files,
     "deck_card": _verify_deck_cards,
     "news_item": _verify_news_items,
     "mail_message": _verify_mail_messages,
+    "collective_page": _verify_collective_pages,
 }
 
 
@@ -797,6 +1112,8 @@ async def verify_search_results(
     # here would force serialization on a path that is intentionally
     # parallel.
     accessible_by_type: dict[str, set[str]] = {}
+    # Collectives pages the tag policy kept out (see PagePolicyOutcome).
+    page_outcome = PagePolicyOutcome()
 
     async def run_verifier(doc_type: str, unique_results: list[SearchResult]) -> None:
         verifier = _VERIFIERS.get(doc_type)
@@ -806,21 +1123,26 @@ async def verify_search_results(
                 doc_type,
                 len(unique_results),
             )
-            accessible_by_type[doc_type] = {r.id for r in unique_results}
+            accessible_by_type[doc_type] = _keep_unverified(*unique_results)
             return
         try:
-            accessible_by_type[doc_type] = await verifier(
-                client, unique_results, semaphore
-            )
+            if verifier is _verify_collective_pages:
+                accessible_by_type[doc_type] = await _verify_collective_pages(
+                    client, unique_results, semaphore, outcome=page_outcome
+                )
+            else:
+                accessible_by_type[doc_type] = await verifier(
+                    client, unique_results, semaphore
+                )
         except Exception as e:
-            # Verifier itself blew up (not per-id) — fail open.
+            # Verifier itself blew up (not per-id): nothing was checked.
             logger.error(
                 "Verifier for doc_type=%s raised: %s; keeping all %d result(s) unverified",
                 doc_type,
                 e,
                 len(unique_results),
             )
-            accessible_by_type[doc_type] = {r.id for r in unique_results}
+            accessible_by_type[doc_type] = _keep_unverified(*unique_results)
 
     async with anyio.create_task_group() as tg:
         for doc_type, id_to_result in by_type.items():
@@ -849,6 +1171,45 @@ async def verify_search_results(
     # list still contains all chunks).
     kept = [r for r in results if (r.id, r.doc_type) not in inaccessible]
 
+    # Collectives pages kept out by EXCLUDED_TAGS / ALLOWED_TAGS: a denied page
+    # loses its shared point set for every reader (the policy is server-wide),
+    # a withheld one is evicted for nobody. Neither takes the per-user release.
+    policy_denied = {(d, "collective_page") for d in page_outcome.denied}
+    policy_withheld = {(d, "collective_page") for d in page_outcome.withheld}
+    released = inaccessible - policy_denied - policy_withheld
+
+    # Access that could not be checked: keep only the caller's own documents.
+    # Like ALLOWED_TAGS below, nothing is evicted: a Nextcloud outage must not
+    # cost a reader their place in the index.
+    unverified = {
+        (r.id, doc_type)
+        for doc_type, id_to_result in by_type.items()
+        for r in id_to_result.values()
+        if r.unverified
+    }
+    if unverified:
+        checked = [
+            r
+            for r in kept
+            if (r.id, r.doc_type) not in unverified
+            or user_id in (r.user_id, r.owner_id)
+        ]
+        if len(checked) < len(kept):
+            logger.warning(
+                "Withheld %d unverified search result(s) that are not the "
+                "caller's own; access could not be checked",
+                len(kept) - len(checked),
+            )
+        kept = checked
+
+    # ALLOWED_TAGS: withhold file results outside the allowlist. Not added to
+    # ``inaccessible``, so nothing is evicted for it: a lookup failure must not
+    # wipe the index, and a file that left the allowlist is reconciled by the
+    # scanner's sweep.
+    withheld = await _allowlist_withheld_files(client, kept)
+    if withheld:
+        kept = [r for r in kept if not (r.doc_type == "file" and r.id in withheld)]
+
     # Lazy eviction.
     #
     # Preferred path: spawn evict() on the lifespan-owned task group via
@@ -862,9 +1223,12 @@ async def verify_search_results(
     # modes without vector sync), run eviction inline in a local task group.
     # This preserves prior behaviour for tests that rely on eviction being
     # complete by the time `verify_search_results` returns.
-    if evict_on_missing and inaccessible:
+    evictions = [(d, t, False) for d, t in released] + [
+        (d, t, True) for d, t in policy_denied
+    ]
+    if evict_on_missing and evictions:
 
-        async def evict(doc_id: str, doc_type: str) -> None:
+        async def evict(doc_id: str, doc_type: str, all_readers: bool) -> None:
             # Eviction is scoped to the QUERYING user's own points
             # (user_id == the searcher). For a cross-user shared document
             # (owner_id=alice surfaced to bob via accessible_owners), bob
@@ -875,31 +1239,34 @@ async def verify_search_results(
             # accessible owners once OCS no longer reports the share). See the
             # legacy-user_id semantics note in build_ownership_filter.
             try:
-                await delete_document_points(doc_id, doc_type, user_id)
+                if all_readers:
+                    await evict_document_for_all_readers(doc_id, doc_type)
+                else:
+                    await delete_document_points(doc_id, doc_type, user_id)
             except Exception as e:
                 logger.warning(
                     "Failed to evict %s_%s from Qdrant: %s", doc_type, doc_id, e
                 )
 
         if eviction_task_group is not None:
-            for doc_id, doc_type in inaccessible:
+            for doc_id, doc_type, all_readers in evictions:
                 # Guard against the lifespan task group having exited between
                 # the getattr() capture in server/semantic.py and this call —
                 # start_soon raises RuntimeError on a closed group, which
                 # would otherwise surface as a search error. Eviction is
                 # best-effort: the next query re-verifies and re-attempts.
                 try:
-                    eviction_task_group.start_soon(evict, doc_id, doc_type)
+                    eviction_task_group.start_soon(evict, doc_id, doc_type, all_readers)
                 except RuntimeError:
                     logger.debug("Eviction task group closed; will retry on next query")
         else:
             async with anyio.create_task_group() as tg:
-                for doc_id, doc_type in inaccessible:
-                    tg.start_soon(evict, doc_id, doc_type)
+                for doc_id, doc_type, all_readers in evictions:
+                    tg.start_soon(evict, doc_id, doc_type, all_readers)
 
     # ADR-033 Phase 2: substitute each returned file's per-user display path
     # (the owner-pinned Qdrant scalar would otherwise show the owner's path to a
     # non-owner reader). Best-effort — a store miss leaves the scalar in place.
     await _apply_user_display_paths(user_id, kept)
 
-    return kept, len(inaccessible)
+    return kept, len(inaccessible - policy_withheld)
