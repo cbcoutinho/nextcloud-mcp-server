@@ -823,11 +823,11 @@ def _deck_get_card_schema() -> dict:
     return mcp._tool_manager.get_tool("deck_get_card").parameters
 
 
-def test_deck_get_card_schema_makes_stack_id_optional():
+def test_deck_get_card_schema_requires_only_card_id():
     schema = _deck_get_card_schema()
 
-    assert set(schema["required"]) == {"board_id", "card_id"}
-    assert "stack_id" in schema["properties"]
+    assert set(schema["required"]) == {"card_id"}
+    assert {"board_id", "stack_id"} <= set(schema["properties"])
 
 
 def test_deck_get_card_description_explains_omitting_stack_id():
@@ -836,6 +836,7 @@ def test_deck_get_card_description_explains_omitting_stack_id():
     assert "nc_semantic_search" in doc
     assert "archived" in doc
     assert "extra requests" in doc
+    assert "card_id`` alone" in doc
 
 
 def _card_on_stack(card_id: int, stack_id: int, archived: bool = False) -> DeckCard:
@@ -924,3 +925,30 @@ async def test_deck_get_card_lookup_reads_only_the_given_board(boards_client):
         board_args = [*args[:1], kwargs.get("board_id")]
         assert all(b in (7, None) for b in board_args), call
     boards_client.deck.get_boards.assert_not_called()
+
+
+async def test_deck_get_card_by_card_id_alone_makes_one_request(boards_client):
+    card = _card_on_stack(42, 8, archived=True)
+    boards_client.deck.get_card_by_id.return_value = card
+
+    result = await deck_get_card(ctx=_boards_ctx(), card_id=42)
+
+    assert result is card
+    boards_client.deck.get_card_by_id.assert_awaited_once_with(42)
+    boards_client.deck.get_card.assert_not_called()
+    boards_client.deck.get_stacks.assert_not_called()
+    boards_client.deck.get_archived_stacks.assert_not_called()
+
+
+async def test_deck_get_card_stack_id_without_board_id_reads_by_card_id(
+    boards_client,
+):
+    """A stack id alone cannot address the v1.1 route; the card id suffices."""
+    card = _card_on_stack(42, 5)
+    boards_client.deck.get_card_by_id.return_value = card
+
+    result = await deck_get_card(ctx=_boards_ctx(), card_id=42, stack_id=5)
+
+    assert result is card
+    boards_client.deck.get_card_by_id.assert_awaited_once_with(42)
+    boards_client.deck.get_card.assert_not_called()

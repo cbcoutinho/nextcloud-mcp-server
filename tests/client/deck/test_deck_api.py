@@ -421,6 +421,26 @@ async def test_deck_get_card_uses_api_v11_so_attachments_are_not_filtered(mocker
     assert "/apps/deck/api/v1.1/" in DeckClient._make_request.call_args[0][1]
 
 
+async def test_deck_get_card_by_id_reads_the_card_route(mocker):
+    """get_card_by_id needs no board or stack id: Deck's internal card route
+    resolves the card from its id alone."""
+    mocker.patch.object(
+        DeckClient,
+        "_make_request",
+        return_value=create_mock_deck_card_response(
+            card_id=789, title="Test Card", stack_id=456
+        ),
+    )
+
+    client = DeckClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    card = await client.get_card_by_id(789)
+
+    assert card.id == 789
+    assert card.stackId == 456
+    method, path = DeckClient._make_request.call_args[0][:2]
+    assert (method, path) == ("GET", "/apps/deck/cards/789")
+
+
 async def test_deck_get_attachments_uses_api_v11(mocker):
     """Same filter as get_card: v1.0 returns only deck_file attachments."""
     mocker.patch.object(

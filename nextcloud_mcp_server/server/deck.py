@@ -1174,24 +1174,34 @@ async def deck_get_board_overview(
 @with_links
 @instrument_tool
 async def deck_get_card(
-    ctx: Context, board_id: int, card_id: int, stack_id: int | None = None
+    ctx: Context,
+    card_id: int,
+    board_id: int | None = None,
+    stack_id: int | None = None,
 ) -> DeckCard:
     """Get details of a specific Nextcloud Deck card, attachments included.
 
-    ``stack_id`` may be left out when only the board and card ids are known,
-    for example from a ``nc_semantic_search`` ``deck_card`` result. The server
-    then finds the card's stack on that board, archived cards included, which
-    costs up to two extra requests (the board's active stacks, then its
-    archived stacks). Pass ``stack_id`` when you have it to save those
-    requests.
+    Only ``card_id`` is required, and archived cards are found too.
+
+    - ``card_id`` alone (for example from a ``nc_semantic_search``
+      ``deck_card`` result or a Deck ``/card/{id}`` link): one request that
+      reads the card by its id.
+    - ``board_id`` and ``stack_id`` as well: one request to the card on that
+      stack, as before.
+    - ``board_id`` without ``stack_id``: the server finds the card's stack on
+      that board (its active stacks, then its archived stacks), which costs up
+      to two extra requests and fails if the card is not on that board. Leave
+      ``board_id`` out too, or pass ``stack_id``, to save those requests.
 
     Args:
-        board_id: The ID of the board holding the card
         card_id: The ID of the card
-        stack_id: The ID of the card's stack (optional, looked up on the board
-            when omitted)
+        board_id: The ID of the board holding the card (optional)
+        stack_id: The ID of the card's stack (optional, used only together
+            with board_id)
     """
     client = await get_client(ctx)
+    if board_id is None:
+        return await client.deck.get_card_by_id(card_id)
     if stack_id is None:
         stack_id = await _find_card_stack_id(client, board_id, card_id)
     return await client.deck.get_card(board_id, stack_id, card_id)
