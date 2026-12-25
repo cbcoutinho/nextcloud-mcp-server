@@ -105,3 +105,38 @@ A host that draws these dialogs says so in its `initialize` result, under
 
 An `in_place` tool with `approval=True` runs only with a single-use token for
 exactly the changes the page showed. `mint_approval` creates one.
+
+### Changes a person must decide: `person=True`
+
+The token proves that the page was shown the changes, not that anybody looked
+at them: a model driving an MCP client can call the prepare tool and then the
+apply tool on its own. For a change a person must decide, such as submitting
+answers from the decision inbox, declare the apply tool with `person=True`
+as well (ADR-047):
+
+```python
+@app_tool(URI, "example.write", effect="in_place", approval=True, person=True,
+          visibility=["app"], title="Example Apply Greeting")
+async def example_apply_greeting(ctx: Context, greeting: str, approval: str):
+    ...
+```
+
+- The prepare tool must pass a `summary` to `mint_approval`: one line of plain
+  text, 1 to 200 characters, that says what the change is ("Rename 2 files").
+  Write it from what the tool computed, never from arguments the client sent.
+  `mint_approval` raises `ValueError` for a summary outside those limits, and a
+  `person=True` tool refuses a token minted without one.
+- The tool is published with `_meta["nextcloud-mcp/person"]: true`. When the
+  page calls it, Astrolabe's host page fetches the summary from the server and
+  shows it in its own dialog, outside the page. Only when the person accepts
+  does Astrolabe record a confirmation, which the server consumes before the
+  tool runs.
+- So such a tool works **only through the Astrolabe host page**. Any other
+  client, whatever capabilities it declares and whatever token it holds, is
+  refused, and so is every call when the server has no OIDC client
+  credentials to reach Astrolabe with.
+- Only the summary is vouched for by the server. The details of the change
+  are still drawn by your page, so keep the summary specific.
+
+The example plugin's greeting tools (`plugins/example`) show both steps.
+Ordinary approvals, without `person=True`, are unchanged.

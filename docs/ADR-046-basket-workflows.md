@@ -143,6 +143,13 @@ This proves that the caller was given exactly these changes moments ago. It does
 **not** prove that a person clicked: that rests on the host. All other in-place
 tools keep the elicitation rule.
 
+A change a person must decide can ask for that proof too:
+[ADR-047](ADR-047-person-confirmed-approvals.md) adds `person=True`. Such a
+tool's token carries a short summary written by the server, Astrolabe's host
+page shows it in its own dialog and records the person's confirmation, and the
+server consumes that confirmation from Astrolabe, server to server, before the
+tool runs. Approvals without `person=True` work as described here.
+
 ### 2. Baskets live in the server's database, outputs in Nextcloud
 
 Basket state, data, items, the search log, runs and history are rows in the
