@@ -442,6 +442,31 @@ uv run python -m tests.load.benchmark --output results.json --verbose
 
 **Expected Performance**: 50-200 RPS for mixed workload, p50 <100ms, p95 <500ms, p99 <1000ms.
 
+## Signing in locally
+
+- **Start the stack**: `docker compose up -d app` (see *Running the Server* above
+  for the MCP services).
+- **Address**: Nextcloud at `http://localhost:8080` (sign-in page
+  `http://localhost:8080/index.php/login`).
+- **User**: the admin `admin` / `admin` (`NEXTCLOUD_ADMIN_USER` /
+  `NEXTCLOUD_ADMIN_PASSWORD` in `docker-compose.yml`). The default stack has no
+  second Nextcloud user. For the user of the optional `ldap` profile, see
+  [LDAP Testing](#ldap-testing-gh-980-reproduction).
+- **What to type**: the user name in "Account name or email", the password in
+  "Password", then click "Log in".
+- **Wrong sign-in**: the browser stays on the login page and Nextcloud shows its
+  wrong-login message. Brute-force protection and rate limiting are off in this
+  stack (`app-hooks/post-installation/01-disable-security-protections.sh`), so you
+  can try again right away.
+- **Keycloak** (only with the `keycloak` service, see [Keycloak OAuth Testing](#keycloak-oauth-testing)
+  below), two separate logins:
+  - Realm `nextcloud-mcp` user: `admin` / `admin` (from
+    `keycloak/realm-export.json`). This is the login for the OAuth sign-in on
+    `http://localhost:8888/realms/nextcloud-mcp/`.
+  - Keycloak admin console: `http://localhost:8888/admin/` with the bootstrap admin
+    `admin` / `admin` (`KC_BOOTSTRAP_ADMIN_USERNAME` /
+    `KC_BOOTSTRAP_ADMIN_PASSWORD` in `docker-compose.yml`).
+
 ## Database Inspection
 
 **Credentials**: root/password, nextcloud/password, database: `nextcloud`
@@ -822,7 +847,7 @@ curl http://localhost:8888/realms/nextcloud-mcp/.well-known/openid-configuration
 docker compose exec app php occ user_oidc:provider keycloak
 ```
 
-**Credentials**: admin/admin (Keycloak realm: `nextcloud-mcp`)
+**Logins**: see [Signing in locally](#signing-in-locally).
 
 **For detailed Keycloak setup, see**:
 - `docs/login-flow-v2.md` - OAuth/OIDC configuration (set `OIDC_DISCOVERY_URL` to a Keycloak realm)
