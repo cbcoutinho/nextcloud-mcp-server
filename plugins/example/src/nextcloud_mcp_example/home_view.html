@@ -1,6 +1,9 @@
 <!doctype html>
 <!-- The example plugin's page. example_home opens it; its button calls
-     example_ping, a tool the page may call without the tool opening the page. -->
+     example_ping, a tool the page may call without the tool opening the page.
+     "Change greeting" prepares a change and applies it with
+     example_apply_greeting, a person=True tool: the host asks the person to
+     confirm, showing the summary the server minted (ADR-047). -->
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -13,6 +16,10 @@
   <p class="row">
     <button class="primary" id="ping">Ping</button>
     <output id="reply" aria-live="polite"></output>
+  </p>
+  <p class="row">
+    <button id="greet">Change greeting</button>
+    <output id="greeting" aria-live="polite"></output>
   </p>
 </div>
 <script src="../_shared/bridge.js"></script>
@@ -28,6 +35,22 @@ document.getElementById("ping").addEventListener("click", async () => {
     reply.textContent = "Reply: " + r.structuredContent.reply;
   } catch (e) {
     // An older host may refuse a tool that doesn't open this page.
+    mcpUi.say(mcpUi.reason(e.message), true);
+  }
+});
+
+document.getElementById("greet").addEventListener("click", async () => {
+  const out = document.getElementById("greeting");
+  out.textContent = "";
+  try {
+    const p = (await mcpBridge.callTool("example_prepare_greeting", {})).structuredContent;
+    // The host shows its own dialog with the server's summary before this runs.
+    const r = await mcpBridge.callTool("example_apply_greeting", {
+      greeting: p.greeting,
+      approval: p.approval,
+    });
+    out.textContent = "Greeting: " + r.structuredContent.greeting;
+  } catch (e) {
     mcpUi.say(mcpUi.reason(e.message), true);
   }
 });

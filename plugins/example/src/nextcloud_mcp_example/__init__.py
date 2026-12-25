@@ -1,5 +1,5 @@
 """An example plugin: a page, its launch tool and one tool behind its own scope
-(ADR-044).
+(ADR-044), and a change a person must confirm (ADR-047).
 
 Everything it adds is named after the plugin (view ``ui://example/…``, tools
 ``example_…``, scope ``example.…``), and it imports the server only through
@@ -26,7 +26,7 @@ def available(settings: Settings) -> bool:
 
 
 def register_tools(_mcp: MCPServer) -> None:
-    """Nothing: both tools belong to the view and register with it."""
+    """Nothing: its tools belong to the view and register with it."""
 
 
 def views() -> None:
@@ -38,5 +38,5 @@ plugin = Plugin(
     available=available,
     register_tools=register_tools,
     views=views,
-    scopes=frozenset({"example.read"}),
+    scopes=frozenset({"example.read", "example.write"}),
 )

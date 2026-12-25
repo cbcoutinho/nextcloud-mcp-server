@@ -193,6 +193,7 @@ async def create_mcp_client_session(
     sampling_callback: Any = None,
     headers: dict[str, str] | None = None,
     max_sse_event_size: int | None = None,
+    extensions: dict[str, dict[str, Any]] | None = None,
 ) -> AsyncIterator[ClientSession]:
     """
     Factory function to create an MCP client session with proper lifecycle management.
@@ -218,6 +219,8 @@ async def create_mcp_client_session(
             custom headers take precedence.
         max_sse_event_size: Raise the SDK client's limit on one server-sent
             event (1 MiB by default). None keeps the SDK default.
+        extensions: Client capability extensions to declare, e.g. MCP Apps
+            support (``io.modelcontextprotocol/ui``).
 
     Yields:
         Initialized MCP ClientSession
@@ -258,6 +261,7 @@ async def create_mcp_client_session(
                 write_stream,
                 elicitation_callback=elicitation_callback,
                 sampling_callback=sampling_callback,
+                extensions=extensions,
             ) as session:
                 await session.initialize()
                 logger.info("%s client session initialized successfully", client_name)
