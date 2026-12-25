@@ -1849,7 +1849,7 @@ wheels = [
 [[package]]
 name = "mcp"
 version = "2.4.1.dev5+5a9e3056"
-source = { git = "https://github.com/modelcontextprotocol/python-sdk?branch=localden%2Ffile-transfer-extension#5a9e3056f019f068841cb04293b781fa5062a143" }
+source = { git = "https://github.com/modelcontextprotocol/python-sdk?rev=refs%2Fpull%2F4223%2Fhead#5a9e3056f019f068841cb04293b781fa5062a143" }
 dependencies = [
     { name = "anyio" },
     { name = "httpx2" },
@@ -1876,7 +1876,7 @@ cli = [
 [[package]]
 name = "mcp-types"
 version = "2.4.1.dev5+5a9e3056"
-source = { git = "https://github.com/modelcontextprotocol/python-sdk?subdirectory=src%2Fmcp-types&branch=localden%2Ffile-transfer-extension#5a9e3056f019f068841cb04293b781fa5062a143" }
+source = { git = "https://github.com/modelcontextprotocol/python-sdk?subdirectory=src%2Fmcp-types&rev=refs%2Fpull%2F4223%2Fhead#5a9e3056f019f068841cb04293b781fa5062a143" }
 dependencies = [
     { name = "pydantic" },
     { name = "typing-extensions" },
@@ -2277,7 +2277,7 @@ requires-dist = [
     { name = "langchain-text-splitters", specifier = ">=1.0.0" },
     { name = "markdownify", marker = "extra == 'semantic'", specifier = ">=1.0.0" },
     { name = "markupsafe", specifier = ">=3.0" },
-    { name = "mcp", extras = ["cli"], git = "https://github.com/modelcontextprotocol/python-sdk?branch=localden%2Ffile-transfer-extension" },
+    { name = "mcp", extras = ["cli"], git = "https://github.com/modelcontextprotocol/python-sdk?rev=refs%2Fpull%2F4223%2Fhead" },
     { name = "mistralai", marker = "extra == 'documents'", specifier = ">=2.4.5" },
     { name = "nextcloud-client", editable = "packages/nextcloud-client" },
     { name = "nextcloud-mcp-server", extras = ["documents"], marker = "extra == 'semantic'" },
