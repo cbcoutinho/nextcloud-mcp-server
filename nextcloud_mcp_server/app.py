@@ -3175,6 +3175,17 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
             )
         )
         routes.append(Route("/api/v1/apps", get_installed_apps, methods=["GET"]))
+        # ADR-047: the summary a person-confirmed tool's token was minted with,
+        # for Astrolabe's host dialog (contract C6).
+        routes.append(
+            Route(
+                "/api/v1/approvals/summary",
+                _lazy_endpoint(
+                    "nextcloud_mcp_server.api.approvals", "approval_summary"
+                ),
+                methods=["POST"],
+            )
+        )
         # Vector-sync admin: purge indexed vectors by doc type (admin consent —
         # called by Astrolabe when a source is disabled for semantic search).
         # Gated on vector_sync_enabled: without it there is no Qdrant client, so

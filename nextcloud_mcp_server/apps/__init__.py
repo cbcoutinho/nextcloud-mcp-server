@@ -43,6 +43,8 @@ SCOPES_META_KEY = "nextcloud-mcp/scopes"
 VERSION_META_KEY = "nextcloud-mcp/version"
 EFFECT_META_KEY = "nextcloud-mcp/effect"
 LAUNCH_META_KEY = "nextcloud-mcp/launch"
+# true on a person=True tool: a host must have a person confirm it (ADR-047).
+PERSON_META_KEY = "nextcloud-mcp/person"
 # The views that may call a tool without the tool opening them (ADR-043 §4).
 VIEWS_META_KEY = "nextcloud-mcp/views"
 
@@ -130,6 +132,7 @@ class _Tool:
     launch: Launch | None = None
     views: tuple[str, ...] = ()
     """The views a view-callable tool is marked for; empty for a bound tool."""
+    person: bool = False
 
     @property
     def name(self) -> str:
@@ -202,6 +205,7 @@ def app_tool(
     any_scope: bool = False,
     launch: Launch | dict[str, Any] | None = None,
     approval: bool = False,
+    person: bool = False,
     opens_view: bool = True,
     **tool_kwargs: Any,
 ) -> Callable[[_F], _F]:
@@ -228,6 +232,15 @@ def app_tool(
     changes it shows. The tool receives what the token approved in its place,
     and must refuse when that no longer matches.
 
+    ``person=True`` (ADR-047, only with ``approval=True``) is for a change a
+    person must decide, such as an inbox submit: the token alone proves the
+    page was shown, not that anybody looked. The tool then also runs only when
+    its token was minted with a ``summary`` and Astrolabe hands over the
+    confirmation its host page recorded when the person accepted the dialog
+    showing that summary. It is published as ``nextcloud-mcp/person: true``.
+    Such a tool works only from the Astrolabe host page: any other client,
+    whatever it declares, is refused.
+
     ``opens_view=False`` publishes the tool without ``_meta.ui.resourceUri``,
     so a host doesn't open a view when the model calls it, and with
     ``nextcloud-mcp/views`` naming the views that may call it. ``view`` may
@@ -237,6 +250,8 @@ def app_tool(
     and ``"app"``. Everything else (scopes, effect, elicitation) is as for a
     bound tool.
     """
+    if person and not approval:
+        raise ValueError("person=True needs approval=True")
     views = (view,) if isinstance(view, str) else tuple(view)
     if opens_view:
         if len(views) != 1:
@@ -274,7 +289,7 @@ def app_tool(
         # elicitation refusal.
         inner: Callable[..., Any] = fn
         if approval:
-            inner = require_approval(fn)
+            inner = require_approval(fn, person=person)
         elif effect == "in_place":
             inner = _require_elicitation(fn)
         gated: Any = (
@@ -289,6 +304,7 @@ def app_tool(
             tool_kwargs,
             launch,
             () if opens_view else views,
+            person,
         )
         # A marked tool sits in each view it names, so it joins each one's
         # scopes union; build_apps lists it once.
@@ -475,6 +491,8 @@ def build_apps(settings: Settings) -> Apps:
             }
             if t.launch is not None:
                 meta[LAUNCH_META_KEY] = t.launch.model_dump(exclude_none=True)
+            if t.person:
+                meta[PERSON_META_KEY] = True
             apps.tool(resource_uri=view.uri, meta=meta, **t.kwargs)(t.fn)
         ui = (
             {"csp": view.csp.model_dump(by_alias=True, exclude_none=True)}

@@ -18,6 +18,7 @@ from nextcloud_mcp_server import apps as registry
 from nextcloud_mcp_server.apps import (
     EFFECT_META_KEY,
     LAUNCH_META_KEY,
+    PERSON_META_KEY,
     SCOPES_META_KEY,
     VERSION_META_KEY,
     VIEWS_META_KEY,
@@ -420,3 +421,34 @@ async def test_a_marked_tool_keeps_its_scope_gating(monkeypatch):
     assert has_required_scopes(listed, {"notes.read"})
     with pytest.raises(InsufficientScopeError):
         await look(ctx=_ctx(elicitation=False))
+
+
+def test_person_needs_approval():
+    with pytest.raises(ValueError, match="person=True needs approval=True"):
+        app_tool(URI, "files.write", effect="in_place", person=True)
+
+
+def test_a_person_tool_publishes_the_person_flag_and_others_do_not():
+    @app_tool(URI, "files.read", effect="read")
+    async def look(ctx: Context) -> str:
+        return ""
+
+    @app_tool(URI, "files.write", effect="in_place", approval=True, visibility=["app"])
+    async def apply(ctx: Context, approval: str) -> str:
+        return approval
+
+    @app_tool(
+        URI,
+        "files.write",
+        effect="in_place",
+        approval=True,
+        person=True,
+        visibility=["app"],
+    )
+    async def submit(ctx: Context, approval: str) -> str:
+        return approval
+
+    tools = {b.fn.__name__: b for b in build_apps(SETTINGS).tools()}  # ty: ignore[invalid-argument-type]
+    assert tools["submit"].meta[PERSON_META_KEY] is True
+    assert PERSON_META_KEY not in tools["apply"].meta
+    assert PERSON_META_KEY not in tools["look"].meta

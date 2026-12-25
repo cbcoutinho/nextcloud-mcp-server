@@ -146,6 +146,33 @@ def _state_missing_search_folder() -> None:
     # Intentionally empty: no bearer/provisioning hook in the provider yet (phase 4).
 
 
+def _state_approval_summary_exists() -> None:
+    """Provider state for astrolabe's summary-lookup pact (``POST
+    /api/v1/approvals/summary``, ADR-047 contract C6) when it expects ``200
+    {"summary"}``.
+
+    The lookup is bearer-authenticated, and a 200 needs an approval token
+    minted in the provider's own database for the bearer's user, which only a
+    tool call through a running view can do. Seeding it from here is the
+    ADR-029 phase-4 test hook; until then the interaction rides the broker's
+    pending flow like the other authenticated pacts. The handler, the
+    lookup's misses and its 400/401 answers are covered by
+    ``tests/unit/test_approval_summary_endpoint.py``. Registered so the state
+    is recognised by name.
+    """
+    # Intentionally empty: no bearer/minting hook in the provider yet (phase 4).
+
+
+def _state_no_approval_token() -> None:
+    """Provider state for astrolabe's summary-lookup pact when it expects ``404``
+    (C6): no token exists for that hash, which is the provider's default.
+
+    It is still bearer-authenticated, so a replay without the phase-4 token
+    hook gets the 401 and rides the pending flow too.
+    """
+    # Nothing to set up: an empty approvals table has no such token.
+
+
 #: How long the webhook state waits for vector sync to come up on the provider.
 _WEBHOOK_READY_TIMEOUT_SECONDS = 60.0
 
@@ -188,6 +215,9 @@ _PROVIDER_STATES: dict[str, Callable[[], None]] = {
     "the requested search folder does not exist": _state_missing_search_folder,
     "the server has reranking configured": _state_reranking_configured,
     "an admin can purge indexed documents": _state_admin_can_purge,
+    # Summary lookup for person-confirmed tools (ADR-047, C6).
+    "a token with a summary exists for user and tool": _state_approval_summary_exists,
+    "no such token": _state_no_approval_token,
     # Search advertisement states for GET /api/v1/status (ADR-031); the astrolabe
     # UI consumer pact declares one of these to assert supported_search_types.
     # Keys must match the consumer ``given(...)`` strings in

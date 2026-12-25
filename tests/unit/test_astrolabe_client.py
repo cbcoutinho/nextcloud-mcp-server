@@ -102,3 +102,52 @@ async def test_missing_credentials_404_returns_no_access(mocker):
     }
     response.raise_for_status.assert_not_called()
     response.json.assert_not_called()
+
+
+def _patch_post(mocker, response: MagicMock) -> AsyncMock:
+    mock_client = AsyncMock()
+    mock_client.post = AsyncMock(return_value=response)
+    mock_client.__aenter__ = AsyncMock(return_value=mock_client)
+    mock_client.__aexit__ = AsyncMock(return_value=False)
+    mocker.patch(
+        "nextcloud_mcp_server.auth.astrolabe_client.nextcloud_httpx_client",
+        MagicMock(return_value=mock_client),
+    )
+    return mock_client
+
+
+async def test_a_consumed_confirmation_returns_when_it_was_given(mocker):
+    """C3: the body names user, tool and token hash; 200 confirmed -> confirmed_at."""
+    response = MagicMock(status_code=200)
+    response.json.return_value = {"confirmed": True, "confirmed_at": 1717000000}
+    mock_client = _patch_post(mocker, response)
+
+    got = await _client(mocker).consume_approval_confirmation("alice", "t", "ab" * 32)
+
+    assert got == 1717000000
+    args, kwargs = mock_client.post.call_args
+    assert args[0].endswith("/apps/astrolabe/api/v1/approvals/confirmations/consume")
+    assert kwargs["json"] == {"user_id": "alice", "tool": "t", "token_hash": "ab" * 32}
+    assert kwargs["headers"]["Authorization"] == "Bearer tok"
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (404, {"confirmed": False}),
+        (500, {}),
+        (200, {"confirmed": False}),
+        (200, {"confirmed": "true", "confirmed_at": 1}),
+        (200, {"confirmed": True}),
+        (200, ["not", "an", "object"]),
+    ],
+)
+async def test_anything_but_a_confirmation_is_none(mocker, status, body):
+    response = MagicMock(status_code=status)
+    response.json.return_value = body
+    _patch_post(mocker, response)
+
+    assert (
+        await _client(mocker).consume_approval_confirmation("alice", "t", "ab" * 32)
+        is None
+    )

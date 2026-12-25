@@ -145,3 +145,50 @@ class AstrolabeClient:
                 "credential_type": data.get("sync_type"),
                 "provisioned_at": data.get("provisioned_at"),
             }
+
+    async def consume_approval_confirmation(
+        self, user_id: str, tool: str, token_hash: str
+    ) -> int | None:
+        """Consume the confirmation a person gave in Astrolabe's host dialog for
+        a ``person=True`` tool (ADR-047, contract C3).
+
+        Astrolabe deletes the matching unexpired record, so a confirmation is
+        used once. ``token_hash`` is the lowercase hex SHA-256 of the approval
+        token (C1).
+
+        Returns:
+            When the person confirmed (Unix seconds), or None for anything but
+            ``200`` with ``confirmed: true``: none recorded, already used,
+            expired, another user or tool (``404``), or any other answer.
+
+        Raises:
+            httpx2.HTTPError: If the token fetch or the request itself fails.
+        """
+        token = await self.get_access_token()
+        url = f"{self.nextcloud_host}/apps/astrolabe/api/v1/approvals/confirmations/consume"
+
+        async with nextcloud_httpx_client() as client:
+            response = await client.post(
+                url,
+                json={"user_id": user_id, "tool": tool, "token_hash": token_hash},
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=10.0,
+            )
+        if response.status_code == 404:
+            logger.debug("No person confirmation recorded for %s", tool)
+            return None
+        if response.status_code != 200:
+            logger.warning(
+                "Astrolabe answered HTTP %s to a confirmation consume for %s",
+                response.status_code,
+                tool,
+            )
+            return None
+        try:
+            data = response.json()
+            if data.get("confirmed") is not True:
+                return None
+            return int(data["confirmed_at"])
+        except (ValueError, TypeError, KeyError, AttributeError):
+            logger.warning("Astrolabe's confirmation answer for %s is malformed", tool)
+            return None
