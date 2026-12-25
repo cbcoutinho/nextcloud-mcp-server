@@ -115,10 +115,16 @@ answers from the decision inbox, declare the apply tool with `person=True`
 as well (ADR-047):
 
 ```python
-@app_tool(URI, "example.write", effect="in_place", approval=True, person=True,
-          visibility=["app"], title="Example Apply Greeting")
-async def example_apply_greeting(ctx: Context, greeting: str, approval: str):
-    ...
+@app_tool(
+    URI,
+    "example.write",
+    effect="in_place",
+    approval=True,
+    person=True,
+    visibility=["app"],
+    title="Example Apply Greeting",
+)
+async def example_apply_greeting(ctx: Context, greeting: str, approval: str): ...
 ```
 
 - The prepare tool must pass a `summary` to `mint_approval`: one line of plain
