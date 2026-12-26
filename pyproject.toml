@@ -270,6 +270,7 @@ documents = [
     "python-docx>=1.2.0",
     "openpyxl>=3.1.5",
     "olefile>=0.47",
+    "odfkit>=0.1.1,<0.2", # document_processors/odf.py (.odt/.ods/.odp); pure Python, stdlib-only
 ]
 postgres = [
     # Capped in lockstep with the dev group, see the note there.

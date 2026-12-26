@@ -2197,6 +2197,7 @@ dependencies = [
 [package.optional-dependencies]
 documents = [
     { name = "mistralai" },
+    { name = "odfkit" },
     { name = "olefile" },
     { name = "openpyxl" },
     { name = "pymupdf" },
@@ -2221,6 +2222,7 @@ semantic = [
     { name = "mistralai" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+    { name = "odfkit" },
     { name = "olefile" },
     { name = "openai" },
     { name = "openpyxl" },
@@ -2290,6 +2292,7 @@ requires-dist = [
     { name = "nextcloud-client", editable = "packages/nextcloud-client" },
     { name = "nextcloud-mcp-server", extras = ["documents"], marker = "extra == 'semantic'" },
     { name = "numpy", marker = "extra == 'semantic'", specifier = ">=1.26" },
+    { name = "odfkit", marker = "extra == 'documents'", specifier = ">=0.1.1,<0.2" },
     { name = "olefile", marker = "extra == 'documents'", specifier = ">=0.47" },
     { name = "openai", marker = "extra == 'semantic'", specifier = ">=2.8.1" },
     { name = "openpyxl", marker = "extra == 'documents'", specifier = ">=3.1.5" },
@@ -2503,6 +2506,15 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/71/1b/68f54066eb445a98e7c677863d1ece9667151f8d8565eea5860d8445fb72/numpy-2.5.5-cp314-cp314t-win32.whl", hash = "sha256:dec156cda7322bcb1479ca992794705fe226a911b0ffebe13bff97fa1f3be63c", size = 6350011, upload-time = "2026-11-15T21:31:36.491Z" },
     { url = "https://files.pythonhosted.org/packages/58/29/c57eca063b680b23c0ca8d07789b3011a9e962fd4994a656b11f7a21226e/numpy-2.5.5-cp314-cp314t-win_amd64.whl", hash = "sha256:84dfb1611993a3525b250c955b1e2ebab6ce0ed36e4ab4dd5746432dd362fb5d", size = 12909875, upload-time = "2026-11-15T21:31:38.311Z" },
     { url = "https://files.pythonhosted.org/packages/72/06/70b2717589eb8ba57bce789c0f1e477fc5869c720fa0ad444e31fb9aef55/numpy-2.5.5-cp314-cp314t-win_arm64.whl", hash = "sha256:567994389edd2963b643d63d826138402a63401176f1daf84dbb3204eb838b39", size = 10899621, upload-time = "2026-11-15T21:31:40.518Z" },
+]
+
+[[package]]
+name = "odfkit"
+version = "0.1.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/ec/61/b6c73f6bb340f74ab60a6ee1bfdbff089c1193bd21ada7a3fb25316fec1f/odfkit-0.1.1.tar.gz", hash = "sha256:3fa920205bd5c57bed122b9a53c756c4179799a41238d12a0f58beb6eafbe2f9", size = 27494, upload-time = "2026-12-26T10:24:38.539Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/78/7c/d08b89571c3c08aedaeb76df7aefdd0a5694435a082f90afbfed9e222831/odfkit-0.1.1-py3-none-any.whl", hash = "sha256:f36304a1b66fac39160453522484dac523e480a40ac9519e8ed52504c3a54402", size = 33285, upload-time = "2026-12-26T10:24:37.327Z" },
 ]
 
 [[package]]
