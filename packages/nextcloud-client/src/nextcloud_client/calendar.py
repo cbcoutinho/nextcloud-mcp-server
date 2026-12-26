@@ -9,7 +9,7 @@ import ssl
 import time
 import uuid
 from typing import Any
-from urllib.parse import unquote, urlsplit, urlunsplit
+from urllib.parse import unquote, urljoin, urlsplit, urlunsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import anyio
@@ -636,8 +636,31 @@ class CalendarClient:
             )
             return None
 
+    def _is_dav_root_principal(self, principal: Any) -> bool:
+        """True when *principal* is caldav's DAV-root fallback, not a principal.
+
+        The href may be relative or lack its trailing slash, so it is resolved
+        against the DAV root and compared by path. The DAV root keeps any
+        subpath Nextcloud is served under (``/nextcloud/remote.php/dav/``).
+        """
+        principal_url = getattr(principal, "url", None)
+        if principal_url is None:
+            return False
+        dav_root = f"{self.base_url.rstrip('/')}/remote.php/dav/"
+        resolved = urljoin(dav_root, str(principal_url))
+        return unquote(urlsplit(resolved).path).rstrip("/") == unquote(
+            urlsplit(dav_root).path
+        ).rstrip("/")
+
     async def _ensure_calendar_home(self) -> None:
-        """Discover and cache the authenticated user's CalDAV calendar home."""
+        """Discover and cache the authenticated user's CalDAV calendar home.
+
+        Only a successful discovery is cached (``_principal_resolved``): a
+        ``calendar-home-set`` value, or a principal URL other than the DAV
+        root. Anything else keeps the username path for this call only and is
+        retried on the next call. A shared cache of discovered homes must store
+        only what this method accepts.
+        """
         if self._principal_resolved:
             return
 
@@ -647,6 +670,20 @@ class CalendarClient:
                 principal = await _maybe_await(self._dav_client.principal())
             else:
                 principal = await _maybe_await(get_principal())
+
+            if self._is_dav_root_principal(principal):
+                # caldav's ``get_principal`` falls back to the DAV root URL
+                # whenever the current-user-principal PROPFIND yields nothing,
+                # including when it got a 502/503. That is a failed discovery,
+                # not a principal: deriving an id from it would give the bogus
+                # ``calendars/dav/`` home and cache it for the client's whole
+                # life. Keep the username path for this call and try again on
+                # the next one. No URL or user id in the message (log hygiene).
+                logger.warning(
+                    "CalDAV principal discovery returned no principal; "
+                    "using username path and retrying on the next call"
+                )
+                return
 
             calendar_home_url = await self._calendar_home_url_from_principal(principal)
             if calendar_home_url:
@@ -962,16 +999,31 @@ class CalendarClient:
         # Pass the request XML via ``body``, not ``props``: caldav's ``props``
         # expects a list of property *names* and would build its own body
         # (discarding this custom CalendarServer/Apple-namespace markup).
+        home_url = encode_dav_url(self._calendar_home_url)
         response = await self._dav_client.propfind(
             # ``_calendar_home_url`` is stored decoded (see
             # ``_calendar_home_url_from_home_set``), so encode it here like
             # every other URL this client puts on the wire, rather than relying
             # on the HTTP layer to normalise a space for us.
-            encode_dav_url(self._calendar_home_url),
+            home_url,
             body=propfind_body,
             depth=1,
             headers={"X-NC-CalDAV-Webcal-Caching": "Off"},
         )
+
+        # caldav returns error statuses (502/503 from a proxy, 404 for a wrong
+        # home) instead of raising. Parsing such a body finds no calendars, so
+        # an outage would read as "no calendars": raise the typed DAV error
+        # instead. caldav's ``DAVResponse.status`` is always an int; the check
+        # skips only test doubles that do not set one.
+        status = getattr(response, "status", None)
+        if isinstance(status, int) and status not in (200, 207):
+            raise dav_error_from_response(
+                status,
+                method="PROPFIND",
+                url=home_url,
+                body=getattr(response, "raw", b"") or b"",
+            )
 
         result: list[dict[str, Any]] = []
 

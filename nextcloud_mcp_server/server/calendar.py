@@ -127,7 +127,14 @@ def configure_calendar_tools(mcp: MCPServer):
     async def nc_calendar_list_calendars(ctx: Context) -> ListCalendarsResponse:
         """List all available calendars for the user"""
         client = await get_client(ctx)
-        calendars_data = await client.calendar.list_calendars()
+        try:
+            calendars_data = await client.calendar.list_calendars()
+        except httpx2.HTTPStatusError as e:
+            # A failed listing (an outage, a wrong calendar home) must not read
+            # as "no calendars" (total_count 0).
+            raise ToolError(
+                f"Calendar listing failed: HTTP {e.response.status_code}"
+            ) from e
 
         calendars = [Calendar(**cal_data) for cal_data in calendars_data]
         return ListCalendarsResponse(calendars=calendars, total_count=len(calendars))
