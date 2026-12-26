@@ -1848,8 +1848,8 @@ wheels = [
 
 [[package]]
 name = "mcp"
-version = "2.4.0"
-source = { registry = "https://pypi.org/simple" }
+version = "2.4.1.dev5+5a9e3056"
+source = { git = "https://github.com/modelcontextprotocol/python-sdk?rev=refs%2Fpull%2F4223%2Fhead#5a9e3056f019f068841cb04293b781fa5062a143" }
 dependencies = [
     { name = "anyio" },
     { name = "httpx2" },
@@ -1866,10 +1866,6 @@ dependencies = [
     { name = "typing-inspection" },
     { name = "uvicorn", marker = "sys_platform != 'emscripten'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/41/05/35f6937746fb272bafd1b0b2cabf497babadfec71c3e6bbbff812aa387a0/mcp-2.4.0.tar.gz", hash = "sha256:d34b032a711ba9228d8e313bdb5d3c47faaeee5e8af0a837e232e6aeb8e126bf", size = 5013946, upload-time = "2026-12-18T23:43:55.919Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/46/42/90d1c636f34f05596c35acbc32065f0858de7d4aa266a73c4048e15fbff3/mcp-2.4.0-py3-none-any.whl", hash = "sha256:17eaeb940d1f8e379b9fd18af621f33cfcafc6928a17b28bfe51285c58565875", size = 513392, upload-time = "2026-12-18T23:43:52.174Z" },
-]
 
 [package.optional-dependencies]
 cli = [
@@ -1879,15 +1875,11 @@ cli = [
 
 [[package]]
 name = "mcp-types"
-version = "2.4.0"
-source = { registry = "https://pypi.org/simple" }
+version = "2.4.1.dev5+5a9e3056"
+source = { git = "https://github.com/modelcontextprotocol/python-sdk?subdirectory=src%2Fmcp-types&rev=refs%2Fpull%2F4223%2Fhead#5a9e3056f019f068841cb04293b781fa5062a143" }
 dependencies = [
     { name = "pydantic" },
     { name = "typing-extensions" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/f1/25/ece32408c8088058c25293bf89f440b94365a235cff0fd826470eaad782d/mcp_types-2.4.0.tar.gz", hash = "sha256:e4894e2cdea74d676929e7a79d18f48651d4d550be9ef2a4f56287493f8aad53", size = 66561, upload-time = "2026-12-18T23:43:58.551Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/b5/05/be50b2e8ee105ed4b414db224b3c27dff371275c4f8c403def8ddefb7b40/mcp_types-2.4.0-py3-none-any.whl", hash = "sha256:d1506a9032d6f94fb3b7adaf00cd63315e7c73e7c19a43bbb1f22634daf48c7d", size = 69805, upload-time = "2026-12-18T23:43:53.91Z" },
 ]
 
 [[package]]
@@ -2285,7 +2277,7 @@ requires-dist = [
     { name = "langchain-text-splitters", specifier = ">=1.0.0" },
     { name = "markdownify", marker = "extra == 'semantic'", specifier = ">=1.0.0" },
     { name = "markupsafe", specifier = ">=3.0" },
-    { name = "mcp", extras = ["cli"], specifier = ">=2.4,<2.5" },
+    { name = "mcp", extras = ["cli"], git = "https://github.com/modelcontextprotocol/python-sdk?rev=refs%2Fpull%2F4223%2Fhead" },
     { name = "mistralai", marker = "extra == 'documents'", specifier = ">=2.4.5" },
     { name = "nextcloud-client", editable = "packages/nextcloud-client" },
     { name = "nextcloud-mcp-server", extras = ["documents"], marker = "extra == 'semantic'" },
