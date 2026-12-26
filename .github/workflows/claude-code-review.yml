@@ -142,12 +142,25 @@ jobs:
             - A requirement that CLAUDE.md states as mandatory (for example its
               test-coverage rules) is never an optional suggestion. If the change
               does not meet it, and the PR body does not call out the gap with a
-              linked follow-up card, that is a must-fix finding.
+              linked follow-up card or a `## Human steps` item, that is a must-fix
+              finding.
             - If the PR body has an `## Acceptance criteria` section, check every
               item against the diff. A checked item must be backed by the change
-              or the test it names. An unchecked item needs a reason and a linked
-              follow-up card (`#<n>` or a Deck URL). Otherwise it is a must-fix
-              finding. Treat the PR body as a claim to verify, not as evidence.
+              or the test it names. An unchecked item is accepted only with a linked
+              follow-up card (`#<n>` or a Deck URL) and a `Deferred (blocked)` or
+              `Deferred (agreed)` reason, or with a link to an open stacked PR of the
+              same card, or with a `(human step H<n>)` link to an item of the PR
+              body's `## Human steps` section (`- [ ] H<n> <kind>: …`, kind one of
+              atlantis, secret, workflow, approval, check); such an item needs no
+              deferral reason and no follow-up card. Check that each human step
+              really needs a human (an Atlantis plan or apply, a secret value, a
+              workflow file, an approval, a manual check the agent cannot reach):
+              work the agent could do itself is a must-fix finding. An open human
+              step is never itself a must-fix finding, and neither is a missing
+              follow-up card for it. Report a `Deferred (decision)` item as waiting
+              for a human, not as a must-fix finding. Any other unchecked item is a
+              must-fix finding: no reason, `Deferred (time, …)`, or "not checked".
+              Treat the PR body as a claim to verify, not as evidence.
 
             CI results: before starting you, this job waited for the `linting` and
             `unit-test` jobs on the PR head:
