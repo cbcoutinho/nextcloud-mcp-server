@@ -445,9 +445,10 @@ Notes:
 ### Which file types get indexed — `VECTOR_SYNC_INDEXABLE_MIME_TYPES`
 
 By default, tagged-file discovery enqueues **every type an enabled processor can
-read**: PDF, `.docx`/`.xlsx`/`.pptx` (ADR-036/038), Outlook `.msg`, plain text,
-Markdown and CSV, plus legacy Office and ODF when Collabora is configured
-(`COLLABORA_URL`, ADR-039). Enabling a processor is what opts its types in; a
+read**: PDF, `.docx`/`.xlsx`/`.pptx` (ADR-036/038), Outlook `.msg`, ODF
+`.odt`/`.ods`/`.odp` (in-process, via odfkit), plain text, Markdown and CSV,
+plus legacy Office when Collabora is configured (`COLLABORA_URL`, ADR-039).
+Enabling a processor is what opts its types in; a
 tagged file of a type no processor reads is ignored. That includes the optional
 processors: configuring Unstructured, Tesseract, Docling or a custom HTTP
 processor also indexes the types they claim (images, EPUB, RTF, …) in tagged
@@ -470,10 +471,11 @@ VECTOR_SYNC_INDEXABLE_MIME_TYPES=application/pdf
 ```
 
 > **Upgrading changes what you pay to embed.** Previously the default was PDF and
-> `.docx`/`.xlsx`/`.pptx` only. On upgrade, `.msg`, `.txt`, `.md` and `.csv` files
-> (and ODF/legacy Office with Collabora) already under a `vector-index` or
-> `keyword-index` tag, including everything beneath a tagged folder, are indexed
-> on the next scan. Set the list above before upgrading to keep the old scope.
+> `.docx`/`.xlsx`/`.pptx` only. On upgrade, `.msg`, `.txt`, `.md`, `.csv` and ODF
+> `.odt`/`.ods`/`.odp` files (and legacy Office with Collabora) already under a
+> `vector-index` or `keyword-index` tag, including everything beneath a tagged
+> folder, are indexed on the next scan. Set the list above before upgrading to
+> keep the old scope.
 >
 > Setting it **empty** does not mean "no filter" — it means *index nothing*, and
 > discovery logs a warning saying so.
@@ -1169,9 +1171,9 @@ base64 **fast** instead of hanging until the client times out. Default is empty
 if you deliberately want interactive VLM with a tolerant client. It never affects
 the async ingest/worker path. See `docs/ADR-032-docling-vlm-pipeline.md`.
 
-#### Legacy and ODF office formats via Collabora Online (opt-in)
+#### Legacy office formats via Collabora Online (opt-in)
 
-`.doc`/`.xls`/`.ppt` and `.odt`/`.ods`/`.odp` have no pure-Python reader. Point
+`.doc`/`.xls`/`.ppt` have no pure-Python reader. Point
 the server at a Collabora Online (coolwsd) instance, for example the one serving
 Nextcloud Office, and these files are converted to OOXML by its stateless
 `convert-to` API and read by the native `.docx`/`.xlsx`/`.pptx` readers (ADR-039):
@@ -1189,7 +1191,12 @@ pod CIDRs); a denied client gets HTTP 403. Check with
 `docker compose --profile collabora up -d collabora` and
 `COLLABORA_URL=http://collabora:9980`.
 
-Outlook `.msg` needs none of this: it is read in-process.
+Outlook `.msg` needs none of this: it is read in-process. So are
+`.odt`/`.ods`/`.odp`: odfkit (pure Python, shipped in the `documents` extra)
+reads them directly as Markdown when no Collabora URL is configured. With
+`COLLABORA_URL` set, ODF goes through Collabora instead — the converted OOXML
+readers have priority — which keeps one conversion path when a service is
+already there.
 
 #### Office picture captioning (opt-in)
 
@@ -1676,7 +1683,7 @@ equivalent.** Operators who need a runtime toggle should open an issue.
 | `VECTOR_SYNC_TAG` | ⚠️ Optional | `vector-index` | Nextcloud tag marking files for **hybrid** (dense + BM25 sparse) indexing (ADR-031) |
 | `VECTOR_SYNC_KEYWORD_TAG` | ⚠️ Optional | `keyword-index` | Nextcloud tag marking files for **keyword-only** (BM25 sparse) indexing into the same collection; on by default, set empty to disable. Hybrid wins if a file carries both tags (ADR-031) |
 | `BM25_LANGUAGES` | ⚠️ Optional | `english` | Comma-separated languages for BM25 stemming and stopwords, at most one per script (e.g. `russian,english`). Changing it requires a re-index; see [BM25 languages](#bm25-languages-stemming-and-stopwords) |
-| `VECTOR_SYNC_INDEXABLE_MIME_TYPES` | ⚠️ Optional | *(unset)*: every type a registered processor reads | Comma-separated MIME types that tagged-file discovery will enqueue. Unset, it is every type an enabled processor can read (PDF, `.docx`/`.xlsx`/`.pptx`, `.msg`, plain text, Markdown, CSV, plus ODF and legacy Office with `COLLABORA_URL` and whatever an optional processor claims), so enabling a processor opts its types in. Set it to narrow that, e.g. `application/pdf` for PDF only; set it empty to index no files. See "Which file types get indexed" above. |
+| `VECTOR_SYNC_INDEXABLE_MIME_TYPES` | ⚠️ Optional | *(unset)*: every type a registered processor reads | Comma-separated MIME types that tagged-file discovery will enqueue. Unset, it is every type an enabled processor can read (PDF, `.docx`/`.xlsx`/`.pptx`, `.msg`, ODF `.odt`/`.ods`/`.odp` in-process, plain text, Markdown, CSV, plus legacy Office with `COLLABORA_URL` and whatever an optional processor claims), so enabling a processor opts its types in. Set it to narrow that, e.g. `application/pdf` for PDF only; set it empty to index no files. See "Which file types get indexed" above. |
 | `QDRANT_URL` | ⚠️ Optional | - | Qdrant service URL (network mode) - mutually exclusive with `QDRANT_LOCATION` |
 | `QDRANT_LOCATION` | ⚠️ Optional | `:memory:` | Local Qdrant path (`:memory:` or `/path/to/data`) - mutually exclusive with `QDRANT_URL` |
 | `QDRANT_API_KEY` | ⚠️ Optional | - | Qdrant API key (network mode only) |
