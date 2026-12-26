@@ -928,21 +928,32 @@ async def test_deck_board_with_unknown_group_share_mcp(
 
     Deck stores the share without checking the group, and then serializes its
     participant as the plain id string. The board tools must still parse it.
+
+    Deck stores the share row before its ``AclCreatedEvent`` listeners run, and
+    one of them (``AclCreatedRemovedListener``) calls ``getUsers()`` on the
+    missing group, so the request can answer 500 although the share exists.
+    The test accepts that answer and checks the stored share through the tools.
     """
     board = await nc_client.deck.create_board(
         f"Stale Share Board {uuid.uuid4().hex[:8]}", "00AAFF"
     )
     missing_group = f"former-group-{uuid.uuid4().hex[:8]}"
     try:
-        acl = await nc_client.deck.add_acl_rule(
-            board_id=board.id,
-            type=1,
-            participant=missing_group,
-            permission_edit=False,
-            permission_share=False,
-            permission_manage=False,
-        )
-        assert _participant_id(acl.participant) == missing_group
+        try:
+            acl = await nc_client.deck.add_acl_rule(
+                board_id=board.id,
+                type=1,
+                participant=missing_group,
+                permission_edit=False,
+                permission_share=False,
+                permission_manage=False,
+            )
+        except HTTPStatusError as e:
+            if e.response.status_code != 500:
+                raise
+            logger.info("Deck answered 500 after storing the unknown-group share")
+        else:
+            assert _participant_id(acl.participant) == missing_group
 
         board_data = await _read_board_via_mcp(nc_mcp_client, board.id)
         shares = {
