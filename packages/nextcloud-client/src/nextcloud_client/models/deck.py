@@ -7,7 +7,8 @@ from pydantic import BaseModel, Field, field_validator
 class DeckUser(BaseModel):
     primaryKey: str
     uid: str
-    displayname: str
+    # Deck types the display name ``?string``, so it can be null.
+    displayname: str | None
 
 
 class DeckPermissions(BaseModel):
@@ -50,7 +51,9 @@ class DeckLabel(BaseModel):
 
 class DeckACL(BaseModel):
     id: int
-    participant: DeckUser
+    # Deck sends the bare participant id (a string) instead of an object when
+    # the user, group or team does not resolve, e.g. a stale share.
+    participant: DeckUser | str
     type: int
     boardId: int
     permissionEdit: bool
@@ -70,7 +73,8 @@ class DeckBoardSettings(BaseModel):
 class DeckBoard(BaseModel):
     id: int
     title: str
-    owner: DeckUser
+    # The bare owner id when Deck cannot resolve the owning user.
+    owner: DeckUser | str
     color: str
     archived: bool
     labels: List[DeckLabel]
