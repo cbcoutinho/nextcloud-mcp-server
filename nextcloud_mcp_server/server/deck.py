@@ -1463,9 +1463,12 @@ async def deck_update_card(
         type: New type for the card
         owner: New owner for the card
         order: New order for the card
-        duedate: New due date for the card (ISO-8601 format)
+        duedate: New due date for the card (ISO-8601 format).
+            Pass an empty string to clear it.
         archived: Whether the card should be archived
-        done: Completion date for the card (ISO-8601 format)
+        done: Completion date (ISO-8601 format) to mark the card as done.
+            Pass an empty string to mark the card as not done (clears the
+            done date). Leave it out to keep the card's current done state.
         startdate: New start date for the card (ISO-8601 format).
             Pass an empty string to clear it.
         color: New card color as hex RGB, e.g. "FF0000".
@@ -1589,6 +1592,9 @@ async def deck_reorder_card(
     the SAME board. To move a card to a stack on a DIFFERENT board, use
     deck_move_card_to_board instead — reordering across boards is rejected
     because it would orphan the card's board-scoped labels.
+
+    Moving a card to another stack does not change its done state: a done
+    card stays done. Use deck_update_card with done="" to mark it as not done.
 
     Args:
         board_id: The ID of the board

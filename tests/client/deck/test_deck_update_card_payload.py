@@ -117,16 +117,59 @@ async def test_empty_duedate_clears_it(mocker):
     assert _put_body(mock)["duedate"] is None
 
 
-async def test_done_is_only_sent_when_supplied(mocker):
-    """``done`` is deliberately not carried over — the internal move route does
-    not accept it, so the two routes differ and preserving it blind could
-    re-stamp a timestamp."""
-    mock = _patch_get_then_put(mocker)
+async def test_title_only_update_carries_done_over(mocker):
+    """Deck nulls ``done`` when the key is omitted, so a title-only update of a
+    done card must send its current done date back (UTC ``Z`` form)."""
+    mock = _patch_get_then_put(mocker, done="2030-06-01T14:00:00+02:00")
     client = DeckClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
 
     await client.update_card(1, 1, 1, title="Renamed")
 
-    assert "done" not in _put_body(mock)
+    assert _put_body(mock)["done"] == "2030-06-01T12:00:00Z"
+
+
+async def test_title_only_update_of_open_card_sends_null_done(mocker):
+    """A card that is not done keeps ``"done": null`` — present, not omitted."""
+    mock = _patch_get_then_put(mocker, done=None)
+    client = DeckClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+
+    await client.update_card(1, 1, 1, title="Renamed")
+
+    body = _put_body(mock)
+    assert "done" in body
+    assert body["done"] is None
+
+
+@pytest.mark.parametrize("blank", ["", " ", "\t\n"])
+async def test_blank_done_marks_card_not_done(mocker, blank):
+    """``""`` on the wire makes Deck stamp the current time, so an empty or
+    whitespace-only ``done`` is sent as ``null`` and every other field is kept."""
+    mock = _patch_get_then_put(
+        mocker,
+        done="2030-06-01T12:00:00+00:00",
+        duedate="2030-07-01T12:00:00+00:00",
+        order=7,
+    )
+    client = DeckClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+
+    await client.update_card(1, 1, 1, done=blank)
+
+    body = _put_body(mock)
+    assert "done" in body
+    assert body["done"] is None
+    assert body["title"] == "Test Card"
+    assert body["description"] == "Test description"
+    assert body["order"] == 7
+    assert body["duedate"] == "2030-07-01T12:00:00Z"
+
+
+async def test_explicit_done_is_normalized_to_utc(mocker):
+    mock = _patch_get_then_put(mocker)
+    client = DeckClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+
+    await client.update_card(1, 1, 1, done="2030-06-01T14:00:00-04:00")
+
+    assert _put_body(mock)["done"] == "2030-06-01T18:00:00Z"
 
 
 async def test_create_card_normalizes_duedate(mocker):

@@ -792,3 +792,108 @@ async def test_deck_get_stacks_and_overview_include_archived_mcp(
     # status="archived": only the archived card, open card excluded.
     assert await stacks_card_ids("archived") == [archived_id]
     assert await overview_card_ids("archived") == [archived_id]
+
+
+async def _open_card_ids(nc_mcp_client: ClientSession, board_id: int, stack_id: int):
+    """Card IDs deck_get_cards lists under its default ``status="open"``."""
+    result = await nc_mcp_client.call_tool(
+        "deck_get_cards",
+        {"board_id": board_id, "stack_id": stack_id, "status": "open"},
+    )
+    assert result.is_error is False, f"deck_get_cards failed: {result.content}"
+    return {c["id"] for c in json.loads(result.content[0].text)["cards"]}
+
+
+async def _update_card_mcp(nc_mcp_client: ClientSession, card_data: dict, **fields):
+    result = await nc_mcp_client.call_tool(
+        "deck_update_card",
+        {
+            "board_id": card_data["boardId"],
+            "stack_id": card_data["stackId"],
+            "card_id": card_data["id"],
+            **fields,
+        },
+    )
+    assert result.is_error is False, f"deck_update_card failed: {result.content}"
+
+
+async def test_deck_update_card_empty_done_marks_not_done_mcp(
+    nc_mcp_client: ClientSession,
+    nc_client: NextcloudClient,
+    temporary_board_with_card: tuple,
+):
+    """``done=""`` reopens a done card (it shows under status="open" again)
+    and leaves the rest of the card untouched."""
+    _, _, card_data = temporary_board_with_card
+    board_id, stack_id, card_id = (
+        card_data["boardId"],
+        card_data["stackId"],
+        card_data["id"],
+    )
+    label = await nc_client.deck.create_label(
+        board_id, f"Label {uuid.uuid4().hex[:6]}", "00AA00"
+    )
+    await nc_client.deck.assign_label_to_card(board_id, stack_id, card_id, label.id)
+    await _update_card_mcp(
+        nc_mcp_client,
+        card_data,
+        duedate="2031-03-01T09:00:00Z",
+        done="2030-06-01T12:00:00Z",
+    )
+    done_card = await nc_client.deck.get_card(board_id, stack_id, card_id)
+    assert done_card.done is not None
+    assert card_id not in await _open_card_ids(nc_mcp_client, board_id, stack_id)
+
+    await _update_card_mcp(nc_mcp_client, card_data, done="")
+
+    reopened = await nc_client.deck.get_card(board_id, stack_id, card_id)
+    assert reopened.done is None
+    assert card_id in await _open_card_ids(nc_mcp_client, board_id, stack_id)
+    assert reopened.title == card_data["title"]
+    assert reopened.description == card_data["description"]
+    assert reopened.stackId == stack_id
+    assert reopened.duedate == done_card.duedate
+    assert {lbl.id for lbl in reopened.labels or []} == {label.id}
+
+
+async def test_deck_update_card_title_only_keeps_done_mcp(
+    nc_mcp_client: ClientSession,
+    nc_client: NextcloudClient,
+    temporary_board_with_card: tuple,
+):
+    """Deck nulls ``done`` when the update omits it, so a title-only edit of a
+    done card used to reopen it."""
+    _, _, card_data = temporary_board_with_card
+    board_id, stack_id, card_id = (
+        card_data["boardId"],
+        card_data["stackId"],
+        card_data["id"],
+    )
+    await _update_card_mcp(nc_mcp_client, card_data, done="2030-06-01T12:00:00Z")
+    before = await nc_client.deck.get_card(board_id, stack_id, card_id)
+    assert before.done is not None
+
+    await _update_card_mcp(nc_mcp_client, card_data, title="Renamed while done")
+
+    after = await nc_client.deck.get_card(board_id, stack_id, card_id)
+    assert after.title == "Renamed while done"
+    assert after.done == before.done
+
+
+async def test_deck_update_card_empty_duedate_clears_it_mcp(
+    nc_mcp_client: ClientSession,
+    nc_client: NextcloudClient,
+    temporary_board_with_card: tuple,
+):
+    _, _, card_data = temporary_board_with_card
+    board_id, stack_id, card_id = (
+        card_data["boardId"],
+        card_data["stackId"],
+        card_data["id"],
+    )
+    await _update_card_mcp(nc_mcp_client, card_data, duedate="2031-03-01T09:00:00Z")
+    assert (await nc_client.deck.get_card(board_id, stack_id, card_id)).duedate
+
+    await _update_card_mcp(nc_mcp_client, card_data, duedate="")
+
+    assert (await nc_client.deck.get_card(board_id, stack_id, card_id)).duedate is None
