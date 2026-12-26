@@ -36,6 +36,7 @@ from nextcloud_mcp_server.server.deck import (
     _truncate_card_descriptions,
     _truncate_comment_message,
     _validate_positive_length,
+    deck_get_board,
     deck_get_boards,
     deck_get_card,
 )
@@ -809,6 +810,110 @@ async def test_deck_get_boards_summary_keeps_archived_and_deleted_markers(
     assert (by_id[1].archived, by_id[1].deletedAt) == (False, 0)
     assert (by_id[2].archived, by_id[2].deletedAt) == (True, 0)
     assert (by_id[3].archived, by_id[3].deletedAt) == (False, 1_700_000_000)
+
+
+# Boards with an unresolved share -------------------------------------------
+
+
+def _acl(acl_id: int, participant: DeckUser | str, share_type: int) -> DeckACL:
+    return DeckACL(
+        id=acl_id,
+        participant=participant,
+        type=share_type,
+        boardId=1,
+        permissionEdit=True,
+        permissionShare=False,
+        permissionManage=False,
+        owner=False,
+    )
+
+
+def _board_with_stale_share() -> DeckBoard:
+    return _make_board(
+        1, acl=[_acl(10, _make_user("alice"), 0), _acl(11, "former-group", 1)]
+    )
+
+
+async def test_deck_get_boards_summary_with_unresolved_share(boards_client):
+    boards_client.deck.get_boards.return_value = [_board_with_stale_share()]
+
+    result = await deck_get_boards(ctx=_boards_ctx())
+
+    assert result.total == 1
+    assert result.boards[0].id == 1
+
+
+async def test_deck_get_boards_full_with_unresolved_share(boards_client):
+    boards_client.deck.get_boards.return_value = [_board_with_stale_share()]
+
+    result = await deck_get_boards(ctx=_boards_ctx(), detail="full")
+
+    acl = result.boards[0].model_dump()["acl"]
+    assert [a["participant"] for a in acl] == [
+        {"primaryKey": "alice", "uid": "alice", "displayname": "alice"},
+        "former-group",
+    ]
+
+
+async def test_deck_get_board_with_unresolved_share(boards_client):
+    boards_client.deck.get_board.return_value = _board_with_stale_share()
+
+    board = await deck_get_board(ctx=_boards_ctx(), board_id=1)
+
+    assert board.acl[1].participant == "former-group"
+    assert board.acl[0].participant == _make_user("alice")
+
+
+async def test_deck_get_board_resolved_output_unchanged(boards_client):
+    boards_client.deck.get_board.return_value = _make_board(
+        1, acl=[_acl(10, _make_user("alice"), 0)], users=[_make_user("alice")]
+    )
+
+    board = await deck_get_board(ctx=_boards_ctx(), board_id=1)
+
+    dumped = board.model_dump(by_alias=True)
+    dumped.pop("url")
+    assert dumped == {
+        "id": 1,
+        "title": "Board 1",
+        "owner": {
+            "primaryKey": "testuser",
+            "uid": "testuser",
+            "displayname": "testuser",
+        },
+        "color": "FF0000",
+        "archived": False,
+        "labels": [
+            {"id": 1, "title": "L1", "color": "00FF00", "boardId": None, "cardId": None}
+        ],
+        "acl": [
+            {
+                "id": 10,
+                "participant": {
+                    "primaryKey": "alice",
+                    "uid": "alice",
+                    "displayname": "alice",
+                },
+                "type": 0,
+                "boardId": 1,
+                "permissionEdit": True,
+                "permissionShare": False,
+                "permissionManage": False,
+                "owner": False,
+            }
+        ],
+        "permissions": {
+            "PERMISSION_READ": True,
+            "PERMISSION_EDIT": True,
+            "PERMISSION_MANAGE": True,
+            "PERMISSION_SHARE": True,
+        },
+        "users": [{"primaryKey": "alice", "uid": "alice", "displayname": "alice"}],
+        "deletedAt": 0,
+        "lastModified": None,
+        "settings": None,
+        "ETag": None,
+    }
 
 
 # deck_get_card (optional stack_id) -----------------------------------------

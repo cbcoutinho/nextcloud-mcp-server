@@ -897,3 +897,120 @@ async def test_deck_update_card_empty_duedate_clears_it_mcp(
     await _update_card_mcp(nc_mcp_client, card_data, duedate="")
 
     assert (await nc_client.deck.get_card(board_id, stack_id, card_id)).duedate is None
+
+
+# Boards whose share participant does not resolve ----------------------------
+
+
+async def _read_board_via_mcp(nc_mcp_client: ClientSession, board_id: int) -> dict:
+    result = await nc_mcp_client.call_tool("deck_get_board", {"board_id": board_id})
+    assert result.is_error is False, f"deck_get_board failed: {result.content}"
+    return json.loads(result.content[0].text)
+
+
+async def _list_boards_via_mcp(nc_mcp_client: ClientSession, detail: str) -> list[dict]:
+    result = await nc_mcp_client.call_tool("deck_get_boards", {"detail": detail})
+    assert result.is_error is False, (
+        f"deck_get_boards(detail={detail!r}) failed: {result.content}"
+    )
+    return json.loads(result.content[0].text)["boards"]
+
+
+def _participant_id(participant) -> str:
+    """The id of an ACL participant in either the object or the string form."""
+    return participant if isinstance(participant, str) else participant["uid"]
+
+
+async def test_deck_board_with_unknown_group_share_mcp(
+    nc_mcp_client: ClientSession, nc_client: NextcloudClient
+):
+    """A share with a group id that does not exist keeps the board readable.
+
+    Deck stores the share without checking the group, and then serializes its
+    participant as the plain id string. The board tools must still parse it.
+
+    Deck stores the share row before its ``AclCreatedEvent`` listeners run, and
+    one of them (``AclCreatedRemovedListener``) calls ``getUsers()`` on the
+    missing group, so the request can answer 500 although the share exists.
+    The test accepts that answer and checks the stored share through the tools.
+    """
+    board = await nc_client.deck.create_board(
+        f"Stale Share Board {uuid.uuid4().hex[:8]}", "00AAFF"
+    )
+    missing_group = f"former-group-{uuid.uuid4().hex[:8]}"
+    try:
+        try:
+            acl = await nc_client.deck.add_acl_rule(
+                board_id=board.id,
+                type=1,
+                participant=missing_group,
+                permission_edit=False,
+                permission_share=False,
+                permission_manage=False,
+            )
+        except HTTPStatusError as e:
+            if e.response.status_code != 500:
+                raise
+            logger.info("Deck answered 500 after storing the unknown-group share")
+        else:
+            assert _participant_id(acl.participant) == missing_group
+
+        board_data = await _read_board_via_mcp(nc_mcp_client, board.id)
+        shares = {
+            _participant_id(a["participant"]): a
+            for a in board_data["acl"]
+            if a["type"] == 1
+        }
+        assert missing_group in shares, f"Share missing from {board_data['acl']}"
+
+        summaries = await _list_boards_via_mcp(nc_mcp_client, "summary")
+        assert board.id in [b["id"] for b in summaries]
+
+        full = await _list_boards_via_mcp(nc_mcp_client, "full")
+        listed = next(b for b in full if b["id"] == board.id)
+        assert missing_group in [
+            _participant_id(a["participant"]) for a in listed["acl"]
+        ]
+    finally:
+        await nc_client.deck.delete_board(board.id)
+
+
+async def test_deck_board_shared_with_deleted_user_mcp(
+    nc_mcp_client: ClientSession, nc_client: NextcloudClient, test_user
+):
+    """Sharing a board with a user who is then deleted keeps it readable.
+
+    Current Deck removes the deleted user's shares, so the share is usually
+    gone afterwards; the test records which case it saw instead of requiring
+    one. Either way, reading the board and the board list must succeed.
+    """
+    userid = test_user["userid"]
+    await nc_client.users.create_user(**test_user)
+    board = await nc_client.deck.create_board(
+        f"Deleted User Board {uuid.uuid4().hex[:8]}", "AA00FF"
+    )
+    try:
+        await nc_client.deck.add_acl_rule(
+            board_id=board.id,
+            type=0,
+            participant=userid,
+            permission_edit=True,
+            permission_share=False,
+            permission_manage=False,
+        )
+        await nc_client.users.delete_user(userid)
+
+        board_data = await _read_board_via_mcp(nc_mcp_client, board.id)
+        share_kept = userid in [
+            _participant_id(a["participant"]) for a in board_data["acl"]
+        ]
+        logger.info(
+            "Share with the deleted user is %s after deletion",
+            "still present" if share_kept else "removed",
+        )
+
+        for detail in ("summary", "full"):
+            boards = await _list_boards_via_mcp(nc_mcp_client, detail)
+            assert board.id in [b["id"] for b in boards]
+    finally:
+        await nc_client.deck.delete_board(board.id)
