@@ -131,7 +131,7 @@ from nextcloud_mcp_server.user_agent import service_httpx_client
 from nextcloud_mcp_server.utils.parsing import split_csv
 
 # The vector/semantic-search stack (vector/, search/, document_processors/,
-# admin/payload_backfill, api/{visualization,vector_sync}, server/semantic)
+# admin/{payload_backfill,dead_letter_redrive}, api/{visualization,vector_sync}, server/semantic)
 # is NEVER imported at module level here. It pulls in optional heavy
 # dependencies (qdrant-client, fastembed, pymupdf, provider SDKs), and the core
 # server must start without them. Each use imports it inside the branch that is
@@ -3111,6 +3111,18 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
                 _lazy_endpoint(
                     "nextcloud_mcp_server.admin.payload_backfill",
                     "handle_payload_backfill",
+                ),
+                methods=["POST"],
+            )
+        )
+        # Admin: operator re-drive of terminal dead-letter markers (Deck card
+        # #523). Same `admin`-scope gate, enforced inside the handler.
+        routes.append(
+            Route(
+                "/api/v1/admin/dead-letters/redrive",
+                _lazy_endpoint(
+                    "nextcloud_mcp_server.admin.dead_letter_redrive",
+                    "handle_dead_letter_redrive",
                 ),
                 methods=["POST"],
             )

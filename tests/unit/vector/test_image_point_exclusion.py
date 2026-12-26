@@ -47,6 +47,9 @@ ALLOWED = {
         "query_filter is built by the caller with build_base_filter_conditions"
     ),
     "vector/dead_letter.py::is_dead_lettered": "document-scoped marker lookup",
+    "vector/dead_letter.py::redrive_dead_letters": (
+        "dead-letter tombstones; the filter requires is_placeholder and dead_letter"
+    ),
     "vector/metrics_publisher.py::count_dead_lettered": "dead-letter tombstones",
     "vector/metrics_publisher.py::count_images._count": (
         "counts image points on purpose"
