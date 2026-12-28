@@ -27,6 +27,7 @@ import json
 import logging
 import string
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 import httpx2
@@ -388,6 +389,115 @@ async def test_sync_mailbox_without_deadline_raises_timeouts(mocker):
     client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
     with pytest.raises(httpx2.TimeoutException):
         await client.sync_mailbox(2)
+
+
+@pytest.fixture
+def clock(mocker):
+    """A clock that only sleeping moves, so waiting for a lock takes no time."""
+    now = [1000.0]
+
+    async def sleep(seconds: float) -> None:
+        now[0] += seconds
+
+    # Replace the module's names, not the functions: the event loop uses them too.
+    mocker.patch(
+        "nextcloud_client.mail.time", SimpleNamespace(monotonic=lambda: now[0])
+    )
+    mocker.patch("nextcloud_client.mail.anyio", SimpleNamespace(sleep=sleep))
+    return now
+
+
+async def test_list_messages_waits_for_a_locked_mailbox(mocker, clock):
+    """Mail answers 409 while another sync holds the mailbox, even for a
+    cached one. The listing is repeated until the lock is gone."""
+    mock_make_request = mocker.patch.object(
+        MailClient,
+        "_make_request",
+        side_effect=[
+            _http_error(409),
+            _http_error(409),
+            create_mock_response(json_data=[{"databaseId": 7}]),
+        ],
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    assert await client.list_messages(2) == [{"databaseId": 7}]
+    assert mock_make_request.call_count == 3
+
+
+@pytest.mark.parametrize("lock_wait", [0, 5.0])
+async def test_list_messages_gives_up_on_a_mailbox_that_stays_locked(
+    mocker, clock, lock_wait
+):
+    mock_make_request = mocker.patch.object(
+        MailClient, "_make_request", side_effect=_http_error(409)
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    with pytest.raises(httpx2.HTTPStatusError) as exc_info:
+        await client.list_messages(2, lock_wait=lock_wait)
+
+    assert exc_info.value.response.status_code == 409
+    assert clock[0] - 1000.0 <= lock_wait
+    assert (mock_make_request.call_count > 1) is (lock_wait > 0)
+
+
+async def test_list_messages_waits_for_a_lock_around_the_initial_sync(mocker, clock):
+    """An uncached mailbox another process starts to load: the sync and the
+    listing after it can both meet the lock."""
+    mocker.patch.object(
+        MailClient,
+        "_make_request",
+        side_effect=[
+            _http_error(400, _NOT_CACHED_BODY),
+            _http_error(409),
+            create_mock_response(json_data={}),
+            _http_error(409),
+            create_mock_response(json_data=[{"databaseId": 7}]),
+        ],
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    assert await client.list_messages(2) == [{"databaseId": 7}]
+
+
+async def test_sync_mailbox_spends_its_deadline_on_a_lock(mocker, clock):
+    """A mailbox locked for the whole budget is an incomplete sync, and no
+    request is sent without time left for it."""
+    mock_make_request = mocker.patch.object(
+        MailClient, "_make_request", side_effect=_http_error(409)
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    assert await client.sync_mailbox(2, deadline=5.0) is False
+
+    assert mock_make_request.call_count > 1
+    assert all(c.kwargs["timeout"] > 0 for c in mock_make_request.call_args_list)
+    assert clock[0] - 1000.0 <= 5.0
+
+
+async def test_sync_mailbox_without_deadline_raises_when_it_stays_locked(mocker, clock):
+    mocker.patch.object(MailClient, "_make_request", side_effect=_http_error(409))
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    with pytest.raises(httpx2.HTTPStatusError):
+        await client.sync_mailbox(2)
+
+
+async def test_sync_mailbox_lock_waits_do_not_use_up_the_rounds(mocker, clock):
+    mocker.patch.object(
+        MailClient,
+        "_make_request",
+        side_effect=[
+            _http_error(409),
+            _http_error(409),
+            create_mock_response(status_code=202, json_data={}),
+            create_mock_response(json_data={}),
+        ],
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    assert await client.sync_mailbox(2, max_rounds=2) is True
 
 
 async def test_sync_mailbox_changes_sends_what_the_web_ui_sends(mocker):

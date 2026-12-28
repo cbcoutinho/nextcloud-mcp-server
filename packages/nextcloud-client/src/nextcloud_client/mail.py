@@ -27,11 +27,13 @@ import base64
 import logging
 import re
 import time
+from collections.abc import Awaitable, Callable
 from datetime import UTC, date, datetime, timedelta
 from email.message import Message
-from typing import Any, Literal
+from typing import Any, Literal, TypeVar
 from urllib.parse import quote
 
+import anyio
 from httpx2 import HTTPStatusError, RequestError, Response, TimeoutException
 
 from .base import BaseNextcloudClient
@@ -43,10 +45,18 @@ from .ocs import (
 
 logger = logging.getLogger(__name__)
 
+T = TypeVar("T")
+
 # Nextcloud's primary blue. Shared with the nc_mail_create_tag tool so the two
 # defaults cannot drift into creating differently-coloured tags for the same
 # nominal "default".
 DEFAULT_TAG_COLOR = "#0082c9"
+
+#: How long a call waits for another sync to release a mailbox, by default.
+LOCK_WAIT_SECONDS = 5.0
+# Pause between two attempts at a locked mailbox: doubles up to the maximum.
+_LOCK_RETRY_MIN_SECONDS = 0.25
+_LOCK_RETRY_MAX_SECONDS = 1.0
 
 _DATE_BOUND = re.compile(r"(?<!\S)(start|end):(\S+)")
 
@@ -87,6 +97,34 @@ def _is_not_cached_error(error: HTTPStatusError) -> bool:
         error.response.status_code == 400
         and "MailboxNotCachedException" in error.response.text
     )
+
+
+def is_mailbox_locked_error(error: HTTPStatusError) -> bool:
+    """True for Mail's answer while a sync holds the mailbox (HTTP 409).
+
+    Mail refuses to list a locked mailbox at all, even from its cache
+    (``MailboxLockedException``).
+    """
+    return error.response.status_code == 409
+
+
+async def _wait_while_locked(request: Callable[[], Awaitable[T]], wait: float) -> T:
+    """Send *request*, again if the mailbox is locked, for up to *wait* seconds.
+
+    Raises the last 409 when the mailbox stays locked. Never sleeps past the
+    end of the wait, so every attempt starts with time left.
+    """
+    ends_at = time.monotonic() + wait
+    pause = _LOCK_RETRY_MIN_SECONDS
+    while True:
+        try:
+            return await request()
+        except HTTPStatusError as e:
+            if not is_mailbox_locked_error(e) or ends_at - time.monotonic() <= pause:
+                raise
+        logger.debug("Mailbox locked by another sync; retrying in %.2fs", pause)
+        await anyio.sleep(pause)
+        pause = min(pause * 2, _LOCK_RETRY_MAX_SECONDS)
 
 
 def _to_epoch(token: str, value: str) -> str:
@@ -333,6 +371,7 @@ class MailClient(BaseNextcloudClient):
         limit: int = 20,
         view: str | None = None,
         sync_if_uncached: bool = True,
+        lock_wait: float = LOCK_WAIT_SECONDS,
     ) -> list[dict[str, Any]]:
         """List messages in a mailbox.
 
@@ -349,6 +388,8 @@ class MailClient(BaseNextcloudClient):
             sync_if_uncached: Run the initial sync and retry when Mail has never
                 cached the mailbox (default). ``False`` raises
                 :class:`MailboxNotCachedError` instead.
+            lock_wait: Seconds to keep trying while another sync holds the
+                mailbox, because Mail does not list it until that is done.
 
         Returns:
             List of message summary dicts.
@@ -356,6 +397,8 @@ class MailClient(BaseNextcloudClient):
         Raises:
             MailboxNotCachedError: The mailbox is not cached and
                 ``sync_if_uncached`` is false.
+            HTTPStatusError: Mail refused the request, with status 409 if the
+                mailbox was still locked after ``lock_wait``.
         """
         params: dict[str, Any] = {
             "mailboxId": mailbox_id,
@@ -368,8 +411,11 @@ class MailClient(BaseNextcloudClient):
         if view is not None:
             params["view"] = view
 
+        async def read() -> Any:
+            return await self._api_get("/messages", params=params)
+
         try:
-            data = await self._api_get("/messages", params=params)
+            data = await _wait_while_locked(read, lock_wait)
         except HTTPStatusError as e:
             # Mail answers 400 (MailboxNotCachedException) for a mailbox it has
             # never synced from IMAP. Background sync only covers INBOX, so
@@ -381,7 +427,7 @@ class MailClient(BaseNextcloudClient):
                 raise MailboxNotCachedError(mailbox_id) from e
             logger.debug("Mailbox %s not cached; running initial sync", mailbox_id)
             await self.sync_mailbox(mailbox_id)
-            data = await self._api_get("/messages", params=params)
+            data = await _wait_while_locked(read, lock_wait)
         return data if isinstance(data, list) else []
 
     async def sync_mailbox(
@@ -397,7 +443,8 @@ class MailClient(BaseNextcloudClient):
         ``init=true``. A large mailbox is cached in chunks: Mail answers 202
         until the initial sync completes, so repeat until it stops. Mail keeps
         the chunks it has written, so a later call continues where this one
-        stopped.
+        stopped. While another sync holds the mailbox, a round is repeated
+        for as long as the budget allows, or ``LOCK_WAIT_SECONDS`` without one.
 
         Args:
             mailbox_id: The mailbox database ID.
@@ -411,25 +458,39 @@ class MailClient(BaseNextcloudClient):
         Returns:
             True once Mail reports the initial sync complete, False when the
             rounds or the time budget ran out first.
+
+        Raises:
+            HTTPStatusError: Mail refused the request. A mailbox that stays
+                locked raises (409) only without a ``deadline``.
         """
         ends_at = None if deadline is None else time.monotonic() + deadline
-        for _ in range(max_rounds):
+
+        async def sync_round() -> Response:
             kwargs: dict[str, Any] = {}
             if ends_at is not None:
-                remaining = ends_at - time.monotonic()
-                if remaining <= 0:
+                kwargs["timeout"] = ends_at - time.monotonic()
+            return await self._make_request(
+                "POST",
+                f"{self.API_BASE}/mailboxes/{mailbox_id}/sync",
+                json={"init": True},
+                headers=self._API_JSON_HEADERS,
+                **kwargs,
+            )
+
+        for _ in range(max_rounds):
+            lock_wait = LOCK_WAIT_SECONDS
+            if ends_at is not None:
+                lock_wait = ends_at - time.monotonic()
+                if lock_wait <= 0:
                     return False
-                kwargs["timeout"] = remaining
             try:
-                response = await self._make_request(
-                    "POST",
-                    f"{self.API_BASE}/mailboxes/{mailbox_id}/sync",
-                    json={"init": True},
-                    headers=self._API_JSON_HEADERS,
-                    **kwargs,
-                )
+                response = await _wait_while_locked(sync_round, lock_wait)
             except TimeoutException:
                 if ends_at is None:
+                    raise
+                return False
+            except HTTPStatusError as e:
+                if ends_at is None or not is_mailbox_locked_error(e):
                     raise
                 return False
             if response.status_code != 202:
@@ -480,7 +541,7 @@ class MailClient(BaseNextcloudClient):
         except TimeoutException:
             return "timed_out"
         except HTTPStatusError as e:
-            if e.response.status_code == 409:
+            if is_mailbox_locked_error(e):
                 return "busy"
             if e.response.status_code == 428:
                 return "not_cached"

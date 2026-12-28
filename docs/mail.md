@@ -231,6 +231,11 @@ loaded, so a retry continues where the last one stopped. Mail also counts the
 sync as use of the app, which keeps its background sync of the account at the
 15-minute interval.
 
+Mail refuses to list a mailbox (HTTP 409) while a sync holds it: its own
+background job, the web UI, or an earlier call that answered `timed_out` and
+whose sync is still running. The tool retries for up to 5 seconds, or 120 with
+`force_sync=true`, and then fails with an error that says the mailbox is busy.
+
 ### Filtering messages
 
 `nc_mail_list_messages` accepts the Mail app's own filter grammar in

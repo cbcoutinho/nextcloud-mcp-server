@@ -216,3 +216,55 @@ async def test_force_sync_on_a_later_page_says_it_was_not_applied(list_messages,
     assert response.sync_status == "skipped"
     assert "first page only" in response.notice
     mail.sync_mailbox_changes.assert_not_awaited()
+
+
+def _locked() -> httpx2.HTTPStatusError:
+    """Mail's MailboxLockedException: another sync holds the mailbox."""
+    return httpx2.HTTPStatusError(
+        "locked",
+        request=httpx2.Request("GET", "http://nc/messages"),
+        response=httpx2.Response(409),
+    )
+
+
+@pytest.mark.parametrize(
+    ("force_sync", "budget"),
+    [(False, SYNC_TIMEOUT_SECONDS), (True, FORCE_SYNC_TIMEOUT_SECONDS)],
+)
+async def test_the_first_read_waits_for_a_lock_within_the_budget(
+    list_messages, mail, force_sync, budget
+):
+    mail.list_messages.side_effect = _locked()
+
+    with pytest.raises(MCPError, match="Another sync of mailbox 16") as exc_info:
+        await list_messages(16, _ctx(), force_sync=force_sync)
+
+    assert mail.list_messages.await_args.kwargs["lock_wait"] == budget
+    assert ("force_sync=true" in str(exc_info.value)) is not force_sync
+
+
+async def test_a_lock_after_the_sync_answers_with_the_page_already_read(
+    list_messages, mail
+):
+    """Another sync took the mailbox between ours and the second read."""
+    mail.list_messages.side_effect = [_page(2, 1), _locked()]
+    mail.sync_mailbox_changes.return_value = "synced"
+
+    response = await list_messages(16, _ctx())
+
+    assert _ids(response) == [2, 1]
+    assert response.sync_status == "busy"
+    assert mail.list_messages.await_args.kwargs["lock_wait"] == 0
+
+
+async def test_another_error_after_the_sync_is_still_an_error(list_messages, mail):
+    forbidden = httpx2.HTTPStatusError(
+        "forbidden",
+        request=httpx2.Request("GET", "http://nc/messages"),
+        response=httpx2.Response(403),
+    )
+    mail.list_messages.side_effect = [_page(1), forbidden]
+    mail.sync_mailbox_changes.return_value = "synced"
+
+    with pytest.raises(MCPError, match="403"):
+        await list_messages(16, _ctx())
