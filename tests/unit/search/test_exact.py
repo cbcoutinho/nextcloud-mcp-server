@@ -10,6 +10,7 @@ from qdrant_client import models as m
 
 from nextcloud_mcp_server.search import exact
 from nextcloud_mcp_server.search.exact import ExactMatchAlgorithm
+from nextcloud_mcp_server.vector.store.qdrant import QdrantVectorStore
 
 pytestmark = pytest.mark.unit
 
@@ -35,10 +36,8 @@ async def qdrant(mocker):
     await client.create_collection(
         "c", vectors_config=m.VectorParams(size=2, distance=m.Distance.COSINE)
     )
-    mocker.patch.object(exact, "get_qdrant_client", return_value=client)
-    settings = mocker.MagicMock()
-    settings.get_collection_name.return_value = "c"
-    mocker.patch.object(exact, "get_settings", return_value=settings)
+    store = QdrantVectorStore(client, "c", dense_dimension=None)
+    mocker.patch.object(exact, "get_vector_store", return_value=store)
     yield client
     await client.close()
 

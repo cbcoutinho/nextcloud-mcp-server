@@ -19,10 +19,14 @@ from nextcloud_mcp_server.api import management
 from nextcloud_mcp_server.auth import scope_authorization
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.server import semantic
-from nextcloud_mcp_server.vector import ingest_status, metrics_publisher, payload_keys
-from nextcloud_mcp_server.vector import qdrant_client as qdrant_module
+from nextcloud_mcp_server.vector import (
+    ingest_status,
+    payload_keys,
+    status_counts,
+)
 from nextcloud_mcp_server.vector.dead_letter import DEAD_LETTER_KEY
 from nextcloud_mcp_server.vector.metrics_publisher import ImageCounts, count_images
+from nextcloud_mcp_server.vector.store import factory
 
 pytestmark = pytest.mark.unit
 
@@ -85,17 +89,16 @@ def counts(monkeypatch):
             )
         ),
     )
-    for module in (semantic, metrics_publisher):
+    for module in (semantic, status_counts):
         monkeypatch.setattr(module, "count_indexed", AsyncMock(return_value=(3, 30)))
         monkeypatch.setattr(
             module, "estimate_hybrid_vector_bytes", AsyncMock(return_value=(30, 0))
         )
-    # Both surfaces reach it through metrics_publisher.count_images_or_zero.
-    monkeypatch.setattr(
-        metrics_publisher, "count_images", AsyncMock(return_value=images)
-    )
-    monkeypatch.setattr(semantic, "get_qdrant_client", AsyncMock())
-    monkeypatch.setattr(qdrant_module, "get_qdrant_client", AsyncMock())
+    # Both surfaces reach it through status_counts.count_images_or_zero, on
+    # the store from the neutral factory.
+    monkeypatch.setattr(status_counts, "count_images", AsyncMock(return_value=images))
+    monkeypatch.setattr(semantic, "get_vector_store", AsyncMock())
+    monkeypatch.setattr(factory, "get_vector_store", AsyncMock())
 
 
 async def test_tool_reports_image_counts(counts):
@@ -161,7 +164,7 @@ async def test_a_failed_placeholder_leaves_image_pending(monkeypatch, status, pe
 async def test_a_failing_image_count_leaves_the_text_figures(counts, monkeypatch):
     """The image count is its own failure domain (e.g. an unmigrated index)."""
     monkeypatch.setattr(
-        metrics_publisher, "count_images", AsyncMock(side_effect=RuntimeError("x"))
+        status_counts, "count_images", AsyncMock(side_effect=RuntimeError("x"))
     )
     result = await semantic.nc_get_vector_sync_status(MagicMock())
     assert (result.indexed_documents, result.indexed_chunks) == (3, 30)

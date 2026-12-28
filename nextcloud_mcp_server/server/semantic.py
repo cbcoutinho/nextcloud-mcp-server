@@ -60,13 +60,14 @@ from nextcloud_mcp_server.search.selection import (
 from nextcloud_mcp_server.search.verification import verify_search_results
 from nextcloud_mcp_server.usage.search import record_search_usage
 from nextcloud_mcp_server.utils.validation import parse_modified_timestamp
-from nextcloud_mcp_server.vector.metrics_publisher import (
+from nextcloud_mcp_server.vector.status_counts import (
     ImageCounts,
     count_images_or_zero,
     count_indexed,
     estimate_hybrid_vector_bytes,
 )
-from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
+from nextcloud_mcp_server.vector.store.factory import get_vector_store
+from nextcloud_mcp_server.vector.store.types import UnsupportedByStore
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle / lazy-import guard
     from nextcloud_client import NextcloudClient
@@ -1168,6 +1169,16 @@ async def nc_semantic_search(  # NOSONAR(S107)
         raise MCPError(code=-1, message=f"Configuration error: {error_msg}")
     except RequestError as e:
         raise MCPError(code=-1, message=f"Network error during search: {str(e)}")
+    except UnsupportedByStore as e:
+        # A client error naming the operation and the store (ADR-047), caught
+        # before the catch-all so it never reads as a generic failure.
+        raise MCPError(
+            code=-1,
+            message=(
+                f"Search not supported: operation {e.operation!r} is not "
+                f"supported by the {e.store!r} vector store"
+            ),
+        )
     except Exception as e:
         # Genuinely-unexpected bucket (after the ValueError / RequestError
         # cases above). We convert it to an MCPError so the reason survives:
@@ -1250,10 +1261,8 @@ async def nc_get_vector_sync_status(ctx: Context) -> VectorSyncStatusResponse:
         estimated_vector_bytes = 0
         images = ImageCounts()
         try:
-            qdrant_client = await get_qdrant_client()
-            indexed_documents, indexed_chunks = await count_indexed(
-                qdrant_client, settings.get_collection_name()
-            )
+            store = await get_vector_store()
+            indexed_documents, indexed_chunks = await count_indexed(store)
             # Hybrid chunks (dense-bearing) drive the vector-RAM footprint;
             # keyword-index chunks are sparse-only and cost no dense RAM (#624).
             # Shared helper so this and the HTTP status route can't drift.
@@ -1261,16 +1270,12 @@ async def nc_get_vector_sync_status(ctx: Context) -> VectorSyncStatusResponse:
                 hybrid_chunks,
                 estimated_vector_bytes,
             ) = await estimate_hybrid_vector_bytes(
-                qdrant_client,
-                settings.get_collection_name(),
-                settings.vector_ram_hnsw_overhead_factor,
+                store, settings.vector_ram_hnsw_overhead_factor
             )
             # Last, and zeros on its own failure: the image figures can't take
             # the text ones down with them. Image-only files have no
             # chunk_index == 0 point to be counted by.
-            images = await count_images_or_zero(
-                qdrant_client, settings.get_collection_name()
-            )
+            images = await count_images_or_zero(store)
             indexed_documents += images.image_only
         except Exception as e:
             logger.warning(

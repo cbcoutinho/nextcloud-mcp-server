@@ -20,7 +20,6 @@ from mcp.server.mcpserver import Context
 from mcp.types import CallToolResult, TextContent
 from nextcloud_client.webdav import normalize_etag
 from pydantic import Field
-from qdrant_client.models import FieldCondition, Filter, MatchValue, Range
 
 from nextcloud_mcp_server.apps import app_tool, inline_shared, register_view
 from nextcloud_mcp_server.config import get_settings
@@ -36,11 +35,12 @@ from nextcloud_mcp_server.utils.text_edit import (
     is_editable_text,
     normalize_content_type,
 )
-from nextcloud_mcp_server.vector.placeholder import (
+from nextcloud_mcp_server.vector.payload_keys import (
     exclude_image_points,
-    get_placeholder_filter,
+    placeholder_filter,
 )
-from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
+from nextcloud_mcp_server.vector.store.factory import get_vector_store
+from nextcloud_mcp_server.vector.store.types import Eq, Filter, Range, all_of
 
 logger = logging.getLogger(__name__)
 
@@ -245,19 +245,17 @@ _CHUNK_FIELDS = [
 ]
 
 
-def _file_points(file_id: int, *conditions: Any) -> Filter:
+def _file_points(file_id: int, *conditions: Filter) -> Filter:
     """One indexed file's points, narrowed by ``conditions``.
 
     Callers pass ``exclude_image_points()`` themselves, where the image-point
     guard test (ADR-042 §4) can see it.
     """
-    return Filter(
-        must=[
-            get_placeholder_filter(),
-            FieldCondition(key="doc_type", match=MatchValue(value="file")),
-            FieldCondition(key="doc_id", match=MatchValue(value=str(file_id))),
-            *conditions,
-        ]
+    return all_of(
+        placeholder_filter(),
+        Eq("doc_type", "file"),
+        Eq("doc_id", str(file_id)),
+        *conditions,
     )
 
 
@@ -270,19 +268,17 @@ async def _chunk_at(file_id: int, start: int, end: int) -> int | None:
     """
     if not get_settings().vector_sync_enabled:
         return None
-    points, _ = await (await get_qdrant_client()).scroll(
-        collection_name=get_settings().get_collection_name(),
-        scroll_filter=_file_points(
+    page = await (await get_vector_store()).list_chunks(
+        _file_points(
             file_id,
             exclude_image_points(),
-            FieldCondition(key="chunk_start_offset", match=MatchValue(value=start)),
-            FieldCondition(key="chunk_end_offset", match=MatchValue(value=end)),
+            Eq("chunk_start_offset", start),
+            Eq("chunk_end_offset", end),
         ),
         limit=1,
-        with_vectors=False,
-        with_payload=["chunk_index"],
+        fields=["chunk_index"],
     )
-    return (points[0].payload or {}).get("chunk_index") if points else None
+    return page.chunks[0].payload.get("chunk_index") if page.chunks else None
 
 
 async def _chunk_page(
@@ -297,44 +293,34 @@ async def _chunk_page(
     """
     if not get_settings().vector_sync_enabled:
         return {}, [], None
-    qdrant = await get_qdrant_client()
-    collection = get_settings().get_collection_name()
+    store = await get_vector_store()
     end = start + PAGE_CHUNKS
     in_page = _file_points(
-        file_id,
-        exclude_image_points(),
-        FieldCondition(key="chunk_index", range=Range(gte=start, lt=end)),
+        file_id, exclude_image_points(), Range("chunk_index", gte=start, lt=end)
     )
     # Access was proven by _resolve; a deduplicated shared file can carry one
     # point per owner for the same chunk, so keep the first per chunk_index.
-    # Those duplicates can overflow one scroll call, hence the loop.
+    # Those duplicates can overflow one page, hence the loop.
     by_index: dict[int, dict[str, Any]] = {}
-    offset = None
+    cursor = None
     while True:
-        points, offset = await qdrant.scroll(
-            collection_name=collection,
-            scroll_filter=in_page,
-            limit=PAGE_CHUNKS,
-            offset=offset,
-            with_vectors=False,
-            with_payload=_CHUNK_FIELDS,
+        page = await store.list_chunks(
+            in_page, cursor=cursor, limit=PAGE_CHUNKS, fields=_CHUNK_FIELDS
         )
-        for p in points:
-            payload = p.payload or {}
-            by_index.setdefault(payload.get("chunk_index", -1), payload)
-        if offset is None:
+        for chunk in page.chunks:
+            by_index.setdefault(chunk.payload.get("chunk_index", -1), chunk.payload)
+        cursor = page.next_cursor
+        if cursor is None:
             break
-    later, _ = await qdrant.scroll(
-        collection_name=collection,
-        scroll_filter=_file_points(
-            file_id,
-            exclude_image_points(),
-            FieldCondition(key="chunk_index", range=Range(gte=end)),
-        ),
-        limit=1,
-        with_vectors=False,
-        with_payload=False,
-    )
+    later = (
+        await store.list_chunks(
+            _file_points(
+                file_id, exclude_image_points(), Range("chunk_index", gte=end)
+            ),
+            limit=1,
+            fields=["chunk_index"],
+        )
+    ).chunks
     chunks = [
         {
             "index": i,

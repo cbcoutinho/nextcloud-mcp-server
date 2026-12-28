@@ -118,6 +118,10 @@ class FakeQdrant:
         self.payloads = payloads
 
     def _keeps(self, payload: dict[str, Any], condition: Any) -> bool:
+        nested = getattr(condition, "must", None)
+        if nested is not None and not hasattr(condition, "key"):
+            # A nested filter, as the store sends a translated ``And``.
+            return all(self._keeps(payload, c) for c in nested)
         if getattr(condition, "key", None) not in self.KEYS:
             return True
         value = payload.get(condition.key)
@@ -136,11 +140,12 @@ class FakeQdrant:
         hits = [
             pl
             for pl in self.payloads
-            if all(self._keeps(pl, c) for c in scroll_filter.must)
+            if all(self._keeps(pl, c) for c in scroll_filter.must or [])
         ]
         start = offset or 0
         page = hits[start : start + limit]
         more = start + limit < len(hits)
-        return [SimpleNamespace(payload=pl) for pl in page], (
-            start + limit if more else None
-        )
+        return [
+            SimpleNamespace(id=start + i, payload=pl, vector=None)
+            for i, pl in enumerate(page)
+        ], (start + limit if more else None)

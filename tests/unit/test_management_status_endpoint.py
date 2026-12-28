@@ -655,7 +655,7 @@ def test_status_reports_the_effective_image_search_capability(
             return_value=AuthMode.SINGLE_USER_BASIC,
         ),
         patch(
-            "nextcloud_mcp_server.vector.qdrant_client.image_vector_ready",
+            "nextcloud_mcp_server.vector.store.factory.image_vector_ready",
             return_value=ready,
         ),
     ):

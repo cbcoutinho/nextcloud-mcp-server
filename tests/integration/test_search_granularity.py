@@ -26,6 +26,7 @@ from qdrant_client.models import (
 
 from nextcloud_mcp_server.search.algorithms import QueryEmbeddingUnavailable
 from nextcloud_mcp_server.search.bm25_hybrid import BM25HybridSearchAlgorithm
+from nextcloud_mcp_server.vector.store.qdrant import QdrantVectorStore
 
 pytestmark = pytest.mark.integration
 
@@ -93,8 +94,8 @@ async def granularity_collection(monkeypatch):
     bm25.encode_async = AsyncMock(return_value={"indices": [1], "values": [1.0]})
 
     monkeypatch.setattr(
-        "nextcloud_mcp_server.search.bm25_hybrid.get_qdrant_client",
-        AsyncMock(return_value=client),
+        "nextcloud_mcp_server.search.bm25_hybrid.get_vector_store",
+        AsyncMock(return_value=QdrantVectorStore(client, _COLLECTION)),
     )
     monkeypatch.setattr(
         "nextcloud_mcp_server.search.bm25_hybrid.get_provider", lambda: provider

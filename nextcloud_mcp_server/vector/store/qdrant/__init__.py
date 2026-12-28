@@ -2,10 +2,14 @@
 imports once the not-yet-migrated modules have moved (Parts 1b and 1c)."""
 
 from nextcloud_mcp_server.config import get_settings
-from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
+from nextcloud_mcp_server.vector.qdrant_client import (
+    get_qdrant_client,
+    image_vector_ready,
+)
 from nextcloud_mcp_server.vector.store.qdrant.store import (
     QDRANT_CAPABILITIES,
     QdrantVectorStore,
+    to_qdrant_condition,
     to_qdrant_filter,
 )
 
@@ -26,5 +30,7 @@ __all__ = [
     "QDRANT_CAPABILITIES",
     "QdrantVectorStore",
     "get_qdrant_store",
+    "image_vector_ready",
+    "to_qdrant_condition",
     "to_qdrant_filter",
 ]

@@ -42,6 +42,10 @@ from nextcloud_mcp_server.search.semantic import SemanticSearchAlgorithm
 from nextcloud_mcp_server.search.verification import verify_search_results
 from nextcloud_mcp_server.vector import payload_keys
 from nextcloud_mcp_server.vector.document_path_store import DocumentPathStore
+from nextcloud_mcp_server.vector.store.qdrant import (
+    QdrantVectorStore,
+    to_qdrant_condition,
+)
 from tests.integration.conftest import PDF_BYTES
 
 pytestmark = pytest.mark.integration
@@ -167,16 +171,20 @@ async def seeded(monkeypatch, shared_file):
         wait=True,
     )
     monkeypatch.setattr(
-        "nextcloud_mcp_server.search.semantic.get_qdrant_client",
-        AsyncMock(return_value=client),
+        "nextcloud_mcp_server.search.semantic.get_vector_store",
+        AsyncMock(
+            return_value=QdrantVectorStore(client, collection, dense_dimension=None)
+        ),
     )
     monkeypatch.setattr(
         "nextcloud_mcp_server.search.semantic.get_provider",
         lambda: provider,
     )
     monkeypatch.setattr(
-        "nextcloud_mcp_server.search.context.get_qdrant_client",
-        AsyncMock(return_value=client),
+        "nextcloud_mcp_server.search.context.get_vector_store",
+        AsyncMock(
+            return_value=QdrantVectorStore(client, collection, dense_dimension=None)
+        ),
     )
     yield file_id, folder_id, alice_path
     await client.close()
@@ -269,9 +277,12 @@ async def test_folder_filter_matches_by_ancestor_id(acl_users, seeded):
 
 def test_filter_shape_prefers_folder_ancestor_over_matchtext():
     """Guard: a resolved folder id yields a folder_ancestors MatchAny branch."""
-    conditions = build_base_filter_conditions(
-        "bob", None, path_prefix="/x", path_prefix_folder_ids=["42"]
-    )
+    conditions = [
+        to_qdrant_condition(c)
+        for c in build_base_filter_conditions(
+            "bob", None, path_prefix="/x", path_prefix_folder_ids=["42"]
+        )
+    ]
     assert any(
         getattr(c, "key", None) == payload_keys.FOLDER_ANCESTORS
         or (

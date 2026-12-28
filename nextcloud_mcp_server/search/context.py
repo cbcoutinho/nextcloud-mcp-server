@@ -11,7 +11,6 @@ from typing import Any, cast
 from httpx2 import HTTPStatusError
 from nextcloud_client import NextcloudClient
 from nextcloud_client.models.deck import DeckCard
-from qdrant_client.models import FieldCondition, Filter, MatchValue
 
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.search.access_filter import build_ownership_filter
@@ -24,15 +23,27 @@ from nextcloud_mcp_server.vector.collective_content import (
 )
 from nextcloud_mcp_server.vector.html_processor import html_to_markdown
 from nextcloud_mcp_server.vector.mail_content import build_mail_content
-from nextcloud_mcp_server.vector.placeholder import (
+from nextcloud_mcp_server.vector.payload_keys import (
     exclude_image_points,
-    get_placeholder_filter,
+    placeholder_filter,
 )
-from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
+from nextcloud_mcp_server.vector.store.factory import get_vector_store
+from nextcloud_mcp_server.vector.store.types import Eq, Filter, all_of
 
 logger = logging.getLogger(__name__)
 
 _SCROLL_PAGE = 256
+
+
+async def _first_payload(filter: Filter, fields: list[str]) -> dict[str, Any] | None:
+    """The payload (only ``fields``) of the first text chunk matching ``filter``.
+
+    Image points are always left out: every lookup here reads text chunks.
+    """
+    page = await (await get_vector_store()).list_chunks(
+        all_of(exclude_image_points(), filter), limit=1, fields=fields
+    )
+    return page.chunks[0].payload if page.chunks else None
 
 
 async def indexed_chunks(
@@ -50,33 +61,30 @@ async def indexed_chunks(
     returns them; ``None`` means the user's own documents only. Empty when the
     document is not in the index.
     """
-    qdrant = await get_qdrant_client()
-    scroll_filter = Filter(
-        must=[
-            exclude_image_points(),
-            build_ownership_filter(user_id, owners),
-            FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
-            FieldCondition(key="doc_type", match=MatchValue(value=doc_type)),
-            get_placeholder_filter(),
-        ]
+    store = await get_vector_store()
+    scroll_filter = all_of(
+        exclude_image_points(),
+        build_ownership_filter(user_id, owners),
+        Eq("doc_id", doc_id),
+        Eq("doc_type", doc_type),
+        placeholder_filter(),
     )
     payloads: dict[int, dict[str, Any]] = {}
-    offset = None
+    cursor = None
     while True:
-        points, offset = await qdrant.scroll(
-            collection_name=get_settings().get_collection_name(),
-            scroll_filter=scroll_filter,
+        page = await store.list_chunks(
+            scroll_filter,
+            cursor=cursor,
             limit=_SCROLL_PAGE,
-            offset=offset,
-            with_payload=[*fields, "chunk_index"],
-            with_vectors=False,
+            fields=[*fields, "chunk_index"],
         )
-        for point in points:
-            payload = point.payload or {}
+        cursor = page.next_cursor
+        for chunk in page.chunks:
+            payload = chunk.payload or {}
             # One chunk per index: a shared file can be indexed under more
             # than one owner.
             payloads.setdefault(int(payload.get("chunk_index", 0)), payload)
-        if offset is None:
+        if cursor is None:
             break
     return list(payloads.values())
 
@@ -109,34 +117,20 @@ async def _get_chunk_from_qdrant(
         Full chunk text from Qdrant excerpt field, or None if not found
     """
     try:
-        qdrant_client = await get_qdrant_client()
-        settings = get_settings()
-
         # Query for the specific chunk
-        scroll_result = await qdrant_client.scroll(
-            collection_name=settings.get_collection_name(),
-            scroll_filter=Filter(
-                must=[
-                    exclude_image_points(),
-                    build_ownership_filter(user_id, accessible_owners),
-                    FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
-                    FieldCondition(key="doc_type", match=MatchValue(value=doc_type)),
-                    FieldCondition(
-                        key="chunk_start_offset", match=MatchValue(value=chunk_start)
-                    ),
-                    FieldCondition(
-                        key="chunk_end_offset", match=MatchValue(value=chunk_end)
-                    ),
-                ]
+        payload = await _first_payload(
+            all_of(
+                build_ownership_filter(user_id, accessible_owners),
+                Eq("doc_id", doc_id),
+                Eq("doc_type", doc_type),
+                Eq("chunk_start_offset", chunk_start),
+                Eq("chunk_end_offset", chunk_end),
             ),
-            limit=1,
-            with_payload=["excerpt"],
-            with_vectors=False,
+            ["excerpt"],
         )
 
-        if scroll_result[0]:
-            point = scroll_result[0][0]
-            excerpt = (point.payload or {}).get("excerpt")
+        if payload is not None:
+            excerpt = payload.get("excerpt")
             if excerpt:
                 logger.debug(
                     "Retrieved chunk from Qdrant for %s %s: %s chars",
@@ -187,31 +181,19 @@ async def _get_chunk_by_index_from_qdrant(
         Full chunk text from Qdrant excerpt field, or None if not found
     """
     try:
-        qdrant_client = await get_qdrant_client()
-        settings = get_settings()
-
         # Query for chunk by index
-        scroll_result = await qdrant_client.scroll(
-            collection_name=settings.get_collection_name(),
-            scroll_filter=Filter(
-                must=[
-                    exclude_image_points(),
-                    build_ownership_filter(user_id, accessible_owners),
-                    FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
-                    FieldCondition(key="doc_type", match=MatchValue(value=doc_type)),
-                    FieldCondition(
-                        key="chunk_index", match=MatchValue(value=chunk_index)
-                    ),
-                ]
+        payload = await _first_payload(
+            all_of(
+                build_ownership_filter(user_id, accessible_owners),
+                Eq("doc_id", doc_id),
+                Eq("doc_type", doc_type),
+                Eq("chunk_index", chunk_index),
             ),
-            limit=1,
-            with_payload=["excerpt"],
-            with_vectors=False,
+            ["excerpt"],
         )
 
-        if scroll_result[0]:
-            point = scroll_result[0][0]
-            excerpt = (point.payload or {}).get("excerpt")
+        if payload is not None:
+            excerpt = payload.get("excerpt")
             if excerpt:
                 logger.debug(
                     "Retrieved adjacent chunk %s from Qdrant for %s %s: %s chars",
@@ -248,9 +230,6 @@ async def _get_deck_metadata_from_qdrant(
         Dictionary with board_id and stack_id, or None if not found
     """
     try:
-        qdrant_client = await get_qdrant_client()
-        settings = get_settings()
-
         # Query for any chunk of this card (we just need metadata).
         # Intentionally self-only (raw user_id, not build_ownership_filter):
         # deck cards are a documented cross-user gap — the Deck API is per-user,
@@ -258,24 +237,16 @@ async def _get_deck_metadata_from_qdrant(
         # credentials anyway (see the doc_type=="file"-only gate in
         # get_chunk_with_context). Every other internal Qdrant lookup here is
         # ACL-aware; this one is the deliberate exception.
-        scroll_result = await qdrant_client.scroll(
-            collection_name=settings.get_collection_name(),
-            scroll_filter=Filter(
-                must=[
-                    exclude_image_points(),
-                    FieldCondition(key="user_id", match=MatchValue(value=user_id)),
-                    FieldCondition(key="doc_id", match=MatchValue(value=card_id)),
-                    FieldCondition(key="doc_type", match=MatchValue(value="deck_card")),
-                ]
+        payload = await _first_payload(
+            all_of(
+                Eq("user_id", user_id),
+                Eq("doc_id", card_id),
+                Eq("doc_type", "deck_card"),
             ),
-            limit=1,
-            with_payload=["board_id", "stack_id"],
-            with_vectors=False,
+            ["board_id", "stack_id"],
         )
 
-        if scroll_result[0]:
-            point = scroll_result[0][0]
-            payload = point.payload or {}
+        if payload is not None:
             board_id = payload.get("board_id")
             stack_id = payload.get("stack_id")
             if board_id is not None and stack_id is not None:
@@ -307,21 +278,12 @@ async def _get_collective_id_from_qdrant(page_id: str) -> int | None:
     check.
     """
     try:
-        qdrant_client = await get_qdrant_client()
-        points, _ = await qdrant_client.scroll(
-            collection_name=get_settings().get_collection_name(),
-            scroll_filter=Filter(
-                must=[
-                    exclude_image_points(),
-                    FieldCondition(key="doc_id", match=MatchValue(value=page_id)),
-                    FieldCondition(
-                        key="doc_type", match=MatchValue(value="collective_page")
-                    ),
-                ]
+        payload = await _first_payload(
+            all_of(
+                Eq("doc_id", page_id),
+                Eq("doc_type", "collective_page"),
             ),
-            limit=1,
-            with_payload=[COLLECTIVE_ID_KEY],
-            with_vectors=False,
+            [COLLECTIVE_ID_KEY],
         )
     except Exception as e:
         logger.warning(
@@ -331,7 +293,7 @@ async def _get_collective_id_from_qdrant(page_id: str) -> int | None:
             exc_info=True,
         )
         return None
-    raw = (points[0].payload or {}).get(COLLECTIVE_ID_KEY) if points else None
+    raw = payload.get(COLLECTIVE_ID_KEY) if payload else None
     return int(raw) if raw is not None else None
 
 
@@ -371,56 +333,25 @@ async def get_chunk_bbox_and_page_from_qdrant(
         miss/error.
     """
     try:
-        settings = get_settings()
-        qdrant_client = await get_qdrant_client()
-
         if chunk_index is not None:
-            points_response = await qdrant_client.scroll(
-                collection_name=settings.get_collection_name(),
-                scroll_filter=Filter(
-                    must=[
-                        exclude_image_points(),
-                        get_placeholder_filter(),
-                        FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
-                        build_ownership_filter(user_id, accessible_owners),
-                        FieldCondition(
-                            key="chunk_index", match=MatchValue(value=chunk_index)
-                        ),
-                    ]
-                ),
-                limit=1,
-                with_vectors=False,
-                with_payload=["chunk_bbox", "page_number"],
-            )
+            locator: list[Filter] = [Eq("chunk_index", chunk_index)]
         else:
-            points_response = await qdrant_client.scroll(
-                collection_name=settings.get_collection_name(),
-                scroll_filter=Filter(
-                    must=[
-                        exclude_image_points(),
-                        get_placeholder_filter(),
-                        FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
-                        build_ownership_filter(user_id, accessible_owners),
-                        FieldCondition(
-                            key="chunk_start_offset",
-                            match=MatchValue(value=chunk_start),
-                        ),
-                        FieldCondition(
-                            key="chunk_end_offset",
-                            match=MatchValue(value=chunk_end),
-                        ),
-                    ]
-                ),
-                limit=1,
-                with_vectors=False,
-                with_payload=["chunk_bbox", "page_number"],
-            )
-
-        points = points_response[0]
-        if not points or not points[0].payload:
+            locator = [
+                Eq("chunk_start_offset", chunk_start),
+                Eq("chunk_end_offset", chunk_end),
+            ]
+        payload = await _first_payload(
+            all_of(
+                placeholder_filter(),
+                Eq("doc_id", doc_id),
+                build_ownership_filter(user_id, accessible_owners),
+                *locator,
+            ),
+            ["chunk_bbox", "page_number"],
+        )
+        if not payload:
             return None, None
 
-        payload = points[0].payload
         chunk_bbox = payload.get("chunk_bbox")
         page_number = payload.get("page_number")
         if chunk_bbox:

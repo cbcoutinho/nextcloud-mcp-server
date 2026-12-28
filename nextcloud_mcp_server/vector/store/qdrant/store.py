@@ -21,6 +21,7 @@ from nextcloud_mcp_server.vector.collection_metadata import (
     IS_SENTINEL,
     SENTINEL_POINT_ID,
 )
+from nextcloud_mcp_server.vector.qdrant_client import DOC_ID_BACKFILL_SENTINEL_ID
 from nextcloud_mcp_server.vector.store.types import (
     And,
     AnyOf,
@@ -121,9 +122,34 @@ def _condition_filter(node: Filter) -> models.Filter:
     return models.Filter(must=[condition])
 
 
+def to_qdrant_condition(node: Filter) -> models.Condition:
+    """Translate one store-neutral filter node into a Qdrant condition, for
+    callers not yet on the protocol that nest it in their own ``Filter``."""
+    return _condition(node)
+
+
 def to_qdrant_filter(node: Filter | None) -> models.Filter | None:
     """Translate a store-neutral filter tree into a Qdrant ``Filter``."""
     return None if node is None else _condition_filter(node)
+
+
+# The collection's two marker points: the collection metadata and the
+# doc_id-backfill marker. Neither is a chunk, so every chunk read and count
+# leaves them out by point id. Not by payload: ``is_sentinel`` has no payload
+# index, and Qdrant's strict mode answers 400 to a filter on an unindexed
+# field (ADR-047).
+MARKER_POINT_IDS: tuple[str, ...] = (SENTINEL_POINT_ID, DOC_ID_BACKFILL_SENTINEL_ID)
+_HIDE_MARKERS = models.HasIdCondition(has_id=list(MARKER_POINT_IDS))
+
+
+def _chunk_filter(node: Filter | None) -> models.Filter:
+    """``node`` in Qdrant form, with the marker points excluded by id."""
+    must: list[models.Condition] = [] if node is None else [_condition_filter(node)]
+    return models.Filter(must=must or None, must_not=[_HIDE_MARKERS])
+
+
+def _with_payload(fields: Sequence[str] | None) -> bool | list[str]:
+    return True if fields is None else list(fields)
 
 
 # --- Record conversion ----------------------------------------------------
@@ -278,14 +304,18 @@ class QdrantVectorStore:
     # --- reads -----------------------------------------------------------
 
     async def get_chunks(
-        self, ids: Sequence[ChunkId], *, with_vectors: bool = False
+        self,
+        ids: Sequence[ChunkId],
+        *,
+        with_vectors: bool = False,
+        fields: Sequence[str] | None = None,
     ) -> list[ChunkRecord]:
         if not ids:
             return []
         points = await self.client.retrieve(
             collection_name=self.collection,
             ids=list(ids),
-            with_payload=True,
+            with_payload=_with_payload(fields),
             with_vectors=with_vectors,
         )
         return [_from_point(p) for p in points]
@@ -297,14 +327,15 @@ class QdrantVectorStore:
         limit: int = 100,
         *,
         with_vectors: bool = False,
+        fields: Sequence[str] | None = None,
     ) -> ChunkPage:
         # scroll pages by id, so the order is stable across calls.
         points, next_offset = await self.client.scroll(
             collection_name=self.collection,
-            scroll_filter=to_qdrant_filter(filter),
+            scroll_filter=_chunk_filter(filter),
             offset=cursor,
             limit=limit,
-            with_payload=True,
+            with_payload=_with_payload(fields),
             with_vectors=with_vectors,
         )
         return ChunkPage(
@@ -319,7 +350,7 @@ class QdrantVectorStore:
     async def count(self, filter: Filter | None = None) -> int:
         result = await self.client.count(
             collection_name=self.collection,
-            count_filter=to_qdrant_filter(filter),
+            count_filter=_chunk_filter(filter),
             exact=True,
         )
         return result.count
@@ -359,7 +390,7 @@ class QdrantVectorStore:
             request,
             query=list(vector),
             using=DENSE,
-            query_filter=to_qdrant_filter(request.filter),
+            query_filter=_chunk_filter(request.filter),
         )
 
     async def search_keyword(
@@ -371,7 +402,7 @@ class QdrantVectorStore:
                 indices=list(sparse.indices), values=list(sparse.values)
             ),
             using=SPARSE,
-            query_filter=to_qdrant_filter(request.filter),
+            query_filter=_chunk_filter(request.filter),
         )
 
     async def search_hybrid(
@@ -389,7 +420,7 @@ class QdrantVectorStore:
     ) -> SearchResult:
         self._require(fusion)
         depth = prefetch_limit or request.limit * 2
-        text_filter = to_qdrant_filter(request.filter)
+        text_filter = _chunk_filter(request.filter)
         prefetches = [
             models.Prefetch(
                 query=models.SparseVector(
@@ -413,7 +444,7 @@ class QdrantVectorStore:
                     query=list(image),
                     using=IMAGE,
                     limit=depth,
-                    filter=to_qdrant_filter(image_filter),
+                    filter=_chunk_filter(image_filter),
                     score_threshold=image_score_threshold,
                 )
             )
@@ -422,22 +453,27 @@ class QdrantVectorStore:
             if fusion is Fusion.RRF
             else models.FusionQuery(fusion=models.Fusion.DBSF)
         )
-        return await self._query(request, prefetch=prefetches, query=query)
+        return await self._query(
+            request,
+            prefetch=prefetches,
+            query=query,
+            query_filter=models.Filter(must_not=[_HIDE_MARKERS]),
+        )
 
-    async def search_exact(self, query: str, request: SearchRequest) -> SearchResult:
+    async def search_exact(
+        self,
+        query: str,
+        request: SearchRequest,
+        cursor: ChunkId | None = None,
+        *,
+        fields: Sequence[str] | None = None,
+    ) -> ChunkPage:
+        if request.group_by_document:
+            raise ValueError("search_exact does not group; the caller dedups the pages")
         match = Or((Phrase("excerpt", query), TextMatch("file_path", query)))
         node = match if request.filter is None else And((request.filter, match))
-        page = await self.list_chunks(node, limit=request.limit)
-        hits = [SearchHit(id=c.id, score=1.0, payload=c.payload) for c in page.chunks]
-        if not request.group_by_document:
-            return SearchResult(hits=hits)
-        groups: dict[Any, list[SearchHit]] = {}
-        for hit in hits:
-            bucket = groups.setdefault(hit.payload.get(DOC_ID), [])
-            if len(bucket) < request.group_size:
-                bucket.append(hit)
-        return SearchResult(
-            hits=[h for bucket in groups.values() for h in bucket], groups=groups
+        return await self.list_chunks(
+            node, cursor=cursor, limit=request.limit, fields=fields
         )
 
     # --- metadata and stats ----------------------------------------------
@@ -479,8 +515,14 @@ class QdrantVectorStore:
 
     async def stats(self) -> StoreStats:
         info = await self.client.get_collection(self.collection)
+        markers = await self.client.retrieve(
+            collection_name=self.collection,
+            ids=list(MARKER_POINT_IDS),
+            with_payload=False,
+            with_vectors=False,
+        )
         return StoreStats(
-            chunks=info.points_count or 0,
+            chunks=max((info.points_count or 0) - len(markers), 0),
             extra={
                 "indexed_vectors_count": info.indexed_vectors_count,
                 "segments_count": info.segments_count,
@@ -489,4 +531,9 @@ class QdrantVectorStore:
         )
 
 
-__all__ = ["QDRANT_CAPABILITIES", "QdrantVectorStore", "to_qdrant_filter"]
+__all__ = [
+    "MARKER_POINT_IDS",
+    "QDRANT_CAPABILITIES",
+    "QdrantVectorStore",
+    "to_qdrant_filter",
+]

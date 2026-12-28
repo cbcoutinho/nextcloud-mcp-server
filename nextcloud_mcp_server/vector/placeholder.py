@@ -30,6 +30,7 @@ from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.providers import get_provider
 from nextcloud_mcp_server.vector import payload_keys
 from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
+from nextcloud_mcp_server.vector.store.qdrant.store import to_qdrant_condition
 
 if TYPE_CHECKING:
     from nextcloud_mcp_server.vector.scan_snapshot import IndexSnapshot
@@ -389,14 +390,11 @@ def exclude_image_points() -> Filter:
     directly; ``tests/unit/vector/test_image_point_exclusion.py`` checks each
     Qdrant call site does.
     """
-    return Filter(
-        must_not=[
-            FieldCondition(
-                key=payload_keys.VECTOR_KIND,
-                match=MatchValue(value=payload_keys.VECTOR_KIND_IMAGE),
-            )
-        ]
-    )
+    # Derived from the store-neutral filter, so the two cannot drift.
+    condition = to_qdrant_condition(payload_keys.exclude_image_points())
+    if not isinstance(condition, Filter):
+        raise TypeError(f"expected a Qdrant Filter, got {condition!r}")
+    return condition
 
 
 def get_placeholder_filter() -> FieldCondition:
@@ -416,10 +414,11 @@ def get_placeholder_filter() -> FieldCondition:
             ]
         )
     """
-    return FieldCondition(
-        key="is_placeholder",
-        match=MatchValue(value=False),
-    )
+    # Derived from the store-neutral filter, so the two cannot drift.
+    condition = to_qdrant_condition(payload_keys.placeholder_filter())
+    if not isinstance(condition, FieldCondition):
+        raise TypeError(f"expected a Qdrant FieldCondition, got {condition!r}")
+    return condition
 
 
 # Batch size for the orphan-sweep scroll + delete loop. Big enough to

@@ -1,12 +1,11 @@
-"""BM25 hybrid search algorithm using Qdrant native RRF fusion."""
+"""BM25 hybrid search algorithm: dense + sparse prefetches merged by the
+store's native fusion (RRF or DBSF), through the ``VectorStore`` protocol."""
 
 import logging
 from collections.abc import Iterable
 from typing import Any
 
 import anyio
-from qdrant_client import models
-from qdrant_client.models import Filter
 
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.observability.metrics import (
@@ -23,10 +22,17 @@ from nextcloud_mcp_server.search.algorithms import (
     build_search_result_from_point,
     query_embedding_budget,
 )
-from nextcloud_mcp_server.vector.qdrant_client import (
-    IMAGE_VECTOR_NAME,
-    get_qdrant_client,
+from nextcloud_mcp_server.vector.store.factory import (
+    get_vector_store,
     image_vector_ready,
+)
+from nextcloud_mcp_server.vector.store.protocol import VectorStore
+from nextcloud_mcp_server.vector.store.types import (
+    Filter,
+    Fusion,
+    SearchRequest,
+    SparseVector,
+    all_of,
 )
 
 logger = logging.getLogger(__name__)
@@ -80,25 +86,6 @@ def search_method_label(fusion: str) -> str:
     return f"bm25_hybrid_{safe}"
 
 
-class _FlattenedGroups:
-    """Adapt a grouped Qdrant response to the ungrouped ``.points`` shape.
-
-    Grouping is a retrieval concern, not a result-shape concern: every caller
-    downstream (dedup, SearchResult construction, verification, context
-    expansion) already works on a flat list of scored points. Flattening each
-    group to its best hit here keeps that whole path granularity-agnostic
-    instead of forking it.
-    """
-
-    __slots__ = ("points",)
-
-    def __init__(self, groups):
-        # ``hits`` is ordered best-first within a group, so hits[0] is the
-        # document's strongest chunk. Empty groups cannot occur in practice
-        # (a group exists because a point matched) but are skipped defensively.
-        self.points = [g.hits[0] for g in groups if g.hits]
-
-
 class BM25HybridSearchAlgorithm(SearchAlgorithm):
     """
     Hybrid search combining dense semantic vectors with BM25 sparse vectors.
@@ -150,7 +137,7 @@ class BM25HybridSearchAlgorithm(SearchAlgorithm):
         # side-channel; this adds the cache key for it.
         super().__init__()
         self.score_threshold = score_threshold
-        self.fusion = models.Fusion.RRF if fusion == "rrf" else models.Fusion.DBSF
+        self.fusion = Fusion.RRF if fusion == "rrf" else Fusion.DBSF
         self.fusion_name = fusion
         self.dense = dense
         # ``_embedded_query`` is the query string whose dense embedding is held
@@ -207,7 +194,7 @@ class BM25HybridSearchAlgorithm(SearchAlgorithm):
         """
         if not (self.dense and image_vector_ready()):
             return False
-        if self.fusion is not models.Fusion.RRF:
+        if self.fusion is not Fusion.RRF:
             logger.debug("image prefetch skipped: fusion=%s", self.fusion_name)
             return False
         return True
@@ -269,162 +256,102 @@ class BM25HybridSearchAlgorithm(SearchAlgorithm):
             raise dense_error
         return dense, image
 
-    def _build_fusion_query(self, settings: Any) -> Any:
-        """Build the fusion stage that merges the dense and sparse prefetches.
-
-        For RRF this is ``RrfQuery``, which carries an explicit ranking constant
-        ``k``. The plain ``FusionQuery(fusion=RRF)`` Qdrant defaults to hardcodes
-        k=2 (see ``qdrant_client/hybrid/fusion.py``:
-        ``DEFAULT_RANKING_CONSTANT_K = 2``), giving ``score = 1/(rank + 2)``:
-        adjacent ranks differ by 33%, so a point ranked 0 by ONE retriever
-        (0.5) beats a point ranked 3 by BOTH (0.2 + 0.2 = 0.4). That inverts
-        the purpose of fusion. ``VECTOR_SEARCH_RRF_K`` (default 60) restores
-        the standard behaviour where cross-retriever agreement dominates.
-
-        DBSF normalises score distributions rather than ranks and has no such
-        constant, so it keeps the plain ``FusionQuery``.
-
-        Note the resulting scores are much smaller (1/60 ≈ 0.0167 at rank 0
-        instead of 0.5) and span a narrow band. That is inherent to RRF at any
-        sane k: the fused score is a rank artifact, not a calibrated relevance
-        measure, so it must not be used as an absolute relevance threshold.
-        """
-        if self.fusion is not models.Fusion.RRF:
-            return models.FusionQuery(fusion=self.fusion)
-        return models.RrfQuery(rrf=models.Rrf(k=settings.vector_search_rrf_k))
-
     async def _run_qdrant_query(
         self,
-        qdrant_client: Any,
+        store: VectorStore,
         settings: Any,
         *,
-        sparse_query: models.SparseVector,
+        sparse_query: SparseVector,
         dense_embedding: list | None,
-        query_filter: Filter,
+        query_filter: Filter | None,
         limit: int,
         score_threshold: float,
         granularity: str = GRANULARITY_CHUNK,
         image_embedding: list | None = None,
         image_filter: Filter | None = None,
-    ) -> Any:
-        """Execute the Qdrant query: dense + sparse prefetches merged by native
-        fusion (RRF or DBSF).
+    ) -> list[Any]:
+        """Run the hybrid query on the store: dense + sparse prefetches merged
+        by native fusion (RRF or DBSF), and return the flat list of hits.
 
         Keyword-only documents (``keyword-index`` tag) carry no dense vector, so
         the dense prefetch never returns them; they surface via the sparse
         prefetch and are merged in by fusion. No mode branch is needed for that.
 
-        ``granularity="document"`` runs the same prefetch + fusion through
-        Qdrant's native grouping so each document contributes exactly one row
-        (its best chunk) instead of competing for slots chunk-by-chunk. The
-        prefetch is deepened by ``DOCUMENT_PREFETCH_FACTOR`` because filling N
-        distinct documents needs more candidates than filling N chunks.
+        ``granularity="document"`` runs the same prefetch + fusion through the
+        store's grouping so each document contributes exactly one row (its best
+        chunk) instead of competing for slots chunk-by-chunk. The prefetch is
+        deepened by ``DOCUMENT_PREFETCH_FACTOR`` because filling N distinct
+        documents needs more candidates than filling N chunks.
+
+        RRF carries the explicit ranking constant ``VECTOR_SEARCH_RRF_K``: the
+        plain Qdrant ``FusionQuery(fusion=RRF)`` hardcodes k=2, giving
+        ``score = 1/(rank + 2)``, so one retriever's top hit beats a point both
+        retrievers rank 3rd. The fused score is a rank artifact, not a
+        calibrated relevance measure. DBSF normalises score distributions and
+        has no such constant.
         """
-        collection_name = settings.get_collection_name()
         grouped = granularity == GRANULARITY_DOCUMENT
-        # Both paths deepen the PREFETCH 2x (grouping deepens it further, bounded
-        # by MAX_DOCUMENT_PREFETCH so the compounding multipliers can't produce a
-        # pathological query at a high ``limit``). Note this is the prefetch
-        # depth only -- the grouped branch's own ``limit`` must stay exact; see
-        # the comment on that call.
+        # Every prefetch gets the same depth, 2x the limit (grouping deepens it
+        # further, bounded by MAX_DOCUMENT_PREFETCH so the compounding
+        # multipliers can't produce a pathological query at a high ``limit``).
+        # This is the prefetch depth only -- the grouped request's own ``limit``
+        # must stay exact; see below.
         prefetch_limit = limit * 2
         if grouped:
             prefetch_limit = min(
                 prefetch_limit * DOCUMENT_PREFETCH_FACTOR, MAX_DOCUMENT_PREFETCH
             )
-        prefetches = [
-            # Sparse BM25 search
-            models.Prefetch(
-                query=sparse_query,
-                using="sparse",
-                limit=prefetch_limit,
-                filter=query_filter,
-            ),
-        ]
-        # Dense semantic search. Skipped for the keyword-only (``dense=False``)
-        # algorithm; fusing the sparse prefetch alone keeps grouping, dedup and
-        # the score scale identical to a hybrid search.
-        if dense_embedding is not None:
-            prefetches.insert(
-                0,
-                models.Prefetch(
-                    query=dense_embedding,
-                    using="dense",
-                    limit=prefetch_limit,
-                    filter=query_filter,
-                ),
-            )
-        # ADR-042 §6: images, behind a cosine floor so a query no image matches
-        # contributes nothing (RRF itself cannot abstain). Only points with an
-        # image vector can appear, so RRF merges them without reweighting.
-        if image_embedding is not None:
-            prefetches.append(
-                models.Prefetch(
-                    query=image_embedding,
-                    using=IMAGE_VECTOR_NAME,
-                    limit=prefetch_limit,
-                    filter=image_filter,
-                    score_threshold=settings.image_search_score_threshold,
-                )
-            )
+        request = SearchRequest(
+            filter=query_filter,
+            # Grouped: groups, not chunks -- and deliberately NOT ``limit * 2``.
+            # The chunk path over-fetches 2x because chunks from one document
+            # collapse during dedup, so it needs spares; ``group_size=1``
+            # already yields one row per document. Asking for more groups than
+            # the prefetch can fill makes Qdrant widen its grouping search and
+            # REORDER the head, so this must track ``limit`` exactly.
+            limit=limit if grouped else limit * 2,
+            score_threshold=score_threshold,
+            # doc_id is the per-document key. Caveat: it is NOT unique across
+            # doc_types (a note 42 and a file 42 share an id), so a cross-app
+            # grouped search can collapse two such documents into one group.
+            # The tool layer's per-doc_type loop is unaffected.
+            group_by_document=grouped,
+            group_size=1,
+        )
         with trace_operation(
             "search.qdrant_query",
             attributes={
-                # Must track what is actually requested below: the grouped
-                # branch asks for exactly ``limit`` groups while the chunk
-                # branch over-fetches 2x. A single hardcoded value here would
-                # misreport one of them to anyone debugging limit/prefetch
-                # behaviour from traces — which is precisely the kind of
-                # investigation this span exists for.
-                "query.limit": limit if grouped else limit * 2,
+                # Must track what is actually requested: the grouped request
+                # asks for exactly ``limit`` groups while the chunk request
+                # over-fetches 2x.
+                "query.limit": request.limit,
                 "query.fusion": self.fusion_name,
                 "query.granularity": granularity,
             },
         ):
-            if grouped:
-                response = await qdrant_client.query_points_groups(
-                    collection_name=collection_name,
-                    prefetch=prefetches,
-                    query=self._build_fusion_query(settings),
-                    # doc_id is the per-document key. Caveat: it is NOT unique
-                    # across doc_types (a note 42 and a file 42 are distinct
-                    # documents sharing an id), so a cross-app grouped search
-                    # can collapse two such documents into one group. Qdrant
-                    # groups on a single payload field, so avoiding this needs a
-                    # composite key written at index time. The tool layer's
-                    # per-doc_type loop is unaffected; only doc_types=None is.
-                    group_by="doc_id",
-                    # One row per document: the caller asked for documents, and
-                    # the extra hits would just re-introduce the chunk-level
-                    # concentration this mode exists to remove.
-                    group_size=1,
-                    # Groups, not chunks -- and deliberately NOT ``limit * 2``.
-                    # The chunk path over-fetches 2x because chunks from one
-                    # document collapse during dedup, so it needs spares;
-                    # ``group_size=1`` already yields one row per document, so
-                    # there is nothing here for spares to replace. Worse, asking
-                    # for more groups than the prefetch can fill makes Qdrant
-                    # widen its grouping search and REORDER the head rather than
-                    # simply appending weaker tail results, so an over-request
-                    # measurably degrades the top of the result set. The damage
-                    # grows as the requested group count approaches the prefetch
-                    # depth, which is why this must track ``limit`` exactly.
-                    limit=limit,
-                    score_threshold=score_threshold,
-                    with_payload=True,
-                    with_vectors=False,
-                )
-                return _FlattenedGroups(response.groups)
-            return await qdrant_client.query_points(
-                collection_name=collection_name,
-                prefetch=prefetches,
-                # Fusion query (RRF or DBSF based on initialization)
-                query=self._build_fusion_query(settings),
-                limit=limit * 2,  # Get extra for deduplication
-                score_threshold=score_threshold,
-                with_payload=True,
-                with_vectors=False,  # Don't return vectors to save bandwidth
+            result = await store.search_hybrid(
+                request,
+                dense=dense_embedding,
+                sparse=sparse_query,
+                fusion=self.fusion,
+                k=settings.vector_search_rrf_k,
+                # ADR-042 §6: images, behind a cosine floor so a query no image
+                # matches contributes nothing (RRF itself cannot abstain).
+                image=image_embedding,
+                image_filter=image_filter,
+                image_score_threshold=(
+                    settings.image_search_score_threshold
+                    if image_embedding is not None
+                    else None
+                ),
+                prefetch_limit=prefetch_limit,
             )
+        if grouped and result.groups is not None:
+            # Grouping is a retrieval concern, not a result-shape concern: every
+            # stage downstream works on a flat list. Each group flattens to its
+            # best hit (hits are best-first); empty groups are skipped.
+            return [hits[0] for hits in result.groups.values() if hits]
+        return list(result.hits)
 
     async def search(
         self,
@@ -543,29 +470,27 @@ class BM25HybridSearchAlgorithm(SearchAlgorithm):
             "path_prefix_folder_ids": path_prefix_folder_ids,
             "shared_root_ids": shared_root_ids,
         }
-        query_filter = Filter(must=build_base_filter_conditions(**filter_args))
+        query_filter = all_of(*build_base_filter_conditions(**filter_args))
         # The image prefetch keeps every other condition (ACL included).
         image_filter = (
-            Filter(
-                must=build_base_filter_conditions(
-                    **filter_args, include_image_points=True
-                )
+            all_of(
+                *build_base_filter_conditions(**filter_args, include_image_points=True)
             )
             if image_embedding is not None
             else None
         )
 
-        # Execute hybrid search with Qdrant native RRF fusion
+        # Execute hybrid search through the configured store (ADR-047)
         with trace_operation("search.get_qdrant_client"):
-            qdrant_client = await get_qdrant_client()
+            store = await get_vector_store()
 
-        sparse_query = models.SparseVector(
-            indices=sparse_embedding["indices"],
-            values=sparse_embedding["values"],
+        sparse_query = SparseVector(
+            indices=tuple(sparse_embedding["indices"]),
+            values=tuple(sparse_embedding["values"]),
         )
         try:
-            search_response = await self._run_qdrant_query(
-                qdrant_client,
+            points = await self._run_qdrant_query(
+                store,
                 settings,
                 sparse_query=sparse_query,
                 dense_embedding=dense_embedding,
@@ -584,21 +509,21 @@ class BM25HybridSearchAlgorithm(SearchAlgorithm):
         logger.info(
             "Qdrant %s returned %s results (before deduplication)",
             method_label,
-            len(search_response.points),
+            len(points),
         )
 
-        if search_response.points:
+        if points:
             # Log top 3 scores to help with threshold tuning. Neither algorithm
             # is on a 0-1 relevance scale: RRF peaks near 2/VECTOR_SEARCH_RRF_K
             # (~0.033 at k=60) and DBSF is unbounded above 1.0.
-            top_scores = [p.score for p in search_response.points[:3]]
+            top_scores = [p.score for p in points[:3]]
             logger.debug("Top 3 %s scores: %s", method_label, top_scores)
 
         # Deduplicate by (doc_id, doc_type, chunk_start, chunk_end)
         # This allows multiple chunks from same doc, but removes duplicate chunks
         with trace_operation(
             "search.deduplicate",
-            attributes={"dedupe.num_points": len(search_response.points)},
+            attributes={"dedupe.num_points": len(points)},
         ):
             seen_chunks: set[tuple[str, str, Any, Any]] = set()
             results: list[SearchResult] = []
@@ -606,7 +531,7 @@ class BM25HybridSearchAlgorithm(SearchAlgorithm):
             # never drift (and to avoid the duplicate expression).
             metadata_extras = {"search_method": method_label}
 
-            for point in search_response.points:
+            for point in points:
                 sr = build_search_result_from_point(
                     point, metadata_extras=metadata_extras
                 )

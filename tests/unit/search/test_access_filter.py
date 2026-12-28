@@ -22,8 +22,6 @@ from qdrant_client.models import (
 from nextcloud_mcp_server.search import access_filter
 from nextcloud_mcp_server.search.access_filter import (
     MAX_PATH_PREFIXES,
-    build_base_filter_conditions,
-    build_ownership_filter,
     clear_accessible_owners_cache,
     list_accessible_owners,
     list_accessible_scope,
@@ -31,6 +29,20 @@ from nextcloud_mcp_server.search.access_filter import (
     resolve_prefix_folder_ids,
 )
 from nextcloud_mcp_server.vector import payload_keys
+from nextcloud_mcp_server.vector.store.qdrant import to_qdrant_condition
+
+
+# The builders return store-neutral trees (ADR-047); these tests check their
+# Qdrant translation, which is what the Qdrant store sends.
+def build_ownership_filter(*args: Any, **kwargs: Any) -> Any:
+    return to_qdrant_condition(access_filter.build_ownership_filter(*args, **kwargs))
+
+
+def build_base_filter_conditions(*args: Any, **kwargs: Any) -> list[Any]:
+    return [
+        to_qdrant_condition(c)
+        for c in access_filter.build_base_filter_conditions(*args, **kwargs)
+    ]
 
 
 @pytest.fixture(autouse=True)
@@ -623,10 +635,12 @@ class TestFolderAncestorFilter:
             )
         ]
         [legacy] = [s for s in scope.should if isinstance(s, Filter)]
-        assert legacy.must == [
-            IsEmptyCondition(is_empty=PayloadField(key=payload_keys.FOLDER_ANCESTORS))
-        ]
-        assert [c.match.text for c in legacy.should] == ["/Projects/Reports"]
+        # IsEmpty(folder_ancestors) AND the file_path match.
+        empty, text = legacy.must
+        assert empty == IsEmptyCondition(
+            is_empty=PayloadField(key=payload_keys.FOLDER_ANCESTORS)
+        )
+        assert text.match.text == "/Projects/Reports"
 
     @pytest.mark.unit
     def test_no_folder_ids_keeps_legacy_matchtext_only(self) -> None:

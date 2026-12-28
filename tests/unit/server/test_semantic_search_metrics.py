@@ -219,3 +219,23 @@ def test_unavailable_query_embedding_is_a_tool_error_naming_keyword_search():
     assert "could not be embedded" in str(err)
     assert '"bm25"' in str(err)
     assert spy.call_args.kwargs["status"] == "error"
+
+
+def test_unsupported_by_store_is_a_tool_error_naming_operation_and_store():
+    """ADR-047: caught before the catch-all, so it reads as a clear client
+    error rather than "Search failed", and never as an empty result."""
+    from nextcloud_mcp_server.vector.store import (  # noqa: PLC0415
+        UnsupportedByStore,
+    )
+
+    spy, err = _run(
+        search_side_effect=UnsupportedByStore("search_hybrid(fusion=dbsf)", "fake"),
+        algorithm="hybrid",
+        fusion="dbsf",
+    )
+
+    assert isinstance(err, MCPError)
+    assert "search_hybrid(fusion=dbsf)" in str(err)
+    assert "'fake'" in str(err)
+    assert "Search failed" not in str(err)
+    assert spy.call_args.kwargs["status"] == "error"

@@ -62,7 +62,7 @@ def _image_search_ready(settings: Settings) -> bool:
     if not settings.vector_sync_enabled:
         return False
     # Deferred: the vector stack is only importable when vector sync is on.
-    from nextcloud_mcp_server.vector.qdrant_client import (  # noqa: PLC0415
+    from nextcloud_mcp_server.vector.store.factory import (  # noqa: PLC0415
         image_vector_ready,
     )
 
@@ -540,14 +540,14 @@ async def get_vector_sync_status(request: Request) -> JSONResponse:
         from nextcloud_mcp_server.vector.ingest_status import (  # noqa: PLC0415
             get_ingest_pending,
         )
-        from nextcloud_mcp_server.vector.metrics_publisher import (  # noqa: PLC0415
+        from nextcloud_mcp_server.vector.status_counts import (  # noqa: PLC0415
             ImageCounts,
             count_images_or_zero,
             count_indexed,
             estimate_hybrid_vector_bytes,
         )
-        from nextcloud_mcp_server.vector.qdrant_client import (  # noqa: PLC0415
-            get_qdrant_client,
+        from nextcloud_mcp_server.vector.store.factory import (  # noqa: PLC0415
+            get_vector_store,
         )
 
         pending = await get_ingest_pending(
@@ -567,24 +567,18 @@ async def get_vector_sync_status(request: Request) -> JSONResponse:
         estimated_vector_bytes = 0
         images = ImageCounts()
         try:
-            qdrant_client = await get_qdrant_client()
-            indexed_documents, indexed_chunks = await count_indexed(
-                qdrant_client, settings.get_collection_name()
-            )
+            store = await get_vector_store()
+            indexed_documents, indexed_chunks = await count_indexed(store)
             # Hybrid (dense-bearing) chunks drive the vector-RAM footprint; keyword
             # chunks are sparse-only and cost no dense RAM (card #624). Shared helper
             # so this and the MCP tool surface can't drift.
             hybrid_chunks, estimated_vector_bytes = await estimate_hybrid_vector_bytes(
-                qdrant_client,
-                settings.get_collection_name(),
-                settings.vector_ram_hnsw_overhead_factor,
+                store, settings.vector_ram_hnsw_overhead_factor
             )
             # Last, and zeros on its own failure: the image figures can't take
             # the text ones down with them. Image-only files have no
             # chunk_index == 0 point to be counted by. Shared with the MCP tool.
-            images = await count_images_or_zero(
-                qdrant_client, settings.get_collection_name()
-            )
+            images = await count_images_or_zero(store)
             indexed_documents += images.image_only
         except Exception as e:
             logger.warning(

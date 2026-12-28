@@ -93,6 +93,7 @@ from nextcloud_mcp_server.vector.oauth_sync import (
     NotProvisionedError,
     get_user_client_basic_auth,
 )
+from nextcloud_mcp_server.vector.store.types import UnsupportedByStore
 from nextcloud_mcp_server.vector.visualization import compute_pca_coordinates
 
 logger = logging.getLogger(__name__)
@@ -166,6 +167,22 @@ def _unsupported_search_type_response(e: UnsupportedSearchType) -> JSONResponse:
             "error": "unsupported_search_type",
             "requested": e.requested,
             "supported_search_types": e.supported,
+        },
+        status_code=422,
+    )
+
+
+def _unsupported_by_store_response(e: UnsupportedByStore) -> JSONResponse:
+    """Uniform 422 for a search the configured vector store cannot run.
+
+    Shared by both search endpoints (ADR-047): a client error naming the
+    operation and the store, never an empty result or a generic 500.
+    """
+    return JSONResponse(
+        {
+            "error": "unsupported_by_store",
+            "operation": e.operation,
+            "store": e.store,
         },
         status_code=422,
     )
@@ -915,6 +932,8 @@ async def unified_search(request: Request) -> JSONResponse:
             status="error",
         )
         return _embedding_unavailable_response(e)
+    except UnsupportedByStore as e:
+        return _unsupported_by_store_response(e)
     except Exception as e:
         # exception() over error(): keeps the traceback and satisfies Sonar
         # python:S8572 (logging.error with the exception object in an except).
@@ -1299,6 +1318,8 @@ async def vector_search(request: Request) -> JSONResponse:
             status="error",
         )
         return _embedding_unavailable_response(e)
+    except UnsupportedByStore as e:
+        return _unsupported_by_store_response(e)
     except Exception as e:
         # The client only ever sees a sanitized message, so without this the
         # traceback is lost entirely and a 500 leaves no trace anywhere.

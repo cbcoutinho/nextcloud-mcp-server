@@ -34,6 +34,7 @@ from nextcloud_mcp_server.apps import (
     build_apps,
 )
 from nextcloud_mcp_server.apps.document_viewer import tools as dv
+from nextcloud_mcp_server.vector.store.qdrant import QdrantVectorStore
 
 pytestmark = pytest.mark.unit
 
@@ -163,7 +164,11 @@ def stub(mocker):
     mocker.patch.object(dv, "get_client", mocker.AsyncMock(return_value=client))
     # Chunk 0 twice: a shared file carries one point per owner for each chunk.
     qdrant = FakeQdrant([_chunk(0, 0, 14), _chunk(0, 0, 14)])
-    mocker.patch.object(dv, "get_qdrant_client", mocker.AsyncMock(return_value=qdrant))
+    mocker.patch.object(
+        dv,
+        "get_vector_store",
+        mocker.AsyncMock(return_value=QdrantVectorStore(qdrant, "c")),
+    )
     client.qdrant = qdrant  # tests add chunks through stub.qdrant.payloads
     mocker.patch.object(dv, "get_settings", return_value=mocker.MagicMock())
     mocker.patch.object(rv, "get_settings", return_value=mocker.MagicMock())
@@ -804,9 +809,7 @@ def excluded(stub, mocker):
     )
     stub.webdav.read_file_range = mocker.AsyncMock()
     stub.webdav.write_file = mocker.AsyncMock()
-    stub.qdrant_getter = mocker.patch.object(
-        dv, "get_qdrant_client", mocker.AsyncMock()
-    )
+    stub.qdrant_getter = mocker.patch.object(dv, "get_vector_store", mocker.AsyncMock())
     return stub
 
 

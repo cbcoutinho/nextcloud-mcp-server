@@ -13,6 +13,8 @@ from nextcloud_mcp_server.search.bm25_hybrid import (
     MAX_DOCUMENT_PREFETCH,
     BM25HybridSearchAlgorithm,
 )
+from nextcloud_mcp_server.vector.store.qdrant import QdrantVectorStore
+from nextcloud_mcp_server.vector.store.types import Fusion
 
 
 @pytest.mark.unit
@@ -21,7 +23,7 @@ def test_bm25_hybrid_initialization_default():
     algo = BM25HybridSearchAlgorithm()
 
     assert algo.score_threshold == 0.0
-    assert algo.fusion == models.Fusion.RRF
+    assert algo.fusion == Fusion.RRF
     assert algo.fusion_name == "rrf"
     assert algo.name == "bm25_hybrid"
 
@@ -32,7 +34,7 @@ def test_bm25_hybrid_initialization_with_rrf():
     algo = BM25HybridSearchAlgorithm(score_threshold=0.5, fusion="rrf")
 
     assert algo.score_threshold == 0.5
-    assert algo.fusion == models.Fusion.RRF
+    assert algo.fusion == Fusion.RRF
     assert algo.fusion_name == "rrf"
 
 
@@ -42,7 +44,7 @@ def test_bm25_hybrid_initialization_with_dbsf():
     algo = BM25HybridSearchAlgorithm(score_threshold=0.7, fusion="dbsf")
 
     assert algo.score_threshold == 0.7
-    assert algo.fusion == models.Fusion.DBSF
+    assert algo.fusion == Fusion.DBSF
     assert algo.fusion_name == "dbsf"
 
 
@@ -86,8 +88,8 @@ def _make_search_deps(monkeypatch):
     empty.points = []
     qdrant.query_points = AsyncMock(return_value=empty)
     monkeypatch.setattr(
-        "nextcloud_mcp_server.search.bm25_hybrid.get_qdrant_client",
-        AsyncMock(return_value=qdrant),
+        "nextcloud_mcp_server.search.bm25_hybrid.get_vector_store",
+        AsyncMock(return_value=QdrantVectorStore(qdrant, "test_collection")),
     )
 
     settings = MagicMock()
@@ -157,8 +159,8 @@ async def test_hybrid_query_uses_dense_prefetch_and_fusion(patched_search, monke
     empty.points = []
     qdrant.query_points = AsyncMock(return_value=empty)
     monkeypatch.setattr(
-        "nextcloud_mcp_server.search.bm25_hybrid.get_qdrant_client",
-        AsyncMock(return_value=qdrant),
+        "nextcloud_mcp_server.search.bm25_hybrid.get_vector_store",
+        AsyncMock(return_value=QdrantVectorStore(qdrant, "test_collection")),
     )
 
     algo = BM25HybridSearchAlgorithm()
@@ -197,8 +199,8 @@ async def test_search_method_label_is_always_bm25_hybrid(patched_search, monkeyp
     qdrant = MagicMock()
     qdrant.query_points = AsyncMock(return_value=response)
     monkeypatch.setattr(
-        "nextcloud_mcp_server.search.bm25_hybrid.get_qdrant_client",
-        AsyncMock(return_value=qdrant),
+        "nextcloud_mcp_server.search.bm25_hybrid.get_vector_store",
+        AsyncMock(return_value=QdrantVectorStore(qdrant, "test_collection")),
     )
 
     algo = BM25HybridSearchAlgorithm()
@@ -216,33 +218,33 @@ class TestFusionRankingConstant:
     point ranked 3rd by BOTH (0.2+0.2=0.4) — inverting the purpose of fusion.
     """
 
-    @pytest.mark.unit
-    def test_rrf_carries_the_configured_k(self):
-        settings = MagicMock()
-        settings.vector_search_rrf_k = 60
+    @staticmethod
+    async def _fusion_query(monkeypatch, fusion: str, k: int):
+        _, qdrant = _make_search_deps(monkeypatch)
+        bm25_hybrid.get_settings().vector_search_rrf_k = k
+        await BM25HybridSearchAlgorithm(fusion=fusion).search(
+            query="hello", user_id="alice"
+        )
+        return qdrant.query_points.await_args.kwargs["query"]
 
-        query = BM25HybridSearchAlgorithm(fusion="rrf")._build_fusion_query(settings)
+    @pytest.mark.unit
+    async def test_rrf_carries_the_configured_k(self, monkeypatch):
+        query = await self._fusion_query(monkeypatch, "rrf", 60)
 
         assert isinstance(query, models.RrfQuery)
         assert query.rrf.k == 60
 
     @pytest.mark.unit
-    def test_rrf_k_is_configurable(self):
-        settings = MagicMock()
-        settings.vector_search_rrf_k = 17
-
-        query = BM25HybridSearchAlgorithm(fusion="rrf")._build_fusion_query(settings)
+    async def test_rrf_k_is_configurable(self, monkeypatch):
+        query = await self._fusion_query(monkeypatch, "rrf", 17)
 
         assert query.rrf.k == 17
 
     @pytest.mark.unit
-    def test_dbsf_keeps_plain_fusion_query(self):
+    async def test_dbsf_keeps_plain_fusion_query(self, monkeypatch):
         # DBSF normalises score distributions rather than ranks, so it has no
         # ranking constant to set.
-        settings = MagicMock()
-        settings.vector_search_rrf_k = 60
-
-        query = BM25HybridSearchAlgorithm(fusion="dbsf")._build_fusion_query(settings)
+        query = await self._fusion_query(monkeypatch, "dbsf", 60)
 
         assert isinstance(query, models.FusionQuery)
         assert query.fusion == models.Fusion.DBSF
@@ -266,8 +268,8 @@ class TestGranularity:
         qdrant.query_points = AsyncMock(return_value=empty)
         qdrant.query_points_groups = AsyncMock()
         monkeypatch.setattr(
-            "nextcloud_mcp_server.search.bm25_hybrid.get_qdrant_client",
-            AsyncMock(return_value=qdrant),
+            "nextcloud_mcp_server.search.bm25_hybrid.get_vector_store",
+            AsyncMock(return_value=QdrantVectorStore(qdrant, "test_collection")),
         )
 
         await BM25HybridSearchAlgorithm().search(query="hello", user_id="alice")
@@ -285,8 +287,8 @@ class TestGranularity:
         qdrant.query_points = AsyncMock()
         qdrant.query_points_groups = AsyncMock(return_value=grouped)
         monkeypatch.setattr(
-            "nextcloud_mcp_server.search.bm25_hybrid.get_qdrant_client",
-            AsyncMock(return_value=qdrant),
+            "nextcloud_mcp_server.search.bm25_hybrid.get_vector_store",
+            AsyncMock(return_value=QdrantVectorStore(qdrant, "test_collection")),
         )
 
         await BM25HybridSearchAlgorithm().search(
@@ -327,8 +329,8 @@ class TestGranularity:
         qdrant.query_points_groups = AsyncMock(return_value=grouped)
         qdrant.query_points = AsyncMock()
         monkeypatch.setattr(
-            "nextcloud_mcp_server.search.bm25_hybrid.get_qdrant_client",
-            AsyncMock(return_value=qdrant),
+            "nextcloud_mcp_server.search.bm25_hybrid.get_vector_store",
+            AsyncMock(return_value=QdrantVectorStore(qdrant, "test_collection")),
         )
 
         await BM25HybridSearchAlgorithm().search(
@@ -351,8 +353,8 @@ class TestGranularity:
         grouped.groups = []
         qdrant.query_points_groups = AsyncMock(return_value=grouped)
         monkeypatch.setattr(
-            "nextcloud_mcp_server.search.bm25_hybrid.get_qdrant_client",
-            AsyncMock(return_value=qdrant),
+            "nextcloud_mcp_server.search.bm25_hybrid.get_vector_store",
+            AsyncMock(return_value=QdrantVectorStore(qdrant, "test_collection")),
         )
 
         await BM25HybridSearchAlgorithm().search(
@@ -374,8 +376,8 @@ class TestGranularity:
         grouped.groups = []
         qdrant.query_points_groups = AsyncMock(return_value=grouped)
         monkeypatch.setattr(
-            "nextcloud_mcp_server.search.bm25_hybrid.get_qdrant_client",
-            AsyncMock(return_value=qdrant),
+            "nextcloud_mcp_server.search.bm25_hybrid.get_vector_store",
+            AsyncMock(return_value=QdrantVectorStore(qdrant, "test_collection")),
         )
 
         # The tool layer passes limit*2, so limit=200 is the real high-end call.
@@ -409,8 +411,8 @@ class TestGranularity:
         qdrant = MagicMock()
         qdrant.query_points_groups = AsyncMock(return_value=grouped)
         monkeypatch.setattr(
-            "nextcloud_mcp_server.search.bm25_hybrid.get_qdrant_client",
-            AsyncMock(return_value=qdrant),
+            "nextcloud_mcp_server.search.bm25_hybrid.get_vector_store",
+            AsyncMock(return_value=QdrantVectorStore(qdrant, "test_collection")),
         )
 
         captured = []
@@ -430,7 +432,7 @@ class TestGranularity:
 
         # Only the best hit of the non-empty group; the empty group is skipped
         # rather than raising an IndexError.
-        assert captured == [best]
+        assert [h.score for h in captured] == [0.9]
 
     @pytest.mark.unit
     async def test_invalid_granularity_raises(self, patched_search):

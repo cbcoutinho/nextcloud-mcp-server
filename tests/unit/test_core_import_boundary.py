@@ -165,6 +165,12 @@ def test_vector_store_protocol_imports_without_semantic_stack():
             from nextcloud_mcp_server.vector.store import (
                 Eq, Not, SearchRequest, UnsupportedByStore, VectorStore,
             )
+            from nextcloud_mcp_server.vector.store.factory import (
+                get_vector_store, image_vector_ready, set_vector_store_override,
+            )
+            from nextcloud_mcp_server.vector.payload_keys import (
+                exclude_image_points, placeholder_filter,
+            )
 
             assert isinstance(Not(Eq("vector_kind", "image")), Not)
             assert SearchRequest().limit == 10

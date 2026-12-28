@@ -22,6 +22,7 @@ from nextcloud_mcp_server.vector.qdrant_client import (
     _EXCERPT_INDEX,
     _PAYLOAD_INDEX_FIELDS,
 )
+from nextcloud_mcp_server.vector.store.qdrant import QdrantVectorStore
 
 pytestmark = pytest.mark.integration
 
@@ -66,10 +67,13 @@ async def server_collection(mocker):
         await client.create_payload_index(
             name, field_name=field, field_schema=schema, wait=True
         )
-    mocker.patch.object(exact, "get_qdrant_client", return_value=client)
-    settings = mocker.MagicMock()
-    settings.get_collection_name.return_value = name
-    mocker.patch.object(exact, "get_settings", return_value=settings)
+    mocker.patch.object(
+        exact,
+        "get_vector_store",
+        return_value=QdrantVectorStore(
+            client, name, dense_dimension=None, exact_match_index=True
+        ),
+    )
     yield client, name
     await client.delete_collection(name)
     await client.close()

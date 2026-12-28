@@ -26,6 +26,7 @@ from nextcloud_mcp_server.providers import SimpleProvider
 from nextcloud_mcp_server.search.algorithms import get_indexed_doc_types
 from nextcloud_mcp_server.search.context import _get_chunk_by_index_from_qdrant
 from nextcloud_mcp_server.search.semantic import SemanticSearchAlgorithm
+from nextcloud_mcp_server.vector.store.qdrant import QdrantVectorStore
 
 pytestmark = pytest.mark.integration
 
@@ -87,8 +88,10 @@ async def seeded_collection(monkeypatch):
 
     # Point the algorithm at the in-memory client + deterministic embeddings.
     monkeypatch.setattr(
-        "nextcloud_mcp_server.search.semantic.get_qdrant_client",
-        AsyncMock(return_value=client),
+        "nextcloud_mcp_server.search.semantic.get_vector_store",
+        AsyncMock(
+            return_value=QdrantVectorStore(client, collection, dense_dimension=None)
+        ),
     )
     monkeypatch.setattr(
         "nextcloud_mcp_server.search.semantic.get_provider",
@@ -96,13 +99,17 @@ async def seeded_collection(monkeypatch):
     )
     # get_indexed_doc_types reads the client from the algorithms module.
     monkeypatch.setattr(
-        "nextcloud_mcp_server.search.algorithms.get_qdrant_client",
-        AsyncMock(return_value=client),
+        "nextcloud_mcp_server.search.algorithms.get_vector_store",
+        AsyncMock(
+            return_value=QdrantVectorStore(client, collection, dense_dimension=None)
+        ),
     )
-    # The cached-chunk lookups read the client from the context module.
+    # The cached-chunk lookups read the store from the context module.
     monkeypatch.setattr(
-        "nextcloud_mcp_server.search.context.get_qdrant_client",
-        AsyncMock(return_value=client),
+        "nextcloud_mcp_server.search.context.get_vector_store",
+        AsyncMock(
+            return_value=QdrantVectorStore(client, collection, dense_dimension=None)
+        ),
     )
 
     yield provider
@@ -272,8 +279,10 @@ async def narrowing_collection(monkeypatch):
     await client.upsert(collection_name=collection, points=points, wait=True)
 
     monkeypatch.setattr(
-        "nextcloud_mcp_server.search.semantic.get_qdrant_client",
-        AsyncMock(return_value=client),
+        "nextcloud_mcp_server.search.semantic.get_vector_store",
+        AsyncMock(
+            return_value=QdrantVectorStore(client, collection, dense_dimension=None)
+        ),
     )
     monkeypatch.setattr(
         "nextcloud_mcp_server.search.semantic.get_provider", lambda: provider

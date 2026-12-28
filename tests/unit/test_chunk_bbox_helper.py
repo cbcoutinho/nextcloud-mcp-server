@@ -19,6 +19,7 @@ import pytest
 
 from nextcloud_mcp_server.search import context as context_module
 from nextcloud_mcp_server.search.context import get_chunk_bbox_and_page_from_qdrant
+from nextcloud_mcp_server.vector.store.qdrant import QdrantVectorStore
 
 pytestmark = pytest.mark.unit
 
@@ -29,6 +30,18 @@ def _make_point(payload: dict) -> MagicMock:
     return point
 
 
+def _field_keys(flt) -> list[str]:
+    """Every field-condition key in a Qdrant filter's ``must`` tree (the store
+    nests the caller's filter; ``must_not`` holds the hidden marker ids)."""
+    keys: list[str] = []
+    for c in flt.must or []:
+        if hasattr(c, "key"):
+            keys.append(c.key)
+        elif getattr(c, "must", None) is not None:
+            keys.extend(_field_keys(c))
+    return keys
+
+
 def _patch_qdrant(scroll_return=None, scroll_side_effect=None):
     qdrant_client = MagicMock()
     if scroll_side_effect is not None:
@@ -37,9 +50,9 @@ def _patch_qdrant(scroll_return=None, scroll_side_effect=None):
         qdrant_client.scroll = AsyncMock(return_value=scroll_return)
     return patch.object(
         context_module,
-        "get_qdrant_client",
+        "get_vector_store",
         new_callable=AsyncMock,
-        return_value=qdrant_client,
+        return_value=QdrantVectorStore(qdrant_client, "c"),
     ), qdrant_client
 
 
@@ -64,11 +77,7 @@ class TestIndexedPath:
         # One scroll call, and the filter must include chunk_index (not offsets)
         qdrant_client.scroll.assert_awaited_once()
         scroll_kwargs = qdrant_client.scroll.await_args.kwargs
-        # Skip nested Filters (the ACL ownership sub-filter) — only field
-        # conditions carry a `.key`.
-        filter_keys = [
-            c.key for c in scroll_kwargs["scroll_filter"].must if hasattr(c, "key")
-        ]
+        filter_keys = _field_keys(scroll_kwargs["scroll_filter"])
         assert "chunk_index" in filter_keys
         assert "chunk_start_offset" not in filter_keys
         assert "chunk_end_offset" not in filter_keys
@@ -92,11 +101,7 @@ class TestOffsetFallbackPath:
 
         assert result == (bbox, 2)
         scroll_kwargs = qdrant_client.scroll.await_args.kwargs
-        # Skip nested Filters (the ACL ownership sub-filter) — only field
-        # conditions carry a `.key`.
-        filter_keys = [
-            c.key for c in scroll_kwargs["scroll_filter"].must if hasattr(c, "key")
-        ]
+        filter_keys = _field_keys(scroll_kwargs["scroll_filter"])
         assert "chunk_start_offset" in filter_keys
         assert "chunk_end_offset" in filter_keys
         assert "chunk_index" not in filter_keys
