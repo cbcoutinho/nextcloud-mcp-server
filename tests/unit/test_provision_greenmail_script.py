@@ -15,7 +15,6 @@ from pathlib import Path
 
 import pytest
 
-
 _SCRIPT = (
     Path(__file__).resolve().parents[2] / "scripts" / "provision-greenmail-account.sh"
 )

@@ -793,58 +793,112 @@ async def test_get_message_source_returns_headers(
     assert f"Subject: {subject}" in data["source"]
 
 
-async def test_delete_message_removes_it_from_the_inbox(
-    nc_mcp_client, provisioned_mail_account
-):
-    """Delete moves the message out of INBOX (into the account's trash).
+async def _trash_mailbox(nc_client, account_id: int) -> tuple[int, str]:
+    """The account's trash mailbox as ``(database id, IMAP name)``."""
+    accounts = await nc_client.mail.list_accounts()
+    account = next(a for a in accounts if a["id"] == account_id)
+    trash_id = account.get("trashMailboxId")
+    assert trash_id is not None, f"account has no trash mailbox: {account}"
+    mailboxes = await nc_client.mail.get_mailboxes(account_id)
+    return trash_id, next(m["name"] for m in mailboxes if m["databaseId"] == trash_id)
 
-    Requires the account to have a trash mailbox — without one the Mail app
-    rejects the call outright, which is why provision-greenmail-account.sh
-    creates Trash rather than relying on GreenMail's INBOX-only default.
-    """
-    subject = "Delete probe"
+
+def _imap_subject_count(mailbox: str, token: str) -> int:
+    """Count undeleted messages whose subject holds ``token``, straight over IMAP."""
+    imap = imaplib.IMAP4("localhost", 3143)
+    try:
+        imap.login(ADMIN_EMAIL, "greenmail-test-pw")
+        typ, _ = imap.select(mailbox, readonly=True)
+        assert typ == "OK", f"IMAP SELECT {mailbox} failed"
+        _, found = imap.search(None, "UNDELETED", "SUBJECT", token)
+        return len(found[0].split())
+    finally:
+        imap.logout()
+
+
+async def _trash_seeded_message(nc_mcp_client, nc_client, prefix: str):
+    """Seed a message, delete it once, and return what the tests check against."""
+    token = uuid.uuid4().hex[:8]
+    subject = f"{prefix} {token}"
     message_id = await _seeded_message_id(nc_mcp_client, subject)
+    account_id = await _first_account_id(nc_mcp_client)
+    trash_id, trash_name = await _trash_mailbox(nc_client, account_id)
 
-    _tool_payload(
+    deleted = _tool_payload(
         await nc_mcp_client.call_tool(
             "nc_mail_delete_message", {"message_id": message_id}
         )
     )
-
-    account_id = await _first_account_id(nc_mcp_client)
+    assert "Trash" in deleted["message"]
     _sync_mail_account(account_id)
-    mailboxes = _tool_payload(
-        await nc_mcp_client.call_tool(
-            "nc_mail_list_mailboxes", {"account_id": account_id}
-        )
-    )["results"]
-    inbox = next(m for m in mailboxes if m["name"].upper() == "INBOX")
-    remaining = _tool_payload(
-        await nc_mcp_client.call_tool(
-            "nc_mail_list_messages", {"mailbox_id": inbox["databaseId"], "limit": 20}
-        )
-    )["results"]
-    assert message_id not in [m["databaseId"] for m in remaining]
+    assert _imap_subject_count(trash_name, token) == 1
+    assert _imap_subject_count("INBOX", token) == 0
+    return message_id, account_id, trash_id, trash_name, token
 
-    # Trashing is a move, so it invalidates the id the same way: a retry is
-    # rejected rather than being a no-op. This is what idempotent_hint=False on
-    # nc_mail_delete_message records.
+
+async def test_delete_message_moves_it_to_trash_and_retry_never_expunges(
+    nc_mcp_client, nc_client, provisioned_mail_account
+):
+    """Delete trashes the message; a retry with the same id never expunges it.
+
+    Mail 5.x re-caches the trashed message under a new id, so the retry fails
+    at the location lookup. Mail 6.x keeps the id, so the retry finds the
+    message in Trash and is refused without ``permanent``. Either way IMAP
+    still has it in Trash.
+    """
+    message_id, account_id, _, trash_name, token = await _trash_seeded_message(
+        nc_mcp_client, nc_client, "Delete probe"
+    )
+
     retry = await nc_mcp_client.call_tool(
         "nc_mail_delete_message", {"message_id": message_id}
     )
-    assert retry.is_error, "expected the stale message id to be rejected on retry"
+    assert retry.is_error, "a retry must be an error or a refusal"
+
+    _sync_mail_account(account_id)
+    assert _imap_subject_count(trash_name, token) == 1, "retry expunged the message"
+
+
+async def test_delete_message_in_trash_with_permanent_expunges_it(
+    nc_mcp_client, nc_client, provisioned_mail_account
+):
+    """``permanent=True`` on a message in Trash removes it from Trash over IMAP."""
+    _, account_id, trash_id, trash_name, token = await _trash_seeded_message(
+        nc_mcp_client, nc_client, "Permanent delete probe"
+    )
+
+    # Re-list Trash for the id: on Mail 5.x the trashed copy has a new one.
+    in_trash = _tool_payload(
+        await nc_mcp_client.call_tool(
+            "nc_mail_list_messages", {"mailbox_id": trash_id, "limit": 50}
+        )
+    )["results"]
+    trashed_id = next(m["databaseId"] for m in in_trash if token in m["subject"])
+
+    refused = await nc_mcp_client.call_tool(
+        "nc_mail_delete_message", {"message_id": trashed_id}
+    )
+    assert refused.is_error, "a message in Trash needs permanent=true"
+    assert _imap_subject_count(trash_name, token) == 1
+
+    result = _tool_payload(
+        await nc_mcp_client.call_tool(
+            "nc_mail_delete_message", {"message_id": trashed_id, "permanent": True}
+        )
+    )
+    assert "permanently" in result["message"]
+
+    _sync_mail_account(account_id)
+    assert _imap_subject_count(trash_name, token) == 0, "message still in Trash"
 
 
 async def test_move_message_between_mailboxes(nc_mcp_client, provisioned_mail_account):
     """Move a message out of INBOX and confirm it lands in the destination.
 
-    Also pins the move's *non*-idempotency, which is what ``idempotent_hint=False``
-    on the tool records: the move invalidates the source id (the message is
-    re-cached in the destination under a new one), so repeating the call with
-    the same id fails instead of being a harmless no-op. An agent that reads the
-    annotation as "safe to blindly retry" would corrupt its own error handling.
+    Holds on Mail 5.x (the moved message gets a new id) and 6.x (it keeps its
+    id), so it asserts neither that the id changes nor that a retry fails.
     """
-    subject = "Move probe"
+    subject = f"Move probe {uuid.uuid4().hex[:8]}"
     message_id = await _seeded_message_id(nc_mcp_client, subject)
 
     account_id = await _first_account_id(nc_mcp_client)
@@ -877,8 +931,8 @@ async def test_move_message_between_mailboxes(nc_mcp_client, provisioned_mail_ac
     )
 
     _sync_mail_account(account_id)
-    # Assert on the id, not the subject: subjects repeat across runs against a
-    # persistent dev stack, and the id is precisely what the move invalidates.
+    # The original id must be gone from INBOX, whether Mail kept it (6.x) or
+    # re-cached the message under a new one (5.x).
     remaining = _tool_payload(
         await nc_mcp_client.call_tool(
             "nc_mail_list_messages", {"mailbox_id": inbox["databaseId"], "limit": 50}
@@ -893,15 +947,6 @@ async def test_move_message_between_mailboxes(nc_mcp_client, provisioned_mail_ac
         )
     )["results"]
     assert subject in [m["subject"] for m in moved]
-    # The destination copy is a different row, which is why the id is stale.
-    assert message_id not in [m["databaseId"] for m in moved]
-
-    # Retrying with the now-stale id is rejected rather than repeating the move.
-    retry = await nc_mcp_client.call_tool(
-        "nc_mail_move_message",
-        {"message_id": message_id, "destination_mailbox_id": destination["databaseId"]},
-    )
-    assert retry.is_error, "expected the stale message id to be rejected on retry"
 
 
 async def test_list_messages_in_uncached_nested_subfolder(
