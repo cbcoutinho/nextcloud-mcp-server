@@ -103,6 +103,12 @@ class TestMarkDeadLetter:
         # the keyword/simple-dimension branch is gone (per-document index mode).
         assert len(point.vector["dense"]) == 4
 
+    async def test_writes_the_current_parse_rev(self, client) -> None:
+        # Deck #2723: a marker without it is re-driven once (see TestParseRev).
+        await dl.mark_dead_letter("1", "file", "e", "sig", "error")
+        payload = client.upsert.await_args.kwargs["points"][0].payload
+        assert payload[dl.PARSE_REV_KEY] == dl.PARSE_REV
+
     async def test_failure_is_swallowed(self, client) -> None:
         client.upsert.side_effect = RuntimeError("qdrant down")
         # Best-effort: a write failure must not propagate (would crash the worker).
@@ -163,6 +169,42 @@ class TestIsDeadLettered:
             dl.DEAD_LETTER_KEY: True,
         }
         assert "user_id" not in conds
+
+
+_CURRENT = dl.PARSE_REV
+
+
+class TestParseRev:
+    """Deck #2723: ``error``/``oom`` markers from an older parse are re-driven once."""
+
+    @pytest.mark.parametrize(
+        ("reason", "parse_rev", "expected"),
+        [
+            ("error", None, False),
+            ("oom", None, False),
+            ("error", _CURRENT - 1, False),
+            ("error", _CURRENT, True),
+            ("oom", _CURRENT, True),
+            ("timeout", None, True),
+            ("oversize", None, True),
+            ("unsupported_type", None, True),
+            ("unreadable", None, True),
+            ("worker_died", None, True),
+            ("other", None, True),
+        ],
+    )
+    async def test_matching_marker(self, client, reason, parse_rev, expected) -> None:
+        payload = {
+            "doc_id": "520189",
+            dl.DEAD_LETTER_KEY: True,
+            "etag": "e1",
+            "tiers_sig": "sig1",
+            "reason": reason,
+        }
+        if parse_rev is not None:
+            payload[dl.PARSE_REV_KEY] = parse_rev
+        client.scroll.return_value = ([_point(payload)], None)
+        assert await dl.is_dead_lettered("520189", "file", "e1", "sig1") is expected
 
 
 class TestClearDeadLetter:

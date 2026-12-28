@@ -895,10 +895,16 @@ PYMUPDF_IMAGE_DIR=                    # Where extracted images are written; empt
 is no enable flag for it. Image extraction only happens on the markdown path, so
 a document past `DOCUMENT_MARKDOWN_MAX_PAGES` writes no images regardless.
 
-`DOCUMENT_PARSE_PROCESS_SLOTS` bounds how many isolated parse subprocesses run at
-once. Without it anyio defaults to an `os.cpu_count()`-wide pool, which is
-constrained by neither the worker's `--concurrency` nor the pod memory limit: on
-an 8-core node that permits `8 × DOCUMENT_PARSE_MEM_LIMIT_MB` (~12 GiB of address
+Every isolated parse, for ingest and for interactive reads alike, runs in a new
+process that exits when that parse ends. A worker never parses a second document,
+so a memory failure on one document cannot leave the next one short of address
+space. Starting the process costs about a third of a second, small next to a
+markdown parse.
+
+`DOCUMENT_PARSE_PROCESS_SLOTS` bounds how many of those parse processes run at
+once. Without a bound, concurrent parses would be constrained by neither the
+worker's `--concurrency` nor the pod memory limit: on an 8-core node anyio's
+default would permit `8 × DOCUMENT_PARSE_MEM_LIMIT_MB` (~12 GiB of address
 space) inside a 3 GiB pod. `RLIMIT_AS` caps virtual address space rather than
 resident memory, so that is a ceiling rather than a reservation — but it is still
 well beyond what the pod can survive. Keep
@@ -913,6 +919,22 @@ The server logs a startup warning below 1024. The
 default, 1536, leaves room for the parse itself. Size the container memory
 limit to hold `DOCUMENT_PARSE_PROCESS_SLOTS ×` the parse's resident memory on top
 of the server, not the full cap, since the cap is virtual address space.
+
+**A MuPDF allocation failure is reported as `oom`.** When MuPDF cannot allocate
+memory under the cap (`malloc`, `calloc` or `realloc ... failed`), the parse fails
+with reason `oom`, like a Python `MemoryError`, rather than `error`. Other MuPDF
+errors, such as a JPEG 2000 (JPX) image that cannot be decoded, stay `error`.
+At the terminal tier both are dead-lettered.
+
+**After upgrading to this release, `error` and `oom` dead letters are tried once
+more.** Dead-letter markers now record the parse revision that wrote them. An
+`error` or `oom` marker from an older release no longer holds, so the scanner
+queues each such document once more, without a re-upload. A new failure writes a
+current marker that holds; a success clears it. Only documents the scanner still
+visits are retried: a document whose index tag was removed stays parked until it
+is tagged again. Dead letters with other reasons (`timeout`, `oversize`,
+`worker_died`, ...) stay parked. The dead-lettered-documents gauge keeps counting
+an old marker until its retry rewrites or clears it.
 
 **The name says PDF; the cap does not.** `DOCUMENT_MAX_PDF_SIZE_MB` guards every
 indexed document — `.docx`, `.doc`, `.xlsx`, `.xls` and `.msg` included — since

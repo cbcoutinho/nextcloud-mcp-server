@@ -564,13 +564,11 @@ async def test_parse_process_limiter_never_zero():
 
 
 async def test_isolated_parse_uses_the_bounded_limiter(mocker):
-    """run_sync must be handed our limiter, not anyio's cpu_count default."""
-    import anyio.to_process
-
+    """The one-shot thread must be bounded by our limiter, not a default."""
     from nextcloud_mcp_server.document_processors import _isolation
 
-    run_sync = mocker.patch.object(
-        anyio.to_process, "run_sync", new=mocker.AsyncMock(return_value=[])
+    one_shot = mocker.patch.object(
+        _isolation, "_run_one_shot", new=mocker.AsyncMock(return_value=[])
     )
 
     await _isolation.run_isolated_pdf_parse(
@@ -584,7 +582,7 @@ async def test_isolated_parse_uses_the_bounded_limiter(mocker):
         process_slots=2,
     )
 
-    limiter = run_sync.await_args.kwargs["limiter"]
+    limiter = one_shot.await_args.args[3]
     assert limiter.total_tokens == 2
 
 
@@ -884,8 +882,8 @@ def test_ingest_import_graph_does_not_load_pymupdf4llm():
 # anyio pools a finished to_process worker and prunes idle ones only inside the
 # NEXT run_sync call. On an API pod there may be no next call, so the worker kept
 # its parse's peak RSS indefinitely (~640 MiB). These two tests spawn a real, but
-# trivial, worker (os.getpid) to pin both halves of that: the pooled default
-# keeps its process, and one_shot does not.
+# trivial, worker (os.getpid) to pin both halves of that: anyio's pool keeps its
+# process, and one_shot does not. It is why every parse runs one-shot (Deck #2723).
 
 
 def _alive(pid: int) -> bool:
@@ -897,7 +895,7 @@ def _alive(pid: int) -> bool:
 
 
 async def test_pooled_worker_outlives_the_call():
-    """The root cause, pinned: without one_shot the worker is still running."""
+    """The root cause, pinned: anyio's pool keeps the worker running."""
     pid = await anyio.to_process.run_sync(os.getpid)
 
     assert pid != os.getpid()
@@ -927,7 +925,6 @@ async def test_one_shot_timeout_is_still_classified(monkeypatch):
             timeout_seconds=0.2,
             mem_limit_mb=1536,
             markdown_max_pages=150,
-            one_shot=True,
         )
     assert exc.value.reason == "timeout"
 
@@ -946,34 +943,229 @@ async def test_one_shot_failure_is_still_classified(monkeypatch):
             timeout_seconds=5,
             mem_limit_mb=1536,
             markdown_max_pages=150,
-            one_shot=True,
         )
     assert exc.value.reason == "oom"
 
 
 @pytest.mark.parametrize(
-    ("options", "expected"),
+    "options",
     [
-        (None, False),
-        ({"prefer_markdown": True}, False),
-        ({"one_shot_parse": True}, True),
+        None,  # ingest
+        {"prefer_markdown": True},  # what an interactive read passes
     ],
 )
-async def test_processor_forwards_one_shot_option(monkeypatch, options, expected):
+async def test_processor_always_parses_one_shot(monkeypatch, options):
+    """Deck #2723: ingest and interactive reads both reach the one-shot path."""
     from nextcloud_mcp_server.document_processors import pymupdf as pymupdf_proc
 
-    seen = {}
+    calls = []
 
-    async def fake_parse(content, **kwargs):
-        seen.update(kwargs)
+    async def fake_one_shot(func, args, timeout_seconds, limiter):
+        calls.append(func)
         return [{"text": "x", "metadata": {"page": 1}}]
 
-    monkeypatch.setattr(pymupdf_proc, "run_isolated_pdf_parse", fake_parse)
+    # The module the processor calls into (a test above reloads _isolation).
+    isolation_globals = pymupdf_proc.run_isolated_pdf_parse.__globals__
+    monkeypatch.setitem(isolation_globals, "_run_one_shot", fake_one_shot)
 
     proc = pymupdf_proc.PyMuPDFProcessor(extract_images=False)
-    await proc.process(_tiny_pdf(), "application/pdf", options=options)
+    result = await proc.process(_tiny_pdf(), "application/pdf", options=options)
 
-    assert seen["one_shot"] is expected
+    assert result.success is True
+    assert calls == [isolation_globals["_parse_pdf_worker"]]
+
+
+# --- MuPDF allocation failures are memory failures (Deck #2723) ---------------
+#
+# Stand-ins named like pymupdf's classes: the worker matches on the type name
+# and message only, so the parent never needs pymupdf to classify.
+
+
+class FzErrorSystem(Exception):
+    """Stand-in for pymupdf's FzErrorSystem."""
+
+
+class FzErrorLibrary(Exception):
+    """Stand-in for pymupdf's FzErrorLibrary."""
+
+
+async def _in_process(func, *args, **kwargs):
+    """``anyio.to_process.run_sync`` double that runs the worker in this process."""
+    return func(*args)
+
+
+async def _classify_parse(monkeypatch, exc: Exception) -> PdfParseFailed:
+    def raiser(*args, **kwargs):
+        raise exc
+
+    monkeypatch.setattr(_isolation, "_parse_pdf_extract", raiser)
+    monkeypatch.setattr(anyio.to_process, "run_sync", _in_process)
+    with pytest.raises(PdfParseFailed) as caught:
+        await run_isolated_pdf_parse(
+            "/nonexistent.pdf",
+            write_images=False,
+            image_path=None,
+            graphics_limit=5000,
+            timeout_seconds=5,
+            mem_limit_mb=0,
+            markdown_max_pages=150,
+        )
+    return caught.value
+
+
+async def _classify_slice(monkeypatch, exc: Exception) -> PdfParseFailed:
+    def raiser(*args, **kwargs):
+        raise exc
+
+    monkeypatch.setattr(pymupdf, "open", raiser)
+    monkeypatch.setattr(anyio.to_process, "run_sync", _in_process)
+    with pytest.raises(PdfParseFailed) as caught:
+        await _isolation.slice_pdf_pages(
+            "/nonexistent.pdf",
+            "/nonexistent-out.pdf",
+            1,
+            1,
+            timeout_seconds=5,
+            mem_limit_mb=0,
+        )
+    return caught.value
+
+
+ALLOCATION_FAILURES = [
+    "code=2: malloc (16777216 bytes) failed",
+    "code=2: calloc (4096 x 4096 bytes) failed",
+    "code=2: calloc (4096 x 4096 bytes) failed (overflow)",
+    "code=2: realloc (16777216 bytes) failed",
+]
+CLASSIFIERS = [
+    pytest.param(_classify_parse, id="parse"),
+    pytest.param(_classify_slice, id="slice"),
+]
+
+
+@pytest.mark.parametrize("classify", CLASSIFIERS)
+@pytest.mark.parametrize("message", ALLOCATION_FAILURES)
+async def test_mupdf_allocation_failure_is_oom(monkeypatch, classify, message):
+    failed = await classify(monkeypatch, FzErrorSystem(message))
+
+    assert failed.reason == "oom"
+    assert message in str(failed)
+
+
+@pytest.mark.parametrize("classify", CLASSIFIERS)
+@pytest.mark.parametrize(
+    "exc",
+    [
+        pytest.param(FzErrorSystem("code=2: cannot open file"), id="other-system"),
+        pytest.param(
+            FzErrorLibrary("code=3: Failed to decode JPX image"), id="jpx-decode"
+        ),
+        # The allocation message alone is not enough: the type must match too.
+        pytest.param(
+            FzErrorLibrary("code=2: malloc (16777216 bytes) failed"), id="other-type"
+        ),
+    ],
+)
+async def test_other_mupdf_errors_stay_error(monkeypatch, classify, exc):
+    failed = await classify(monkeypatch, exc)
+
+    assert failed.reason == "error"
+
+
+def test_worker_allocation_failure_is_picklable(monkeypatch):
+    def raiser(*args, **kwargs):
+        # Unpicklable args, standing in for a SWIG object on the original.
+        raise FzErrorSystem("code=2: malloc (16777216 bytes) failed", lambda: None)
+
+    monkeypatch.setattr(_isolation, "_parse_pdf_extract", raiser)
+
+    with pytest.raises(MemoryError) as exc:
+        _isolation._parse_pdf_worker("f.pdf", False, None, 1000, 0, 100)
+
+    assert pickle.loads(pickle.dumps(exc.value)).args == exc.value.args
+
+
+# --- every parse gets its own process (Deck #2723) ----------------------------
+
+
+def _pid_worker(source_path: str, *args) -> list[dict]:
+    """Picklable stand-in for ``_parse_pdf_worker`` that reports its process.
+
+    Fails like a cap breach for ``source_path == "oom"``, with the pid in the
+    message, and allocates nothing.
+    """
+    if source_path == "oom":
+        raise MemoryError(f"pid={os.getpid()}")
+    return [{"text": str(os.getpid()), "metadata": {"page": 1}}]
+
+
+async def _ingest_parse(source_path: str) -> list[dict]:
+    return await run_isolated_pdf_parse(
+        source_path,
+        write_images=False,
+        image_path=None,
+        graphics_limit=5000,
+        timeout_seconds=60,
+        mem_limit_mb=0,
+        markdown_max_pages=150,
+    )
+
+
+async def test_consecutive_ingest_parses_run_in_fresh_processes(monkeypatch):
+    """A memory failure cannot carry over: the next document gets a new process."""
+    monkeypatch.setattr(_isolation, "_parse_pdf_worker", _pid_worker)
+
+    with pytest.raises(PdfParseFailed) as failed:
+        await _ingest_parse("oom")
+    chunks = await _ingest_parse("ok")
+
+    assert failed.value.reason == "oom"
+    first_pid = int(str(failed.value).removeprefix("pid="))
+    second_pid = int(chunks[0]["text"])
+    assert os.getpid() not in (first_pid, second_pid)
+    assert first_pid != second_pid
+    assert not _alive(first_pid)
+    assert not _alive(second_pid)
+
+
+async def test_parse_process_slots_bound_concurrent_ingest_parses(monkeypatch):
+    """With one slot, the second parse's worker starts after the first returns."""
+    events: list[tuple[str, str]] = []
+
+    async def fake_run_sync(func, source_path, *args, **kwargs):
+        # Runs in each parse's own private loop and thread; list.append is
+        # atomic, so the order is the order the workers ran in.
+        events.append(("start", source_path))
+        await anyio.sleep(0.2)
+        events.append(("end", source_path))
+        return []
+
+    monkeypatch.setattr(anyio.to_process, "run_sync", fake_run_sync)
+
+    async def parse(source_path: str) -> None:
+        await run_isolated_pdf_parse(
+            source_path,
+            write_images=False,
+            image_path=None,
+            graphics_limit=5000,
+            timeout_seconds=5,
+            mem_limit_mb=0,
+            markdown_max_pages=150,
+            process_slots=1,
+        )
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(parse, "a")
+        tg.start_soon(parse, "b")
+
+    first, second = events[0][1], events[2][1]
+    assert events == [
+        ("start", first),
+        ("end", first),
+        ("start", second),
+        ("end", second),
+    ]
+    assert {first, second} == {"a", "b"}
 
 
 # --- page slicing (Deck #1337) -------------------------------------------------
