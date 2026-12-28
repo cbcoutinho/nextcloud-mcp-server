@@ -3,11 +3,15 @@
 import pytest
 
 from nextcloud_mcp_server.search import context
+from nextcloud_mcp_server.vector.store.qdrant import QdrantVectorStore
 
 pytestmark = pytest.mark.unit
 
 
 class FakePoint:
+    id = 1
+    vector = None
+
     def __init__(self, payload):
         self.payload = payload
 
@@ -35,10 +39,10 @@ async def test_pages_through_and_keeps_one_payload_per_chunk(monkeypatch):
         ]
     )
 
-    async def get_qdrant_client():
-        return fake
+    async def get_vector_store():
+        return QdrantVectorStore(fake, "c")
 
-    monkeypatch.setattr(context, "get_qdrant_client", get_qdrant_client)
+    monkeypatch.setattr(context, "get_vector_store", get_vector_store)
 
     chunks = await context.indexed_chunks(
         "dpo", ["dpo", "owner"], "5", "file", ["excerpt"]

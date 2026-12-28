@@ -176,11 +176,13 @@ async def seeded_semantic(monkeypatch, shared_file):
         "nextcloud_mcp_server.search.semantic.get_provider",
         lambda: provider,
     )
-    # The cached-chunk lookups (get_chunk_with_context) read the client from the
+    # The cached-chunk lookups (get_chunk_with_context) read the store from the
     # context module — point it at the same in-memory Qdrant.
     monkeypatch.setattr(
-        "nextcloud_mcp_server.search.context.get_qdrant_client",
-        AsyncMock(return_value=client),
+        "nextcloud_mcp_server.search.context.get_vector_store",
+        AsyncMock(
+            return_value=QdrantVectorStore(client, collection, dense_dimension=None)
+        ),
     )
     yield file_id
     await client.close()

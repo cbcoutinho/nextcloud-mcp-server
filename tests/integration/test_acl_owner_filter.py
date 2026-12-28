@@ -104,10 +104,12 @@ async def seeded_collection(monkeypatch):
             return_value=QdrantVectorStore(client, collection, dense_dimension=None)
         ),
     )
-    # The cached-chunk lookups read the client from the context module.
+    # The cached-chunk lookups read the store from the context module.
     monkeypatch.setattr(
-        "nextcloud_mcp_server.search.context.get_qdrant_client",
-        AsyncMock(return_value=client),
+        "nextcloud_mcp_server.search.context.get_vector_store",
+        AsyncMock(
+            return_value=QdrantVectorStore(client, collection, dense_dimension=None)
+        ),
     )
 
     yield provider

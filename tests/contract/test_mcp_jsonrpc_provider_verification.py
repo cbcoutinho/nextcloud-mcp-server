@@ -188,6 +188,9 @@ def provider_url() -> Iterator[str]:
     from nextcloud_mcp_server.apps.record_viewer import tools as rv  # noqa: PLC0415
     from nextcloud_mcp_server.config import Settings  # noqa: PLC0415
     from nextcloud_mcp_server.errors import NextcloudMCPServer  # noqa: PLC0415
+    from nextcloud_mcp_server.vector.store.qdrant import (  # noqa: PLC0415
+        QdrantVectorStore,
+    )
 
     example = _example_plugin()
     viewer_settings = MagicMock(vector_sync_enabled=True)
@@ -196,7 +199,9 @@ def provider_url() -> Iterator[str]:
     with (
         patch.object(dv, "get_client", AsyncMock(return_value=client)),
         patch.object(
-            dv, "get_qdrant_client", AsyncMock(return_value=FakeQdrant(_PAYLOADS))
+            dv,
+            "get_vector_store",
+            AsyncMock(return_value=QdrantVectorStore(FakeQdrant(_PAYLOADS), "pact")),
         ),
         patch.object(dv, "get_settings", return_value=viewer_settings),
         patch.object(dv, "browser_base", return_value=None),

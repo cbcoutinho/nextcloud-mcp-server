@@ -181,8 +181,10 @@ async def seeded(monkeypatch, shared_file):
         lambda: provider,
     )
     monkeypatch.setattr(
-        "nextcloud_mcp_server.search.context.get_qdrant_client",
-        AsyncMock(return_value=client),
+        "nextcloud_mcp_server.search.context.get_vector_store",
+        AsyncMock(
+            return_value=QdrantVectorStore(client, collection, dense_dimension=None)
+        ),
     )
     yield file_id, folder_id, alice_path
     await client.close()

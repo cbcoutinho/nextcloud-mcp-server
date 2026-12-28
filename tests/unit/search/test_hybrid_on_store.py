@@ -358,3 +358,49 @@ async def test_document_viewer_chunk_page_leaves_out_the_image_point(mocker):
     assert [c["index"] for c in chunks] == [0]
     assert payload_keys.VECTOR_KIND not in first
     assert next_start is None
+
+
+# --- AC-4 (chunk context): its cached-chunk reads leave out the image point --
+
+
+async def test_chunk_context_reads_leave_out_the_image_point(mocker):
+    from nextcloud_mcp_server.search import context  # noqa: PLC0415
+
+    client = AsyncQdrantClient(location=":memory:")
+    s = QdrantVectorStore(client, "c", dense_dimension=DIM)
+    await s.ensure_ready()
+    base = {
+        "user_id": "alice",
+        "doc_type": "file",
+        "doc_id": "7",
+        "is_placeholder": False,
+    }
+    image = {payload_keys.VECTOR_KIND: payload_keys.VECTOR_KIND_IMAGE}
+    await s.upsert_chunks(
+        [
+            ChunkRecord(
+                id=1,
+                dense=(1.0, 0.0),
+                payload={**base, "chunk_index": 0, "excerpt": "page text"},
+            ),
+            # Same document, its own chunk_index: only the exclusion drops it.
+            ChunkRecord(
+                id=2,
+                dense=(1.0, 0.0),
+                payload={**base, **image, "chunk_index": 1, "excerpt": "img"},
+            ),
+        ]
+    )
+    mocker.patch.object(context, "get_vector_store", return_value=s)
+    try:
+        chunks = await context.indexed_chunks("alice", None, "7", "file", ["excerpt"])
+        text = await context._get_chunk_by_index_from_qdrant("alice", "7", "file", 0)
+        image_text = await context._get_chunk_by_index_from_qdrant(
+            "alice", "7", "file", 1
+        )
+    finally:
+        await client.close()
+
+    assert [c["excerpt"] for c in chunks] == ["page text"]
+    assert text == "page text"
+    assert image_text is None
