@@ -9,20 +9,23 @@ one bad file fails *that document*, not the pod: an rlimit breach raises
 ``MemoryError`` in the worker, a hang is killed when the timeout cancels the call.
 
 The worker function is module-level (picklable) so ``anyio.to_process`` can run it
-in its process pool.
+in a worker process.
 
-That pool keeps a finished worker alive for reuse, and anyio only prunes idle
-workers inside the *next* ``run_sync`` call. On the ingest fleet the next call
-comes quickly. On an API pod it may never come, so the worker lingers holding its
-parse's high-water RSS: ~640 MiB after one markdown read of a 114-page PDF,
-pinning the API container at ~94% of its 1 GiB limit (Deck #1337). Interactive
-callers therefore pass ``one_shot=True``, which runs the call on a private event
-loop whose exit tears its pool down (see :func:`_run_one_shot`).
+Every parse is one-shot: it runs on a private event loop whose exit tears that
+loop's process pool down (see :func:`_run_one_shot`), so each document gets a new
+process and a worker never parses a second document. anyio's shared pool would
+keep a finished worker alive and hand it the next call. On an API pod that left
+the worker holding its parse's high-water RSS (~640 MiB after one markdown read
+of a 114-page PDF, Deck #1337). On the ingest fleet it let a worker that had just
+hit its memory cap parse the next document with what was left of its address
+space, so one failure dragged the next documents down with it. A new process
+costs ~0.35 s, small next to a markdown parse.
 """
 
 import functools
 import logging
 import os
+import re
 import sys
 from collections.abc import Callable
 from pathlib import Path
@@ -49,7 +52,9 @@ else:
 
 logger = logging.getLogger(__name__)
 
-# Guard so the address-space limit is applied once per (reused) worker process.
+# Guard so the address-space limit is applied once per worker process. A parse
+# worker only ever runs one document (every parse is one-shot), so in practice the
+# cap is applied once, at the start of that document.
 _MEM_LIMIT_APPLIED = False
 
 # Bounds how many parse subprocesses may run at once. anyio's default process
@@ -189,6 +194,45 @@ class PdfWorkerError(Exception):
     """
 
 
+# MuPDF's allocator failures (fz_malloc / fz_calloc / fz_realloc), as pymupdf
+# raises them: FzErrorSystem with "code=2: malloc (N bytes) failed",
+# "calloc (N x N bytes) failed", optionally "(overflow)", or "realloc (N bytes)
+# failed". Lenient on the size part (realloc may also carry "N x N"), and the
+# code prefix and suffix are left unanchored.
+_MUPDF_ALLOC_FAILURE = re.compile(
+    r"\b(?:malloc|calloc|realloc) \(\d+(?: x \d+)? bytes\) failed"
+)
+
+
+def _is_mupdf_alloc_failure(exc: BaseException) -> bool:
+    """Whether ``exc`` is MuPDF failing to allocate memory.
+
+    Matched on the type name and message, so the parent never imports pymupdf
+    (the stand-in classes in the tests rely on this too). Under the worker's
+    RLIMIT_AS such a failure is the cap, exactly like a Python ``MemoryError``.
+    Every other MuPDF error -- other ``FzErrorSystem`` messages, the JPX decode
+    failure -- is not.
+    """
+    if type(exc).__name__ != "FzErrorSystem":
+        return False
+    try:
+        message = str(exc)
+    except Exception:  # noqa: BLE001 -- unformattable: not provably an allocation
+        return False
+    return _MUPDF_ALLOC_FAILURE.search(message) is not None
+
+
+def _worker_failure(exc: Exception) -> Exception:
+    """The picklable exception the worker raises in place of ``exc``.
+
+    A MuPDF allocation failure becomes ``MemoryError`` so the parent labels it
+    ``oom``; anything else becomes :class:`PdfWorkerError` (reason ``error``).
+    """
+    if _is_mupdf_alloc_failure(exc):
+        return MemoryError(_picklable_message(exc))
+    return PdfWorkerError(_picklable_message(exc))
+
+
 def _picklable_message(exc: BaseException) -> str:
     """``TypeName: message`` for ``exc``, tolerating a broken ``__str__``.
 
@@ -262,9 +306,13 @@ def _parse_pdf_worker(
     exception with the pickling error itself -- see :class:`PdfWorkerError`.
 
     ``MemoryError`` is re-raised as ``MemoryError`` (rather than folded into
-    ``PdfWorkerError``) because the caller maps it to reason=``oom``, which is
-    retryable; a fresh instance is raised so a SWIG object in the original's
-    ``args`` cannot break pickling on the way back.
+    ``PdfWorkerError``) because the caller maps it to reason=``oom``, which is a
+    different failure from a broken document: it escalates to the next tier, and
+    at the terminal tier it is dead-lettered as ``oom`` rather than ``error``. A
+    fresh instance is raised so a SWIG object in the original's ``args`` cannot
+    break pickling on the way back. A MuPDF allocation failure (``FzErrorSystem``
+    "malloc/calloc/realloc ... failed") is the same cap hit from C, so it becomes
+    a ``MemoryError`` too (see :func:`_worker_failure`).
     """
     try:
         return _parse_pdf_extract(
@@ -285,7 +333,7 @@ def _parse_pdf_worker(
     except PdfWorkerError:
         raise
     except Exception as exc:
-        raise PdfWorkerError(_picklable_message(exc)) from exc
+        raise _worker_failure(exc) from exc
 
 
 def _parse_pdf_extract(
@@ -420,7 +468,7 @@ def _slice_pdf_worker(
     except MemoryError as exc:
         raise MemoryError(_picklable_message(exc)) from exc
     except Exception as exc:
-        raise PdfWorkerError(_picklable_message(exc)) from exc
+        raise _worker_failure(exc) from exc
 
 
 async def _run_classified(
@@ -429,18 +477,21 @@ async def _run_classified(
     timeout_seconds: float,
     limiter: CapacityLimiter | None,
 ) -> Any:
-    """Run ``func`` in the process pool, mapping every failure to ``PdfParseFailed``."""
+    """Run ``func`` in a worker process, mapping every failure to ``PdfParseFailed``.
+
+    Only ever called inside :func:`_run_one_shot`'s private event loop, so the
+    process pool it uses is that loop's own and dies with it.
+    """
     with anyio.move_on_after(timeout_seconds):
         try:
             return await anyio.to_process.run_sync(
                 func, *args, cancellable=True, limiter=limiter
             )
         except MemoryError as e:
-            # A clean rlimit breach: the worker raised MemoryError and stays
-            # ALIVE in anyio's pool (unlike the BrokenWorkerProcess/SIGKILL path,
-            # which spawns a fresh worker). Its heap may be slightly fragmented
-            # for the next document. Acceptable: RLIMIT_AS caps virtual address
-            # space (not RSS), so practical fragmentation risk is low.
+            # A clean rlimit breach: the worker raised MemoryError (or a MuPDF
+            # allocation failure it converted). The worker never parses a second
+            # document -- the one-shot loop's exit kills it -- so whatever
+            # address space it still held cannot carry over to the next one.
             raise PdfParseFailed("oom", str(e)) from e
         except BrokenWorkerProcess as e:
             # The worker died or was gone before it answered: the kernel OOM
@@ -519,7 +570,6 @@ async def run_isolated_pdf_parse(
     mem_limit_mb: int,
     markdown_max_pages: int,
     process_slots: int = 2,
-    one_shot: bool = False,
 ) -> list[dict[str, Any]]:
     """Parse a PDF in an isolated worker subprocess with a memory cap and timeout.
 
@@ -527,16 +577,13 @@ async def run_isolated_pdf_parse(
     ``interrupted`` | ``error``) instead of taking the pod down. On timeout the worker process is
     killed (``cancellable``).
 
-    ``process_slots`` bounds how many parses run concurrently. Without it anyio
-    defaults to an ``os.cpu_count()``-wide pool, which neither the worker's
-    ``--concurrency`` nor the pod memory limit constrains.
+    Always one-shot (:func:`_run_one_shot`): the call gets a new process, which
+    is gone when it returns. ``process_slots`` bounds how many parses run
+    concurrently, through the threads that each own one parse process.
 
     ``markdown_max_pages`` is required rather than defaulted: <=0 legitimately
     means "never run to_markdown", so a default would silently pick a parse mode
     for any caller that forgot to pass one.
-
-    ``one_shot`` (interactive reads) guarantees the subprocess exits when the call
-    returns. See the module docstring for why the pooled default is wrong there.
     """
     args = (
         source_path,
@@ -546,10 +593,9 @@ async def run_isolated_pdf_parse(
         mem_limit_mb,
         markdown_max_pages,
     )
-    limiter = parse_process_limiter(process_slots)
-    if one_shot:
-        return await _run_one_shot(_parse_pdf_worker, args, timeout_seconds, limiter)
-    return await _run_classified(_parse_pdf_worker, args, timeout_seconds, limiter)
+    return await _run_one_shot(
+        _parse_pdf_worker, args, timeout_seconds, parse_process_limiter(process_slots)
+    )
 
 
 async def slice_pdf_pages(

@@ -81,6 +81,23 @@ DEAD_LETTER_KEY = "dead_letter"
 # Consecutive-failure counter carried on the marker (GH #1345).
 ATTEMPTS_KEY = "attempts"
 
+# Revision of the parse that wrote a terminal marker (Deck #2723). Bumped when a
+# parse change can turn an ``error``/``oom`` dead letter into a success: from
+# revision 1 every parse runs in a new process (a memory failure no longer
+# carries over to the next document) and a MuPDF allocation failure is reported
+# as ``oom``. A terminal ``error``/``oom`` marker written by an older parse
+# (``parse_rev`` missing or lower) no longer holds, so the scanner tries that
+# document once more; the next ``mark_dead_letter`` overwrites the marker in
+# place with the current revision, or ``clear_dead_letter`` removes it on
+# success. Bumping it re-drives those reasons only: unlike a ``tiers_sig``
+# change, it leaves every other dead letter parked.
+PARSE_REV_KEY = "parse_rev"
+PARSE_REV = 1
+# The parse failure reasons a parse revision can fix. Others (``timeout``,
+# ``oversize``, ``unsupported_type``, ``worker_died``, index failures, ...) are
+# not re-driven by a revision bump.
+_PARSE_REV_REASONS = frozenset({"error", "oom"})
+
 
 def _generate_dead_letter_id(doc_type: str, doc_id: str) -> str:
     """Deterministic, user-agnostic point ID for a document's dead-letter marker.
@@ -128,6 +145,7 @@ async def _upsert_marker(
     attempts: int,
     file_path: str | None,
     image_skipped_reason: str | None = None,
+    parse_rev: int | None = None,
 ) -> None:
     """Write the (soft or terminal) marker point. Fail-safe: never raises."""
     try:
@@ -152,6 +170,8 @@ async def _upsert_marker(
             payload["file_path"] = file_path
         if image_skipped_reason is not None:
             payload[payload_keys.IMAGE_SKIPPED_REASON] = image_skipped_reason
+        if parse_rev is not None:
+            payload[PARSE_REV_KEY] = parse_rev
 
         point = PointStruct(
             id=_generate_dead_letter_id(doc_type, doc_id),
@@ -207,6 +227,7 @@ async def mark_dead_letter(
         attempts=1,
         file_path=file_path,
         image_skipped_reason=image_skipped_reason,
+        parse_rev=PARSE_REV,
     )
     logger.info(
         "Dead-lettered %s_%s (reason=%s, etag=%s)",
@@ -391,7 +412,25 @@ async def is_dead_lettered(
         payload = (points[0].payload or {}) if points else None
     if payload is None:
         return False
+    if _stale_parse_rev(payload):
+        return False
     return payload.get("etag") == etag and payload.get("tiers_sig") == tiers_sig
+
+
+def _stale_parse_rev(payload: dict[str, Any]) -> bool:
+    """Whether a terminal marker predates the current parse (see ``PARSE_REV``).
+
+    Only ``error``/``oom`` markers go stale. Such a marker still sits in Qdrant
+    with ``dead_letter=True`` until it is rewritten, so the dead-lettered gauge
+    (``metrics_publisher.count_dead_lettered``) keeps counting it until the
+    document's retry overwrites or clears it. That lag is accepted: the gauge
+    filters on ``dead_letter`` alone, and checking ``parse_rev`` there would need
+    a new payload index for a one-off drain.
+    """
+    if payload.get("reason") not in _PARSE_REV_REASONS:
+        return False
+    rev = payload.get(PARSE_REV_KEY)
+    return not isinstance(rev, int) or rev < PARSE_REV
 
 
 async def clear_dead_letter(doc_id: str, doc_type: str) -> None:

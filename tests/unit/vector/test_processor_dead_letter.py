@@ -19,6 +19,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import anyio
+import anyio.to_process
 import pytest
 
 from nextcloud_mcp_server.document_processors.base import ProcessingResult
@@ -588,3 +589,52 @@ class TestIndexFailureIsBounded:
             await processor.process_document(task, _nc_client(), max_retries=1)
 
         spies.record.assert_not_awaited()
+
+
+class FzErrorLibrary(Exception):
+    """Stand-in for pymupdf's library error (matched by type name only)."""
+
+
+async def test_jpx_decode_failure_dead_letters_as_error(mocker, monkeypatch):
+    """Deck #2723: a JPX decode failure stays reason ``error`` and is parked.
+
+    Drives the real worker wrapper, failure classification and processor with a
+    stand-in MuPDF error, so the reason the dead letter carries is the one the
+    isolation layer produced, not one written into the test.
+    """
+    import pymupdf
+
+    from nextcloud_mcp_server.document_processors import _isolation
+    from nextcloud_mcp_server.document_processors.pymupdf import PyMuPDFProcessor
+
+    def jpx(*args, **kwargs):
+        raise FzErrorLibrary("code=3: Failed to decode JPX image")
+
+    async def in_process(func, *args, **kwargs):
+        return func(*args)
+
+    monkeypatch.setattr(_isolation, "_parse_pdf_extract", jpx)
+    monkeypatch.setattr(anyio.to_process, "run_sync", in_process)
+
+    doc = pymupdf.open()
+    doc.new_page()
+    pdf = doc.tobytes()
+    doc.close()
+    parsed = await PyMuPDFProcessor(extract_images=False).process(
+        pdf, "application/pdf", filename="scan.pdf"
+    )
+    assert parsed.success is False
+    parsed.metadata["pipeline_tier"] = "structured"
+
+    spies = _patch_common(mocker, ocr_enabled=False)
+    mocker.patch.object(processor, "_parse_pdf_tier", AsyncMock(return_value=parsed))
+
+    result = await processor._index_document(
+        _file_task(), _nc_client(), MagicMock(), tier="structured"
+    )
+
+    assert result is False
+    spies.mark.assert_awaited_once()
+    assert spies.mark.await_args.args[4] == "error"
+    spies.dead_metric.assert_called_once_with("error")
+    spies.escalation.assert_not_called()
