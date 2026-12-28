@@ -26,6 +26,7 @@ from nextcloud_mcp_server.apps import (
     build_apps,
 )
 from nextcloud_mcp_server.apps.document_viewer import tools as dv
+from nextcloud_mcp_server.vector.store.qdrant import QdrantVectorStore
 from tests.support.fake_qdrant import FakeQdrant
 from tests.unit._collectives_policy_fakes import (
     NO_AI_TAG,
@@ -91,7 +92,11 @@ def stub(mocker):
     mocker.patch.object(dv, "get_client", mocker.AsyncMock(return_value=client))
     # Chunk 0 twice: a shared file carries one point per owner for each chunk.
     qdrant = FakeQdrant([_chunk(0, 0, 14), _chunk(0, 0, 14)])
-    mocker.patch.object(dv, "get_qdrant_client", mocker.AsyncMock(return_value=qdrant))
+    mocker.patch.object(
+        dv,
+        "get_vector_store",
+        mocker.AsyncMock(return_value=QdrantVectorStore(qdrant, "c")),
+    )
     client.qdrant = qdrant  # tests add chunks through stub.qdrant.payloads
     mocker.patch.object(dv, "get_settings", return_value=mocker.MagicMock())
     mocker.patch(
@@ -267,7 +272,7 @@ async def test_open_document_without_vector_sync_skips_the_index(stub, mocker):
     mocker.patch.object(
         dv, "get_settings", return_value=mocker.MagicMock(vector_sync_enabled=False)
     )
-    qdrant = mocker.patch.object(dv, "get_qdrant_client")
+    qdrant = mocker.patch.object(dv, "get_vector_store")
     res = await dv.open_document(ctx=mocker.MagicMock(), file_id=7)
     qdrant.assert_not_called()
     assert res.structured_content["chunks"] == []
@@ -279,7 +284,9 @@ async def test_open_document_says_an_unindexed_file_is_not_indexed_yet(stub, moc
     stub_qdrant = mocker.MagicMock()
     stub_qdrant.scroll = mocker.AsyncMock(return_value=([], None))
     mocker.patch.object(
-        dv, "get_qdrant_client", mocker.AsyncMock(return_value=stub_qdrant)
+        dv,
+        "get_vector_store",
+        mocker.AsyncMock(return_value=QdrantVectorStore(stub_qdrant, "c")),
     )
     mocker.patch.object(
         dv, "get_settings", return_value=mocker.MagicMock(vector_sync_enabled=True)
@@ -729,9 +736,7 @@ def excluded(stub, mocker):
     )
     stub.webdav.read_file_range = mocker.AsyncMock()
     stub.webdav.write_file = mocker.AsyncMock()
-    stub.qdrant_getter = mocker.patch.object(
-        dv, "get_qdrant_client", mocker.AsyncMock()
-    )
+    stub.qdrant_getter = mocker.patch.object(dv, "get_vector_store", mocker.AsyncMock())
     return stub
 
 

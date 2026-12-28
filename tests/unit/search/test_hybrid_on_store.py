@@ -313,3 +313,48 @@ async def test_the_fixture_would_return_the_image_point_unfiltered(store):
         SparseVector(indices=(1,), values=(1.0,)), SearchRequest(limit=10)
     )
     assert sorted(h.id for h in result.hits) == [1, 2]
+
+
+# --- AC-4 (document viewer): its chunk pages leave out the image point -------
+
+
+async def test_document_viewer_chunk_page_leaves_out_the_image_point(mocker):
+    from nextcloud_mcp_server.apps.document_viewer import (  # noqa: PLC0415
+        tools as dv,
+    )
+
+    client = AsyncQdrantClient(location=":memory:")
+    s = QdrantVectorStore(client, "c", dense_dimension=DIM)
+    await s.ensure_ready()
+    base = {"doc_type": "file", "doc_id": "7", "is_placeholder": False}
+    await s.upsert_chunks(
+        [
+            ChunkRecord(
+                id=1,
+                dense=(1.0, 0.0),
+                payload={**base, "chunk_index": 0, "excerpt": "page text"},
+            ),
+            # In the page's chunk_index range: only the exclusion keeps it out.
+            ChunkRecord(
+                id=2,
+                dense=(1.0, 0.0),
+                payload={
+                    **base,
+                    "chunk_index": 1,
+                    payload_keys.VECTOR_KIND: payload_keys.VECTOR_KIND_IMAGE,
+                },
+            ),
+        ]
+    )
+    mocker.patch.object(dv, "get_vector_store", return_value=s)
+    mocker.patch.object(
+        dv, "get_settings", return_value=SimpleNamespace(vector_sync_enabled=True)
+    )
+    try:
+        first, chunks, next_start = await dv._chunk_page(7, 0)
+    finally:
+        await client.close()
+
+    assert [c["index"] for c in chunks] == [0]
+    assert payload_keys.VECTOR_KIND not in first
+    assert next_start is None
