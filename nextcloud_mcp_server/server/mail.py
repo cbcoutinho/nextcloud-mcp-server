@@ -1039,11 +1039,10 @@ async def nc_mail_move_message(
             nc_mail_list_mailboxes)
 
     Returns:
-        MailActionResponse. ``message_id`` echoes what you passed in and is
-        **stale on return**: the move invalidates it, and the message is
-        re-cached in the destination under a new id. Re-list the destination
-        mailbox to address it again — do not retry this call with the same
-        id, which fails rather than repeating the move.
+        MailActionResponse. ``message_id`` echoes what you passed in. Do not
+        rely on it afterwards: Mail 6 usually keeps the id for the moved
+        message, while earlier versions give the message a new one and reject
+        the old. Re-list the destination mailbox to address it again.
     """
     client = await get_client(ctx)
     with _mail_errors(f"moving message {message_id}"):
@@ -1064,13 +1063,18 @@ async def nc_mail_delete_message(message_id: int, ctx: Context) -> MailActionRes
     to have a trash mailbox — without one the Mail app rejects the call
     ("No trash mailbox configured").
 
+    **Do not call this twice for one message** unless it should be gone for
+    good. Mail 6 usually keeps the id of a trashed message, so a second call
+    with it expunges the message permanently. If a call fails without a clear
+    answer, list the trash mailbox before trying again.
+
     Args:
         message_id: Numeric message id
 
     Returns:
         MailActionResponse confirming the deletion. ``message_id`` echoes
-        the input and is **stale on return** — trashing re-caches the
-        message under a new id, so retrying with the same id fails.
+        the input. It may still name the message in trash (Mail 6) or no
+        longer be valid (earlier versions, or an expunged message).
     """
     client = await get_client(ctx)
     with _mail_errors(f"deleting message {message_id}"):
@@ -1173,11 +1177,12 @@ def configure_mail_tools(mcp: MCPServer):
     mcp.tool(
         title="Move Mail Message",
         annotations=ToolAnnotations(
-            # NOT idempotent. The move drops the cached row and the message is
-            # re-cached in the destination under a *new* database id, so a retry
-            # with the same message_id is rejected (the Mail app answers 403)
-            # rather than being a harmless no-op. Verified against a live Mail
-            # app -- see test_move_message_between_mailboxes.
+            # NOT idempotent. Before Mail 6 the move drops the cached row and
+            # the message is re-cached in the destination under a *new* database
+            # id, so a retry with the same message_id is rejected (403) rather
+            # than being a harmless no-op. Mail 6 updates the row in place and
+            # keeps the id when it learns the new IMAP UID. See
+            # test_move_message_between_mailboxes.
             idempotent_hint=False,
             open_world_hint=True,
         ),
@@ -1187,10 +1192,11 @@ def configure_mail_tools(mcp: MCPServer):
         title="Delete Mail Message",
         annotations=ToolAnnotations(
             destructive_hint=True,  # Removes the message from its mailbox
-            # NOT idempotent, unlike most deletes. Trashing is a move, so it
-            # invalidates the id: a retry is rejected (403) instead of being a
-            # no-op, and if the message was already in trash the first call
-            # expunges it permanently. Verified against a live Mail app.
+            # NOT idempotent, unlike most deletes. Trashing is a move: before
+            # Mail 6 that invalidates the id and a retry is rejected (403).
+            # Mail 6 keeps the id, so a retry finds the message in trash and
+            # expunges it permanently. See
+            # test_delete_message_removes_it_from_the_inbox.
             idempotent_hint=False,
             open_world_hint=True,
         ),

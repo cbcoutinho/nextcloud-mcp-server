@@ -946,7 +946,8 @@ class MailClient(BaseNextcloudClient):
     async def move_message(self, message_id: int, destination_mailbox_id: int) -> None:
         """Move a message to another mailbox.
 
-        Uses ``POST /index.php/apps/mail/api/messages/{id}/move``.
+        Uses ``POST /index.php/apps/mail/api/messages/{id}/move``. Mail 6
+        usually keeps the message's id. Earlier versions give it a new one.
 
         Args:
             message_id: The message database ID.
@@ -963,7 +964,8 @@ class MailClient(BaseNextcloudClient):
 
         Uses ``DELETE /index.php/apps/mail/api/messages/{id}``. The Mail app
         moves it to the account's trash mailbox, or expunges it outright when
-        the message is already in trash.
+        the message is already in trash. Mail 6 usually keeps the id of a
+        trashed message, so calling this twice with it expunges the message.
 
         Args:
             message_id: The message database ID.

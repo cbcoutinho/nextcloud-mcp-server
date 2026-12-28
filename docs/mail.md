@@ -21,7 +21,7 @@ and managing message state (flags, tags, move, delete).
 | `nc_mail_create_tag` | Create a tag, or look up an existing one by name |
 | `nc_mail_set_tag` / `nc_mail_remove_tag` | Add / remove a tag on a message |
 | `nc_mail_move_message` | Move a message to another mailbox |
-| `nc_mail_delete_message` | Move a message to trash (or expunge it if already there) |
+| `nc_mail_delete_message` | Move a message to trash (or expunge it if already there; on Mail 6 a repeated call with the same id does that) |
 
 ### Scopes
 
