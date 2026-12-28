@@ -5,6 +5,21 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.281.0 (2026-12-28)
+
+### BREAKING CHANGE
+
+- nc_mail_delete_message no longer expunges a message that
+is already in Trash. Pass permanent=True to delete it for good.
+
+### Feat
+
+- **mail**: guard nc_mail_delete_message against accidental expunge
+
+### Fix
+
+- **ci**: stop GreenMail provisioning failures from skipping the mail tests
+
 ## v0.280.0 (2026-12-28)
 
 ### Feat
