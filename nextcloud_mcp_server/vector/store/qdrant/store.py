@@ -1,0 +1,492 @@
+"""The Qdrant implementation of ``VectorStore`` (ADR-047).
+
+It maps the store-neutral calls onto the same Qdrant calls the server makes
+today: named ``dense`` / ``sparse`` / ``image`` vectors, ``query_points`` with
+prefetches and ``RrfQuery`` / ``FusionQuery``, ``query_points_groups`` on
+``doc_id``, and ``must_not`` for ``Not``.
+"""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Sequence
+from datetime import datetime
+from typing import Any
+
+from qdrant_client import AsyncQdrantClient, models
+
+from nextcloud_mcp_server.vector.collection_metadata import (
+    CHUNKING_CONFIG,
+    EMBEDDING_IDENTITY,
+    IS_SENTINEL,
+    SENTINEL_POINT_ID,
+)
+from nextcloud_mcp_server.vector.store.types import (
+    And,
+    AnyOf,
+    Capabilities,
+    ChunkId,
+    ChunkPage,
+    ChunkRecord,
+    Eq,
+    Filter,
+    Fusion,
+    Grouping,
+    IsEmpty,
+    KeywordRanking,
+    Not,
+    Or,
+    PayloadUpdate,
+    Phrase,
+    Range,
+    ReadAfterWrite,
+    SearchHit,
+    SearchRequest,
+    SearchResult,
+    SparseVector,
+    StoreStats,
+    TextMatch,
+    UnsupportedByStore,
+)
+
+logger = logging.getLogger(__name__)
+
+DENSE = "dense"
+SPARSE = "sparse"
+IMAGE = "image"
+DOC_ID = "doc_id"
+
+# The chunk-text index exact search needs (same as vector/qdrant_client.py).
+_EXCERPT_INDEX = models.TextIndexParams(
+    type=models.TextIndexType.TEXT,
+    tokenizer=models.TokenizerType.WORD,
+    lowercase=True,
+    phrase_matching=True,
+)
+
+QDRANT_CAPABILITIES = Capabilities(
+    keyword_ranking=KeywordRanking.SPARSE_BM25,
+    fusions=frozenset({Fusion.RRF, Fusion.DBSF}),
+    image_vectors=True,
+    grouping=Grouping.NATIVE,
+    read_after_write=ReadAfterWrite.IMMEDIATE,
+)
+
+
+# --- Filter translation ---------------------------------------------------
+
+
+def _range(node: Range) -> models.Range | models.DatetimeRange:
+    bounds = (node.gt, node.gte, node.lt, node.lte)
+    if any(isinstance(b, datetime) for b in bounds):
+        return models.DatetimeRange(gt=node.gt, gte=node.gte, lt=node.lt, lte=node.lte)
+    gt, gte, lt, lte = (b if isinstance(b, int | float) else None for b in bounds)
+    return models.Range(gt=gt, gte=gte, lt=lt, lte=lte)
+
+
+def _condition(node: Filter) -> models.Condition:
+    match node:
+        case Eq(field=key, value=value):
+            return models.FieldCondition(
+                key=key,
+                match=models.MatchValue(value=value),  # type: ignore[arg-type]
+            )
+        case AnyOf(field=key, values=values):
+            return models.FieldCondition(
+                key=key,
+                match=models.MatchAny(any=list(values)),  # type: ignore[arg-type]
+            )
+        case Range():
+            return models.FieldCondition(key=node.field, range=_range(node))
+        case TextMatch(field=key, text=text):
+            return models.FieldCondition(key=key, match=models.MatchText(text=text))
+        case Phrase(field=key, text=text):
+            return models.FieldCondition(key=key, match=models.MatchPhrase(phrase=text))
+        case IsEmpty(field=key):
+            return models.IsEmptyCondition(is_empty=models.PayloadField(key=key))
+        case And(children=children):
+            return models.Filter(must=[_condition(c) for c in children])
+        case Or(children=children):
+            return models.Filter(should=[_condition(c) for c in children])
+        case Not(child=child):
+            # must_not keeps rows that lack the field: the protocol's semantics.
+            return models.Filter(must_not=[_condition(child)])
+    raise TypeError(f"Unknown filter node: {node!r}")
+
+
+def _condition_filter(node: Filter) -> models.Filter:
+    condition = _condition(node)
+    if isinstance(condition, models.Filter):
+        return condition
+    return models.Filter(must=[condition])
+
+
+def to_qdrant_filter(node: Filter | None) -> models.Filter | None:
+    """Translate a store-neutral filter tree into a Qdrant ``Filter``."""
+    return None if node is None else _condition_filter(node)
+
+
+# --- Record conversion ----------------------------------------------------
+
+
+def _to_point(chunk: ChunkRecord) -> models.PointStruct:
+    vector: dict[str, Any] = {}
+    if chunk.dense is not None:
+        vector[DENSE] = list(chunk.dense)
+    if chunk.sparse is not None:
+        vector[SPARSE] = models.SparseVector(
+            indices=list(chunk.sparse.indices), values=list(chunk.sparse.values)
+        )
+    if chunk.image is not None:
+        vector[IMAGE] = list(chunk.image)
+    return models.PointStruct(id=chunk.id, vector=vector, payload=chunk.payload)
+
+
+def _from_point(point: Any) -> ChunkRecord:
+    vectors = point.vector if isinstance(point.vector, dict) else {}
+    sparse = vectors.get(SPARSE)
+    dense = vectors.get(DENSE)
+    image = vectors.get(IMAGE)
+    return ChunkRecord(
+        id=point.id,
+        payload=dict(point.payload or {}),
+        dense=tuple(dense) if dense is not None else None,
+        sparse=(
+            SparseVector(tuple(sparse.indices), tuple(sparse.values))
+            if sparse is not None
+            else None
+        ),
+        image=tuple(image) if image is not None else None,
+    )
+
+
+def _hit(point: Any) -> SearchHit:
+    return SearchHit(id=point.id, score=point.score, payload=dict(point.payload or {}))
+
+
+class QdrantVectorStore:
+    """``VectorStore`` over one Qdrant collection.
+
+    ``dense_dimension`` is needed only when ``ensure_ready`` may create the
+    collection; ``image_dimension`` adds the ADR-042 image vector at creation.
+    """
+
+    name = "qdrant"
+    capabilities = QDRANT_CAPABILITIES
+
+    def __init__(
+        self,
+        client: AsyncQdrantClient,
+        collection: str,
+        *,
+        dense_dimension: int | None = None,
+        image_dimension: int | None = None,
+        exact_match_index: bool = True,
+    ) -> None:
+        self.client = client
+        self.collection = collection
+        self.dense_dimension = dense_dimension
+        self.image_dimension = image_dimension
+        self.exact_match_index = exact_match_index
+
+    def _require(self, fusion: Fusion) -> None:
+        if fusion not in self.capabilities.fusions:
+            raise UnsupportedByStore(f"search_hybrid(fusion={fusion})", self.name)
+
+    # --- lifecycle -------------------------------------------------------
+
+    async def ensure_ready(self) -> None:
+        if await self.client.collection_exists(self.collection):
+            return
+        if self.dense_dimension is None:
+            raise ValueError(
+                f"Collection {self.collection!r} does not exist and no dense "
+                "dimension was given to create it"
+            )
+        vectors = {
+            DENSE: models.VectorParams(
+                size=self.dense_dimension, distance=models.Distance.COSINE
+            )
+        }
+        if self.image_dimension is not None:
+            vectors[IMAGE] = models.VectorParams(
+                size=self.image_dimension, distance=models.Distance.COSINE
+            )
+        await self.client.create_collection(
+            collection_name=self.collection,
+            vectors_config=vectors,
+            sparse_vectors_config={
+                SPARSE: models.SparseVectorParams(
+                    index=models.SparseIndexParams(on_disk=False)
+                )
+            },
+        )
+        if self.exact_match_index:
+            await self.client.create_payload_index(
+                collection_name=self.collection,
+                field_name="excerpt",
+                field_schema=_EXCERPT_INDEX,
+                wait=False,
+            )
+        await self.client.create_payload_index(
+            collection_name=self.collection,
+            field_name=DOC_ID,
+            field_schema=models.PayloadSchemaType.KEYWORD,
+        )
+
+    # --- writes ----------------------------------------------------------
+
+    async def upsert_chunks(self, chunks: Sequence[ChunkRecord]) -> None:
+        if not chunks:
+            return
+        await self.client.upsert(
+            collection_name=self.collection,
+            points=[_to_point(c) for c in chunks],
+            wait=True,
+        )
+
+    async def delete_documents(self, doc_ids: Sequence[Any]) -> None:
+        if doc_ids:
+            await self.delete_where(AnyOf(DOC_ID, tuple(doc_ids)))
+
+    async def delete_where(self, filter: Filter) -> None:
+        await self.client.delete(
+            collection_name=self.collection,
+            points_selector=models.FilterSelector(filter=_condition_filter(filter)),
+            wait=True,
+        )
+
+    async def update_payloads(self, updates: Sequence[PayloadUpdate]) -> None:
+        if not updates:
+            return
+        operations: list[models.UpdateOperation] = []
+        for update in updates:
+            selector: dict[str, Any] = (
+                {"points": list(update.ids)}
+                if update.ids is not None
+                else {"filter": to_qdrant_filter(update.filter)}
+            )
+            operations.append(
+                models.SetPayloadOperation(
+                    set_payload=models.SetPayload(payload=update.changes, **selector)
+                )
+            )
+        await self.client.batch_update_points(
+            collection_name=self.collection, update_operations=operations, wait=True
+        )
+
+    # --- reads -----------------------------------------------------------
+
+    async def get_chunks(
+        self, ids: Sequence[ChunkId], *, with_vectors: bool = False
+    ) -> list[ChunkRecord]:
+        if not ids:
+            return []
+        points = await self.client.retrieve(
+            collection_name=self.collection,
+            ids=list(ids),
+            with_payload=True,
+            with_vectors=with_vectors,
+        )
+        return [_from_point(p) for p in points]
+
+    async def list_chunks(
+        self,
+        filter: Filter | None = None,
+        cursor: ChunkId | None = None,
+        limit: int = 100,
+        *,
+        with_vectors: bool = False,
+    ) -> ChunkPage:
+        # scroll pages by id, so the order is stable across calls.
+        points, next_offset = await self.client.scroll(
+            collection_name=self.collection,
+            scroll_filter=to_qdrant_filter(filter),
+            offset=cursor,
+            limit=limit,
+            with_payload=True,
+            with_vectors=with_vectors,
+        )
+        return ChunkPage(
+            chunks=[_from_point(p) for p in points],
+            next_cursor=(
+                next_offset
+                if next_offset is None or isinstance(next_offset, int | str)
+                else str(next_offset)
+            ),
+        )
+
+    async def count(self, filter: Filter | None = None) -> int:
+        result = await self.client.count(
+            collection_name=self.collection,
+            count_filter=to_qdrant_filter(filter),
+            exact=True,
+        )
+        return result.count
+
+    # --- search ----------------------------------------------------------
+
+    async def _query(self, request: SearchRequest, **kwargs: Any) -> SearchResult:
+        if request.group_by_document:
+            response = await self.client.query_points_groups(
+                collection_name=self.collection,
+                group_by=DOC_ID,
+                group_size=request.group_size,
+                limit=request.limit,
+                score_threshold=request.score_threshold,
+                with_payload=True,
+                with_vectors=False,
+                **kwargs,
+            )
+            groups = {g.id: [_hit(p) for p in g.hits] for g in response.groups}
+            return SearchResult(
+                hits=[h for hits in groups.values() for h in hits], groups=groups
+            )
+        response = await self.client.query_points(
+            collection_name=self.collection,
+            limit=request.limit,
+            score_threshold=request.score_threshold,
+            with_payload=True,
+            with_vectors=False,
+            **kwargs,
+        )
+        return SearchResult(hits=[_hit(p) for p in response.points])
+
+    async def search_dense(
+        self, vector: Sequence[float], request: SearchRequest
+    ) -> SearchResult:
+        return await self._query(
+            request,
+            query=list(vector),
+            using=DENSE,
+            query_filter=to_qdrant_filter(request.filter),
+        )
+
+    async def search_keyword(
+        self, sparse: SparseVector, request: SearchRequest
+    ) -> SearchResult:
+        return await self._query(
+            request,
+            query=models.SparseVector(
+                indices=list(sparse.indices), values=list(sparse.values)
+            ),
+            using=SPARSE,
+            query_filter=to_qdrant_filter(request.filter),
+        )
+
+    async def search_hybrid(
+        self,
+        request: SearchRequest,
+        *,
+        dense: Sequence[float] | None,
+        sparse: SparseVector,
+        fusion: Fusion = Fusion.RRF,
+        k: int = 60,
+        image: Sequence[float] | None = None,
+        image_filter: Filter | None = None,
+        image_score_threshold: float | None = None,
+        prefetch_limit: int | None = None,
+    ) -> SearchResult:
+        self._require(fusion)
+        depth = prefetch_limit or request.limit * 2
+        text_filter = to_qdrant_filter(request.filter)
+        prefetches = [
+            models.Prefetch(
+                query=models.SparseVector(
+                    indices=list(sparse.indices), values=list(sparse.values)
+                ),
+                using=SPARSE,
+                limit=depth,
+                filter=text_filter,
+            )
+        ]
+        if dense is not None:
+            prefetches.insert(
+                0,
+                models.Prefetch(
+                    query=list(dense), using=DENSE, limit=depth, filter=text_filter
+                ),
+            )
+        if image is not None:
+            prefetches.append(
+                models.Prefetch(
+                    query=list(image),
+                    using=IMAGE,
+                    limit=depth,
+                    filter=to_qdrant_filter(image_filter),
+                    score_threshold=image_score_threshold,
+                )
+            )
+        query: models.RrfQuery | models.FusionQuery = (
+            models.RrfQuery(rrf=models.Rrf(k=k))
+            if fusion is Fusion.RRF
+            else models.FusionQuery(fusion=models.Fusion.DBSF)
+        )
+        return await self._query(request, prefetch=prefetches, query=query)
+
+    async def search_exact(self, query: str, request: SearchRequest) -> SearchResult:
+        match = Or((Phrase("excerpt", query), TextMatch("file_path", query)))
+        node = match if request.filter is None else And((request.filter, match))
+        page = await self.list_chunks(node, limit=request.limit)
+        hits = [SearchHit(id=c.id, score=1.0, payload=c.payload) for c in page.chunks]
+        if not request.group_by_document:
+            return SearchResult(hits=hits)
+        groups: dict[Any, list[SearchHit]] = {}
+        for hit in hits:
+            bucket = groups.setdefault(hit.payload.get(DOC_ID), [])
+            if len(bucket) < request.group_size:
+                bucket.append(hit)
+        return SearchResult(
+            hits=[h for bucket in groups.values() for h in bucket], groups=groups
+        )
+
+    # --- metadata and stats ----------------------------------------------
+
+    async def get_collection_metadata(self) -> dict[str, Any] | None:
+        points = await self.client.retrieve(
+            collection_name=self.collection, ids=[SENTINEL_POINT_ID], with_payload=True
+        )
+        payload = (points[0].payload or {}) if points else {}
+        if EMBEDDING_IDENTITY not in payload:
+            return None
+        return {
+            "embedding_identity": payload.get(EMBEDDING_IDENTITY),
+            "chunking_config": payload.get(CHUNKING_CONFIG),
+        }
+
+    async def set_collection_metadata(self, metadata: dict[str, Any]) -> None:
+        if self.dense_dimension is None:
+            raise ValueError("set_collection_metadata needs the dense dimension")
+        await self.client.upsert(
+            collection_name=self.collection,
+            points=[
+                models.PointStruct(
+                    id=SENTINEL_POINT_ID,
+                    vector={
+                        # Cosine is undefined for the zero vector.
+                        DENSE: [1e-9] + [0.0] * (self.dense_dimension - 1),
+                        SPARSE: models.SparseVector(indices=[], values=[]),
+                    },
+                    payload={
+                        EMBEDDING_IDENTITY: metadata.get("embedding_identity"),
+                        CHUNKING_CONFIG: metadata.get("chunking_config"),
+                        IS_SENTINEL: True,
+                    },
+                )
+            ],
+            wait=True,
+        )
+
+    async def stats(self) -> StoreStats:
+        info = await self.client.get_collection(self.collection)
+        return StoreStats(
+            chunks=info.points_count or 0,
+            extra={
+                "indexed_vectors_count": info.indexed_vectors_count,
+                "segments_count": info.segments_count,
+                "status": str(info.status),
+            },
+        )
+
+
+__all__ = ["QDRANT_CAPABILITIES", "QdrantVectorStore", "to_qdrant_filter"]
