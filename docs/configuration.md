@@ -578,6 +578,13 @@ name or delete the collection and restart, or old documents stay matched by the
 old stems. Every process that writes or searches the index (server and ingest
 workers) must use the same value.
 
+### Vector store backend — `VECTOR_BACKEND`
+
+`VECTOR_BACKEND` selects the store that holds the search index. The only value
+today is `qdrant` (the default); any other value stops startup with an error
+naming the setting. The store protocol behind it is described in
+[ADR-047](ADR-047-vector-store-protocol.md).
+
 ### Qdrant Vector Database Modes
 
 The server supports three Qdrant deployment modes:
