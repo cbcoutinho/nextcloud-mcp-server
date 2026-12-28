@@ -153,3 +153,24 @@ async def test_lazy_endpoint_404s_without_semantic_extra(monkeypatch):
     response = await endpoint(None)  # ty: ignore[invalid-argument-type]
 
     assert response.status_code == 404
+
+
+def test_vector_store_protocol_imports_without_semantic_stack():
+    """The VectorStore protocol (ADR-047) is store-neutral: importing it must
+    not pull in qdrant_client or any other store library."""
+    _assert_ok(
+        _run(
+            """
+            import sys
+            from nextcloud_mcp_server.vector.store import (
+                Eq, Not, SearchRequest, UnsupportedByStore, VectorStore,
+            )
+
+            assert isinstance(Not(Eq("vector_kind", "image")), Not)
+            assert SearchRequest().limit == 10
+            assert "qdrant_client" not in sys.modules
+            assert "nextcloud_mcp_server.vector.store.qdrant" not in sys.modules
+            """,
+            {},
+        )
+    )

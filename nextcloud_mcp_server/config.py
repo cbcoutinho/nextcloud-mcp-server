@@ -256,6 +256,8 @@ _DEFAULTS: dict[str, Any] = {
     "vector_sync_empty_discovery_delete_threshold": 3,
     # Verify-on-read concurrency cap (ADR-019)
     "verification_concurrency": 20,
+    # Vector store backend (ADR-047); Part 2 adds "lance"
+    "vector_backend": "qdrant",
     # Qdrant
     "qdrant_url": None,
     "qdrant_location": None,
@@ -1494,6 +1496,9 @@ class Settings:
     # healthy connection to speed up large result pages.
     verification_concurrency: int = 20
 
+    # Vector store backend (ADR-047): which store holds the search index.
+    vector_backend: str = "qdrant"
+
     # Qdrant settings (mutually exclusive modes)
     qdrant_url: str | None = None  # Network mode: http://qdrant:6333
     qdrant_location: str | None = None  # Local mode: :memory: or /path/to/data
@@ -1928,6 +1933,14 @@ class Settings:
         if self.database_max_overflow < 0:
             raise ValueError(
                 f"DATABASE_MAX_OVERFLOW must be >= 0; got {self.database_max_overflow}"
+            )
+
+        # VECTOR_BACKEND (ADR-047). Keep the list in step with
+        # vector.store.VECTOR_BACKENDS, which is not imported here so the
+        # config module stays free of the vector package.
+        if self.vector_backend not in ("qdrant",):
+            raise ValueError(
+                f"VECTOR_BACKEND must be one of: qdrant; got {self.vector_backend!r}"
             )
 
         # Ensure mutual exclusivity
