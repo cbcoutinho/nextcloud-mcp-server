@@ -1957,8 +1957,8 @@ async def _token_refresh(request: Request, form) -> JSONResponse:
         client_id=client_id,
         client_secret_hash=secret_hash,
     ):
-        # Another request exchanged the same token while this one was at the
-        # IdP. That one's client has the grant's current token.
+        # Another request exchanged or claimed the same token while this one was
+        # at the IdP. That one's client has the grant's current token.
         logger.warning(
             "AS proxy refresh: refresh token %s was exchanged concurrently",
             _fingerprint(refresh_token),

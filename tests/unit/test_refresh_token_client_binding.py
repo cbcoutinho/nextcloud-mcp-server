@@ -134,6 +134,29 @@ async def test_only_one_rotation_of_a_token_wins(storage):
     assert await storage.get_refresh_token_client("h3") is None
 
 
+@pytest.mark.parametrize("claimed_hash", ["h1", "h2"], ids=["same", "rotated"])
+@pytest.mark.parametrize(
+    ("client_id", "secret_hash"),
+    [(_OTHER_CLIENT, "s"), (_CLIENT, None), (_CLIENT, "other")],
+    ids=["other-client", "no-secret", "other-secret"],
+)
+async def test_rotation_refuses_a_grant_of_someone_else(
+    storage, client_id, secret_hash, claimed_hash
+):
+    """The caller found no grant, but another client claimed the token since."""
+    await storage.bind_refresh_token_client(
+        "h1", _CLIENT, ttl_seconds=3600, client_secret_hash="s"
+    )
+    before = await storage.get_refresh_token_client("h1")
+
+    assert not await storage.rotate_refresh_token_client(
+        "h1", claimed_hash, 7200, client_id=client_id, client_secret_hash=secret_hash
+    )
+
+    assert await storage.get_refresh_token_client("h1") == before
+    assert await storage.get_refresh_token_client("h2") is None
+
+
 # ---------------------------------------------------------------------------
 # Binding lifetime
 # ---------------------------------------------------------------------------
@@ -399,6 +422,23 @@ async def test_unbound_token_is_claimed_by_its_first_client(storage, idp):
     assert len(idp.calls) == 1
 
 
+async def test_concurrent_claim_of_an_unbound_token_has_one_winner(storage, idp):
+    """With an IdP that does not rotate, both claims are for the same token."""
+    del idp.body["refresh_token"]
+
+    async def another_client_claims_first():
+        await storage.rotate_refresh_token_client(
+            _sha256("legacy-rt"), _sha256("legacy-rt"), 3600, client_id=_OTHER_CLIENT
+        )
+
+    idp.before_reply = another_client_claims_first
+    response = await _refresh(storage, "legacy-rt", client_id=_CLIENT)
+
+    assert response.status_code == 400
+    assert b"invalid_grant" in response.body
+    assert await _client_of(storage, "legacy-rt") == _OTHER_CLIENT
+
+
 async def test_expired_token_is_refused_before_the_idp(storage, idp):
     await storage.bind_refresh_token_client(_sha256("rt"), _CLIENT, ttl_seconds=-2)
 
@@ -632,8 +672,12 @@ async def test_another_client_cannot_revoke_a_grant_with_a_used_token(storage, i
 async def test_unauthenticated_reuse_does_not_revoke(storage, idp, registry):
     """A used token alone must not log a confidential client out."""
     await _bind_confidential(storage)
-    await storage.rotate_refresh_token_client(
-        _sha256("rt"), _sha256("newest"), 3600, client_id="dcr"
+    assert await storage.rotate_refresh_token_client(
+        _sha256("rt"),
+        _sha256("newest"),
+        3600,
+        client_id="dcr",
+        client_secret_hash=_sha256(_SECRET),
     )
     async with storage.acquire() as db:
         await db.execute(

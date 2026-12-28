@@ -1840,7 +1840,9 @@ class RefreshTokenStorage:
         and only the expiry moves.
 
         Returns False, and records nothing, when the token was consumed or its
-        grant revoked since the caller looked it up.
+        grant revoked since the caller looked it up, or when the grant belongs
+        to another client or secret: with an IdP that does not rotate, two
+        clients can claim the same unbound token at once.
         """
         if not self._initialized:
             await self.initialize()
@@ -1850,11 +1852,21 @@ class RefreshTokenStorage:
 
         async with self._db() as db:
             async with db.execute(
-                "SELECT grant_id FROM refresh_grant_tokens WHERE token_hash = ?",
+                """
+                SELECT t.grant_id, g.client_id, g.client_secret_hash
+                FROM refresh_grant_tokens t
+                JOIN refresh_grants g ON g.grant_id = t.grant_id
+                WHERE t.token_hash = ?
+                """,
                 (token_hash,),
             ) as cursor:
                 row = await cursor.fetchone()
             if row:
+                if (row["client_id"], row["client_secret_hash"]) != (
+                    client_id,
+                    client_secret_hash,
+                ):
+                    return False
                 grant_id = row["grant_id"]
             else:
                 grant_id = await self._insert_refresh_grant(
