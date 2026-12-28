@@ -25,7 +25,9 @@ import io
 import json
 import smtplib
 import subprocess
+import urllib.request
 import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from email.message import EmailMessage
 from pathlib import Path
@@ -54,12 +56,46 @@ def _tool_payload(result) -> dict:
     return json.loads(result.content[0].text)
 
 
+GREENMAIL_READINESS_URL = "http://localhost:8085/api/service/readiness"
+
+
+def _greenmail_is_up(url: str = GREENMAIL_READINESS_URL) -> bool:
+    """Whether GreenMail's readiness URL answers (the script's own check)."""
+    try:
+        with urllib.request.urlopen(url, timeout=5) as response:
+            return 200 <= response.status < 300
+    except (OSError, ValueError):
+        return False
+
+
+def _check_provisioning(
+    proc: subprocess.CompletedProcess, greenmail_up: Callable[[], bool]
+) -> None:
+    """Fail on a provisioning error while GreenMail is up; skip only when it is down.
+
+    A skip here used to hide every GreenMail test in single-user CI (Deck card
+    #2716), where the workflow has already provisioned the account and this is
+    the script's second run. So once GreenMail answers, a failed run is a real
+    failure, reported with the script's output.
+    """
+    if proc.returncode == 0:
+        return
+    output = f"stdout: {proc.stdout}\nstderr: {proc.stderr}"
+    if greenmail_up():
+        pytest.fail(
+            "GreenMail is up but provision-greenmail-account.sh failed "
+            f"(rc={proc.returncode}):\n{output}"
+        )
+    pytest.skip(f"GreenMail is not reachable (mail profile not running?):\n{output}")
+
+
 @pytest.fixture(scope="module")
 def provisioned_mail_account() -> str:
     """Ensure a GreenMail-backed mail account exists for `admin`.
 
-    Skips the whole module if provisioning fails (e.g. the `mail`/`single-user`
-    profiles aren't running), so the suite is a no-op outside the mail CI lane.
+    Skips the whole module only when GreenMail is unreachable (lanes and dev
+    machines without the `mail` profile); fails when provisioning fails while
+    GreenMail is up.
     """
     if not _PROVISION_SCRIPT.exists():
         pytest.skip("provision-greenmail-account.sh missing")
@@ -69,11 +105,7 @@ def provisioned_mail_account() -> str:
         capture_output=True,
         text=True,
     )
-    if proc.returncode != 0:
-        pytest.skip(
-            "GreenMail mail account provisioning failed (mail/single-user "
-            f"profiles up?):\nstdout: {proc.stdout}\nstderr: {proc.stderr}"
-        )
+    _check_provisioning(proc, _greenmail_is_up)
     return ADMIN_EMAIL
 
 

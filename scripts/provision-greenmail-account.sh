@@ -55,8 +55,9 @@ ensure_mailboxes() {
     local account_id ids
     # `mail:account:export` prints "Account <id>:" — the same output the
     # idempotency check above greps, so no HTTP round-trip to find the id.
-    account_id=$(docker compose exec -T app php occ mail:account:export "${USER_ID}" 2>/dev/null \
-        | sed -nE 's/^Account ([0-9]+):.*/\1/p' | head -1)
+    local export_out
+    export_out=$(docker compose exec -T app php occ mail:account:export "${USER_ID}" 2>/dev/null || true)
+    account_id=$(sed -nE 's/^Account ([0-9]+):.*/\1/p' <<<"${export_out}" | sed -n 1p)
     if [ -z "${account_id}" ]; then
         echo "WARNING: no mail account found; skipping mailbox creation" >&2
         return 0
@@ -70,13 +71,21 @@ ensure_mailboxes() {
 
     # Re-read rather than using the create response: on a re-run the create is a
     # no-op error and returns no id.
-    ids=$(mail_api GET "mailboxes?accountId=${account_id}" | python3 -c '
+    # Captured first and parsed tolerantly: under `set -euo pipefail` a failed
+    # call or an unexpected body would otherwise abort a re-run here.
+    local listing
+    listing=$(mail_api GET "mailboxes?accountId=${account_id}" || true)
+    ids=$(python3 -c '
 import json, sys
-d = json.load(sys.stdin)
+try:
+    d = json.loads(sys.argv[1])
+except ValueError:
+    sys.exit("WARNING: mailbox listing was not JSON")
 boxes = d.get("mailboxes", d) if isinstance(d, dict) else d
 print(" ".join(
-    str(m["databaseId"]) for m in boxes if m.get("name") in ("Trash", "Archive")
-))')
+    str(m["databaseId"]) for m in boxes
+    if isinstance(m, dict) and m.get("name") in ("Trash", "Archive")
+))' "${listing}" || true)
     for id in ${ids}; do
         mail_api PATCH "mailboxes/${id}" '{"syncInBackground":true}' >/dev/null 2>&1 || true
     done
@@ -87,7 +96,7 @@ print(" ".join(
 
 echo "Waiting for GreenMail readiness at ${GREENMAIL_READINESS_URL} ..."
 ready=0
-for _ in $(seq 1 30); do
+for _ in $(seq 1 "${GREENMAIL_READINESS_ATTEMPTS:-30}"); do
     if curl -fsS "${GREENMAIL_READINESS_URL}" >/dev/null 2>&1; then
         echo "GreenMail is ready"
         ready=1
@@ -96,13 +105,23 @@ for _ in $(seq 1 30); do
     sleep 2
 done
 if [ "${ready}" -ne 1 ]; then
-    echo "WARNING: GreenMail did not become ready in time; mail:account:create" \
-         "may fail to reach the IMAP/SMTP server." >&2
+    echo "ERROR: GreenMail did not become ready at ${GREENMAIL_READINESS_URL}" \
+         "in time; not provisioning a mail account." >&2
+    exit 1
 fi
 
+# Log the installed Mail app version: Mail 5.x and 6.x differ in how message
+# ids behave after a move or delete, so a CI log should say which one ran.
+mail_version=$(docker compose exec -T app php occ config:app:get mail installed_version 2>/dev/null || true)
+echo "Nextcloud Mail app version: ${mail_version:-unknown}"
+
 # Idempotency: mail:account:export prints a human-readable "Account N:" block
-# per existing account (and nothing matching when the user has none).
-if docker compose exec -T app php occ mail:account:export "${USER_ID}" 2>/dev/null | grep -qiE '^Account [0-9]+:'; then
+# per existing account (and nothing matching when the user has none). Capture
+# the output, then test it: piping straight into `grep -q` under pipefail can
+# report failure when grep exits before the writer finishes (SIGPIPE), which
+# would send a re-run into mail:account:create.
+existing=$(docker compose exec -T app php occ mail:account:export "${USER_ID}" 2>/dev/null || true)
+if grep -qiE '^Account [0-9]+:' <<<"${existing}"; then
     echo "Mail account already exists for ${USER_ID}; skipping account creation"
 else
     echo "Creating GreenMail mail account for ${USER_ID} (${EMAIL}) ..."
