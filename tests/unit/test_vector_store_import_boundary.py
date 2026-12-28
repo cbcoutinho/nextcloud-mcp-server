@@ -35,7 +35,6 @@ NOT_YET_MIGRATED = frozenset(
         "api/management.py",
         "app.py",
         "apps/document_viewer/tools.py",
-        "search/bm25_hybrid.py",
         "search/context.py",
         "server/semantic.py",
         "vector/collection_metadata.py",

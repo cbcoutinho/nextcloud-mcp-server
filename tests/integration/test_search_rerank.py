@@ -16,6 +16,8 @@ reordering, and the degradation path.
 No Nextcloud, no verification layer, no background sync.
 """
 
+from unittest.mock import AsyncMock
+
 import pytest
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import (
@@ -33,6 +35,7 @@ from nextcloud_mcp_server.providers.rerank import (
 from nextcloud_mcp_server.search import rerank as rerank_mod
 from nextcloud_mcp_server.search.bm25_hybrid import BM25HybridSearchAlgorithm
 from nextcloud_mcp_server.search.rerank import RERANK_APPLIED, RERANK_DEGRADED
+from nextcloud_mcp_server.vector.store.qdrant import QdrantVectorStore
 
 pytestmark = pytest.mark.integration
 
@@ -127,11 +130,9 @@ def _patch_algo(monkeypatch, client):
         "nextcloud_mcp_server.search.bm25_hybrid.get_bm25_service", _get_bm25
     )
 
-    async def _get_qdrant():
-        return client
-
     monkeypatch.setattr(
-        "nextcloud_mcp_server.search.bm25_hybrid.get_qdrant_client", _get_qdrant
+        "nextcloud_mcp_server.search.bm25_hybrid.get_vector_store",
+        AsyncMock(return_value=QdrantVectorStore(client, _COLLECTION)),
     )
     monkeypatch.setattr(
         "nextcloud_mcp_server.search.bm25_hybrid.build_base_filter_conditions",
