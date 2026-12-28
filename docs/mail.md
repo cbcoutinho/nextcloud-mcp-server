@@ -21,7 +21,7 @@ and managing message state (flags, tags, move, delete).
 | `nc_mail_create_tag` | Create a tag, or look up an existing one by name |
 | `nc_mail_set_tag` / `nc_mail_remove_tag` | Add / remove a tag on a message |
 | `nc_mail_move_message` | Move a message to another mailbox |
-| `nc_mail_delete_message` | Move a message to trash (or expunge it if already there) |
+| `nc_mail_delete_message` | Move a message to Trash; `permanent=true` deletes a message already in Trash for good |
 
 ### Scopes
 
@@ -36,6 +36,35 @@ The scopes are independent: none implies another. In particular `mail.draft`
 does not grant sending, and `mail.send` does not grant saving drafts. Granting
 `mail.read` + `mail.draft` while withholding `mail.send` lets an agent read mail
 and prepare replies that a person reviews and sends.
+
+### Moving and deleting
+
+`nc_mail_delete_message` never sends a `DELETE` for a message outside Trash.
+It first looks up the message's mailbox (`GET /api/messages/{id}/body`) and the
+account's `trashMailboxId` (`GET /api/accounts`), then:
+
+| Where the message is | `permanent` | What happens |
+|----------------------|-------------|--------------|
+| Not in Trash | either | Moved to Trash with the move route, which never expunges |
+| In Trash | `false` (default) | Refused: already in Trash, nothing changed |
+| In Trash | `true` | `DELETE`, which expunges it for good |
+| Mailbox or trash mailbox unknown | either | Refused, nothing changed; the error names what is missing |
+| Unknown id (403/404) | either | The usual "Failed deleting message" error |
+
+Trash is the account's `trashMailboxId`, not a mailbox named "Trash". An
+account without a trash mailbox cannot delete through this tool. Pass
+`permanent=true` only when the user asked for a permanent delete.
+
+Message ids after a move or delete depend on the Mail version:
+
+- **Mail 5.x** drops the cached row and re-caches the message under a new id.
+  The old id is stale, and a retry fails (403).
+- **Mail 6.x** updates the row in place, so the id stays valid. A repeated
+  move is accepted, and a repeated delete finds the message in Trash and is
+  refused unless `permanent=true`.
+
+Do not rely on a retry failing. If an id fails after a move, re-list the
+destination mailbox to find the message.
 
 ### Recipients
 
