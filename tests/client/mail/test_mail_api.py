@@ -421,7 +421,7 @@ async def test_list_messages_waits_for_a_locked_mailbox(mocker, clock):
     )
 
     client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
-    assert await client.list_messages(2) == [{"databaseId": 7}]
+    assert await client.list_messages(2, lock_wait=5.0) == [{"databaseId": 7}]
     assert mock_make_request.call_count == 3
 
 
@@ -458,7 +458,7 @@ async def test_list_messages_waits_for_a_lock_around_the_initial_sync(mocker, cl
     )
 
     client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
-    assert await client.list_messages(2) == [{"databaseId": 7}]
+    assert await client.list_messages(2, lock_wait=5.0) == [{"databaseId": 7}]
 
 
 async def test_sync_mailbox_spends_its_deadline_on_a_lock(mocker, clock):
@@ -481,7 +481,7 @@ async def test_sync_mailbox_without_deadline_raises_when_it_stays_locked(mocker,
 
     client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
     with pytest.raises(httpx2.HTTPStatusError):
-        await client.sync_mailbox(2)
+        await client.sync_mailbox(2, lock_wait=5.0)
 
 
 async def test_sync_mailbox_lock_waits_do_not_use_up_the_rounds(mocker, clock):
@@ -497,7 +497,7 @@ async def test_sync_mailbox_lock_waits_do_not_use_up_the_rounds(mocker, clock):
     )
 
     client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
-    assert await client.sync_mailbox(2, max_rounds=2) is True
+    assert await client.sync_mailbox(2, max_rounds=2, lock_wait=5.0) is True
 
 
 async def test_sync_mailbox_changes_sends_what_the_web_ui_sends(mocker):
