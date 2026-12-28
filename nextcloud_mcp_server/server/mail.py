@@ -1039,11 +1039,12 @@ async def nc_mail_move_message(
             nc_mail_list_mailboxes)
 
     Returns:
-        MailActionResponse. ``message_id`` echoes what you passed in and is
-        **stale on return**: the move invalidates it, and the message is
-        re-cached in the destination under a new id. Re-list the destination
-        mailbox to address it again — do not retry this call with the same
-        id, which fails rather than repeating the move.
+        MailActionResponse. ``message_id`` echoes what you passed in. After
+        the move it may stay valid (Mail 6.x updates the row in place) or
+        become stale (Mail 5.x re-caches the message in the destination
+        under a new id). If the id fails afterwards, re-list the destination
+        mailbox to find the message. Do not rely on a retry failing: on
+        Mail 6.x a retry with the same id is accepted.
     """
     client = await get_client(ctx)
     with _mail_errors(f"moving message {message_id}"):
@@ -1054,28 +1055,122 @@ async def nc_mail_move_message(
     )
 
 
+async def _trash_mailbox_for(
+    client: NextcloudClient, message_id: int
+) -> tuple[int, int]:
+    """Return ``(mailbox_id, trash_mailbox_id)`` for a message, or refuse.
+
+    Raises ``MCPError`` without changing anything when either value cannot be
+    determined. An unknown id (403/404 on the lookup) keeps the usual
+    ``_mail_errors`` mapping.
+    """
+    refuse = f"Refusing to delete message {message_id}; nothing was changed:"
+    try:
+        location = await client.mail.get_message_location(message_id)
+    except HTTPStatusError as e:
+        if e.response.status_code in (403, 404):
+            raise MCPError(
+                code=-1,
+                message=(
+                    f"Failed deleting message {message_id}: "
+                    f"HTTP {e.response.status_code}"
+                ),
+            ) from e
+        raise MCPError(
+            code=-1,
+            message=(
+                f"{refuse} could not look up its mailbox "
+                f"(HTTP {e.response.status_code})"
+            ),
+        ) from e
+    except RequestError as e:
+        raise MCPError(
+            code=-1, message=f"{refuse} could not look up its mailbox ({e})"
+        ) from e
+
+    mailbox_id = location.get("mailbox_id")
+    account_id = location.get("account_id")
+    if mailbox_id is None or account_id is None:
+        raise MCPError(
+            code=-1,
+            message=f"{refuse} the Mail app did not report its mailbox or account",
+        )
+
+    with _mail_errors(f"listing accounts to delete message {message_id}"):
+        accounts = await client.mail.list_accounts()
+    account = next((a for a in accounts if a.get("id") == account_id), None)
+    if account is None:
+        raise MCPError(
+            code=-1,
+            message=f"{refuse} its account {account_id} is not in the account list",
+        )
+    trash_id = account.get("trashMailboxId")
+    if trash_id is None:
+        raise MCPError(
+            code=-1,
+            message=f"{refuse} account {account_id} has no trash mailbox configured",
+        )
+    return mailbox_id, trash_id
+
+
 @require_scopes("mail.write")
 @instrument_tool
-async def nc_mail_delete_message(message_id: int, ctx: Context) -> MailActionResponse:
-    """Delete a message (requires mail.write scope).
+async def nc_mail_delete_message(
+    message_id: int, ctx: Context, permanent: bool = False
+) -> MailActionResponse:
+    """Delete a message: move it to Trash (requires mail.write scope).
 
-    The Mail app moves the message to the account's trash mailbox, or
-    expunges it permanently if it is already in trash. Requires the account
-    to have a trash mailbox — without one the Mail app rejects the call
-    ("No trash mailbox configured").
+    The tool first looks up the message's mailbox and the account's trash
+    mailbox, then:
+
+    - a message outside Trash is **moved** to Trash (never expunged, with or
+      without ``permanent``);
+    - a message already in Trash is refused unless ``permanent=true``, which
+      deletes it for good. Pass ``permanent=true`` only when the user asked
+      for a permanent delete;
+    - when the mailbox or the trash mailbox cannot be determined, the call is
+      refused and nothing is changed.
 
     Args:
         message_id: Numeric message id
+        permanent: Expunge a message that is already in Trash. Has no effect
+            on a message outside Trash, which is always moved to Trash.
 
     Returns:
-        MailActionResponse confirming the deletion. ``message_id`` echoes
-        the input and is **stale on return** — trashing re-caches the
-        message under a new id, so retrying with the same id fails.
+        MailActionResponse. ``message_id`` echoes the input. After trashing,
+        the id may stay valid (Mail 6.x keeps the row) or become stale (Mail
+        5.x re-caches the message under a new id). Do not rely on a retry
+        failing: on Mail 6.x a retry finds the message in Trash and is
+        refused.
     """
     client = await get_client(ctx)
-    with _mail_errors(f"deleting message {message_id}"):
+    mailbox_id, trash_id = await _trash_mailbox_for(client, message_id)
+
+    if mailbox_id != trash_id:
+        # Trash by move, never DELETE: the move route does not expunge, even
+        # if the message reached Trash between the lookup and this call.
+        with _mail_errors(f"moving message {message_id} to trash"):
+            await client.mail.move_message(message_id, trash_id)
+        return MailActionResponse(
+            message_id=message_id, message="Message moved to Trash"
+        )
+
+    if not permanent:
+        raise MCPError(
+            code=-1,
+            message=(
+                f"Message {message_id} is already in Trash; nothing was changed. "
+                "Pass permanent=true to delete it for good, only if the user "
+                "asked for a permanent delete."
+            ),
+        )
+
+    with _mail_errors(f"permanently deleting message {message_id}"):
         await client.mail.delete_message(message_id)
-    return MailActionResponse(message_id=message_id, message="Message deleted")
+    return MailActionResponse(
+        message_id=message_id,
+        message="Message permanently deleted from Trash (this cannot be undone)",
+    )
 
 
 def configure_mail_tools(mcp: MCPServer):
@@ -1173,11 +1268,11 @@ def configure_mail_tools(mcp: MCPServer):
     mcp.tool(
         title="Move Mail Message",
         annotations=ToolAnnotations(
-            # NOT idempotent. The move drops the cached row and the message is
-            # re-cached in the destination under a *new* database id, so a retry
-            # with the same message_id is rejected (the Mail app answers 403)
-            # rather than being a harmless no-op. Verified against a live Mail
-            # app -- see test_move_message_between_mailboxes.
+            # NOT idempotent by contract. Mail 5.x re-caches the moved message
+            # under a new database id, so a retry with the same id is rejected
+            # (403); Mail 6.x updates the row in place, so the id stays valid
+            # and a retry is accepted. Callers must not rely on either -- see
+            # test_move_message_between_mailboxes, which holds on both.
             idempotent_hint=False,
             open_world_hint=True,
         ),
@@ -1186,11 +1281,14 @@ def configure_mail_tools(mcp: MCPServer):
     mcp.tool(
         title="Delete Mail Message",
         annotations=ToolAnnotations(
-            destructive_hint=True,  # Removes the message from its mailbox
-            # NOT idempotent, unlike most deletes. Trashing is a move, so it
-            # invalidates the id: a retry is rejected (403) instead of being a
-            # no-op, and if the message was already in trash the first call
-            # expunges it permanently. Verified against a live Mail app.
+            # Destructive: permanent=True on a message in Trash expunges it.
+            destructive_hint=True,
+            # NOT idempotent. A message outside Trash is moved there (never
+            # DELETEd). Mail 5.x then re-caches it under a new id, so a retry
+            # fails at the location lookup; Mail 6.x keeps the id, so a retry
+            # finds the message in Trash and is refused unless permanent=True,
+            # which expunges it. The end state of a call depends on where the
+            # message is, not only on its inputs.
             idempotent_hint=False,
             open_world_hint=True,
         ),

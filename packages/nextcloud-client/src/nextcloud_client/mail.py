@@ -958,12 +958,37 @@ class MailClient(BaseNextcloudClient):
             json_data={"destFolderId": destination_mailbox_id},
         )
 
+    async def get_message_location(self, message_id: int) -> dict[str, int | None]:
+        """Look up which account and mailbox a message is cached in.
+
+        Uses ``GET /index.php/apps/mail/api/messages/{id}/body``. The OCS
+        route :meth:`get_message` uses does not return ``mailboxId`` or
+        ``accountId``; this one does (Mail 5.13 and 6.x). An unknown id
+        raises ``HTTPStatusError`` (the Mail app answers 403).
+
+        Args:
+            message_id: The message database ID.
+
+        Returns:
+            ``{"account_id": ..., "mailbox_id": ...}``; a value is ``None``
+            when the response leaves it out.
+        """
+        data = await self._api_get(f"/messages/{message_id}/body")
+        if not isinstance(data, dict):
+            data = {}
+        return {
+            "account_id": data.get("accountId"),
+            "mailbox_id": data.get("mailboxId"),
+        }
+
     async def delete_message(self, message_id: int) -> None:
         """Delete a message.
 
         Uses ``DELETE /index.php/apps/mail/api/messages/{id}``. The Mail app
         moves it to the account's trash mailbox, or expunges it outright when
-        the message is already in trash.
+        the message is already in trash. A ``DELETE`` on a message in Trash
+        therefore destroys it for good; on Mail 6.x the id stays valid after
+        the first trashing, so a repeated call expunges.
 
         Args:
             message_id: The message database ID.

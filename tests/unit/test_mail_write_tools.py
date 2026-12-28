@@ -161,14 +161,121 @@ async def test_create_tag_returns_the_id_used_by_the_tags_filter(mail_tools, fak
     assert result.message_id is None
 
 
-async def test_move_and_delete_return_typed_responses(mail_tools, fake_mail):
+async def test_move_returns_typed_response(mail_tools, fake_mail):
     moved = await mail_tools["nc_mail_move_message"].fn(42, 9, _ctx())
-    deleted = await mail_tools["nc_mail_delete_message"].fn(42, _ctx())
 
     assert isinstance(moved, MailActionResponse)
-    assert isinstance(deleted, MailActionResponse)
     fake_mail.move_message.assert_awaited_once_with(42, 9)
+
+
+_TRASH_ID = 5
+
+
+def _locate(fake_mail, mailbox_id: int | None, *, trash_id: int | None = _TRASH_ID):
+    fake_mail.get_message_location.return_value = {
+        "account_id": 3,
+        "mailbox_id": mailbox_id,
+    }
+    fake_mail.list_accounts.return_value = [
+        {"id": 3, "emailAddress": "a@example.org", "trashMailboxId": trash_id}
+    ]
+
+
+async def test_delete_in_trash_without_permanent_is_refused(mail_tools, fake_mail):
+    _locate(fake_mail, _TRASH_ID)
+
+    with pytest.raises(MCPError) as exc:
+        await mail_tools["nc_mail_delete_message"].fn(42, _ctx())
+
+    message = str(exc.value)
+    assert "already in Trash" in message
+    assert "nothing was changed" in message
+    assert "permanent=true" in message
+    fake_mail.delete_message.assert_not_awaited()
+    fake_mail.move_message.assert_not_awaited()
+
+
+async def test_delete_in_trash_with_permanent_expunges(mail_tools, fake_mail):
+    _locate(fake_mail, _TRASH_ID)
+
+    result = await mail_tools["nc_mail_delete_message"].fn(42, _ctx(), permanent=True)
+
+    assert isinstance(result, MailActionResponse)
+    assert "permanently" in result.message
     fake_mail.delete_message.assert_awaited_once_with(42)
+    fake_mail.move_message.assert_not_awaited()
+
+
+@pytest.mark.parametrize("permanent", [False, True])
+async def test_delete_outside_trash_moves_to_trash(mail_tools, fake_mail, permanent):
+    _locate(fake_mail, 1)
+
+    result = await mail_tools["nc_mail_delete_message"].fn(
+        42, _ctx(), permanent=permanent
+    )
+
+    assert isinstance(result, MailActionResponse)
+    assert "Trash" in result.message
+    fake_mail.move_message.assert_awaited_once_with(42, _TRASH_ID)
+    fake_mail.delete_message.assert_not_awaited()
+
+
+def _status_error(status: int) -> httpx2.HTTPStatusError:
+    request = httpx2.Request("GET", "http://nc/apps/mail/api/messages/42/body")
+    return httpx2.HTTPStatusError(
+        "boom", request=request, response=httpx2.Response(status, request=request)
+    )
+
+
+async def _assert_delete_refused(mail_tools, fake_mail, *needles: str) -> None:
+    with pytest.raises(MCPError) as exc:
+        await mail_tools["nc_mail_delete_message"].fn(42, _ctx(), permanent=True)
+    for needle in needles:
+        assert needle in str(exc.value)
+    fake_mail.delete_message.assert_not_awaited()
+    fake_mail.move_message.assert_not_awaited()
+
+
+async def test_delete_refused_when_lookup_fails(mail_tools, fake_mail):
+    fake_mail.get_message_location.side_effect = _status_error(500)
+    await _assert_delete_refused(
+        mail_tools, fake_mail, "nothing was changed", "look up its mailbox"
+    )
+
+
+async def test_delete_refused_when_lookup_has_network_error(mail_tools, fake_mail):
+    fake_mail.get_message_location.side_effect = httpx2.ConnectError("down")
+    await _assert_delete_refused(mail_tools, fake_mail, "nothing was changed")
+
+
+@pytest.mark.parametrize("status", [403, 404])
+async def test_delete_unknown_id_keeps_not_found_mapping(mail_tools, fake_mail, status):
+    fake_mail.get_message_location.side_effect = _status_error(status)
+    await _assert_delete_refused(
+        mail_tools, fake_mail, f"Failed deleting message 42: HTTP {status}"
+    )
+
+
+async def test_delete_refused_without_mailbox_id(mail_tools, fake_mail):
+    _locate(fake_mail, None)
+    await _assert_delete_refused(
+        mail_tools, fake_mail, "nothing was changed", "mailbox"
+    )
+
+
+async def test_delete_refused_when_account_not_listed(mail_tools, fake_mail):
+    _locate(fake_mail, 1)
+    fake_mail.list_accounts.return_value = [{"id": 99, "trashMailboxId": _TRASH_ID}]
+    await _assert_delete_refused(
+        mail_tools, fake_mail, "nothing was changed", "account 3"
+    )
+
+
+async def test_delete_refused_when_trash_mailbox_is_null(mail_tools, fake_mail):
+    _locate(fake_mail, 1, trash_id=None)
+    await _assert_delete_refused(
+        mail_tools, fake_mail, "nothing was changed", "no trash mailbox"
+    )
 
 
 async def test_get_message_source_returns_raw_text(mail_tools, fake_mail):
