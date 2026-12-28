@@ -30,7 +30,7 @@ from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.providers import get_provider
 from nextcloud_mcp_server.vector import payload_keys
 from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
-from nextcloud_mcp_server.vector.store.qdrant.store import to_qdrant_filter
+from nextcloud_mcp_server.vector.store.qdrant.store import to_qdrant_condition
 
 if TYPE_CHECKING:
     from nextcloud_mcp_server.vector.scan_snapshot import IndexSnapshot
@@ -391,9 +391,10 @@ def exclude_image_points() -> Filter:
     Qdrant call site does.
     """
     # Derived from the store-neutral filter, so the two cannot drift.
-    qdrant_filter = to_qdrant_filter(payload_keys.exclude_image_points())
-    assert qdrant_filter is not None
-    return qdrant_filter
+    condition = to_qdrant_condition(payload_keys.exclude_image_points())
+    if not isinstance(condition, Filter):
+        raise TypeError(f"expected a Qdrant Filter, got {condition!r}")
+    return condition
 
 
 def get_placeholder_filter() -> FieldCondition:
@@ -414,10 +415,9 @@ def get_placeholder_filter() -> FieldCondition:
         )
     """
     # Derived from the store-neutral filter, so the two cannot drift.
-    qdrant_filter = to_qdrant_filter(payload_keys.placeholder_filter())
-    must = qdrant_filter.must if qdrant_filter is not None else None
-    condition = must[0] if isinstance(must, list) else None
-    assert isinstance(condition, FieldCondition)
+    condition = to_qdrant_condition(payload_keys.placeholder_filter())
+    if not isinstance(condition, FieldCondition):
+        raise TypeError(f"expected a Qdrant FieldCondition, got {condition!r}")
     return condition
 
 

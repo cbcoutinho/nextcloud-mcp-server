@@ -2,19 +2,18 @@
 
 import logging
 from abc import ABC, abstractmethod
-from collections.abc import Generator, Iterable, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
 import anyio
-from qdrant_client.models import Filter, ScoredPoint
 
-from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.search.access_filter import build_ownership_filter
 from nextcloud_mcp_server.vector import payload_keys
-from nextcloud_mcp_server.vector.placeholder import get_placeholder_filter
-from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
+from nextcloud_mcp_server.vector.payload_keys import placeholder_filter
+from nextcloud_mcp_server.vector.store.factory import get_vector_store
+from nextcloud_mcp_server.vector.store.types import ChunkId, all_of
 
 logger = logging.getLogger(__name__)
 
@@ -160,33 +159,26 @@ async def get_indexed_doc_types(
         ...     # Search notes
     """
 
-    settings = get_settings()
+    store = await get_vector_store()
 
-    qdrant_client = await get_qdrant_client()
-    collection = settings.get_collection_name()
-
-    # Use scroll to sample documents and extract doc_types
+    # Use one id-ordered page to sample documents and extract doc_types
     # Note: This could be optimized with a facet/aggregation query if Qdrant adds support
     try:
-        scroll_results, _next_offset = await qdrant_client.scroll(
-            collection_name=collection,
-            scroll_filter=Filter(
-                must=[
-                    get_placeholder_filter(),  # Exclude placeholders from doc_type discovery
-                    # ACL-aware ownership scope (owner_id IN owners OR legacy
-                    # user_id == user_id), matching the real search filter.
-                    build_ownership_filter(user_id, accessible_owners),
-                ]
+        page = await store.list_chunks(
+            all_of(
+                placeholder_filter(),  # Exclude placeholders from doc_type discovery
+                # ACL-aware ownership scope (owner_id IN owners OR legacy
+                # user_id == user_id), matching the real search filter.
+                build_ownership_filter(user_id, accessible_owners),
             ),
             limit=1000,  # Sample size to discover types
-            with_payload=["doc_type"],
-            with_vectors=False,  # Don't need vectors for type discovery
+            fields=["doc_type"],
         )
 
         doc_types: set[str] = {
-            str(point.payload.get("doc_type"))
-            for point in scroll_results
-            if point.payload and point.payload.get("doc_type")
+            str(chunk.payload.get("doc_type"))
+            for chunk in page.chunks
+            if chunk.payload and chunk.payload.get("doc_type")
         }
 
         logger.debug("Found indexed document types for user %s: %s", user_id, doc_types)
@@ -285,12 +277,26 @@ class SearchResult:
             raise ValueError(f"Score must be non-negative, got {self.score}")
 
 
+class ScoredHit(Protocol):
+    """A scored chunk: a protocol ``SearchHit``, or anything with the same
+    read-only ``id``, ``score`` and ``payload``."""
+
+    @property
+    def id(self) -> ChunkId: ...
+
+    @property
+    def score(self) -> float: ...
+
+    @property
+    def payload(self) -> Mapping[str, Any] | None: ...
+
+
 def build_search_result_from_point(
-    point: ScoredPoint,
+    point: ScoredHit,
     *,
     metadata_extras: dict[str, Any] | None = None,
 ) -> SearchResult | None:
-    """Construct a SearchResult from a Qdrant ScoredPoint payload.
+    """Construct a SearchResult from a scored hit's payload.
 
     Returns ``None`` when the payload is missing — callers should skip the
     point. The defensive ``str()`` coercion on ``doc_id`` covers legacy int
@@ -298,7 +304,7 @@ def build_search_result_from_point(
     ``vector/qdrant_client.py:_backfill_doc_id_to_string``).
 
     Args:
-        point: A Qdrant ``ScoredPoint`` from a search response.
+        point: A protocol ``SearchHit`` (or any :class:`ScoredHit`).
         metadata_extras: Algorithm-specific metadata merged into the result's
             ``metadata`` dict (e.g., ``{"search_method": "bm25_hybrid_rrf"}``).
 

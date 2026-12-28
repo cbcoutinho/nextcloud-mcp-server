@@ -240,7 +240,7 @@ def test_allowlist_has_no_stale_entries():
 
 def test_base_conditions_exclude_images_unless_asked():
     def has_exclusion(conditions) -> bool:
-        return exclude_image_points() in conditions
+        return payload_keys.exclude_image_points() in conditions
 
     assert has_exclusion(build_base_filter_conditions("alice"))
     assert not has_exclusion(

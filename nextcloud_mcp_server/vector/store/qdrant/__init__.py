@@ -9,6 +9,7 @@ from nextcloud_mcp_server.vector.qdrant_client import (
 from nextcloud_mcp_server.vector.store.qdrant.store import (
     QDRANT_CAPABILITIES,
     QdrantVectorStore,
+    to_qdrant_condition,
     to_qdrant_filter,
 )
 
@@ -30,5 +31,6 @@ __all__ = [
     "QdrantVectorStore",
     "get_qdrant_store",
     "image_vector_ready",
+    "to_qdrant_condition",
     "to_qdrant_filter",
 ]

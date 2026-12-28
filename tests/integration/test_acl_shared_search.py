@@ -46,6 +46,7 @@ from nextcloud_mcp_server.search.verification import (
     _verify_files,
     verify_search_results,
 )
+from nextcloud_mcp_server.vector.store.qdrant import QdrantVectorStore
 from tests.integration.conftest import PDF_BYTES
 
 pytestmark = pytest.mark.integration
@@ -166,8 +167,10 @@ async def seeded_semantic(monkeypatch, shared_file):
     )
 
     monkeypatch.setattr(
-        "nextcloud_mcp_server.search.semantic.get_qdrant_client",
-        AsyncMock(return_value=client),
+        "nextcloud_mcp_server.search.semantic.get_vector_store",
+        AsyncMock(
+            return_value=QdrantVectorStore(client, collection, dense_dimension=None)
+        ),
     )
     monkeypatch.setattr(
         "nextcloud_mcp_server.search.semantic.get_provider",

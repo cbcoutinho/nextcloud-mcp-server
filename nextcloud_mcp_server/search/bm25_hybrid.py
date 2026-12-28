@@ -28,6 +28,7 @@ from nextcloud_mcp_server.vector.qdrant_client import (
     get_qdrant_client,
     image_vector_ready,
 )
+from nextcloud_mcp_server.vector.store.qdrant import to_qdrant_condition
 
 logger = logging.getLogger(__name__)
 
@@ -543,13 +544,21 @@ class BM25HybridSearchAlgorithm(SearchAlgorithm):
             "path_prefix_folder_ids": path_prefix_folder_ids,
             "shared_root_ids": shared_root_ids,
         }
-        query_filter = Filter(must=build_base_filter_conditions(**filter_args))
+        query_filter = Filter(
+            must=[
+                to_qdrant_condition(c)
+                for c in build_base_filter_conditions(**filter_args)
+            ]
+        )
         # The image prefetch keeps every other condition (ACL included).
         image_filter = (
             Filter(
-                must=build_base_filter_conditions(
-                    **filter_args, include_image_points=True
-                )
+                must=[
+                    to_qdrant_condition(c)
+                    for c in build_base_filter_conditions(
+                        **filter_args, include_image_points=True
+                    )
+                ]
             )
             if image_embedding is not None
             else None

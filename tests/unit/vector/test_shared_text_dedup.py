@@ -28,6 +28,7 @@ from nextcloud_mcp_server.vector import placeholder as placeholder_mod
 from nextcloud_mcp_server.vector import scanner as scanner_mod
 from nextcloud_mcp_server.vector import sharing_state as ss
 from nextcloud_mcp_server.vector.scanner import DocumentTask, scan_deck_cards
+from nextcloud_mcp_server.vector.store.qdrant import to_qdrant_condition
 from nextcloud_mcp_server.vector.text_content import (
     content_hash,
     deck_card_location,
@@ -222,7 +223,7 @@ class _Env:
                     models.FieldCondition(
                         key="is_placeholder", match=models.MatchValue(value=False)
                     ),
-                    build_ownership_filter(user_id),
+                    to_qdrant_condition(build_ownership_filter(user_id)),
                 ]
             ),
             limit=10,

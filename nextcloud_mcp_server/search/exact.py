@@ -2,7 +2,8 @@
 
 Every document the user can read whose indexed text contains the query as a
 phrase (case-insensitive), or whose file path contains its words. Not ranked:
-it is a Qdrant ``scroll`` with a filter, not a vector query, so it has no top-k,
+it pages through the store's ``search_exact`` (id-ordered pages with a
+cursor), not a vector query, so it has no top-k,
 no prefetch ceiling, and ``total_found`` is the real number of documents.
 
 This is what a subject access request needs: "every document that mentions
@@ -18,22 +19,23 @@ import logging
 from collections.abc import Iterable
 from typing import Any
 
-from qdrant_client.models import (
-    FieldCondition,
-    Filter,
-    MatchPhrase,
-    MatchText,
-    ScoredPoint,
-)
-
-from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.search.access_filter import build_base_filter_conditions
 from nextcloud_mcp_server.search.algorithms import (
     SearchAlgorithm,
     SearchResult,
     build_search_result_from_point,
 )
-from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
+from nextcloud_mcp_server.vector.store.factory import get_vector_store
+from nextcloud_mcp_server.vector.store.types import (
+    ChunkId,
+    ChunkRecord,
+    Or,
+    Phrase,
+    SearchHit,
+    SearchRequest,
+    TextMatch,
+    all_of,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -66,14 +68,12 @@ _PAYLOAD = [
 ]
 
 
-def phrase_filter(query: str) -> Filter:
-    """The query as a phrase in the chunk text, or its words in the file path."""
-    return Filter(
-        should=[
-            FieldCondition(key="excerpt", match=MatchPhrase(phrase=query)),
-            FieldCondition(key="file_path", match=MatchText(text=query)),
-        ]
-    )
+def phrase_filter(query: str) -> Or:
+    """The query as a phrase in the chunk text, or its words in the file path.
+
+    The store's ``search_exact`` applies this match itself; it is kept here as
+    the documented contract of exact search."""
+    return Or((Phrase("excerpt", query), TextMatch("file_path", query)))
 
 
 class ExactMatchAlgorithm(SearchAlgorithm):
@@ -128,24 +128,19 @@ class ExactMatchAlgorithm(SearchAlgorithm):
             path_prefix_folder_ids=kwargs.get("path_prefix_folder_ids"),
             shared_root_ids=kwargs.get("shared_root_ids"),
         )
-        scroll_filter = Filter(must=[*conditions, phrase_filter(query)])
-        qdrant = await get_qdrant_client()
-        collection = get_settings().get_collection_name()
+        store = await get_vector_store()
+        request = SearchRequest(filter=all_of(*conditions), limit=_SCROLL_PAGE)
 
         found: dict[tuple[str, str], SearchResult] = {}
         scanned = 0
-        offset = None
+        cursor: ChunkId | None = None
         while True:
-            points, offset = await qdrant.scroll(
-                collection_name=collection,
-                scroll_filter=scroll_filter,
-                limit=_SCROLL_PAGE,
-                offset=offset,
-                with_payload=_PAYLOAD,
-                with_vectors=False,
+            page = await store.search_exact(
+                query, request, cursor=cursor, fields=_PAYLOAD
             )
-            scanned += len(points)
-            for point in points:
+            cursor = page.next_cursor
+            scanned += len(page.chunks)
+            for point in page.chunks:
                 # Truncated only once a document beyond the cap turns up, so a
                 # match of exactly max_documents is complete. At a cap, the
                 # documents kept are those scrolled first (point id order), not
@@ -155,7 +150,7 @@ class ExactMatchAlgorithm(SearchAlgorithm):
                 if not _keep_first_chunk(found, point, room=room):
                     self.truncated = True
                     return list(found.values())
-            if offset is None:
+            if cursor is None:
                 return list(found.values())
             if scanned >= self.max_chunks:
                 self.truncated = True
@@ -163,7 +158,7 @@ class ExactMatchAlgorithm(SearchAlgorithm):
 
 
 def _keep_first_chunk(
-    found: dict[tuple[str, str], SearchResult], point: Any, *, room: bool
+    found: dict[tuple[str, str], SearchResult], point: ChunkRecord, *, room: bool
 ) -> bool:
     """Record ``point`` under its document unless an earlier chunk is there.
 
@@ -173,7 +168,7 @@ def _keep_first_chunk(
     ``room`` for it.
     """
     result = build_search_result_from_point(
-        ScoredPoint(id=point.id, version=0, score=1.0, payload=point.payload),
+        SearchHit(id=point.id, score=1.0, payload=point.payload),
         metadata_extras={"search_method": "exact"},
     )
     if result is None:

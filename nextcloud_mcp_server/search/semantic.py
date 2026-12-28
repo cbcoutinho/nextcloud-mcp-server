@@ -4,8 +4,6 @@ import logging
 from collections.abc import Iterable
 from typing import Any
 
-from qdrant_client.models import FieldCondition, Filter, MatchAny
-
 from nextcloud_mcp_server.acl_hash import accessible_hash_set
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.observability.metrics import record_qdrant_operation
@@ -19,7 +17,8 @@ from nextcloud_mcp_server.search.algorithms import (
 )
 from nextcloud_mcp_server.search.bm25_hybrid import GRANULARITY_CHUNK
 from nextcloud_mcp_server.vector.payload_keys import ACL_HASH
-from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
+from nextcloud_mcp_server.vector.store.factory import get_vector_store
+from nextcloud_mcp_server.vector.store.types import AnyOf, SearchRequest, all_of
 
 logger = logging.getLogger(__name__)
 
@@ -169,22 +168,18 @@ class SemanticSearchAlgorithm(SearchAlgorithm):
             # Groups are not yet threaded into the search signature; user +
             # public principals are covered. Group support is a follow-up.
             accessible = accessible_hash_set(user_id)
-            filter_conditions.append(
-                FieldCondition(key=ACL_HASH, match=MatchAny(any=sorted(accessible)))
-            )
+            filter_conditions.append(AnyOf(ACL_HASH, tuple(sorted(accessible))))
 
-        # Search Qdrant
-        qdrant_client = await get_qdrant_client()
+        # Dense search through the configured store (ADR-047)
+        store = await get_vector_store()
         try:
-            search_response = await qdrant_client.query_points(
-                collection_name=settings.get_collection_name(),
-                query=query_embedding,
-                using="dense",  # Use named dense vector (BM25 hybrid collections)
-                query_filter=Filter(must=filter_conditions),
-                limit=limit * 2,  # Get extra for deduplication
-                score_threshold=score_threshold,
-                with_payload=True,
-                with_vectors=False,  # Don't return vectors to save bandwidth
+            search_response = await store.search_dense(
+                query_embedding,
+                SearchRequest(
+                    filter=all_of(*filter_conditions),
+                    limit=limit * 2,  # Get extra for deduplication
+                    score_threshold=score_threshold,
+                ),
             )
             record_qdrant_operation("search", "success")
         except Exception:
@@ -193,12 +188,12 @@ class SemanticSearchAlgorithm(SearchAlgorithm):
 
         logger.info(
             "Qdrant returned %s results (before deduplication)",
-            len(search_response.points),
+            len(search_response.hits),
         )
 
-        if search_response.points:
+        if search_response.hits:
             # Log top 3 scores to help with threshold tuning
-            top_scores = [p.score for p in search_response.points[:3]]
+            top_scores = [p.score for p in search_response.hits[:3]]
             logger.debug("Top 3 similarity scores: %s", top_scores)
 
         # Deduplicate by (doc_id, doc_type, chunk_start, chunk_end)
@@ -206,7 +201,7 @@ class SemanticSearchAlgorithm(SearchAlgorithm):
         seen_chunks: set[tuple[str, str, Any, Any]] = set()
         results: list[SearchResult] = []
 
-        for point in search_response.points:
+        for point in search_response.hits:
             sr = build_search_result_from_point(point)
             if sr is None:
                 continue

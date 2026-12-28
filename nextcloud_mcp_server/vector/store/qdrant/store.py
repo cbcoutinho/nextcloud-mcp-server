@@ -122,6 +122,12 @@ def _condition_filter(node: Filter) -> models.Filter:
     return models.Filter(must=[condition])
 
 
+def to_qdrant_condition(node: Filter) -> models.Condition:
+    """Translate one store-neutral filter node into a Qdrant condition, for
+    callers not yet on the protocol that nest it in their own ``Filter``."""
+    return _condition(node)
+
+
 def to_qdrant_filter(node: Filter | None) -> models.Filter | None:
     """Translate a store-neutral filter tree into a Qdrant ``Filter``."""
     return None if node is None else _condition_filter(node)

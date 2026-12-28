@@ -29,6 +29,7 @@ from nextcloud_mcp_server.vector.placeholder import (
     get_placeholder_filter,
 )
 from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
+from nextcloud_mcp_server.vector.store.qdrant import to_qdrant_condition
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +55,7 @@ async def indexed_chunks(
     scroll_filter = Filter(
         must=[
             exclude_image_points(),
-            build_ownership_filter(user_id, owners),
+            to_qdrant_condition(build_ownership_filter(user_id, owners)),
             FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
             FieldCondition(key="doc_type", match=MatchValue(value=doc_type)),
             get_placeholder_filter(),
@@ -118,7 +119,9 @@ async def _get_chunk_from_qdrant(
             scroll_filter=Filter(
                 must=[
                     exclude_image_points(),
-                    build_ownership_filter(user_id, accessible_owners),
+                    to_qdrant_condition(
+                        build_ownership_filter(user_id, accessible_owners)
+                    ),
                     FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
                     FieldCondition(key="doc_type", match=MatchValue(value=doc_type)),
                     FieldCondition(
@@ -196,7 +199,9 @@ async def _get_chunk_by_index_from_qdrant(
             scroll_filter=Filter(
                 must=[
                     exclude_image_points(),
-                    build_ownership_filter(user_id, accessible_owners),
+                    to_qdrant_condition(
+                        build_ownership_filter(user_id, accessible_owners)
+                    ),
                     FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
                     FieldCondition(key="doc_type", match=MatchValue(value=doc_type)),
                     FieldCondition(
@@ -382,7 +387,9 @@ async def get_chunk_bbox_and_page_from_qdrant(
                         exclude_image_points(),
                         get_placeholder_filter(),
                         FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
-                        build_ownership_filter(user_id, accessible_owners),
+                        to_qdrant_condition(
+                            build_ownership_filter(user_id, accessible_owners)
+                        ),
                         FieldCondition(
                             key="chunk_index", match=MatchValue(value=chunk_index)
                         ),
@@ -400,7 +407,9 @@ async def get_chunk_bbox_and_page_from_qdrant(
                         exclude_image_points(),
                         get_placeholder_filter(),
                         FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
-                        build_ownership_filter(user_id, accessible_owners),
+                        to_qdrant_condition(
+                            build_ownership_filter(user_id, accessible_owners)
+                        ),
                         FieldCondition(
                             key="chunk_start_offset",
                             match=MatchValue(value=chunk_start),

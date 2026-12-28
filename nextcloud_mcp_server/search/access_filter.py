@@ -31,22 +31,22 @@ from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 from httpx2 import HTTPStatusError, RequestError
-from qdrant_client.models import (
-    Condition,
-    FieldCondition,
-    Filter,
-    IsEmptyCondition,
-    MatchAny,
-    MatchText,
-    MatchValue,
-    PayloadField,
-    Range,
-)
 
 from nextcloud_mcp_server.vector import payload_keys
-from nextcloud_mcp_server.vector.placeholder import (
+from nextcloud_mcp_server.vector.payload_keys import (
     exclude_image_points,
-    get_placeholder_filter,
+    placeholder_filter,
+)
+from nextcloud_mcp_server.vector.store.types import (
+    AnyOf,
+    Eq,
+    Filter,
+    IsEmpty,
+    Or,
+    Range,
+    TextMatch,
+    all_of,
+    any_of,
 )
 
 if TYPE_CHECKING:
@@ -213,8 +213,8 @@ def build_ownership_filter(
     user_id: str,
     accessible_owners: list[str] | None = None,
     shared_root_ids: list[str] | None = None,
-) -> Filter:
-    """Build the Qdrant ``Filter`` constraining a search to readable points.
+) -> Or:
+    """Build the store-neutral filter constraining a search to readable points.
 
     Matches points whose ``owner_id`` is in ``accessible_owners`` (excluding
     self) OR whose ``user_id`` equals ``user_id`` OR whose ``acl_principals``
@@ -241,7 +241,7 @@ def build_ownership_filter(
             keeps its historical owner-level width.
 
     Returns:
-        A Qdrant ``Filter`` ready to be nested under a parent ``must`` clause.
+        A store-neutral ``Or`` node, ready to be AND-ed with other conditions.
     """
     owners = accessible_owners if accessible_owners is not None else [user_id]
     # The ``user_id`` branch is always present and already covers self-owned
@@ -251,20 +251,18 @@ def build_ownership_filter(
     # ``owner_id`` branch is omitted entirely, so we never depend on
     # ``MatchAny(any=[])`` matching nothing (not a documented Qdrant guarantee).
     other_owners = [owner for owner in owners if owner != user_id]
-    conditions: list[Condition] = [
-        FieldCondition(key="user_id", match=MatchValue(value=user_id)),
+    conditions: list[Filter] = [
+        Eq("user_id", user_id),
         # Observed-access branch: a file deduplicated across users carries one
         # user-agnostic point set whose ``user_id``/``owner_id`` are the first
         # indexer's. ``acl_principals`` lists every user whose scanner has seen
         # (hence can read) the file, so this branch surfaces a shared/group-folder
         # file to every reader even when they were not the indexer. Verify-on-read
         # (_verify_files) is the precise ACL gate on the returned candidates.
-        FieldCondition(key="acl_principals", match=MatchAny(any=[f"user:{user_id}"])),
+        AnyOf("acl_principals", (f"user:{user_id}",)),
     ]
     if other_owners:
-        owner_branch: Condition = FieldCondition(
-            key="owner_id", match=MatchAny(any=other_owners)
-        )
+        owner_branch: Filter = AnyOf("owner_id", tuple(other_owners))
         roots = [rid for rid in (shared_root_ids or []) if rid and rid.strip()]
         if roots:
             # Narrow "everything this owner indexed" to "the subtrees they
@@ -299,25 +297,16 @@ def build_ownership_filter(
             # types, which is a processor + re-index change, not a filter one.
             # Pinned by test_non_file_doc_types_are_not_narrowed so this stays a
             # known limitation rather than an accident.
-            owner_branch = Filter(
-                must=[
-                    owner_branch,
-                    Filter(
-                        should=[
-                            FieldCondition(
-                                key=payload_keys.FOLDER_ANCESTORS,
-                                match=MatchAny(any=roots),
-                            ),
-                            FieldCondition(key="doc_id", match=MatchAny(any=roots)),
-                            IsEmptyCondition(
-                                is_empty=PayloadField(key=payload_keys.FOLDER_ANCESTORS)
-                            ),
-                        ]
-                    ),
-                ]
+            owner_branch = all_of(
+                owner_branch,
+                any_of(
+                    AnyOf(payload_keys.FOLDER_ANCESTORS, tuple(roots)),
+                    AnyOf("doc_id", tuple(roots)),
+                    IsEmpty(payload_keys.FOLDER_ANCESTORS),
+                ),
             )
         conditions.insert(0, owner_branch)
-    return Filter(should=conditions)
+    return Or(tuple(conditions))
 
 
 def normalize_path_prefixes(
@@ -379,7 +368,7 @@ def build_base_filter_conditions(
     path_prefix_folder_ids: list[str] | None = None,
     shared_root_ids: list[str] | None = None,
     include_image_points: bool = False,
-) -> list[Condition]:
+) -> list[Filter]:
     """Build the common ``must`` conditions shared by every search algorithm.
 
     Image points (ADR-042) are excluded unless ``include_image_points`` is set,
@@ -428,30 +417,24 @@ def build_base_filter_conditions(
             owner branch to the shared subtrees. See ``build_ownership_filter``.
 
     Returns:
-        A list of Qdrant ``Condition`` objects for a parent ``must`` clause.
+        A list of store-neutral filter nodes, to be AND-ed together
+        (``all_of(*conditions)``).
     """
-    conditions: list[Condition] = [
-        get_placeholder_filter(),
+    conditions: list[Filter] = [
+        placeholder_filter(),
         build_ownership_filter(user_id, accessible_owners, shared_root_ids),
     ]
     if not include_image_points:
         conditions.append(exclude_image_points())
 
     if doc_type:
-        conditions.append(
-            FieldCondition(key="doc_type", match=MatchValue(value=doc_type))
-        )
+        conditions.append(Eq("doc_type", doc_type))
 
     # ``Range`` treats ``None`` bounds as open-ended, so the same condition serves
     # after-only, before-only, and both-bounds queries. Appended only when at
     # least one bound is set so unfiltered searches add no condition.
     if modified_after is not None or modified_before is not None:
-        conditions.append(
-            FieldCondition(
-                key="modified_at",
-                range=Range(gte=modified_after, lte=modified_before),
-            )
-        )
+        conditions.append(Range("modified_at", gte=modified_after, lte=modified_before))
 
     # Folder scoping (ADR-027 Phase 2 + ADR-033 Phase 3). Two branches are OR-ed:
     #
@@ -475,28 +458,21 @@ def build_base_filter_conditions(
     folders = normalize_path_prefixes(path_prefix, path_prefixes)
     folder_ids = [fid for fid in (path_prefix_folder_ids or []) if fid and fid.strip()]
     if folders or folder_ids:
-        should: list[Condition] = []
+        should: list[Filter] = []
         if folder_ids:
-            should.append(
-                FieldCondition(
-                    key=payload_keys.FOLDER_ANCESTORS, match=MatchAny(any=folder_ids)
-                )
-            )
-        text_matches = [
-            FieldCondition(key="file_path", match=MatchText(text=folder))
-            for folder in folders
+            should.append(AnyOf(payload_keys.FOLDER_ANCESTORS, tuple(folder_ids)))
+        text_matches: list[Filter] = [
+            TextMatch("file_path", folder) for folder in folders
         ]
         if path_prefix_folder_ids is None:
             should.extend(text_matches)
         elif text_matches:
             should.append(
-                Filter(
-                    must=[
-                        IsEmptyCondition(
-                            is_empty=PayloadField(key=payload_keys.FOLDER_ANCESTORS)
-                        )
-                    ],
-                    should=text_matches,
+                all_of(
+                    IsEmpty(payload_keys.FOLDER_ANCESTORS),
+                    text_matches[0]
+                    if len(text_matches) == 1
+                    else any_of(*text_matches),
                 )
             )
         # A single branch attaches directly to ``must`` (the original Phase 2
@@ -505,7 +481,7 @@ def build_base_filter_conditions(
         if len(should) == 1:
             conditions.append(should[0])
         elif should:
-            conditions.append(Filter(should=should))
+            conditions.append(any_of(*should))
 
     return conditions
 
