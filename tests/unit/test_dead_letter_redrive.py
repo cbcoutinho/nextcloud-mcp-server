@@ -76,6 +76,9 @@ def _marker(
         "tiers_sig": SIG,
         "reason": reason,
         "failed_at": failed_at,
+        # Current parse revision, as ``_upsert_marker`` writes it: without it
+        # an ``error``/``oom`` marker reads as stale and is not dead-lettered.
+        dead_letter.PARSE_REV_KEY: dead_letter.PARSE_REV,
     }
     if file_path is not None:
         payload["file_path"] = file_path
