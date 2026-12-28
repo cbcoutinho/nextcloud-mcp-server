@@ -76,6 +76,16 @@ ALLOWED = {
     "vector/sharing_state.py::release_document_for_user": (
         "ACL release must update the image point too"
     ),
+    # ADR-047: the store is store-neutral and runs the caller's filter as
+    # given; text callers build it with build_base_filter_conditions, and
+    # image search and a store move must reach image points.
+    "vector/store/qdrant/store.py::list_chunks": (
+        "scroll_filter is built by the caller; a store move pages every point"
+    ),
+    "vector/store/qdrant/store.py::count": "count_filter is built by the caller",
+    "vector/store/qdrant/store.py::_query": (
+        "query filter is built by the caller with build_base_filter_conditions"
+    ),
 }
 
 
