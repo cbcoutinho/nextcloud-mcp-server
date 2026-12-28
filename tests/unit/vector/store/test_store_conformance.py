@@ -305,18 +305,84 @@ async def test_hybrid_image_score_threshold(store):
     assert 4 not in _ids(below)
 
 
+def _chunk_ids(page) -> set:
+    return {c.id for c in page.chunks}
+
+
 async def test_exact_search_phrase_and_file_path(store):
     request = SearchRequest(filter=TEXT_ONLY, limit=100)
     # Whole words: "art" matches doc 3's text and doc 2's path, never "party".
-    assert {
-        h.payload["doc_id"] for h in (await store.search_exact("art", request)).hits
-    } == {
-        "2",
-        "3",
-    }
-    assert _ids(await store.search_exact("party starts", request)) == {1}
-    assert _ids(await store.search_exact("starts party", request)) == set()
-    assert _ids(await store.search_exact("plan garden", request)) == {1, 2}
+    page = await store.search_exact("art", request)
+    assert {c.payload["doc_id"] for c in page.chunks} == {"2", "3"}
+    assert _chunk_ids(await store.search_exact("party starts", request)) == {1}
+    assert _chunk_ids(await store.search_exact("starts party", request)) == set()
+    assert _chunk_ids(await store.search_exact("plan garden", request)) == {1, 2}
+
+
+async def test_exact_search_pages_with_a_cursor_in_id_order(store):
+    # "party" or "plan" matches chunks 1 and 2 (doc 1); "notes" chunk 5 and
+    # every /Notes/ path: 1, 2, 5. Page through them one chunk at a time.
+    request = SearchRequest(filter=TEXT_ONLY, limit=1)
+    seen, cursor, pages = [], None, 0
+    while True:
+        page = await store.search_exact("notes", request, cursor)
+        pages += 1
+        seen.extend(c.id for c in page.chunks)
+        if page.next_cursor is None:
+            break
+        cursor = page.next_cursor
+    assert seen == [1, 2, 5]
+    assert pages >= 3
+
+
+async def test_exact_search_refuses_grouping(store):
+    with pytest.raises(ValueError, match="does not group"):
+        await store.search_exact("art", SearchRequest(limit=10, group_by_document=True))
+
+
+async def test_fields_projection(store):
+    [full] = await store.get_chunks([1])
+    assert "excerpt" in full.payload and "user_id" in full.payload
+    [projected] = await store.get_chunks([1], fields=["doc_id", "chunk_index"])
+    assert projected.payload == {"doc_id": "1", "chunk_index": 0}
+
+    page = await store.list_chunks(Eq("doc_id", "1"), fields=["chunk_index"])
+    assert [c.payload for c in page.chunks] == [{"chunk_index": 0}, {"chunk_index": 1}]
+    assert "excerpt" in (await store.list_chunks(Eq("doc_id", "1"))).chunks[0].payload
+
+    exact = await store.search_exact(
+        "party starts", SearchRequest(limit=10), fields=["excerpt"]
+    )
+    assert [c.payload for c in exact.chunks] == [
+        {"excerpt": "the party starts at noon"}
+    ]
+
+
+async def test_store_metadata_is_not_a_chunk(store):
+    """The store's own metadata never shows up as a chunk (ADR-047)."""
+    await store.set_collection_metadata(
+        {"embedding_identity": "model-x", "chunking_config": {"size": 10}}
+    )
+    assert (await store.get_collection_metadata()) is not None
+    assert await store.count() == len(_ROWS)
+    assert (await store.stats()).chunks == len(_ROWS)
+    page = await store.list_chunks(limit=100)
+    assert _chunk_ids(page) == {r.id for r in _ROWS}
+    request = SearchRequest(limit=100)
+    near_metadata = (1.0, 0.0, 0.0, 0.0)
+    assert len((await store.search_dense(near_metadata, request)).hits) == 4
+    hybrid = await store.search_hybrid(
+        request, dense=near_metadata, sparse=SparseVector((1,), (1.0,))
+    )
+    assert all(isinstance(h.id, int) for h in hybrid.hits)
+    assert all(
+        isinstance(h.id, int)
+        for h in (
+            await store.search_dense(
+                near_metadata, SearchRequest(limit=100, group_by_document=True)
+            )
+        ).hits
+    )
 
 
 # --- writes -----------------------------------------------------------------

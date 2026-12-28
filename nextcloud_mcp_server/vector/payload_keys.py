@@ -16,6 +16,7 @@ from __future__ import annotations
 import uuid
 
 from nextcloud_mcp_server.canonical import canonical_json
+from nextcloud_mcp_server.vector.store.types import Eq, Not
 
 # Payload keys introduced by the decomposition (design §10.2).
 EMBEDDING_IDENTITY = "embedding_identity"
@@ -111,3 +112,25 @@ def image_point_id(doc_id: str) -> str:
     suffix no chunk id can take, so a re-index overwrites the point in place.
     """
     return str(uuid.uuid5(uuid.NAMESPACE_DNS, f"file:{doc_id}:image"))
+
+
+IS_PLACEHOLDER = "is_placeholder"
+
+
+def exclude_image_points() -> Not:
+    """Store-neutral filter that drops image points and keeps text points.
+
+    Text points carry no ``vector_kind``, and ``Not`` keeps rows that lack the
+    field. Every text read adds it, directly or through the search filters;
+    ``tests/unit/vector/test_image_point_exclusion.py`` checks the call sites.
+    ``vector.placeholder.exclude_image_points`` is its Qdrant form.
+    """
+    return Not(Eq(VECTOR_KIND, VECTOR_KIND_IMAGE))
+
+
+def placeholder_filter() -> Eq:
+    """Store-neutral filter that drops placeholder points (``is_placeholder``).
+
+    ``vector.placeholder.get_placeholder_filter`` is its Qdrant form.
+    """
+    return Eq(IS_PLACEHOLDER, False)

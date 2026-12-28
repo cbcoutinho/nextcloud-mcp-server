@@ -39,8 +39,15 @@ class VectorStore(Protocol):
     async def upsert_chunks(self, chunks: Sequence[ChunkRecord]) -> None: ...
 
     async def get_chunks(
-        self, ids: Sequence[ChunkId], *, with_vectors: bool = False
-    ) -> list[ChunkRecord]: ...
+        self,
+        ids: Sequence[ChunkId],
+        *,
+        with_vectors: bool = False,
+        fields: Sequence[str] | None = None,
+    ) -> list[ChunkRecord]:
+        """The chunks with these ids; ``fields`` limits the payload keys
+        returned (the full payload when None)."""
+        ...
 
     async def list_chunks(
         self,
@@ -49,8 +56,14 @@ class VectorStore(Protocol):
         limit: int = 100,
         *,
         with_vectors: bool = False,
+        fields: Sequence[str] | None = None,
     ) -> ChunkPage:
-        """One page in a stable order by id, starting at ``cursor``."""
+        """One page in a stable order by id, starting at ``cursor``.
+
+        ``fields`` limits the payload keys returned (the full payload when
+        None). The store's own marker points (collection metadata) never
+        appear here, in ``count``, in any search or in ``stats().chunks``.
+        """
         ...
 
     async def count(self, filter: Filter | None = None) -> int: ...
@@ -93,9 +106,22 @@ class VectorStore(Protocol):
         """
         ...
 
-    async def search_exact(self, query: str, request: SearchRequest) -> SearchResult:
-        """Chunks holding ``query`` as a phrase in ``excerpt``, or every word of
-        it in ``file_path``; unranked, every hit scores 1.0."""
+    async def search_exact(
+        self,
+        query: str,
+        request: SearchRequest,
+        cursor: ChunkId | None = None,
+        *,
+        fields: Sequence[str] | None = None,
+    ) -> ChunkPage:
+        """One id-ordered page of chunks holding ``query`` as a phrase in
+        ``excerpt``, or every word of it in ``file_path``.
+
+        ``request.limit`` is the page size and ``request.filter`` narrows the
+        matches; pass the page's ``next_cursor`` back for the next page. The
+        store does no grouping: ``request.group_by_document`` is refused, and
+        the caller dedups per document. ``fields`` is as for ``list_chunks``.
+        """
         ...
 
     async def get_collection_metadata(self) -> dict[str, Any] | None: ...

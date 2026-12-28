@@ -67,6 +67,7 @@ from nextcloud_mcp_server.vector.metrics_publisher import (
     estimate_hybrid_vector_bytes,
 )
 from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
+from nextcloud_mcp_server.vector.store.types import UnsupportedByStore
 
 if TYPE_CHECKING:  # pragma: no cover - import cycle / lazy-import guard
     from nextcloud_client import NextcloudClient
@@ -1168,6 +1169,16 @@ async def nc_semantic_search(  # NOSONAR(S107)
         raise MCPError(code=-1, message=f"Configuration error: {error_msg}")
     except RequestError as e:
         raise MCPError(code=-1, message=f"Network error during search: {str(e)}")
+    except UnsupportedByStore as e:
+        # A client error naming the operation and the store (ADR-047), caught
+        # before the catch-all so it never reads as a generic failure.
+        raise MCPError(
+            code=-1,
+            message=(
+                f"Search not supported: operation {e.operation!r} is not "
+                f"supported by the {e.store!r} vector store"
+            ),
+        )
     except Exception as e:
         # Genuinely-unexpected bucket (after the ValueError / RequestError
         # cases above). We convert it to an MCPError so the reason survives:

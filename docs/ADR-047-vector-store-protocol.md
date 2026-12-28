@@ -107,6 +107,50 @@ configuration does not change.
 at startup with a message naming the setting, until Part 2 adds `lance`.
 Every `QDRANT_*` setting keeps working unchanged.
 
+### 7. Part 1b: the search path on the protocol
+
+- **Neutral factory.** Callers get their store from
+  `vector.store.factory.get_vector_store()`, which picks the store for
+  `VECTOR_BACKEND` and imports it inside the function, so importing
+  `vector.store` and the factory still loads no store library. Image
+  readiness is `vector.store.factory.image_vector_ready()`. Tests put a fake
+  or in-memory store in place with `set_vector_store_override`. The boundary
+  test fails when a module outside `vector/store/` imports
+  `vector.store.qdrant` (not-yet-migrated modules aside), so a caller cannot
+  bind itself to Qdrant through the store package either.
+- **Neutral filters for images and placeholders.**
+  `payload_keys.exclude_image_points()` (`Not(Eq("vector_kind", "image"))`)
+  and `payload_keys.placeholder_filter()` (`Eq("is_placeholder", False)`).
+  `vector/placeholder.py` derives its Qdrant forms from them with
+  `to_qdrant_filter` until Part 1c moves its callers. The image-exclusion
+  guard treats the protocol reads (`list_chunks`, `count`, `search_*`) called
+  outside `vector/store/` as reads, so it keeps failing closed for migrated
+  callers.
+- **`search_exact` pages with a cursor.** It returns an id-ordered
+  `ChunkPage` of matching chunks (`request.limit` per page, a `next_cursor`
+  until the last page) and does no grouping: `group_by_document` is refused.
+  The caller (`search/exact.py`) keeps its loop, its document and chunk caps,
+  its `truncated` flag and its first-chunk-per-document rule. Phrase matching
+  stays behind `search_exact`, so a full-text store can map it to a phrase
+  query.
+- **`fields` projection.** `list_chunks`, `get_chunks` and `search_exact`
+  take an optional `fields`; only those payload keys come back (Qdrant:
+  `with_payload=[...]`), and the full payload without it.
+- **The store hides its marker points.** The collection-metadata point and
+  the doc_id-backfill marker are not chunks. The Qdrant store drops them by
+  point id (`must_not` with `HasIdCondition`) in `list_chunks`, `count`,
+  `search_exact` and every search, and `stats().chunks` leaves them out. Not
+  by payload filter: `is_sentinel` has no payload index, the backfill marker
+  has no such field, and Qdrant's strict mode answers HTTP 400 to a filter
+  on an unindexed field. Only `get_collection_metadata` /
+  `set_collection_metadata` (and the backfill code) see them.
+- **`UnsupportedByStore` is a client error.** Every search surface reports it
+  instead of returning an empty result or a generic failure: the MCP tool
+  `nc_semantic_search` raises an `MCPError` naming the operation and the
+  store, the REST search endpoints answer 422 with
+  `{"error": "unsupported_by_store", "operation": ..., "store": ...}`, and
+  every other caller of a search algorithm lets it propagate.
+
 ## Generalisation table
 
 How each Qdrant call or filter the server uses maps onto Lance, and why.

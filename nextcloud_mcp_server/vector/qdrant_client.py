@@ -159,6 +159,8 @@ _EXCERPT_INDEX = TextIndexParams(
 # an empty in-memory collection.
 _DOC_ID_BACKFILL_SENTINEL_ID: str = "00000000-0000-0000-0000-d0c1d0d1d0c1"
 _DOC_ID_BACKFILL_SENTINEL_PAYLOAD: dict[str, str] = {"_migration_marker": "doc_id_v1"}
+# Public name for the store, which hides this point from chunk reads (ADR-047).
+DOC_ID_BACKFILL_SENTINEL_ID = _DOC_ID_BACKFILL_SENTINEL_ID
 
 # Singleton instance + init lock. The lock serialises concurrent first
 # callers so the idempotent-but-expensive startup migration
