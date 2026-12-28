@@ -1124,10 +1124,10 @@ async def nc_mail_delete_message(
     mailbox, then:
 
     - a message outside Trash is **moved** to Trash (never expunged, with or
-      without ``permanent``);
+      without ``permanent``).
     - a message already in Trash is refused unless ``permanent=true``, which
       deletes it for good. Pass ``permanent=true`` only when the user asked
-      for a permanent delete;
+      for a permanent delete.
     - when the mailbox or the trash mailbox cannot be determined, the call is
       refused and nothing is changed.
 
