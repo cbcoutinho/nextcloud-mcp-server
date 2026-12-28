@@ -604,8 +604,13 @@ async def test_jpx_decode_failure_dead_letters_as_error(mocker, monkeypatch):
     """
     import pymupdf
 
-    from nextcloud_mcp_server.document_processors import _isolation
+    from nextcloud_mcp_server.document_processors import pymupdf as pymupdf_proc
     from nextcloud_mcp_server.document_processors.pymupdf import PyMuPDFProcessor
+
+    # Patch the module the processor actually calls into: another unit test
+    # reloads _isolation, so sys.modules may hold a newer copy than the one
+    # pymupdf.py imported from.
+    isolation_globals = pymupdf_proc.run_isolated_pdf_parse.__globals__
 
     def jpx(*args, **kwargs):
         raise FzErrorLibrary("code=3: Failed to decode JPX image")
@@ -613,7 +618,7 @@ async def test_jpx_decode_failure_dead_letters_as_error(mocker, monkeypatch):
     async def in_process(func, *args, **kwargs):
         return func(*args)
 
-    monkeypatch.setattr(_isolation, "_parse_pdf_extract", jpx)
+    monkeypatch.setitem(isolation_globals, "_parse_pdf_extract", jpx)
     monkeypatch.setattr(anyio.to_process, "run_sync", in_process)
 
     doc = pymupdf.open()

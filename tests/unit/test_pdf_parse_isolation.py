@@ -964,13 +964,15 @@ async def test_processor_always_parses_one_shot(monkeypatch, options):
         calls.append(func)
         return [{"text": "x", "metadata": {"page": 1}}]
 
-    monkeypatch.setattr(_isolation, "_run_one_shot", fake_one_shot)
+    # The module the processor calls into (a test above reloads _isolation).
+    isolation_globals = pymupdf_proc.run_isolated_pdf_parse.__globals__
+    monkeypatch.setitem(isolation_globals, "_run_one_shot", fake_one_shot)
 
     proc = pymupdf_proc.PyMuPDFProcessor(extract_images=False)
     result = await proc.process(_tiny_pdf(), "application/pdf", options=options)
 
     assert result.success is True
-    assert calls == [_isolation._parse_pdf_worker]
+    assert calls == [isolation_globals["_parse_pdf_worker"]]
 
 
 # --- MuPDF allocation failures are memory failures (Deck #2723) ---------------
