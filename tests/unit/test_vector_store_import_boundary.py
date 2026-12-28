@@ -32,9 +32,7 @@ HISTORICAL = frozenset({"alembic/versions/20260721_1200_009_add_document_paths.p
 NOT_YET_MIGRATED = frozenset(
     {
         "admin/payload_backfill.py",
-        "api/management.py",
         "app.py",
-        "server/semantic.py",
         "vector/collection_metadata.py",
         "vector/dead_letter.py",
         "vector/eviction.py",
