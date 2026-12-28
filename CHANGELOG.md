@@ -5,6 +5,20 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.282.0 (2026-12-28)
+
+### Feat
+
+- **vector**: neutral store factory, search_exact cursor, fields and hidden markers
+
+### Refactor
+
+- **server,api**: count the vector sync status through the store
+- **search**: read chunk context through the store; keep the viewer off core installs
+- **apps**: read the document viewer's chunk pages through the store
+- **search**: run hybrid and keyword search through the store protocol
+- **search**: move filters, dense and exact search onto the store protocol
+
 ## v0.281.0 (2026-12-28)
 
 ### BREAKING CHANGE
