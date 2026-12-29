@@ -63,10 +63,10 @@ def _image_search_ready(settings: Settings) -> bool:
         return False
     # Deferred: the vector stack is only importable when vector sync is on.
     from nextcloud_mcp_server.vector.store.factory import (  # noqa: PLC0415
-        image_vector_ready,
+        image_search_ready,
     )
 
-    return image_vector_ready()
+    return image_search_ready()
 
 
 def supported_search_types(settings: Settings) -> list[str]:

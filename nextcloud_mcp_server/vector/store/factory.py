@@ -63,6 +63,26 @@ def image_vector_ready() -> bool:
     return _qdrant_image_vector_ready()
 
 
+# Whether each backend searches image vectors (``Capabilities.image_search``),
+# known without importing the store library.
+_IMAGE_SEARCH = {"qdrant": True, "lance": False}
+
+
+def image_search_ready() -> bool:
+    """True when the configured store stores image vectors *and* searches them.
+
+    Lance stores image vectors but never searches them, so a default hybrid
+    search on Lance stays text-only.
+    """
+    if _override is not None:
+        searches = _override.capabilities.image_search
+    else:
+        from nextcloud_mcp_server.config import get_settings  # noqa: PLC0415
+
+        searches = _IMAGE_SEARCH.get(get_settings().vector_backend, False)
+    return searches and image_vector_ready()
+
+
 def set_vector_store_override(store: VectorStore | None) -> None:
     """Make :func:`get_vector_store` return ``store`` (``None`` resets it).
 
@@ -72,4 +92,9 @@ def set_vector_store_override(store: VectorStore | None) -> None:
     _override = store
 
 
-__all__ = ["get_vector_store", "image_vector_ready", "set_vector_store_override"]
+__all__ = [
+    "get_vector_store",
+    "image_search_ready",
+    "image_vector_ready",
+    "set_vector_store_override",
+]

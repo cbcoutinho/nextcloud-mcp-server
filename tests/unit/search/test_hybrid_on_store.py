@@ -58,7 +58,7 @@ def _patch_deps(monkeypatch, *, rrf_k: int = 60) -> None:
     monkeypatch.setattr(bm25_hybrid, "get_provider", lambda: provider)
     monkeypatch.setattr(bm25_hybrid, "get_bm25_service", AsyncMock(return_value=bm25))
     monkeypatch.setattr(bm25_hybrid, "get_settings", lambda: _settings(rrf_k))
-    monkeypatch.setattr(bm25_hybrid, "image_vector_ready", lambda: False)
+    monkeypatch.setattr(bm25_hybrid, "image_search_ready", lambda: False)
 
 
 @pytest.fixture(autouse=True)
@@ -404,3 +404,103 @@ async def test_chunk_context_reads_leave_out_the_image_point(mocker):
     assert [c["excerpt"] for c in chunks] == ["page text"]
     assert text == "page text"
     assert image_text is None
+
+
+# --- Lance: text-only hybrid, DBSF refused over REST (ADR-047 Part 2) ---------
+
+
+def _lance_store(tmp_path):
+    from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415
+        Bm25Params,
+        LanceVectorStore,
+    )
+
+    return LanceVectorStore(
+        str(tmp_path),
+        "hybrid",
+        bm25_params=Bm25Params(k=1.2, b=0.75, avg_len=256.0),
+        dense_dimension=DIM,
+        image_dimension=DIM,
+    )
+
+
+@pytest.mark.parametrize(("backend", "expected"), [("lance", False), ("qdrant", True)])
+async def test_image_prefetch_needs_a_store_that_searches_images(
+    monkeypatch, tmp_path, backend, expected
+):
+    from nextcloud_mcp_server.vector.store import factory  # noqa: PLC0415
+
+    _patch_deps(monkeypatch)
+    # The image model is confirmed in both cases; only the store differs.
+    monkeypatch.setattr(factory, "image_vector_ready", lambda: True)
+    monkeypatch.setattr(bm25_hybrid, "image_search_ready", factory.image_search_ready)
+    if backend == "lance":
+        store = _lance_store(tmp_path)
+        await store.ensure_ready()
+        await store.upsert_chunks(
+            [
+                ChunkRecord(
+                    1,
+                    {"doc_id": "1", "user_id": "alice", "excerpt": "x"},
+                    dense=(1.0, 0.0),
+                    sparse=SparseVector((1,), (1.0,)),
+                )
+            ]
+        )
+    else:
+        store = QdrantVectorStore(
+            AsyncQdrantClient(location=":memory:"),
+            "hybrid",
+            dense_dimension=DIM,
+            image_dimension=DIM,
+        )
+    set_vector_store_override(store)
+
+    algorithm = BM25HybridSearchAlgorithm(fusion="rrf")
+    assert algorithm._uses_image_prefetch() is expected
+    if backend == "lance":
+        # The default RRF hybrid search on Lance runs text-only, no raise.
+        assert isinstance(await algorithm.search("q", "alice"), list)
+
+
+def test_rest_answers_422_for_dbsf_on_lance(monkeypatch, tmp_path):
+    import asyncio  # noqa: PLC0415
+
+    from nextcloud_mcp_server.api import visualization  # noqa: PLC0415
+
+    _patch_deps(monkeypatch)
+    store = _lance_store(tmp_path)
+    asyncio.run(store.ensure_ready())
+    set_vector_store_override(store)
+    settings = MagicMock()
+    settings.vector_sync_enabled = True
+    app = Starlette(
+        routes=[Route("/api/v1/search", visualization.unified_search, methods=["POST"])]
+    )
+    app.state.oauth_context = {"config": {"nextcloud_host": "http://nc.invalid"}}
+    with (
+        patch.object(
+            visualization,
+            "get_user_client_basic_auth",
+            new=AsyncMock(side_effect=visualization.NotProvisionedError("alice")),
+        ),
+        patch.object(visualization, "get_settings", return_value=settings),
+        patch.object(
+            visualization,
+            "validate_token_and_get_user",
+            new=AsyncMock(return_value=("alice", {})),
+        ),
+        patch.object(
+            visualization, "search_scope_refusal", new=AsyncMock(return_value=None)
+        ),
+    ):
+        resp = TestClient(app).post(
+            "/api/v1/search",
+            json={"query": "garden plan", "algorithm": "hybrid", "fusion": "dbsf"},
+        )
+    assert resp.status_code == 422
+    assert resp.json() == {
+        "error": "unsupported_by_store",
+        "operation": "search_hybrid(fusion=dbsf)",
+        "store": "lance",
+    }
