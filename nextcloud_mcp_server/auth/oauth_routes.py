@@ -1695,6 +1695,30 @@ def _registered_secret_hash(client_id: str) -> str | None:
     return client.client_secret_hash if client else None
 
 
+def _presented_secret(request: Request, form: FormData, client_id: str) -> str | None:
+    """The secret *client_id* sent in the form or in HTTP Basic, if any."""
+    presented = form.get("client_secret")
+    if not presented:
+        basic_client_id, basic_secret = _extract_basic_auth(request)
+        # The header must authenticate the client the form names.
+        presented = basic_secret if basic_client_id == client_id else None
+    # A multipart form can hold a file where the secret belongs.
+    return presented if isinstance(presented, str) and presented else None
+
+
+def _claim_secret_hash(request: Request, form: FormData, client_id: str) -> str | None:
+    """Hash of the secret that claiming an unbound refresh token requires.
+
+    The registry is in memory, so after the restart of an upgrade it does not
+    know the clients that registered before. The secret such a client sends
+    cannot be checked, but the grant can hold it to that one from now on.
+    """
+    if get_client_registry().get_client(client_id):
+        return _registered_secret_hash(client_id)
+    presented = _presented_secret(request, form, client_id)
+    return _sha256(presented) if presented else None
+
+
 def _client_authentication_error(
     request: Request, form: FormData, client_id: str, secret_hash: str | None
 ) -> JSONResponse | None:
@@ -1706,13 +1730,8 @@ def _client_authentication_error(
     """
     if secret_hash is None:
         return None
-    presented = form.get("client_secret")
-    if not presented:
-        basic_client_id, basic_secret = _extract_basic_auth(request)
-        # The header must authenticate the client the form names.
-        presented = basic_secret if basic_client_id == client_id else None
-    # A multipart form can hold a file where the secret belongs.
-    if isinstance(presented, str) and secrets.compare_digest(
+    presented = _presented_secret(request, form, client_id)
+    if presented and secrets.compare_digest(
         _sha256(presented).encode(), secret_hash.encode()
     ):
         return None
@@ -1807,7 +1826,9 @@ async def _token_refresh(request: Request, form) -> JSONResponse:
     # The grant carries the secret's hash, because the client registry is in
     # memory and forgets the client on restart.
     secret_hash = (
-        binding.client_secret_hash if binding else _registered_secret_hash(client_id)
+        binding.client_secret_hash
+        if binding
+        else _claim_secret_hash(request, form, client_id)
     )
     if response := _client_authentication_error(request, form, client_id, secret_hash):
         return response

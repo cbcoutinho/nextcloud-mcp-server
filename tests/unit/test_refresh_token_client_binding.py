@@ -560,6 +560,50 @@ async def test_registered_client_authenticates_to_claim_an_unbound_token(
     assert len(idp.calls) == (1 if status == 200 else 0)
 
 
+@pytest.mark.parametrize(
+    ("form", "headers"),
+    [
+        ({"client_id": "dcr", "client_secret": _SECRET}, None),
+        ({}, _basic("dcr", _SECRET)),
+    ],
+    ids=["post", "basic"],
+)
+async def test_secret_sent_with_a_claim_is_required_from_then_on(
+    storage, idp, registry, form, headers
+):
+    """The registry is empty after the upgrade, so the secret cannot be checked."""
+    form = {"grant_type": "refresh_token", "refresh_token": "legacy-rt", **form}
+
+    response = await oauth_routes.oauth_token_endpoint(_request(storage, form, headers))
+
+    assert response.status_code == 200
+    claimed = await storage.get_refresh_token_client(_sha256("rotated-refresh"))
+    assert claimed.client_secret_hash == _sha256(_SECRET)
+
+    response = await _refresh(storage, "rotated-refresh", client_id="dcr")
+    assert response.status_code == 401
+    assert len(idp.calls) == 1
+
+
+async def test_public_client_that_sends_a_secret_claims_as_public(
+    storage, idp, registry
+):
+    """The registry knows it was issued none, so it may stop sending one."""
+    registry.register_proxy_client("dcr", [], client_secret_hash=None)
+    form = {
+        "grant_type": "refresh_token",
+        "refresh_token": "legacy-rt",
+        "client_id": "dcr",
+        "client_secret": "whatever",
+    }
+
+    response = await oauth_routes.oauth_token_endpoint(_request(storage, form))
+
+    assert response.status_code == 200
+    claimed = await storage.get_refresh_token_client(_sha256("rotated-refresh"))
+    assert claimed.client_secret_hash is None
+
+
 @pytest.mark.parametrize(("secret", "status"), [(_SECRET, 200), (None, 401)])
 async def test_code_grant_authenticates_a_confidential_client(
     storage, registry, secret, status
