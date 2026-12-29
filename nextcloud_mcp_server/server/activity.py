@@ -100,8 +100,9 @@ def configure_activity_tools(mcp: MCPServer) -> None:
 
         To find what changed since a previous session, pass ``sort="asc"`` and
         the ``next_since`` you kept, read on while ``has_more`` is true, and keep
-        the last ``next_since`` for next time. To start tracking, read the newest
-        activity with ``sort="desc", limit=1`` and keep its ``activity_id``.
+        the last ``next_since`` for next time. To start tracking, read a page with
+        ``sort="desc"`` and keep the ``activity_id`` of its first activity. Do not
+        use ``limit=1`` for that: the page is empty if that one is not shown.
 
         If ``cursor_reset`` is true the cursor was not recognised and the stream
         restarted from the beginning, and changes may have been missed.
