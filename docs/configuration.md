@@ -607,16 +607,16 @@ search answers 422 `unsupported_by_store`).
 | --- | --- | --- |
 | `LANCE_TABLE_URI` | — (required) | Where the tables live: a local path, a `file://` URI or an `s3://bucket/prefix` URI. Each collection is `<uri>/<collection>.lance`. Any other scheme stops startup. |
 | `LANCE_EXACT_SCAN_MAX_ROWS` | `1000` | When a search's filter allows at most this many rows, the store scans them exactly instead of using the vector index. Provisional: 1000 is to be measured on object storage. |
-| `LANCE_NPROBES` | `200` | Minimum index partitions probed when the vector index is used. |
-| `LANCE_SEARCH_CANDIDATES` | `100` | Candidates the vector index hands to the exact re-rank of an indexed dense search: Lance's `refine_factor` is `max(1, ceil(candidates / limit))`, so results always carry full-vector distances. `0` turns the re-rank off (approximate distances of the compressed index, lower recall). |
+| `LANCE_NPROBES` | `auto` | Minimum index partitions probed when the vector index is used. `auto` is ceil(partitions / 5) of the built index, at least 1 (7 for 32 partitions); the store reads the partition count from the index itself, so an index built elsewhere or with other settings is probed correctly. A positive integer sets it. Provisional, see *Index defaults*. |
+| `LANCE_SEARCH_CANDIDATES` | `40` | Candidates the vector index hands to the exact re-rank of an indexed dense search: Lance's `refine_factor` is `max(1, ceil(candidates / limit))`, so results always carry full-vector distances. `0` turns the re-rank off (approximate distances of the compressed index, lower recall). |
 | `LANCE_WRITE_BATCH_MAX_ROWS` | `1000` | Chunks per `upsert_chunks` call when the processor writes a document. Each call is at least one commit, so a document of N chunks takes ceil(N / 1000) upsert commits. It also caps the rows of a batch the store's writer shares among calls that wait for a running commit. Must be a positive integer. |
 | `LANCE_VECTOR_INDEX_TYPE` | `IVF_PQ` | One of `IVF_FLAT`, `IVF_PQ`, `IVF_SQ`, `IVF_RQ`, `IVF_HNSW_PQ`, `IVF_HNSW_SQ`. |
-| `LANCE_VECTOR_INDEX_PARTITIONS` | `1024` | IVF partitions of the vector index. |
+| `LANCE_VECTOR_INDEX_PARTITIONS` | `auto` | IVF partitions of the vector index. `auto` is resolved from the table's row count when the index is built: the power of two nearest to rows / 3072, at least 16 and at most 4096 (32 for about 100,000 rows, 256 for about a million). A positive integer sets it. For `IVF_PQ` the number of sub-vectors is the largest divisor of the dimension that is at most dimension / 8 (128 for 1024 dimensions). Provisional, see *Index defaults*. |
 | `LANCE_VECTOR_INDEX_NUM_BITS` | `8` | Bits per code, for the PQ and RQ types. |
 | `LANCE_VECTOR_INDEX_SAMPLE_RATE` | `64` | Training sample rate of the vector index. |
-| `LANCE_INDEX_CACHE_SIZE_BYTES` | `268435456` (256 MiB) | Index cache of the store's shared Lance session. Lance's own default is 6 GiB. |
+| `LANCE_INDEX_CACHE_SIZE_BYTES` | `536870912` (512 MiB) | Index cache of the store's shared Lance session. Lance's own default is 6 GiB. After the preload the store logs the cap and the cache's size at INFO, and a WARNING naming this setting when the size reaches 90% of the cap. |
 | `LANCE_METADATA_CACHE_SIZE_BYTES` | `67108864` (64 MiB) | Metadata cache of the shared session. Lance's own default is 1 GiB. |
-| `LANCE_PRELOAD_TIMEOUT_SECONDS` | `120` | At start the API server's store loads the vector index (when one exists) and the full-text indexes into its session cache, in the background: the server already answers requests (with a cold cache), and `/health/ready` answers 503 (`checks.lance_preload: pending`) until the load is done. When the load fails or reaches this limit, the store logs it and becomes ready with a cold cache. The ingest `worker` opens the store at start (its checks still stop it) but does not preload: it only writes. |
+| `LANCE_PRELOAD_TIMEOUT_SECONDS` | `120` | At start the API server's store loads its indexes into its session cache, in the background, in a fixed order: `keyword` (used by every hybrid search), the vector index (when one exists), `excerpt` and `file_path`. Each index is loaded on its own: a failure is logged and the next index is still loaded, and one log line names the loaded and missing indexes. `checks.lance_preload` ends `done` (every index loaded), `partial` (some failed), `failed` (none loaded) or `timed_out`, and each of them is ready. Meanwhile the server already answers requests (with a cold cache), and `/health/ready` answers 503 (`checks.lance_preload: pending`) until the load is done. When the load fails or reaches this limit, the store logs it and becomes ready with a cold cache. The ingest `worker` opens the store at start (its checks still stop it) but does not preload: it only writes. |
 | `LANCE_COMMIT` | `auto` | `auto` or `conditional`; see *Commit method and probe*. `postgres` stops startup: storage without conditional writes is not available yet. |
 
 Used only with an `s3://` table:
@@ -656,14 +656,28 @@ failed clean-up is only logged. An existing table follows the commit method it
 records; a local folder never probes.
 
 **Memory.** The store keeps one Lance session for its lifetime, so the index
-and metadata caches survive between searches. The defaults (256 MiB and
-64 MiB) fit a 1 GiB pod together with the rest of the server. To keep more of a
+and metadata caches survive between searches. The defaults (512 MiB and
+64 MiB) are meant for a 1 GiB pod. Measured for about 100,000 chunks of 1024
+dimensions, the indexes take about 190 MB of real memory (mostly the
+full-text indexes), and the process about 540 MB after the preload and about
+620 MB after 150 searches. The cap is not the real memory: pylance 15 counts
+the PQ codebook (1 MiB for 1024 dimensions) once for every cached partition,
+about 2.5 MB per partition in total, so with the default 32 partitions the
+vector index needs a cap of about 96 MB to stay fully cached. Tables larger
+than about 100,000 chunks were not tested, and a table of about a million
+chunks does not fit a 1 GiB pod. To keep more of a
 large vector index in memory, raise `LANCE_INDEX_CACHE_SIZE_BYTES` together
 with the pod's memory limit, leaving at least about 600 MiB for the rest of
 the process.
 
+**Index defaults.** `LANCE_VECTOR_INDEX_PARTITIONS=auto`, the PQ sub-vector
+rule, `LANCE_NPROBES=auto` and `LANCE_SEARCH_CANDIDATES=40` are provisional,
+until a quantization benchmark decides the final index type and compression.
+For about 100,000 chunks of 1024 dimensions (32 partitions, 7 searched, 40
+candidates) they measured recall@10 of 0.993; larger tables were not tested.
+
 The numeric settings must be positive integers (`LANCE_SEARCH_CANDIDATES` may
-be `0`). `LANCE_*` settings set while `VECTOR_BACKEND=qdrant` are ignored with
+be `0`; `LANCE_NPROBES` and `LANCE_VECTOR_INDEX_PARTITIONS` may be `auto`). `LANCE_*` settings set while `VECTOR_BACKEND=qdrant` are ignored with
 a warning.
 
 Qdrant (the default; no `LANCE_*` setting):

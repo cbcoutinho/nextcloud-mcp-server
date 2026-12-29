@@ -314,13 +314,26 @@ to the nearest whole number with a minimum of 1, and the write never fails.
 Query tokens are built the same way, so a repeated query word counts more.
 
 **Search method.** Before a dense ranking the store counts the rows the
-filter allows. At or below `LANCE_EXACT_SCAN_MAX_ROWS` (default 1000,
+user filter allows (no `IS NOT NULL` on the vector column, which would read
+the whole column; a row without a vector never matches, because the flat KNN
+skips null distances and the index holds no such row). At or below `LANCE_EXACT_SCAN_MAX_ROWS` (default 1000,
 provisional until measured on object storage) it scans exactly; above it, it
 uses the vector index with `prefilter=True` and
-`minimum_nprobes=LANCE_NPROBES` (default 200), or scans when there is no
+`minimum_nprobes=LANCE_NPROBES`, or scans when there is no
 index, because an approximate index can miss rows under a narrow prefilter.
 The vector index is built by `LanceVectorStore.build_vector_index` from the
 `LANCE_VECTOR_INDEX_*` settings (default `IVF_PQ`).
+
+**Index defaults (provisional).** Until a quantization benchmark decides the
+final index type and compression: `LANCE_VECTOR_INDEX_PARTITIONS=auto` is the
+power of two nearest to rows / 3072 at build time, within 16 and 4096 (32 for
+about 100,000 rows, 256 for about a million); PQ uses the largest divisor of
+the dimension at most dimension / 8 as sub-vectors (128 for 1024
+dimensions); `LANCE_NPROBES=auto` is ceil(partitions / 5) of the built index
+(read from the index, not the setting), at least 1; and
+`LANCE_SEARCH_CANDIDATES` is 40. For about 100,000 chunks of 1024 dimensions
+(32 partitions, 7 searched, 40 candidates) recall@10 was 0.993. Larger tables
+were not tested. Explicit positive integers keep working.
 
 **Exact search, hybrid, grouping.** `excerpt` has a positional full-text index
 without stemming or stop-word removal and is matched with `PhraseQuery`;
@@ -392,9 +405,18 @@ under the write lock; the vector index stays a separate build.
 and passes it to every `lance.dataset(...)` open, so index and metadata caches
 survive between calls. Each call still opens the latest committed version, so
 a version written by another process is seen on the next read, and reads take
-no lock. The caches are bounded by `LANCE_INDEX_CACHE_SIZE_BYTES` (256 MiB) and
+no lock. The caches are bounded by `LANCE_INDEX_CACHE_SIZE_BYTES` (512 MiB) and
 `LANCE_METADATA_CACHE_SIZE_BYTES` (64 MiB), well below pylance's 6 GiB and
-1 GiB, to fit a 1 GiB pod. An index larger than the index cache is evicted in
+1 GiB, for a 1 GiB pod. 512 MiB keeps every vector partition and the
+full-text indexes of about 100,000 chunks. The cap is Lance's count, not the
+real memory: pylance 15 adds the PQ codebook (1 MiB for 1024 dimensions) to
+every cached partition, about 2.5 MB per partition in total. Measured for
+about 100,000 chunks of 1024 dimensions, the indexes take about 190 MB of real
+memory and the process about 540 MB after the preload and about 620 MB after
+150 searches. Tables above about 100,000 chunks were not tested; a table of
+about a million chunks does not fit a 1 GiB pod. After the preload the store
+logs the cap and `session.index_cache_size_bytes()` at INFO, and a WARNING
+naming `LANCE_INDEX_CACHE_SIZE_BYTES` at 90% of the cap. An index larger than the index cache is evicted in
 part and read again from storage; per `prewarm_index`'s docstring, preloading
 such an index only wastes I/O. The request counts of a search on a reused
 session against a fresh open are measured by `test_lance_s3.py`, a unit test
@@ -404,7 +426,7 @@ with `io_stats_snapshot()`: on a 50-row table without a vector index, a
 open. The same test runs the real probe, creates and writes the table, and
 reopens it from a second store under `auto` (no probe, recorded method).
 
-**Candidates.** `LANCE_SEARCH_CANDIDATES` (default 100) controls
+**Candidates.** `LANCE_SEARCH_CANDIDATES` (default 40) controls
 `refine_factor` of pylance 15.0.0's `nearest` on an indexed search: the index
 returns `refine_factor * k` candidates, with `refine_factor =
 max(1, ceil(candidates / k))`, that are re-ranked with full vectors. So a
@@ -417,9 +439,14 @@ re-rank, an earlier IVF_PQ benchmark lost recall (recall@10 fell from 1.0 at
 **`last_vector_query`** is removed: tests read the `nearest` argument by
 patching the scan call.
 
-**Preload.** After `ensure_ready`, store creation calls `prewarm_index` on
-the dense vector index when one exists and on the full-text indexes
-(`excerpt` with positions, `keyword`, `file_path`). `prewarm_index` blocks and
+**Preload.** After `ensure_ready`, store creation calls `prewarm_index` in a
+fixed order, whatever order `describe_indices()` gives: `keyword` (every
+hybrid search uses it), the dense vector index when one exists, `excerpt`
+(with positions) and `file_path`. Each call has its own `try`: a failure is
+logged at WARNING with the column, kind, error class and first line, and the
+next index is still loaded; one line names the loaded and missing indexes.
+The scalar `BTREE` indexes of filter columns are not preloaded and load pages
+on first use. `prewarm_index` blocks and
 cannot be cancelled, so it runs in its own thread and the wait is bounded by
 `LANCE_PRELOAD_TIMEOUT_SECONDS` (120): on the limit or an error the store logs
 it and becomes usable with a cold cache; a late end or error is only logged.
@@ -431,7 +458,9 @@ the store, so its errors stop startup, then starts the preload and goes on,
 so the server answers `/health/live` and requests (with a cold cache) while
 it runs. `/health/ready` reads the store's in-memory `preload_state` (no store
 call) and answers 503 with `checks.lance_preload = "pending"` until the
-preload is `done`, `failed` or `timed_out`; Qdrant readiness is unchanged.
+preload ends: `done` (every index loaded), `partial` (some loaded, some
+not), `failed` (none loaded) or `timed_out`, each of them ready; Qdrant
+readiness is unchanged.
 
 **Metrics** (`observability/metrics.py`, no tenant, user, collection or
 document labels): `mcp_vector_store_commits_total{store, result}` per Lance
