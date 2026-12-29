@@ -1019,7 +1019,7 @@ class LanceVectorStore:
     ) -> None:
         """Id-selected updates are grouped by their set of changed fields
         (one ``merge_insert`` each, matched rows only); filter-selected ones
-        are one ``update(where=...)`` each.
+        form groups (``_joins``, ``_update_filters``).
 
         Order rule: the result equals applying the updates one by one, so a
         later update of a row always wins. An id-selected update joins the
@@ -1039,8 +1039,12 @@ class LanceVectorStore:
         for owner, update in updates:
             _check_changes(update.changes)
             if update.ids is None:
-                steps.append(("filter", update))
-                owners.append({id(owner)})
+                if steps and steps[-1][0] == "filters" and _joins(steps[-1][1], update):
+                    steps[-1][1].append(update)
+                    owners[-1].add(id(owner))
+                else:
+                    steps.append(("filters", [update]))
+                    owners.append({id(owner)})
                 continue
             fieldset = frozenset(update.changes)
             ids = [encode_id(i) for i in update.ids]
@@ -1055,7 +1059,7 @@ class LanceVectorStore:
             for row_id in ids:
                 target[row_id] = dict(update.changes)
         for step, who in zip(steps, owners, strict=True):
-            fn = self._update_where if step[0] == "filter" else self._update_ids
+            fn = self._update_filters if step[0] == "filters" else self._update_ids
             self._read_derived(commit, len(who), fn, *step[1:])
 
     def _read_derived(
@@ -1148,6 +1152,57 @@ class LanceVectorStore:
             # ``payload`` comes from a read: never replayed (_read_derived).
             builder = builder.conflict_retries(0)
         builder.execute(table)
+
+    def _update_filters(
+        self, ds: lance.LanceDataset, updates: list[PayloadUpdate]
+    ) -> None:
+        """One group of filter-selected updates (``_joins``): one scan of
+        the rows any filter matches, the updates applied in order per row in
+        memory, and one matched-only ``merge_insert``. No filter of the group
+        reads a field the group changes, so each filter's matches at the read
+        version are its matches when its turn comes."""
+        if len(updates) == 1 and not self._split(updates[0].changes)[1]:
+            # A single typed-only update stays one update(where=...).
+            self._update_where(ds, updates[0])
+            return
+        matches: list[set[str]] = []
+        for update in updates:
+            assert update.filter is not None
+            where = self._sql(update.filter, ds)
+            table = ds.to_table(columns=["id"], filter=where)
+            matches.append(set(table.column("id").to_pylist()))
+        selected = set().union(*matches)
+        if not selected:
+            return
+        changed = {k for u in updates for k in u.changes}
+        typed_keys = sorted(k for k in changed if k in TYPED_FIELDS)
+        loose = any(k not in TYPED_FIELDS for k in changed)
+        columns = ["id", *typed_keys] + (["payload"] if loose else [])
+        where = "id IN (" + ", ".join(_quote(i) for i in sorted(selected)) + ")"
+        rows = ds.to_table(columns=columns, filter=where).to_pylist()
+        for row in rows:
+            payload = json.loads(row["payload"] or "{}") if loose else {}
+            for update, matched in zip(updates, matches, strict=True):
+                if row["id"] not in matched:
+                    continue
+                for key, value in update.changes.items():
+                    if key in TYPED_FIELDS:
+                        row[key] = _typed_value(key, value)
+                    else:
+                        payload[key] = value
+            if loose:
+                row["payload"] = _json(payload)
+        if not rows:
+            return
+        schema = pa.schema([ds.schema.field(c) for c in columns])
+        table = pa.Table.from_pylist(rows, schema=schema)
+        # Rows and values come from a read: never replayed (_read_derived).
+        (
+            ds.merge_insert("id")
+            .when_matched_update_all()
+            .conflict_retries(0)
+            .execute(table)
+        )
 
     def _update_where(self, ds: lance.LanceDataset, update: PayloadUpdate) -> None:
         typed, loose = self._split(update.changes)
@@ -1555,13 +1610,43 @@ def _joinable_group(
     """The latest group of ``fieldset`` an update of ``ids`` may join without
     moving ahead of a step that could touch the same rows, else None."""
     for step in reversed(steps):
-        if step[0] == "filter":
+        if step[0] == "filters":
             return None
         if step[1] == fieldset:
             return step[2]
         if ids & step[2].keys():
             return None
     return None
+
+
+def filter_fields(node: Filter) -> frozenset[str]:
+    """The fields a filter reads: the ``field`` of each of its nodes,
+    through ``And``, ``Or`` and ``Not``."""
+    if isinstance(node, And | Or):
+        return frozenset().union(*(filter_fields(c) for c in node.children))
+    if isinstance(node, Not):
+        return filter_fields(node.child)
+    return frozenset({node.field})  # type: ignore[union-attr]
+
+
+def _joins(group: list[PayloadUpdate], update: PayloadUpdate) -> bool:
+    """Whether a filter-selected ``update`` may join ``group``: its filter
+    reads no field the group changes, it changes no field a filter of the
+    group reads, and its own filter reads no field it changes (such an
+    update is alone in its group). Then a repeated pass over the group's
+    rows gives the same rows as one pass."""
+    assert update.filter is not None
+    reads = filter_fields(update.filter)
+    changes = set(update.changes)
+    if reads & changes:
+        return False
+    if any(filter_fields(u.filter) & set(u.changes) for u in group if u.filter):
+        return False
+    group_changes = {k for u in group for k in u.changes}
+    group_reads = frozenset().union(
+        *(filter_fields(u.filter) for u in group if u.filter is not None)
+    )
+    return not (reads & group_changes) and not (changes & group_reads)
 
 
 def _without_meta(schema: pa.Schema) -> pa.Schema:

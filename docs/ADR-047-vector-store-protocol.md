@@ -236,8 +236,27 @@ follow. A group of upserts is one `merge_insert`, a group of deletes one
 documents never need a commit per operation. Indexing alternates each
 document's placeholder delete with its upsert, so documents indexed at the
 same time share two commits: all the deletes, then all the upserts. Payload
-updates keep their grouping inside the writer for now (below): one commit per
-id-selected group of one field set and one per filter-selected update.
+updates commit once per id-selected group of one field set and once per group
+of filter-selected updates.
+
+**Filter-selected updates in groups.** Adjacent filter-selected updates, in
+the order the writer applies them, form a group. The fields a filter reads
+are the `field`s of all its nodes, through `And`, `Or` and `Not`. An update
+starts a new group when its filter reads a field an earlier update of the
+group changes, or when it changes a field a filter of the group reads; an
+update that changes a field its own filter reads is alone in its group. A
+group computes each filter's matching ids at one read version, reads `id`,
+`payload` and the typed columns the group changes for those rows in one
+scan, applies the updates in order per row in memory (a row gets an update
+only when it matches that update's filter), and writes them with one
+matched-only `merge_insert("id")`. The boundaries make one group equal to
+applying its updates one by one. Example, with invented values: update 1
+sets `colour` to `blue` where `colour` is `red`, update 2 sets `colour` to
+`red` where `colour` is `green`. Applied one by one, a `green` row ends
+`red`; a pass that matched both filters at once and was repeated would turn
+it `blue`, so the two updates go in different groups. A single typed-only
+update stays one `update(where=...)`. An id-selected update never joins a
+group across a filter group.
 
 **Acknowledgement.** A caller returns only after every commit that holds its
 operation has succeeded. A failed commit raises its error to every caller of

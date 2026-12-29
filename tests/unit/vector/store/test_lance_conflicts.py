@@ -15,15 +15,20 @@ from prometheus_client import REGISTRY
 
 from nextcloud_mcp_server.observability import metrics
 from nextcloud_mcp_server.vector.store import (
+    And,
     ChunkRecord,
     Eq,
+    Not,
+    Or,
     PayloadUpdate,
     SparseVector,
 )
 from nextcloud_mcp_server.vector.store.lance import Bm25Params, LanceVectorStore
 from nextcloud_mcp_server.vector.store.lance.store import (
     CommitConflictError,
+    _joins,
     encode_id,
+    filter_fields,
     is_commit_conflict,
 )
 
@@ -154,3 +159,81 @@ def test_conflict_errors_are_told_apart():
     assert not is_commit_conflict(CommitConflictError("no", retryable=False))
     assert not is_commit_conflict(OSError("disk full"))
     assert not is_commit_conflict(ValueError("Too many concurrent writers"))
+
+
+# --- filter-selected updates in groups -------------------------------------
+
+
+def _group_sizes(updates: list[PayloadUpdate]) -> list[int]:
+    sizes: list[list[PayloadUpdate]] = []
+    for update in updates:
+        if sizes and _joins(sizes[-1], update):
+            sizes[-1].append(update)
+        else:
+            sizes.append([update])
+    return [len(g) for g in sizes]
+
+
+def test_group_boundaries_follow_the_fields_filters_read():
+    on_doc = PayloadUpdate(changes={"mine": 1}, filter=Eq("doc_id", "d1"))
+    # Its filter reads ``user_id``, which the group already changes.
+    sets_user = PayloadUpdate(changes={"user_id": "bob"}, filter=Eq("doc_id", "d2"))
+    reads_user = PayloadUpdate(
+        changes={"mine": 2},
+        filter=And((Eq("doc_id", "d3"), Not(Eq("user_id", "bob")))),
+    )
+    assert _group_sizes([on_doc, sets_user]) == [2]
+    assert _group_sizes([on_doc, sets_user, reads_user]) == [2, 1]
+    # It changes ``doc_id``, which a filter of the group reads (in an Or).
+    in_or = PayloadUpdate(
+        changes={"mine": 3}, filter=Or((Eq("doc_id", "d4"), Eq("doc_type", "note")))
+    )
+    sets_type = PayloadUpdate(changes={"doc_type": "file"}, filter=Eq("user_id", "x"))
+    assert _group_sizes([in_or, sets_type]) == [1, 1]
+    # It changes a field its own filter reads: alone in its group.
+    own = PayloadUpdate(changes={"doc_type": "b"}, filter=Eq("doc_type", "a"))
+    assert _group_sizes([on_doc, own, on_doc]) == [1, 1, 1]
+    assert filter_fields(reads_user.filter) == {"doc_id", "user_id"}
+
+
+async def test_many_filter_updates_share_few_commits(tmp_path):
+    s = LanceVectorStore(
+        str(tmp_path),
+        "chunks",
+        dense_dimension=DIM,
+        image_dimension=DIM,
+        bm25_params=PARAMS,
+    )
+    await s.ensure_ready()
+    await s.upsert_chunks([_chunk(i, f"doc-{i}") for i in range(1, 257)])
+    commits: list[str] = []
+    s._before_commit = lambda kind, n: commits.append(kind)  # type: ignore[method-assign]
+    await s.update_payloads(
+        [
+            PayloadUpdate(
+                changes={"mine": i, "etag": f"e{i}"}, filter=Eq("doc_id", f"doc-{i}")
+            )
+            for i in range(1, 257)
+        ]
+    )
+    assert len(commits) <= 4
+    chunks = await s.get_chunks(list(range(1, 257)))
+    assert {c.id: (c.payload["mine"], c.payload["etag"]) for c in chunks} == {
+        i: (i, f"e{i}") for i in range(1, 257)
+    }
+
+
+async def test_a_filter_on_a_changed_field_is_applied_in_its_own_pass(store):
+    # Typed field ``doc_type``, invented values: update 1 sets a -> b, update 2 c -> a.
+    await store.update_payloads([PayloadUpdate(changes={"doc_type": "c"}, ids=(1,))])
+    other = OtherWriter(store)
+    updates = [
+        PayloadUpdate(changes={"doc_type": "b", "seen": 1}, filter=Eq("doc_type", "a")),
+        PayloadUpdate(changes={"doc_type": "a", "seen": 2}, filter=Eq("doc_type", "c")),
+    ]
+    assert _group_sizes(updates) == [1, 1]
+    await store.update_payloads(updates)
+    assert other.writes == 1
+    payload = await _payload(store, 1)
+    assert payload["doc_type"] == "a" and payload["seen"] == 2
+    assert payload["other_1"] == 1
