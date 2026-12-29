@@ -1,0 +1,1029 @@
+"""The Lance implementation of ``VectorStore`` on a local folder (ADR-047).
+
+One table per collection at ``<LANCE_TABLE_URI>/<collection>.lance``. Every
+store call commits at once (no batching across calls); ``update_payloads``
+commits once per distinct set of changed fields among its id-selected
+updates, plus once per filter-selected update.
+
+Columns: ``id`` (an encoded string that keeps int and string ids apart and
+in Qdrant's order), ``dense`` (nullable fixed-size), ``sparse_indices`` /
+``sparse_values``, ``image`` (nullable, when the image model is confirmed),
+one column per field in :data:`TYPED_FIELDS`, ``excerpt``, ``file_path``,
+``keyword`` (see :mod:`.keyword`) and ``payload`` (the remaining keys as
+canonical JSON). Typed scalar fields hold the JSON text of their value, so
+ints, strings and bools round-trip with their type; list fields hold a list
+of JSON texts.
+
+The collection metadata lives in the table's schema metadata rather than in
+a marker row, so no marker ever appears in a read, a count or a search.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from collections.abc import Sequence
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import lance
+import pyarrow as pa
+from lance.query import FullTextOperator, MatchQuery, PhraseQuery
+
+from nextcloud_mcp_server.vector.store.lance.keyword import (
+    Bm25Params,
+    keyword_tokens,
+)
+from nextcloud_mcp_server.vector.store.types import (
+    And,
+    AnyOf,
+    Capabilities,
+    ChunkId,
+    ChunkPage,
+    ChunkRecord,
+    Eq,
+    Filter,
+    Fusion,
+    Grouping,
+    IsEmpty,
+    KeywordRanking,
+    Not,
+    Or,
+    PayloadUpdate,
+    Phrase,
+    Range,
+    ReadAfterWrite,
+    SearchHit,
+    SearchRequest,
+    SearchResult,
+    SparseVector,
+    StoreStats,
+    TextMatch,
+    UnsupportedByStore,
+)
+
+logger = logging.getLogger(__name__)
+
+# The commit method recorded in every table's schema metadata at creation.
+# Writes to a table that records no method, or another one, are refused.
+COMMIT_METHOD_KEY = "nextcloud_mcp.commit_method"
+COMMIT_METHOD_CONDITIONAL = "conditional"
+COMMIT_METHOD = (COMMIT_METHOD_KEY, COMMIT_METHOD_CONDITIONAL)
+
+_METADATA_KEY = "nextcloud_mcp.collection_metadata"
+
+# Filtered payload fields with a typed column (JSON text of the value).
+LIST_FIELDS: tuple[str, ...] = ("acl_principals", "folder_ancestors")
+SCALAR_FIELDS: tuple[str, ...] = (
+    "doc_id",
+    "user_id",
+    "owner_id",
+    "doc_type",
+    "vector_kind",
+    "image_skipped_reason",
+    "image_only",
+    "image_pending",
+    "is_placeholder",
+    "dead_letter",
+    "chunk_index",
+    "chunk_start_offset",
+    "chunk_end_offset",
+    "modified_at",
+    "etag",
+    "index_mode",
+    # The payload backfill filters on IsEmpty(key) for its default keys.
+    "processor_version",
+    "pipeline_tier",
+    "embedding_identity",
+)
+# Plain-text columns with a full-text index.
+TEXT_FIELDS: tuple[str, ...] = ("excerpt", "file_path")
+TYPED_FIELDS: tuple[str, ...] = SCALAR_FIELDS + LIST_FIELDS + TEXT_FIELDS
+"""Every payload field a filter may name on Lance (Q-4 A)."""
+
+VECTOR_INDEX_TYPES = (
+    "IVF_FLAT",
+    "IVF_PQ",
+    "IVF_SQ",
+    "IVF_RQ",
+    "IVF_HNSW_PQ",
+    "IVF_HNSW_SQ",
+)
+
+LANCE_CAPABILITIES = Capabilities(
+    keyword_ranking=KeywordRanking.FULL_TEXT,
+    fusions=frozenset({Fusion.RRF}),
+    image_vectors=True,
+    grouping=Grouping.CLIENT,
+    read_after_write=ReadAfterWrite.AFTER_REFRESH,
+    image_search=False,
+)
+
+_RESERVED = {"id", "dense", "sparse_indices", "sparse_values", "image", "keyword"}
+
+
+class CommitMethodMismatch(RuntimeError):
+    """The table does not record the commit method this store writes with."""
+
+
+# --- ids ----------------------------------------------------------------------
+
+
+def encode_id(value: ChunkId) -> str:
+    """Ints sort numerically and before strings, as on Qdrant."""
+    if isinstance(value, bool):
+        raise TypeError("A chunk id cannot be a bool")
+    if isinstance(value, int):
+        return f"i:{value:020d}"
+    return f"s:{value}"
+
+
+def decode_id(value: str) -> ChunkId:
+    return int(value[2:]) if value.startswith("i:") else value[2:]
+
+
+# --- SQL ----------------------------------------------------------------------
+
+
+def _quote(text: str) -> str:
+    return "'" + text.replace("'", "''") + "'"
+
+
+def _json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _literal(field: str, value: Any) -> str:
+    """The SQL literal a typed column holds for ``value``."""
+    if field in TEXT_FIELDS:
+        return "NULL" if value is None else _quote(str(value))
+    if field in LIST_FIELDS:
+        if value is None:
+            return "NULL"
+        items = ", ".join(_quote(_json(v)) for v in value)
+        return f"arrow_cast(make_array({items}), 'List(Utf8)')"
+    return "NULL" if value is None else _quote(_json(value))
+
+
+def _column(field: str) -> str:
+    if field not in TYPED_FIELDS:
+        raise UnsupportedByStore(f"filter on field {field!r}", "lance")
+    return f"`{field}`"
+
+
+def _bound(field: str, value: float | datetime) -> tuple[str, str]:
+    """The two sides of a range comparison: datetimes compare as ISO text."""
+    if isinstance(value, datetime):
+        return _column(field), _quote(_json(value.isoformat()))
+    return f"TRY_CAST({_column(field)} AS DOUBLE)", repr(float(value))
+
+
+# --- arrow --------------------------------------------------------------------
+
+
+def _schema(dense_dimension: int, image_dimension: int | None) -> pa.Schema:
+    fields = [
+        pa.field("id", pa.utf8(), nullable=False),
+        pa.field("dense", pa.list_(pa.float32(), dense_dimension), nullable=True),
+        pa.field("sparse_indices", pa.list_(pa.uint32()), nullable=True),
+        pa.field("sparse_values", pa.list_(pa.float32()), nullable=True),
+    ]
+    if image_dimension is not None:
+        fields.append(
+            pa.field("image", pa.list_(pa.float32(), image_dimension), nullable=True)
+        )
+    fields += [pa.field(f, pa.utf8()) for f in SCALAR_FIELDS]
+    fields += [pa.field(f, pa.list_(pa.utf8())) for f in LIST_FIELDS]
+    fields += [pa.field(f, pa.utf8()) for f in TEXT_FIELDS]
+    fields += [pa.field("keyword", pa.utf8()), pa.field("payload", pa.utf8())]
+    return pa.schema(fields, metadata={COMMIT_METHOD_KEY: COMMIT_METHOD_CONDITIONAL})
+
+
+def _typed_value(field: str, value: Any) -> Any:
+    if value is None:
+        return None
+    if field in TEXT_FIELDS:
+        return str(value)
+    if field in LIST_FIELDS:
+        return [_json(v) for v in value]
+    return _json(value)
+
+
+def _untyped_value(field: str, value: Any) -> Any:
+    if field in TEXT_FIELDS:
+        return value
+    if field in LIST_FIELDS:
+        return [json.loads(v) for v in value]
+    return json.loads(value)
+
+
+class LanceVectorStore:
+    """``VectorStore`` over one Lance table in a local folder."""
+
+    name = "lance"
+    capabilities = LANCE_CAPABILITIES
+
+    def __init__(
+        self,
+        table_uri: str,
+        collection: str,
+        *,
+        bm25_params: Bm25Params | None,
+        dense_dimension: int | None = None,
+        image_dimension: int | None = None,
+        exact_scan_max_rows: int = 1000,
+        nprobes: int = 200,
+        vector_index_type: str = "IVF_PQ",
+        vector_index_partitions: int = 1024,
+        vector_index_num_bits: int = 8,
+        vector_index_sample_rate: int = 64,
+    ) -> None:
+        base = table_uri.removeprefix("file://")
+        self.uri = str(Path(base) / f"{collection}.lance")
+        self.collection = collection
+        self.bm25_params = bm25_params
+        self.dense_dimension = dense_dimension
+        self.image_dimension = image_dimension
+        self.exact_scan_max_rows = exact_scan_max_rows
+        self.nprobes = nprobes
+        self.vector_index_type = vector_index_type
+        self.vector_index_partitions = vector_index_partitions
+        self.vector_index_num_bits = vector_index_num_bits
+        self.vector_index_sample_rate = vector_index_sample_rate
+        self._lock = asyncio.Lock()
+        self._write_checked = False
+        self.last_vector_query: dict[str, Any] | None = None
+
+    # --- helpers ---------------------------------------------------------
+
+    def _params(self) -> Bm25Params:
+        if self.bm25_params is None:
+            raise RuntimeError(
+                "The Lance store needs the BM25 encoder's k, b and avg_len, "
+                "and they cannot be read"
+            )
+        return self.bm25_params
+
+    def _ds(self) -> lance.LanceDataset:
+        # Opened per call: every read and search sees the latest version.
+        return lance.dataset(self.uri)
+
+    async def _run(self, fn, *args):
+        async with self._lock:
+            return await asyncio.to_thread(fn, *args)
+
+    def _check_writable(self, ds: lance.LanceDataset) -> None:
+        if self._write_checked:
+            return
+        recorded = (ds.schema.metadata or {}).get(COMMIT_METHOD_KEY.encode())
+        value = recorded.decode() if recorded is not None else None
+        if value != COMMIT_METHOD_CONDITIONAL:
+            shown = "no commit method" if value is None else f"{value!r}"
+            raise CommitMethodMismatch(
+                f"Lance table {self.collection!r} records {shown} under "
+                f"{COMMIT_METHOD_KEY!r}; this store writes only to tables that "
+                f"record {COMMIT_METHOD_CONDITIONAL!r}. Writes are refused"
+            )
+        self._write_checked = True
+
+    def _writable(self) -> lance.LanceDataset:
+        ds = self._ds()
+        self._check_writable(ds)
+        return ds
+
+    def _columns(self, ds: lance.LanceDataset) -> set[str]:
+        return set(ds.schema.names)
+
+    # --- filters ---------------------------------------------------------
+
+    def _sql(self, node: Filter, ds: lance.LanceDataset) -> str:
+        match node:
+            case Eq(field=key, value=value):
+                return self._eq(key, (value,))
+            case AnyOf(field=key, values=values):
+                return self._eq(key, tuple(values)) if values else "FALSE"
+            case Range():
+                parts = []
+                for op, bound in (
+                    (">", node.gt),
+                    (">=", node.gte),
+                    ("<", node.lt),
+                    ("<=", node.lte),
+                ):
+                    if bound is not None:
+                        lhs, rhs = _bound(node.field, bound)
+                        parts.append(f"{lhs} {op} {rhs}")
+                return "(" + " AND ".join(parts or ["TRUE"]) + ")"
+            case TextMatch(field=key, text=text):
+                return self._fts_ids(
+                    ds,
+                    MatchQuery(text, _text_column(key), operator=FullTextOperator.AND),
+                )
+            case Phrase(field=key, text=text):
+                return self._fts_ids(ds, PhraseQuery(text, _text_column(key)))
+            case IsEmpty(field=key):
+                column = _column(key)
+                if key in LIST_FIELDS:
+                    return f"({column} IS NULL OR array_length({column}) = 0)"
+                if key in TEXT_FIELDS:
+                    return f"({column} IS NULL)"
+                return f"({column} IS NULL OR {column} = 'null')"
+            case And(children=children):
+                return "(" + " AND ".join(self._sql(c, ds) for c in children) + ")"
+            case Or(children=children):
+                return "(" + " OR ".join(self._sql(c, ds) for c in children) + ")"
+            case Not(child=child):
+                # Null-safe: rows missing the tested fields stay in (ADR-047 §2).
+                nulls = " OR ".join(
+                    f"{_column(f)} IS NULL" for f in sorted(_fields_of(child))
+                )
+                inner = self._sql(child, ds)
+                guard = f"{nulls} OR " if nulls else ""
+                return f"({guard}NOT COALESCE({inner}, FALSE))"
+        raise TypeError(f"Unknown filter node: {node!r}")
+
+    def _eq(self, key: str, values: tuple[Any, ...]) -> str:
+        column = _column(key)
+        if key in LIST_FIELDS:
+            return (
+                "("
+                + " OR ".join(
+                    f"array_has({column}, {_quote(_json(v))})" for v in values
+                )
+                + ")"
+            )
+        literals = ", ".join(
+            _quote(str(v)) if key in TEXT_FIELDS else _quote(_json(v)) for v in values
+        )
+        return f"{column} IN ({literals})"
+
+    def _fts_ids(self, ds: lance.LanceDataset, query: Any) -> str:
+        rows = ds.to_table(columns=["id"], full_text_query=query).column("id")
+        ids = rows.to_pylist()
+        if not ids:
+            return "FALSE"
+        return "id IN (" + ", ".join(_quote(i) for i in ids) + ")"
+
+    def _where(self, node: Filter | None, ds: lance.LanceDataset) -> str | None:
+        return None if node is None else self._sql(node, ds)
+
+    # --- records ---------------------------------------------------------
+
+    def _row(self, chunk: ChunkRecord, columns: set[str]) -> dict[str, Any]:
+        payload = dict(chunk.payload)
+        row: dict[str, Any] = {
+            "id": encode_id(chunk.id),
+            "dense": list(chunk.dense) if chunk.dense is not None else None,
+            "sparse_indices": list(chunk.sparse.indices) if chunk.sparse else None,
+            "sparse_values": list(chunk.sparse.values) if chunk.sparse else None,
+            "keyword": keyword_tokens(chunk.sparse, self._params()),
+        }
+        if "image" in columns:
+            row["image"] = list(chunk.image) if chunk.image is not None else None
+        elif chunk.image is not None:
+            raise ValueError(
+                f"Lance table {self.collection!r} has no image column; "
+                "the image model is not confirmed for it"
+            )
+        for field in TYPED_FIELDS:
+            row[field] = _typed_value(field, payload.pop(field, None))
+        row["payload"] = _json(payload)
+        return row
+
+    def _record(
+        self, row: dict[str, Any], *, with_vectors: bool, fields: Sequence[str] | None
+    ) -> ChunkRecord:
+        payload = json.loads(row["payload"]) if row.get("payload") else {}
+        for field in TYPED_FIELDS:
+            value = row.get(field)
+            if value is not None:
+                payload[field] = _untyped_value(field, value)
+        if fields is not None:
+            payload = {k: payload[k] for k in fields if k in payload}
+        sparse = None
+        dense = image = None
+        if with_vectors:
+            if row.get("sparse_indices") is not None:
+                sparse = SparseVector(
+                    tuple(row["sparse_indices"]), tuple(row["sparse_values"])
+                )
+            if row.get("dense") is not None:
+                dense = tuple(row["dense"])
+            if row.get("image") is not None:
+                image = tuple(row["image"])
+        return ChunkRecord(
+            id=decode_id(row["id"]),
+            payload=payload,
+            dense=dense,
+            sparse=sparse,
+            image=image,
+        )
+
+    def _read_columns(
+        self,
+        ds: lance.LanceDataset,
+        *,
+        with_vectors: bool,
+        fields: Sequence[str] | None,
+    ) -> list[str]:
+        names = self._columns(ds)
+        cols = ["id"]
+        if fields is None:
+            cols += [*TYPED_FIELDS, "payload"]
+        else:
+            cols += [f for f in fields if f in TYPED_FIELDS]
+            if any(f not in TYPED_FIELDS for f in fields):
+                cols.append("payload")
+        if with_vectors:
+            cols += [
+                c
+                for c in ("dense", "sparse_indices", "sparse_values", "image")
+                if c in names
+            ]
+        return cols
+
+    # --- lifecycle -------------------------------------------------------
+
+    async def ensure_ready(self) -> None:
+        self._params()
+        await self._run(self._ensure_ready)
+
+    def _ensure_ready(self) -> None:
+        try:
+            ds = self._ds()
+        except (FileNotFoundError, ValueError):
+            ds = None
+        if ds is not None:
+            if self.image_dimension is not None and "image" not in ds.schema.names:
+                self._check_writable(ds)
+                ds.add_columns(
+                    pa.schema(
+                        [
+                            pa.field(
+                                "image",
+                                pa.list_(pa.float32(), self.image_dimension),
+                                nullable=True,
+                            )
+                        ]
+                    )
+                )
+            return
+        if self.dense_dimension is None:
+            raise ValueError(
+                f"Lance table {self.collection!r} does not exist and no dense "
+                "dimension was given to create it"
+            )
+        schema = _schema(self.dense_dimension, self.image_dimension)
+        # The commit method is in the schema metadata of the creation commit.
+        ds = lance.write_dataset(schema.empty_table(), self.uri, schema=schema)
+        for field in SCALAR_FIELDS:
+            ds.create_scalar_index(field, "BTREE")
+        for field in LIST_FIELDS:
+            ds.create_scalar_index(field, "LABEL_LIST")
+        ds.create_scalar_index("id", "BTREE")
+        ds.create_scalar_index(
+            "excerpt",
+            "INVERTED",
+            base_tokenizer="simple",
+            with_position=True,
+            stem=False,
+            remove_stop_words=False,
+            lower_case=True,
+        )
+        ds.create_scalar_index(
+            "file_path",
+            "INVERTED",
+            base_tokenizer="simple",
+            with_position=False,
+            stem=False,
+            remove_stop_words=False,
+            lower_case=True,
+        )
+        ds.create_scalar_index(
+            "keyword",
+            "INVERTED",
+            base_tokenizer="whitespace",
+            with_position=False,
+            stem=False,
+            remove_stop_words=False,
+            lower_case=False,
+        )
+
+    def build_vector_index(self) -> None:
+        """Build the dense vector index from the LANCE_VECTOR_INDEX_* settings."""
+        ds = self._writable()
+        kwargs: dict[str, Any] = {
+            "num_partitions": self.vector_index_partitions,
+            "metric": "cosine",
+            "replace": True,
+        }
+        if self.vector_index_type.endswith(("PQ", "RQ")):
+            kwargs["num_bits"] = self.vector_index_num_bits
+        if self.vector_index_type.endswith("PQ") and self.dense_dimension:
+            kwargs["num_sub_vectors"] = max(
+                d
+                for d in range(1, self.dense_dimension + 1)
+                if self.dense_dimension % d == 0 and d <= 16
+            )
+        kwargs["sample_rate"] = self.vector_index_sample_rate
+        ds.create_index("dense", self.vector_index_type, **kwargs)
+
+    # --- writes ----------------------------------------------------------
+
+    async def upsert_chunks(self, chunks: Sequence[ChunkRecord]) -> None:
+        if chunks:
+            await self._run(self._upsert, list(chunks))
+
+    def _upsert(self, chunks: list[ChunkRecord]) -> None:
+        ds = self._writable()
+        columns = self._columns(ds)
+        # The last record of an id in one call wins.
+        rows = {encode_id(c.id): self._row(c, columns) for c in chunks}
+        schema = ds.schema
+        table = pa.Table.from_pylist(list(rows.values()), schema=_without_meta(schema))
+        (
+            ds.merge_insert("id")
+            .when_matched_update_all()
+            .when_not_matched_insert_all()
+            .execute(table)
+        )
+
+    async def delete_documents(self, doc_ids: Sequence[Any]) -> None:
+        if doc_ids:
+            await self.delete_where(AnyOf("doc_id", tuple(doc_ids)))
+
+    async def delete_where(self, filter: Filter) -> None:
+        await self._run(self._delete, filter, None)
+
+    async def delete_chunks(self, ids: Sequence[ChunkId]) -> None:
+        if ids:
+            await self._run(self._delete, None, list(ids))
+
+    def _delete(self, filter: Filter | None, ids: list[ChunkId] | None) -> None:
+        ds = self._writable()
+        if ids is not None:
+            predicate = "id IN (" + ", ".join(_quote(encode_id(i)) for i in ids) + ")"
+        else:
+            predicate = self._sql(filter, ds)  # type: ignore[arg-type]
+        # Idempotent: a repeat matches nothing and removes nothing more.
+        ds.delete(predicate)
+
+    async def update_payloads(self, updates: Sequence[PayloadUpdate]) -> None:
+        if updates:
+            await self._run(self._update_payloads, list(updates))
+
+    def _update_payloads(self, updates: list[PayloadUpdate]) -> None:
+        """Id-selected updates are grouped by their set of changed fields
+        (one ``merge_insert`` each, matched rows only); filter-selected ones
+        are one ``update(where=...)`` each.
+
+        Order rule: an id-selected update joins the group of its field set;
+        groups and filter updates run in the order of their first update.
+        Within a group, a later update of the same row wins.
+        """
+        ds = self._writable()
+        steps: list[tuple[str, Any]] = []
+        groups: dict[frozenset[str], dict[str, dict[str, Any]]] = {}
+        for update in updates:
+            for key in update.changes:
+                if key in _RESERVED or key == "payload":
+                    raise ValueError(f"{key!r} is not a payload field")
+            if update.ids is None:
+                steps.append(("filter", update))
+                continue
+            fieldset = frozenset(update.changes)
+            if fieldset not in groups:
+                groups[fieldset] = {}
+                steps.append(("ids", fieldset))
+            for chunk_id in update.ids:
+                groups[fieldset][encode_id(chunk_id)] = dict(update.changes)
+        for kind, item in steps:
+            ds = self._ds()
+            if kind == "filter":
+                self._update_where(ds, item)
+            else:
+                self._update_ids(ds, item, groups[item])
+
+    def _split(self, changes: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        typed = {k: v for k, v in changes.items() if k in TYPED_FIELDS}
+        loose = {k: v for k, v in changes.items() if k not in TYPED_FIELDS}
+        return typed, loose
+
+    def _merged_payloads(
+        self,
+        ds: lance.LanceDataset,
+        where: str,
+        loose: dict[str, dict[str, Any]] | dict[str, Any],
+        per_row: bool,
+    ) -> dict[str, str]:
+        """JSON-column keys: read and rewrite ``payload`` under the store's
+        lock, so no write of this process is lost in between."""
+        table = ds.to_table(columns=["id", "payload"], filter=where)
+        out: dict[str, str] = {}
+        for row_id, text in zip(
+            table.column("id").to_pylist(),
+            table.column("payload").to_pylist(),
+            strict=True,
+        ):
+            payload = json.loads(text) if text else {}
+            payload.update(loose[row_id] if per_row else loose)  # type: ignore[index]
+            out[row_id] = _json(payload)
+        return out
+
+    def _update_ids(
+        self,
+        ds: lance.LanceDataset,
+        fieldset: frozenset[str],
+        rows: dict[str, dict[str, Any]],
+    ) -> None:
+        typed_keys = sorted(k for k in fieldset if k in TYPED_FIELDS)
+        loose_keys = sorted(k for k in fieldset if k not in TYPED_FIELDS)
+        source: dict[str, list[Any]] = {"id": list(rows)}
+        schema_fields = [ds.schema.field("id")]
+        for key in typed_keys:
+            source[key] = [_typed_value(key, rows[i][key]) for i in rows]
+            schema_fields.append(ds.schema.field(key))
+        if loose_keys:
+            where = "id IN (" + ", ".join(_quote(i) for i in rows) + ")"
+            merged = self._merged_payloads(
+                ds,
+                where,
+                {i: {k: rows[i][k] for k in loose_keys} for i in rows},
+                per_row=True,
+            )
+            ids = [i for i in rows if i in merged]
+            source = {
+                k: [v for i, v in zip(rows, vals, strict=True) if i in merged]
+                for k, vals in source.items()
+            }
+            source["id"] = ids
+            source["payload"] = [merged[i] for i in ids]
+            schema_fields.append(ds.schema.field("payload"))
+            if not ids:
+                return
+        table = pa.Table.from_pydict(source, schema=pa.schema(schema_fields))
+        # Matched rows only: an id deleted meanwhile is not created again.
+        ds.merge_insert("id").when_matched_update_all().execute(table)
+
+    def _update_where(self, ds: lance.LanceDataset, update: PayloadUpdate) -> None:
+        typed, loose = self._split(update.changes)
+        where = self._sql(update.filter, ds)  # type: ignore[arg-type]
+        if loose:
+            merged = self._merged_payloads(ds, where, loose, per_row=False)
+            if not merged:
+                return
+            source: dict[str, list[Any]] = {
+                "id": list(merged),
+                "payload": list(merged.values()),
+            }
+            fields = [ds.schema.field("id"), ds.schema.field("payload")]
+            for key, value in typed.items():
+                source[key] = [_typed_value(key, value)] * len(merged)
+                fields.append(ds.schema.field(key))
+            table = pa.Table.from_pydict(source, schema=pa.schema(fields))
+            ds.merge_insert("id").when_matched_update_all().execute(table)
+            return
+        ds.update({k: _literal(k, v) for k, v in typed.items()}, where=where)
+
+    # --- reads -----------------------------------------------------------
+
+    async def get_chunks(
+        self,
+        ids: Sequence[ChunkId],
+        *,
+        with_vectors: bool = False,
+        fields: Sequence[str] | None = None,
+    ) -> list[ChunkRecord]:
+        if not ids:
+            return []
+        return await self._run(self._get, list(ids), with_vectors, fields)
+
+    def _get(self, ids, with_vectors, fields) -> list[ChunkRecord]:
+        ds = self._ds()
+        where = "id IN (" + ", ".join(_quote(encode_id(i)) for i in ids) + ")"
+        table = ds.to_table(
+            columns=self._read_columns(ds, with_vectors=with_vectors, fields=fields),
+            filter=where,
+        )
+        found = {
+            r["id"]: self._record(r, with_vectors=with_vectors, fields=fields)
+            for r in table.to_pylist()
+        }
+        return [found[k] for k in (encode_id(i) for i in ids) if k in found]
+
+    async def list_chunks(
+        self,
+        filter: Filter | None = None,
+        cursor: ChunkId | None = None,
+        limit: int = 100,
+        *,
+        with_vectors: bool = False,
+        fields: Sequence[str] | None = None,
+    ) -> ChunkPage:
+        return await self._run(self._list, filter, cursor, limit, with_vectors, fields)
+
+    def _list(self, filter, cursor, limit, with_vectors, fields) -> ChunkPage:
+        ds = self._ds()
+        parts = []
+        if filter is not None:
+            parts.append(self._sql(filter, ds))
+        if cursor is not None:
+            parts.append(f"id >= {_quote(encode_id(cursor))}")
+        table = ds.to_table(
+            columns=self._read_columns(ds, with_vectors=with_vectors, fields=fields),
+            filter=" AND ".join(parts) or None,
+        )
+        rows = sorted(table.to_pylist(), key=lambda r: r["id"])
+        page, rest = rows[:limit], rows[limit:]
+        return ChunkPage(
+            chunks=[
+                self._record(r, with_vectors=with_vectors, fields=fields) for r in page
+            ],
+            next_cursor=decode_id(rest[0]["id"]) if rest else None,
+        )
+
+    async def count(self, filter: Filter | None = None) -> int:
+        return await self._run(self._count, filter)
+
+    def _count(self, filter: Filter | None) -> int:
+        ds = self._ds()
+        where = self._where(filter, ds)
+        return ds.count_rows(where) if where else ds.count_rows()
+
+    # --- search ----------------------------------------------------------
+
+    def _dense_ranking(
+        self,
+        ds: lance.LanceDataset,
+        column: str,
+        vector: Sequence[float],
+        where: str | None,
+        k: int,
+    ) -> list[tuple[str, float]]:
+        clause = f"{column} IS NOT NULL" + (f" AND {where}" if where else "")
+        allowed = ds.count_rows(clause)
+        if allowed == 0:
+            return []
+        nearest: dict[str, Any] = {
+            "column": column,
+            "q": list(vector),
+            "k": min(k, allowed),
+            "metric": "cosine",
+        }
+        has_index = self._has_vector_index(ds, column)
+        if allowed <= self.exact_scan_max_rows or not has_index:
+            nearest["use_index"] = False
+        else:
+            nearest["use_index"] = True
+            nearest["minimum_nprobes"] = self.nprobes
+        self.last_vector_query = dict(nearest, allowed_rows=allowed)
+        table = ds.to_table(
+            columns=["id"], nearest=nearest, filter=clause, prefilter=True
+        )
+        return [
+            (i, 1.0 - float(d))
+            for i, d in zip(
+                table.column("id").to_pylist(),
+                table.column("_distance").to_pylist(),
+                strict=True,
+            )
+        ]
+
+    def _has_vector_index(self, ds: lance.LanceDataset, column: str) -> bool:
+        for idx in ds.describe_indices():
+            if column in idx.field_names and "IVF" in str(idx.index_type).upper():
+                return True
+        return False
+
+    def _keyword_ranking(
+        self, ds: lance.LanceDataset, sparse: SparseVector, where: str | None, k: int
+    ) -> list[tuple[str, float]]:
+        text = keyword_tokens(sparse, self._params())
+        if not text:
+            return []
+        table = ds.to_table(
+            columns=["id"],
+            full_text_query=MatchQuery(text, "keyword"),
+            filter=where,
+            prefilter=True,
+            limit=k,
+        )
+        return list(
+            zip(
+                table.column("id").to_pylist(),
+                (float(s) for s in table.column("_score").to_pylist()),
+                strict=True,
+            )
+        )
+
+    def _hits(
+        self, ds: lance.LanceDataset, ranked: list[tuple[str, float]]
+    ) -> list[SearchHit]:
+        if not ranked:
+            return []
+        where = "id IN (" + ", ".join(_quote(i) for i, _ in ranked) + ")"
+        table = ds.to_table(columns=["id", *TYPED_FIELDS, "payload"], filter=where)
+        rows = {r["id"]: r for r in table.to_pylist()}
+        return [
+            SearchHit(
+                id=decode_id(i),
+                score=s,
+                payload=self._record(rows[i], with_vectors=False, fields=None).payload,
+            )
+            for i, s in ranked
+            if i in rows
+        ]
+
+    def _finish(self, ds, request: SearchRequest, rank, depth: int) -> SearchResult:
+        """Threshold, limit and client-side grouping of a ranking function."""
+        while True:
+            ranked = rank(depth)
+            if request.score_threshold is not None:
+                ranked = [(i, s) for i, s in ranked if s >= request.score_threshold]
+            if not request.group_by_document:
+                return SearchResult(hits=self._hits(ds, ranked[: request.limit]))
+            hits = self._hits(ds, ranked)
+            groups: dict[Any, list[SearchHit]] = {}
+            for hit in hits:
+                doc = hit.payload.get("doc_id")
+                bucket = groups.get(doc)
+                if bucket is None:
+                    if len(groups) >= request.limit:
+                        continue
+                    bucket = groups[doc] = []
+                if len(bucket) < request.group_size:
+                    bucket.append(hit)
+            exhausted = len(ranked) < depth
+            if len(groups) >= request.limit or exhausted:
+                return SearchResult(
+                    hits=[h for g in groups.values() for h in g], groups=groups
+                )
+            depth *= 2
+
+    async def search_dense(
+        self, vector: Sequence[float], request: SearchRequest
+    ) -> SearchResult:
+        return await self._run(self._search_dense, list(vector), request)
+
+    def _search_dense(self, vector, request: SearchRequest) -> SearchResult:
+        ds = self._ds()
+        where = self._where(request.filter, ds)
+        depth = (
+            request.limit
+            * max(request.group_size, 1)
+            * (4 if request.group_by_document else 1)
+        )
+        return self._finish(
+            ds,
+            request,
+            lambda k: self._dense_ranking(ds, "dense", vector, where, k),
+            depth,
+        )
+
+    async def search_keyword(
+        self, sparse: SparseVector, request: SearchRequest
+    ) -> SearchResult:
+        return await self._run(self._search_keyword, sparse, request)
+
+    def _search_keyword(self, sparse, request: SearchRequest) -> SearchResult:
+        ds = self._ds()
+        where = self._where(request.filter, ds)
+        depth = (
+            request.limit
+            * max(request.group_size, 1)
+            * (4 if request.group_by_document else 1)
+        )
+        return self._finish(
+            ds, request, lambda k: self._keyword_ranking(ds, sparse, where, k), depth
+        )
+
+    async def search_hybrid(
+        self,
+        request: SearchRequest,
+        *,
+        dense: Sequence[float] | None,
+        sparse: SparseVector,
+        fusion: Fusion = Fusion.RRF,
+        k: int = 60,
+        image: Sequence[float] | None = None,
+        image_filter: Filter | None = None,
+        image_score_threshold: float | None = None,
+        prefetch_limit: int | None = None,
+    ) -> SearchResult:
+        if fusion not in self.capabilities.fusions:
+            raise UnsupportedByStore(f"search_hybrid(fusion={fusion})", self.name)
+        if image is not None:
+            raise UnsupportedByStore("search_hybrid(image)", self.name)
+        return await self._run(
+            self._search_hybrid, request, dense, sparse, k, prefetch_limit
+        )
+
+    def _search_hybrid(self, request, dense, sparse, k, prefetch_limit) -> SearchResult:
+        ds = self._ds()
+        where = self._where(request.filter, ds)
+
+        def fused(depth: int) -> list[tuple[str, float]]:
+            rankings = [self._keyword_ranking(ds, sparse, where, depth)]
+            if dense is not None:
+                rankings.insert(
+                    0, self._dense_ranking(ds, "dense", dense, where, depth)
+                )
+            scores: dict[str, float] = {}
+            for ranking in rankings:
+                for rank, (chunk_id, _score) in enumerate(ranking):
+                    scores[chunk_id] = scores.get(chunk_id, 0.0) + 1.0 / (k + rank + 1)
+            return sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
+
+        depth = prefetch_limit or request.limit * 2
+        if request.group_by_document:
+            depth *= max(request.group_size, 1) * 2
+        return self._finish(ds, request, fused, depth)
+
+    async def search_exact(
+        self,
+        query: str,
+        request: SearchRequest,
+        cursor: ChunkId | None = None,
+        *,
+        fields: Sequence[str] | None = None,
+    ) -> ChunkPage:
+        if request.group_by_document:
+            raise ValueError("search_exact does not group; the caller dedups the pages")
+        match = Or((Phrase("excerpt", query), TextMatch("file_path", query)))
+        node = match if request.filter is None else And((request.filter, match))
+        return await self.list_chunks(
+            node, cursor=cursor, limit=request.limit, fields=fields
+        )
+
+    # --- metadata and stats ----------------------------------------------
+
+    async def get_collection_metadata(self) -> dict[str, Any] | None:
+        return await self._run(self._get_metadata)
+
+    def _get_metadata(self) -> dict[str, Any] | None:
+        raw = (self._ds().schema.metadata or {}).get(_METADATA_KEY.encode())
+        return json.loads(raw) if raw else None
+
+    async def set_collection_metadata(self, metadata: dict[str, Any]) -> None:
+        await self._run(self._set_metadata, metadata)
+
+    def _set_metadata(self, metadata: dict[str, Any]) -> None:
+        ds = self._writable()
+        current = {
+            k.decode(): v.decode() for k, v in (ds.schema.metadata or {}).items()
+        }
+        current[_METADATA_KEY] = _json(
+            {
+                "embedding_identity": metadata.get("embedding_identity"),
+                "chunking_config": metadata.get("chunking_config"),
+            }
+        )
+        ds.update_schema_metadata(current, replace=True)
+
+    async def stats(self) -> StoreStats:
+        return await self._run(self._stats)
+
+    def _stats(self) -> StoreStats:
+        ds = self._ds()
+        return StoreStats(
+            chunks=ds.count_rows(),
+            extra={"version": ds.version, "fragments": len(ds.get_fragments())},
+        )
+
+
+def _text_column(field: str) -> str:
+    if field not in TEXT_FIELDS:
+        raise UnsupportedByStore(f"text match on field {field!r}", "lance")
+    return field
+
+
+def _fields_of(node: Filter) -> set[str]:
+    match node:
+        case And(children=children) | Or(children=children):
+            return set().union(*(_fields_of(c) for c in children))
+        case Not(child=child):
+            return _fields_of(child)
+        case IsEmpty():
+            return set()
+    return {node.field}  # type: ignore[union-attr]
+
+
+def _without_meta(schema: pa.Schema) -> pa.Schema:
+    return schema.remove_metadata()
+
+
+__all__ = [
+    "COMMIT_METHOD",
+    "COMMIT_METHOD_CONDITIONAL",
+    "COMMIT_METHOD_KEY",
+    "LANCE_CAPABILITIES",
+    "LIST_FIELDS",
+    "TYPED_FIELDS",
+    "VECTOR_INDEX_TYPES",
+    "CommitMethodMismatch",
+    "LanceVectorStore",
+    "decode_id",
+    "encode_id",
+]

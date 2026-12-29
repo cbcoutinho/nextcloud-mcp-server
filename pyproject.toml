@@ -271,6 +271,13 @@ documents = [
     "openpyxl>=3.1.5",
     "olefile>=0.47",
 ]
+# Lance vector store on a local folder (VECTOR_BACKEND=lance, ADR-047).
+# Imported only by the factory when that backend is chosen. Capped below 16:
+# later betas refuse cleanup for a custom version store.
+lance = [
+    "nextcloud-mcp-server[semantic]",
+    "pylance>=15.0.0,<16",
+]
 postgres = [
     # Capped in lockstep with the dev group, see the note there.
     "procrastinate>=3.11,<3.12",

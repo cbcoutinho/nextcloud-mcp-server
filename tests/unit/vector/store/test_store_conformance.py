@@ -1,9 +1,8 @@
 """Conformance suite for ``VectorStore`` implementations (ADR-047).
 
-Every test runs once per store in ``STORES``. Today that is Qdrant in local
-in-memory mode; the Lance store (Part 2) joins as a second parameter and must
-pass the same tests, asserting its capability differences rather than
-skipping them.
+Every test runs once per store in ``STORES``: Qdrant in local in-memory mode
+and Lance on a temporary local folder. Both pass the same tests; Lance's
+capability differences are asserted rather than skipped.
 """
 
 from collections.abc import AsyncIterator
@@ -16,7 +15,9 @@ from nextcloud_mcp_server.vector.store import (
     Eq,
     Filter,
     Fusion,
+    Grouping,
     IsEmpty,
+    KeywordRanking,
     Not,
     Or,
     PayloadUpdate,
@@ -47,7 +48,7 @@ _ROWS = [
         payload={
             "doc_id": "1",
             "user_id": "alice",
-            "shared_with": [],
+            "acl_principals": [],
             "excerpt": "the party starts at noon",
             "file_path": "/Notes/garden plan.md",
             "chunk_index": 0,
@@ -60,7 +61,7 @@ _ROWS = [
         payload={
             "doc_id": "1",
             "user_id": "alice",
-            "shared_with": [],
+            "acl_principals": [],
             "excerpt": "more details on the party",
             "file_path": "/Notes/garden plan.md",
             "chunk_index": 1,
@@ -73,7 +74,7 @@ _ROWS = [
         payload={
             "doc_id": "2",
             "user_id": "alice",
-            "shared_with": ["bob"],
+            "acl_principals": ["bob"],
             "excerpt": "a modern museum of fine paintings",
             "file_path": "/Docs/art museum.md",
             "chunk_index": 0,
@@ -86,7 +87,7 @@ _ROWS = [
         payload={
             "doc_id": "2",
             "user_id": "alice",
-            "shared_with": ["bob"],
+            "acl_principals": ["bob"],
             "vector_kind": "image",
             "excerpt": "",
             "file_path": "/Docs/art museum.md",
@@ -99,7 +100,7 @@ _ROWS = [
         payload={
             "doc_id": "3",
             "user_id": "carol",
-            "shared_with": [],
+            "acl_principals": [],
             "excerpt": "notes on art history",
             "file_path": "/Notes/reading.md",
             "chunk_index": 0,
@@ -114,7 +115,7 @@ TEXT_ONLY = Not(Eq("vector_kind", "image"))
 
 def access(user: str) -> Filter:
     """What ``user`` may read: their own chunks or chunks shared with them."""
-    return Or((Eq("user_id", user), AnyOf("shared_with", (user,))))
+    return Or((Eq("user_id", user), AnyOf("acl_principals", (user,))))
 
 
 async def _qdrant_store() -> AsyncIterator[VectorStore]:
@@ -132,12 +133,26 @@ async def _qdrant_store() -> AsyncIterator[VectorStore]:
         await client.close()
 
 
-STORES = {"qdrant": _qdrant_store}
+async def _lance_store(tmp_path) -> AsyncIterator[VectorStore]:
+    from nextcloud_mcp_server.vector.store.lance import Bm25Params, LanceVectorStore
+
+    yield LanceVectorStore(
+        str(tmp_path),
+        "conformance",
+        bm25_params=Bm25Params(k=1.2, b=0.75, avg_len=256.0),
+        dense_dimension=DIM,
+        image_dimension=DIM,
+    )
+
+
+STORES = {"qdrant": _qdrant_store, "lance": _lance_store}
 
 
 @pytest.fixture(params=sorted(STORES))
-async def store(request) -> AsyncIterator[VectorStore]:
-    async for s in STORES[request.param]():
+async def store(request, tmp_path) -> AsyncIterator[VectorStore]:
+    factory = STORES[request.param]
+    stores = factory(tmp_path) if request.param == "lance" else factory()
+    async for s in stores:
         await s.ensure_ready()
         await s.upsert_chunks(_ROWS)
         yield s
@@ -186,7 +201,7 @@ async def test_list_chunks_pages_in_stable_id_order(store):
         (Range("chunk_index", gte=1), {2, 4}),
         (TextMatch("file_path", "garden plan"), {1, 2}),
         (Phrase("excerpt", "on the party"), {2}),
-        (IsEmpty("shared_with"), {1, 2, 5}),
+        (IsEmpty("acl_principals"), {1, 2, 5}),
         (all_of(Eq("user_id", "alice"), Eq("chunk_index", 0)), {1, 3}),
         (Or((Eq("doc_id", "3"), Eq("chunk_index", 1))), {2, 4, 5}),
         (Not(Eq("doc_id", "1")), {3, 4, 5}),
@@ -288,6 +303,16 @@ async def test_hybrid_fused_threshold_and_grouping(store):
 
 
 async def test_hybrid_image_score_threshold(store):
+    if not store.capabilities.image_search:
+        # Lance stores image vectors but does not search them.
+        with pytest.raises(UnsupportedByStore, match="image"):
+            await store.search_hybrid(
+                SearchRequest(),
+                dense=None,
+                sparse=SparseVector((1,), (1.0,)),
+                image=(1.0, 0.0, 0.0, 0.0),
+            )
+        return
     request = SearchRequest(filter=all_of(access("alice"), TEXT_ONLY), limit=10)
     kwargs = {
         "dense": (0.0, 1.0, 0.0, 0.0),
@@ -411,8 +436,8 @@ async def test_permission_change_visible_on_next_search(store):
 
     await store.update_payloads(
         [
-            PayloadUpdate({"shared_with": []}, filter=Eq("doc_id", "2")),
-            PayloadUpdate({"shared_with": ["bob"]}, ids=(5,)),
+            PayloadUpdate({"acl_principals": []}, filter=Eq("doc_id", "2")),
+            PayloadUpdate({"acl_principals": ["bob"]}, ids=(5,)),
         ]
     )
     assert _ids(await store.search_dense((0.0, 0.0, 1.0, 0.0), bob)) == {5}
@@ -423,6 +448,19 @@ async def test_collection_metadata_round_trip(store):
     metadata = {"embedding_identity": "test-model:4", "chunking_config": {"size": 8}}
     await store.set_collection_metadata(metadata)
     assert await store.get_collection_metadata() == metadata
+
+
+async def test_capabilities_by_store(store):
+    caps = store.capabilities
+    if store.name == "lance":
+        assert caps.keyword_ranking == KeywordRanking.FULL_TEXT
+        assert Fusion.DBSF not in caps.fusions
+        assert caps.grouping == Grouping.CLIENT
+        assert caps.image_search is False
+    else:
+        assert caps.keyword_ranking == KeywordRanking.SPARSE_BM25
+        assert caps.grouping == Grouping.NATIVE
+        assert caps.image_search is True
 
 
 async def test_stats_counts_chunks(store):

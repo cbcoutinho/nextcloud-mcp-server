@@ -1,0 +1,110 @@
+"""The Lance vector store on a local folder (ADR-047).
+
+Imported only when ``VECTOR_BACKEND=lance``, by the store factory: importing
+it needs the ``lance`` extra (``pylance``).
+"""
+
+from __future__ import annotations
+
+import logging
+
+from nextcloud_mcp_server.config import get_settings
+from nextcloud_mcp_server.vector.store.lance.keyword import (
+    Bm25Params,
+    Bm25ParamsUnavailable,
+    bm25_params_of,
+    keyword_tokens,
+    recover_counts,
+)
+from nextcloud_mcp_server.vector.store.lance.store import (
+    COMMIT_METHOD,
+    COMMIT_METHOD_CONDITIONAL,
+    COMMIT_METHOD_KEY,
+    LANCE_CAPABILITIES,
+    TYPED_FIELDS,
+    CommitMethodMismatch,
+    LanceVectorStore,
+)
+
+logger = logging.getLogger(__name__)
+
+_store: LanceVectorStore | None = None
+_image_vector_ready = False
+
+
+async def _image_width() -> int | None:
+    """The confirmed image model's width, or None (ADR-042)."""
+    from nextcloud_mcp_server.providers import get_provider  # noqa: PLC0415
+
+    if get_settings().image_embedding_model is None:
+        return None
+    try:
+        provider = get_provider()
+        if await provider.confirm_image_embeddings():
+            return provider.get_image_dimension() or None
+    except Exception:  # noqa: BLE001 -- an optional feature never stops startup
+        logger.warning("image model confirmation failed", exc_info=True)
+    return None
+
+
+async def get_lance_store() -> LanceVectorStore:
+    """The store over the configured collection, created on first use."""
+    global _store, _image_vector_ready
+    if _store is not None:
+        return _store
+    from nextcloud_mcp_server.providers import get_provider  # noqa: PLC0415
+    from nextcloud_mcp_server.providers.bm25 import get_bm25_service  # noqa: PLC0415
+
+    settings = get_settings()
+    try:
+        params: Bm25Params | None = bm25_params_of(await get_bm25_service())
+    except Bm25ParamsUnavailable:
+        params = None  # ensure_ready fails with the reason
+    provider = get_provider()
+    if hasattr(provider, "_detect_dimension"):
+        await provider._detect_dimension()  # type: ignore[attr-defined]  # ty: ignore[call-non-callable]
+    width = await _image_width()
+    store = LanceVectorStore(
+        settings.lance_table_uri or "",
+        settings.get_collection_name(),
+        bm25_params=params,
+        dense_dimension=provider.get_dimension(),
+        image_dimension=width,
+        exact_scan_max_rows=settings.lance_exact_scan_max_rows,
+        nprobes=settings.lance_nprobes,
+        vector_index_type=settings.lance_vector_index_type,
+        vector_index_partitions=settings.lance_vector_index_partitions,
+        vector_index_num_bits=settings.lance_vector_index_num_bits,
+        vector_index_sample_rate=settings.lance_vector_index_sample_rate,
+    )
+    await store.ensure_ready()
+    _image_vector_ready = width is not None
+    _store = store
+    return store
+
+
+def image_vector_ready() -> bool:
+    """True when the table has an ``image`` column for the confirmed model.
+
+    Storage only: Lance does not search image vectors
+    (``capabilities.image_search`` is False).
+    """
+    return _image_vector_ready
+
+
+__all__ = [
+    "COMMIT_METHOD",
+    "COMMIT_METHOD_CONDITIONAL",
+    "COMMIT_METHOD_KEY",
+    "LANCE_CAPABILITIES",
+    "TYPED_FIELDS",
+    "Bm25Params",
+    "Bm25ParamsUnavailable",
+    "CommitMethodMismatch",
+    "LanceVectorStore",
+    "bm25_params_of",
+    "get_lance_store",
+    "image_vector_ready",
+    "keyword_tokens",
+    "recover_counts",
+]

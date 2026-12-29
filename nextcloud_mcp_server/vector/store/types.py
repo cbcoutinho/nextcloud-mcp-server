@@ -161,6 +161,8 @@ class Capabilities:
     image_vectors: bool
     grouping: Grouping
     read_after_write: ReadAfterWrite
+    # The store can search image vectors (it may store them without that).
+    image_search: bool = True
 
 
 class UnsupportedByStore(Exception):
