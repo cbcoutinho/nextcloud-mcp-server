@@ -28,6 +28,7 @@ from nextcloud_mcp_server.vector.store import (
     UnsupportedByStore,
 )
 from nextcloud_mcp_server.vector.store.lance import Bm25Params, LanceVectorStore
+from nextcloud_mcp_server.vector.store.lance.store import encode_id
 
 pytestmark = pytest.mark.unit
 
@@ -141,7 +142,7 @@ async def test_a_failed_commit_fails_its_callers_and_not_the_next_batch(store):
     real = store._delete_many
 
     def failing(ops):
-        if any(op.args == ("ids", frozenset({"7"})) for op in ops):
+        if any(encode_id(7) in op.ids for op in ops):
             raise OSError("invented storage failure")
         real(ops)
 
@@ -197,8 +198,8 @@ async def test_bad_input_fails_at_once_and_the_batch_commits(store):
         await gate.wait_started()
         tg.start_soon(store.upsert_chunks, [_chunk(2, "d2")])
         with anyio.fail_after(5):
-            with pytest.raises(ValueError, match="doc_id"):
-                await store.update_payloads([PayloadUpdate({"doc_id": "x"}, ids=(1,))])
+            with pytest.raises(ValueError, match="'id'"):
+                await store.update_payloads([PayloadUpdate({"id": "x"}, ids=(1,))])
             with pytest.raises(UnsupportedByStore, match="shared_with"):
                 await store.delete_where(Eq("shared_with", "bob"))
         assert not gate.release.is_set()
@@ -362,7 +363,7 @@ _doc_st = st.sampled_from(_DOCS)
 
 
 def _upsert(ids, etag):
-    return ("upsert", [_chunk(i, _ID_DOC[i], etag=etag) for i in ids])
+    return ("upsert_chunks", [_chunk(i, _ID_DOC[i], etag=etag) for i in ids])
 
 
 _op = st.one_of(
