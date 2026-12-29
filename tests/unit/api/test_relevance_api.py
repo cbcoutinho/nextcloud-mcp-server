@@ -23,9 +23,8 @@ from nextcloud_mcp_server.search.relevance import (
     RELEVANCE_ORDINAL,
     RELEVANCE_UNCALIBRATED,
 )
-from nextcloud_mcp_server.vector.oauth_sync import NotProvisionedError
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("provisioned_searcher")]
 
 # 99.2% of the RRF ceiling at k=60 — the score from the Deck #958 report that
 # the UI rendered as "3%".
@@ -79,10 +78,6 @@ def _post(handler, path, body, *, rows):
             new=AsyncMock(return_value=("alice", {})),
         ),
         patch(f"{mod}.build_search_algorithm", return_value=algo),
-        patch(
-            f"{mod}.get_user_client_basic_auth",
-            new=AsyncMock(side_effect=NotProvisionedError("not provisioned")),
-        ),
     ):
         return TestClient(_app(handler, path)).post(
             path, json={"include_pca": False, **body}

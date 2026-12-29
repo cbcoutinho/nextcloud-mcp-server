@@ -108,8 +108,10 @@ def test_failed_lookup_is_a_503(path) -> None:
 
 
 @pytest.mark.parametrize("path", _ENDPOINTS)
-def test_unprovisioned_caller_keeps_unresolved_scope(path) -> None:
-    # No Nextcloud client to resolve with: None keeps the text match.
+def test_unprovisioned_caller_is_refused(path) -> None:
+    """GHSA-46vf-qgrw-9845: without an app password nothing can be verified, and
+    the index can still name the caller as a reader of a revoked share."""
     resp, search = _post(path, provisioned=False)
-    assert resp.status_code == 200, resp.text
-    assert search.await_args.kwargs["path_prefix_folder_ids"] is None
+    assert resp.status_code == 428
+    assert resp.json()["error"] == "Provisioning required"
+    search.assert_not_awaited()

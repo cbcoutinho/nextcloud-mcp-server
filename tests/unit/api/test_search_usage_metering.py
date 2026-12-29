@@ -23,9 +23,8 @@ from nextcloud_mcp_server.api.visualization import (
     unified_search,
 )
 from nextcloud_mcp_server.search.algorithms import QueryEmbeddingUnavailable
-from nextcloud_mcp_server.vector.oauth_sync import NotProvisionedError
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("provisioned_searcher")]
 
 
 def _app() -> Starlette:
@@ -61,10 +60,6 @@ def _post(body, *, metering_enabled=True, token_count=42):
             return_value=algo,
         ),
         patch("nextcloud_mcp_server.api.visualization.record_search_usage", new=usage),
-        patch(
-            "nextcloud_mcp_server.api.visualization.get_user_client_basic_auth",
-            new=AsyncMock(side_effect=NotProvisionedError("not provisioned")),
-        ),
     ):
         return TestClient(_app()).post("/api/v1/search", json=body), usage
 
@@ -157,10 +152,6 @@ def _post_metrics(body, *, algo_raises=None):
             return_value=algo,
         ),
         patch("nextcloud_mcp_server.api.visualization.record_search_request", new=spy),
-        patch(
-            "nextcloud_mcp_server.api.visualization.get_user_client_basic_auth",
-            new=AsyncMock(side_effect=NotProvisionedError("not provisioned")),
-        ),
     ):
         return TestClient(_app()).post("/api/v1/search", json=body), spy
 

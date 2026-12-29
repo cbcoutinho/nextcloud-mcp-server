@@ -53,6 +53,30 @@ def metric_sample():
     return _sample
 
 
+@pytest.fixture
+def provisioned_searcher(mocker):
+    """Let the /api/v1 search endpoints run without a Nextcloud: the caller has
+    an app password, no incoming shares, and every result verifies."""
+    from nextcloud_mcp_server.api import visualization  # noqa: PLC0415
+    from nextcloud_mcp_server.search.access_filter import (  # noqa: PLC0415
+        AccessibleScope,
+    )
+
+    client = mocker.MagicMock()
+    client.__aenter__.return_value = client
+    client.__aexit__.return_value = False
+    for name, double in {
+        "get_user_client_basic_auth": AsyncMock(return_value=client),
+        "list_accessible_scope": AsyncMock(
+            side_effect=lambda _sharing, user_id: AccessibleScope(
+                owners=[user_id], share_root_ids=[]
+            )
+        ),
+        "verify_search_results": AsyncMock(side_effect=lambda _nc, rows: (rows, 0)),
+    }.items():
+        mocker.patch.object(visualization, name, double)
+
+
 @pytest.fixture(scope="session")
 def _dynaconf_baseline() -> dict:
     """The settings every test should start from: a fresh load of the
