@@ -12,9 +12,8 @@ from starlette.testclient import TestClient
 from nextcloud_mcp_server.api.visualization import unified_search
 from nextcloud_mcp_server.search.algorithms import SearchResult
 from nextcloud_mcp_server.search.exact import ExactMatchAlgorithm
-from nextcloud_mcp_server.vector.oauth_sync import NotProvisionedError
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("provisioned_searcher")]
 
 
 def _docs(n: int, doc_type: str = "file") -> list[SearchResult]:
@@ -46,10 +45,6 @@ def _post(body: dict, search: AsyncMock, *, truncated: bool = False):
         patch(
             "nextcloud_mcp_server.api.visualization.validate_token_and_get_user",
             new=AsyncMock(return_value=("alice", {})),
-        ),
-        patch(
-            "nextcloud_mcp_server.api.visualization.get_user_client_basic_auth",
-            new=AsyncMock(side_effect=NotProvisionedError("not provisioned")),
         ),
         patch.object(ExactMatchAlgorithm, "search", run),
     ):
@@ -131,18 +126,3 @@ def test_collective_id_is_flattened_for_astrolabe():
 
     [result] = resp.json()["results"]
     assert result["collective_id"] == 9
-
-
-@pytest.mark.parametrize(
-    ("configured", "expected"), [(True, {"note"}), (False, {"file", "note"})]
-)
-def test_unprovisioned_search_withholds_tag_policy_types(configured, expected):
-    """Without a client the tag policy cannot be checked, so files are withheld."""
-    search = AsyncMock(side_effect=lambda **kw: _docs(2, kw["doc_type"]))
-    with patch(
-        "nextcloud_mcp_server.server.tag_exclusion.tag_policy_configured",
-        return_value=configured,
-    ):
-        body = _post({"query": "Jane", "doc_types": ["file", "note"]}, search).json()
-
-    assert {r["doc_type"] for r in body["results"]} == expected

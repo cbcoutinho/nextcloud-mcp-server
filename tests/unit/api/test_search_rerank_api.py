@@ -16,9 +16,8 @@ from starlette.testclient import TestClient
 from nextcloud_mcp_server.api.visualization import unified_search
 from nextcloud_mcp_server.search.algorithms import SearchResult
 from nextcloud_mcp_server.search.rerank import RERANK_APPLIED
-from nextcloud_mcp_server.vector.oauth_sync import NotProvisionedError
 
-pytestmark = pytest.mark.unit
+pytestmark = [pytest.mark.unit, pytest.mark.usefixtures("provisioned_searcher")]
 
 
 def _settings(*, rerank_enabled=True):
@@ -89,12 +88,6 @@ def _post(
         patch(
             "nextcloud_mcp_server.api.visualization.rerank_results",
             new=rerank_mock,
-        ),
-        # Unprovisioned caller ⇒ _search_with_acl takes the execute(None) path,
-        # so the real _execute closure runs and its kwargs are observable.
-        patch(
-            "nextcloud_mcp_server.api.visualization.get_user_client_basic_auth",
-            new=AsyncMock(side_effect=NotProvisionedError("not provisioned")),
         ),
     ):
         return TestClient(_app()).post("/api/v1/search", json=body), algo, rerank_mock

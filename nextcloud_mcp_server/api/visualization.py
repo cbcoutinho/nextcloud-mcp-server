@@ -60,6 +60,7 @@ from nextcloud_mcp_server.search.algorithms import (
 from nextcloud_mcp_server.search.context import (
     get_chunk_bbox_and_page_from_qdrant,
     get_chunk_with_context,
+    indexed_document_stamp,
 )
 from nextcloud_mcp_server.search.exact import ExactMatchAlgorithm
 from nextcloud_mcp_server.search.relevance import (
@@ -93,15 +94,13 @@ from nextcloud_mcp_server.vector.oauth_sync import (
     NotProvisionedError,
     get_user_client_basic_auth,
 )
+from nextcloud_mcp_server.vector.sharing_state import SHARED_TEXT_DOC_TYPES
 from nextcloud_mcp_server.vector.store.types import UnsupportedByStore
 from nextcloud_mcp_server.vector.visualization import compute_pca_coordinates
 
 logger = logging.getLogger(__name__)
 
 _NEXTCLOUD_HOST_NOT_CONFIGURED = "Nextcloud host not configured"
-
-# The doc types EXCLUDED_TAGS / ALLOWED_TAGS cover.
-_TAG_POLICY_DOC_TYPES = ("file", "collective_page")
 
 
 @functools.cache
@@ -134,6 +133,16 @@ def _folder_error_response(e: FolderNotFoundError | FolderLookupError) -> JSONRe
     # message carries only the folder and a fixed reason, no upstream detail.
     return JSONResponse(
         {"error": "folder_lookup_failed", "message": str(e)}, status_code=503
+    )
+
+
+def _provisioning_required_response(e: NotProvisionedError) -> JSONResponse:
+    """428 for a search by a user with no stored app password.
+
+    Astrolabe turns the 428 into its "complete authorization" prompt.
+    """
+    return JSONResponse(
+        {"error": "Provisioning required", "message": str(e)}, status_code=428
     )
 
 
@@ -297,7 +306,7 @@ def _build_search_algorithm(
 async def _search_with_acl(
     request: Request,
     user_id: str,
-    execute: Callable[[AccessibleScope | None, list[str] | None], Awaitable[list]],
+    execute: Callable[[AccessibleScope, list[str]], Awaitable[list]],
     path_prefixes: list[str] | None = None,
 ) -> tuple[list, int]:
     """Resolve the caller's Nextcloud client, run
@@ -309,83 +318,54 @@ async def _search_with_acl(
     ``FolderNotFoundError`` and a failed lookup ``FolderLookupError``.
 
     The OAuth bearer only authenticates Astrolabe → MCP Server; MCP Server →
-    Nextcloud uses the provisioned app password. When the caller never
-    provisioned background sync there is no client to expand shares or verify
-    with, so we fall back to self-only, unverified search (the pre-ACL
-    behaviour) rather than 401 — keeping search working for users who haven't
-    opted into background indexing.
+    Nextcloud uses the provisioned app password. Without one nothing can be
+    verified, and the index alone is no access check: nobody's scan releases an
+    unprovisioned user from ``acl_principals``, so it can name them as a reader
+    long after a share was revoked. Such a caller is refused.
 
     Args:
         request: The Starlette request (carries ``app.state.oauth_context``).
         user_id: The authenticated caller.
-        execute: Coroutine that runs the search for a given access scope
-            (``None`` ⇒ self-only).
+        execute: Coroutine that runs the search for a given access scope.
 
     Returns:
-        ``(results, dropped)`` — the result list (verified for provisioned
-        callers) and the number of documents verify-on-read removed. ``dropped``
-        is always 0 on the unprovisioned path, where no verification runs; the
-        caller records it as a metric, so the two search surfaces report the
-        same ghost-record signal.
+        ``(results, dropped)`` — the verified result list and the number of
+        documents verify-on-read removed. The caller records ``dropped`` as a
+        metric, so the two search surfaces report the same ghost-record signal.
 
     Raises:
         ValueError: If the Nextcloud host is not configured.
+        NotProvisionedError: If the caller has no stored app password.
     """
-    # Lazy import: same import cycle as in search.verification.
-    from nextcloud_mcp_server.server.tag_exclusion import (  # noqa: PLC0415
-        tag_policy_configured,
-    )
-
     oauth_ctx = request.app.state.oauth_context
     nextcloud_host = oauth_ctx.get("config", {}).get("nextcloud_host", "")
     if not nextcloud_host:
         raise ValueError(_NEXTCLOUD_HOST_NOT_CONFIGURED)
 
-    # Stage timings are recorded here rather than around this whole call so
-    # "retrieve" means embed+Qdrant and "verify" means the Nextcloud round-trips
-    # — timing the wrapper would conflate them into one unattributable number.
-    dropped = 0
-    try:
-        nc_client = await get_user_client_basic_auth(user_id, nextcloud_host)
-    except NotProvisionedError:
-        logger.debug("User %s not provisioned; self-only unverified search", user_id)
+    async with await get_user_client_basic_auth(user_id, nextcloud_host) as nc_client:
+        # Expand to owners who shared content with the caller (same as the
+        # MCP tool path) so shared documents are searchable.
+        scope = await list_accessible_scope(nc_client.sharing, user_id)
+        folder_ids = (
+            await resolve_prefix_folder_ids(
+                nc_client.webdav, path_prefixes=path_prefixes
+            )
+            if path_prefixes
+            else []
+        )
+        # Stage timings are recorded here rather than around this whole call so
+        # "retrieve" means embed+Qdrant and "verify" means the Nextcloud
+        # round-trips — timing the wrapper would conflate them into one
+        # unattributable number.
         retrieve_start = anyio.current_time()
-        # shortcut: no client to resolve folders with, so the folder scope stays
-        # the loose file_path text match; provisioning is the upgrade.
-        if path_prefixes:
-            logger.debug(
-                "User %s not provisioned; path_prefixes use the file_path text match",
-                user_id,
-            )
-        results = await execute(None, None)
+        results = await execute(scope, folder_ids)
         record_search_stage("http", "retrieve", anyio.current_time() - retrieve_start)
-        # No client to resolve EXCLUDED_TAGS / ALLOWED_TAGS with, so fail closed
-        # for the types they cover.
-        if tag_policy_configured():
-            results = [r for r in results if r.doc_type not in _TAG_POLICY_DOC_TYPES]
-    else:
-        async with nc_client:
-            # Expand to owners who shared content with the caller (same as the
-            # MCP tool path) so shared documents are searchable.
-            scope = await list_accessible_scope(nc_client.sharing, user_id)
-            folder_ids = (
-                await resolve_prefix_folder_ids(
-                    nc_client.webdav, path_prefixes=path_prefixes
-                )
-                if path_prefixes
-                else []
-            )
-            retrieve_start = anyio.current_time()
-            results = await execute(scope, folder_ids)
-            record_search_stage(
-                "http", "retrieve", anyio.current_time() - retrieve_start
-            )
-            # Verify-on-read (ADR-019): drop documents the caller can no longer
-            # access (e.g. a revoked share). Eviction runs inline — this
-            # Starlette route has no MCPServer lifespan task group.
-            verify_start = anyio.current_time()
-            results, dropped = await verify_search_results(nc_client, results)
-            record_search_stage("http", "verify", anyio.current_time() - verify_start)
+        # Verify-on-read (ADR-019): drop documents the caller can no longer
+        # access (e.g. a revoked share). Eviction runs inline — this
+        # Starlette route has no MCPServer lifespan task group.
+        verify_start = anyio.current_time()
+        results, dropped = await verify_search_results(nc_client, results)
+        record_search_stage("http", "verify", anyio.current_time() - verify_start)
 
     # Ids and scores only: titles are tenant data and never logged.
     if results:
@@ -437,6 +417,7 @@ async def unified_search(request: Request) -> JSONResponse:
     }
 
     Requires OAuth bearer token for user filtering.
+    428 when the user has no stored app password to verify results with.
     """
     settings = get_settings()
     if not settings.vector_sync_enabled:
@@ -649,16 +630,14 @@ async def unified_search(request: Request) -> JSONResponse:
             else search_limit
         )
 
-        async def _execute(
-            scope: AccessibleScope | None, folder_ids: list[str] | None
-        ) -> list:
+        async def _execute(scope: AccessibleScope, folder_ids: list[str]) -> list:
             """Run the search across requested doc_types with the given access
-            scope (None ⇒ self-only)."""
+            scope."""
             nonlocal exact_total, rerank_outcome
-            owners = scope.owners if scope else None
+            owners = scope.owners
             # Narrow the owner branch to the subtrees actually shared with the
             # caller; see access_filter.build_ownership_filter.
-            roots = scope.share_root_ids if scope else None
+            roots = scope.share_root_ids
             results: list = []
             if doc_types and isinstance(doc_types, list):
                 for doc_type in doc_types:
@@ -921,6 +900,8 @@ async def unified_search(request: Request) -> JSONResponse:
 
         return JSONResponse(response_data)
 
+    except NotProvisionedError as e:
+        return _provisioning_required_response(e)
     except (FolderNotFoundError, FolderLookupError) as e:
         return _folder_error_response(e)
     except QueryEmbeddingUnavailable as e:
@@ -980,6 +961,7 @@ async def vector_search(request: Request) -> JSONResponse:
     }
 
     Requires OAuth bearer token for user filtering.
+    428 when the user has no stored app password to verify results with.
     """
     _warn_vector_viz_deprecated()
     settings = get_settings()
@@ -1125,15 +1107,13 @@ async def vector_search(request: Request) -> JSONResponse:
             else limit
         )
 
-        async def _execute(
-            scope: AccessibleScope | None, folder_ids: list[str] | None
-        ) -> list:
+        async def _execute(scope: AccessibleScope, folder_ids: list[str]) -> list:
             """Run the search across requested doc_types with the given access
-            scope (None ⇒ self-only)."""
-            owners = scope.owners if scope else None
+            scope."""
+            owners = scope.owners
             # Narrow the owner branch to the subtrees actually shared with the
             # caller; see access_filter.build_ownership_filter.
-            roots = scope.share_root_ids if scope else None
+            roots = scope.share_root_ids
             results: list = []
             if doc_types and isinstance(doc_types, list):
                 # Search each doc_type separately and merge results
@@ -1307,6 +1287,8 @@ async def vector_search(request: Request) -> JSONResponse:
 
         return JSONResponse(response_data)
 
+    except NotProvisionedError as e:
+        return _provisioning_required_response(e)
     except (FolderNotFoundError, FolderLookupError) as e:
         return _folder_error_response(e)
     except QueryEmbeddingUnavailable as e:
@@ -1345,23 +1327,40 @@ async def vector_search(request: Request) -> JSONResponse:
 async def _tag_policy_withholds(
     nc_client: NextcloudClient, user_id: str, doc_type: str, doc_id: str
 ) -> bool:
-    """Whether ``EXCLUDED_TAGS`` / ``ALLOWED_TAGS`` keep this text from the caller.
+    """Whether the caller must not get this document's text from the index.
 
-    Chunk text comes from the index, which can still hold a document that was
-    tagged after it was indexed. Runs the check search results get, without
-    evicting anything, and only while a tag policy is set.
+    The index is not an access check: ``acl_principals`` keeps a former reader
+    until a scan releases them, and a document can be tagged after it was
+    indexed. Runs the check search results get, without evicting anything:
+
+    - notes, Deck cards and Collectives pages: always, on live access and any
+      ``EXCLUDED_TAGS`` / ``ALLOWED_TAGS`` policy;
+    - files: only while a tag policy is set. Callers check file access
+      themselves (``file_accessible_by_id``);
+    - other types are rows of one user, which no second reader can hold.
+
+    The name is older than the access check; plugins import it.
     """
     # Lazy import: same import cycle as in search.verification.
     from nextcloud_mcp_server.server.tag_exclusion import (  # noqa: PLC0415
         tag_policy_configured,
     )
 
-    if doc_type not in _TAG_POLICY_DOC_TYPES or not tag_policy_configured():
+    stamp: dict[str, Any] = {}
+    metadata: dict[str, Any] | None = None
+    if doc_type in SHARED_TEXT_DOC_TYPES:
+        indexed = await indexed_document_stamp(doc_id, doc_type)
+        if indexed is None:
+            # No cached text to withhold: a live fetch is its own access check.
+            return False
+        stamp = metadata = indexed
+        if doc_type == "collective_page":
+            collective_id = await resolve_collective_id(
+                nc_client, user_id, doc_id, indexed
+            )
+            metadata = {COLLECTIVE_ID_KEY: collective_id}
+    elif doc_type != "file" or not tag_policy_configured():
         return False
-    metadata = None
-    if doc_type == "collective_page":
-        collective_id = await resolve_collective_id(nc_client, user_id, doc_id, None)
-        metadata = {COLLECTIVE_ID_KEY: collective_id}
     probe = SearchResult(
         id=doc_id,
         doc_type=doc_type,
@@ -1369,6 +1368,9 @@ async def _tag_policy_withholds(
         excerpt="",
         score=0.0,
         metadata=metadata,
+        # Lets an owner keep their document when Nextcloud cannot be asked.
+        user_id=stamp.get("user_id"),
+        owner_id=stamp.get("owner_id"),
     )
     kept, _ = await verify_search_results(nc_client, [probe], evict_on_missing=False)
     return not kept

@@ -89,6 +89,20 @@ async def indexed_chunks(
     return list(payloads.values())
 
 
+async def indexed_document_stamp(doc_id: str, doc_type: str) -> dict[str, Any] | None:
+    """What the access check needs to know about an indexed document, or None.
+
+    Not filtered by user, and holds no document text: the ids only address the
+    document, and the check that follows runs with the caller's credentials.
+    Raises when the store cannot be read, so a caller cannot take a failed
+    lookup for "not indexed".
+    """
+    return await _first_payload(
+        all_of(placeholder_filter(), Eq("doc_id", doc_id), Eq("doc_type", doc_type)),
+        ["user_id", "owner_id", "board_id", "stack_id", COLLECTIVE_ID_KEY],
+    )
+
+
 async def _get_chunk_from_qdrant(
     user_id: str,
     doc_id: str,
@@ -451,9 +465,10 @@ async def get_chunk_with_context(
     # by guessing doc_ids. We therefore honour it only for FILES, and only after
     # confirming the caller can access THIS file by id (``file_accessible_by_id``
     # is cross-user-safe: a WebDAV SEARCH over the caller's whole tree incl.
-    # mounted shares). For per-user types (note/deck/news) there is no
-    # share-mounted by-id access via the caller's credentials, so the lookup
-    # stays self-only — cross-user context for those types is a known gap.
+    # mounted shares). Other types get no owner widening, but "self-only" still
+    # matches ``acl_principals``, which can name a former reader: callers must
+    # verify live access to a note, Deck card or Collectives page first
+    # (``_tag_policy_withholds``, or ``verify_search_results`` for a search).
     lookup_owners: list[str] | None = None  # None ⇒ self-only
     if doc_type == "file" and accessible_owners:
         try:
@@ -475,13 +490,14 @@ async def get_chunk_with_context(
             # degrade to self-only rather than raising.
             logger.warning("Non-numeric file doc_id %r; using self-only scope", doc_id)
         except HTTPStatusError as exc:
-            # Transient transport/server error — treat as inconclusive and fall
-            # back to self-only so the caller's own files still resolve.
+            # Access unknown: refuse. The self-only lookup is no safe fallback,
+            # since it also matches a former reader still in acl_principals.
             logger.warning(
-                "file_accessible_by_id(%s) failed (%s); using self-only scope",
+                "file_accessible_by_id(%s) failed (%s); refusing chunk context",
                 doc_id,
                 exc,
             )
+            return None
 
     # Try to get chunk from Qdrant (fast path).
     # Prefer chunk_index lookup (always-indexed field) when caller supplied it;

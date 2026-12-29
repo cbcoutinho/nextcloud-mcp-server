@@ -170,6 +170,7 @@ async def test_rrf_on_the_same_store_still_runs(monkeypatch):
 
 
 @pytest.mark.parametrize("path", ["/api/v1/search", "/api/v1/vector-viz/search"])
+@pytest.mark.usefixtures("provisioned_searcher")
 def test_rest_answers_422_for_dbsf_on_the_fake_store(monkeypatch, path: str):
     from nextcloud_mcp_server.api.visualization import (  # noqa: PLC0415
         unified_search,
@@ -187,15 +188,8 @@ def test_rest_answers_422_for_dbsf_on_the_fake_store(monkeypatch, path: str):
         ]
     )
     app.state.oauth_context = {"config": {"nextcloud_host": "http://nc.invalid"}}
-    from nextcloud_mcp_server.api import visualization  # noqa: PLC0415
 
     with (
-        # An unprovisioned caller: a self-only search, no Nextcloud round trip.
-        patch.object(
-            visualization,
-            "get_user_client_basic_auth",
-            new=AsyncMock(side_effect=visualization.NotProvisionedError("alice")),
-        ),
         patch(
             "nextcloud_mcp_server.api.visualization.get_settings",
             return_value=settings,
@@ -463,6 +457,7 @@ async def test_image_prefetch_needs_a_store_that_searches_images(
         assert isinstance(await algorithm.search("q", "alice"), list)
 
 
+@pytest.mark.usefixtures("provisioned_searcher")
 def test_rest_answers_422_for_dbsf_on_lance(monkeypatch, tmp_path):
     import asyncio  # noqa: PLC0415
 
@@ -479,11 +474,6 @@ def test_rest_answers_422_for_dbsf_on_lance(monkeypatch, tmp_path):
     )
     app.state.oauth_context = {"config": {"nextcloud_host": "http://nc.invalid"}}
     with (
-        patch.object(
-            visualization,
-            "get_user_client_basic_auth",
-            new=AsyncMock(side_effect=visualization.NotProvisionedError("alice")),
-        ),
         patch.object(visualization, "get_settings", return_value=settings),
         patch.object(
             visualization,
