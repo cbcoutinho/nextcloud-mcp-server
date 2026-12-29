@@ -4,6 +4,8 @@ import json
 
 from nextcloud_mcp_server.api.management import AdminScopeRequired
 from nextcloud_mcp_server.config import Settings
+from nextcloud_mcp_server.vector import payload_keys
+from nextcloud_mcp_server.vector.store import IsEmpty
 
 
 def _request(mocker):
@@ -35,8 +37,8 @@ async def test_backfill_happy_path_sets_keys_and_sentinel(mocker):
     mocker.patch.object(
         mod, "get_settings", return_value=Settings(vector_sync_enabled=True)
     )
-    qdrant = mocker.AsyncMock()
-    mocker.patch.object(mod, "get_qdrant_client", return_value=qdrant)
+    store = mocker.AsyncMock()
+    mocker.patch.object(mod, "get_vector_store", return_value=store)
     embed = mocker.MagicMock()
     embed.get_dimension.return_value = 4
     # Patch the name bound in `mod`, not in nextcloud_mcp_server.providers: the
@@ -45,15 +47,24 @@ async def test_backfill_happy_path_sets_keys_and_sentinel(mocker):
     # real function. That made the real call raise, the endpoint's
     # `except Exception` swallow it, and the sentinel never get upserted.
     mocker.patch.object(mod, "get_provider", return_value=embed)
-    # upsert_sentinel uses the same qdrant client; it is an AsyncMock so .upsert
-    # is awaitable. Patch upsert_sentinel to assert it was invoked.
-    sentinel = mocker.patch.object(mod, "upsert_sentinel", new=mocker.AsyncMock())
 
     resp = await mod.handle_payload_backfill(_request(mocker))
     assert resp.status_code == 200
     body = json.loads(resp.body)
     assert body["status"] == "ok"
-    # processor_version, pipeline_tier, embedding_identity → 3 set_payload calls.
-    assert qdrant.set_payload.await_count == 3
-    sentinel.assert_awaited_once()
+    # processor_version, pipeline_tier, embedding_identity: one batched call
+    # with one update per key, each limited to chunks missing that key.
+    store.update_payloads.assert_awaited_once()
+    [updates] = store.update_payloads.await_args.args
+    assert [(u.changes, u.filter, u.ids) for u in updates] == [
+        ({key: value}, IsEmpty(key), None)
+        for key, value in {
+            payload_keys.PROCESSOR_VERSION: "backfill",
+            payload_keys.PIPELINE_TIER: "fast",
+            payload_keys.EMBEDDING_IDENTITY: mocker.ANY,
+        }.items()
+    ]
+    assert set(body["keys_applied"].values()) == {"set-where-missing"}
+    store.set_collection_metadata.assert_awaited_once()
+    assert store.set_collection_metadata.await_args.args[0]["dimension"] == 4
     assert body["sentinel_upserted"] is True

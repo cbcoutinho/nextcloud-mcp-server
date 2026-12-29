@@ -9,11 +9,9 @@ simply re-verify and re-attempt.
 
 import logging
 
-from qdrant_client.models import FieldCondition, Filter, MatchValue
-
-from nextcloud_mcp_server.config import get_settings
-from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
 from nextcloud_mcp_server.vector.sharing_state import release_document_for_user
+from nextcloud_mcp_server.vector.store import Eq, all_of
+from nextcloud_mcp_server.vector.store.factory import get_vector_store
 
 logger = logging.getLogger(__name__)
 
@@ -28,18 +26,10 @@ async def evict_document_for_all_readers(doc_id: str, doc_type: str) -> None:
     is indexed.
 
     Raises:
-        Exception: If the Qdrant client raises; callers log and carry on.
+        Exception: If the store raises; callers log and carry on.
     """
-    qdrant_client = await get_qdrant_client()
-    await qdrant_client.delete(
-        collection_name=get_settings().get_collection_name(),
-        points_selector=Filter(
-            must=[
-                FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
-                FieldCondition(key="doc_type", match=MatchValue(value=doc_type)),
-            ]
-        ),
-    )
+    store = await get_vector_store()
+    await store.delete_where(all_of(Eq("doc_id", doc_id), Eq("doc_type", doc_type)))
     logger.info(
         "Evicted %s_%s for all readers: denied by EXCLUDED_TAGS / ALLOWED_TAGS",
         doc_type,

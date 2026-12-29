@@ -15,12 +15,13 @@ from unittest.mock import AsyncMock
 import pytest
 
 from nextcloud_mcp_server.server import tag_exclusion
-from nextcloud_mcp_server.vector import eviction as eviction_mod
 from nextcloud_mcp_server.vector import scanner as scanner_mod
 from nextcloud_mcp_server.vector.scanner import (
     AllowlistUnavailable,
     scan_collective_pages,
 )
+from nextcloud_mcp_server.vector.store import factory
+from nextcloud_mcp_server.vector.store.qdrant import QdrantVectorStore
 from tests.unit.vector.test_shared_text_dedup import (  # noqa: F401 (fixture)
     ALICE,
     BOB,
@@ -133,9 +134,10 @@ def pages(env: _Env) -> _PageEnv:  # noqa: F811
 def tag_policy(pages: _PageEnv, monkeypatch):
     """Set EXCLUDED_TAGS / ALLOWED_TAGS; eviction writes to the harness."""
     monkeypatch.setattr(
-        eviction_mod, "get_qdrant_client", AsyncMock(return_value=pages.client)
+        factory,
+        "_override",
+        QdrantVectorStore(pages.client, pages.settings.get_collection_name()),
     )
-    monkeypatch.setattr(eviction_mod, "get_settings", lambda: pages.settings)
 
     def _set(*, excluded: str = "", allowed: str = "") -> None:
         monkeypatch.setattr(

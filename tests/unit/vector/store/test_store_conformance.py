@@ -397,6 +397,14 @@ async def test_delete_document_is_gone_on_next_search(store):
     assert await store.count(Eq("doc_id", "3")) == 0
 
 
+async def test_delete_chunks_by_id_keeps_the_others(store):
+    await store.delete_chunks([1, 2])
+    assert [c.id for c in await store.get_chunks([1, 2, 3])] == [3]
+    # Ids already gone are ignored: a repeat removes nothing more.
+    await store.delete_chunks([1, 2])
+    assert [c.id for c in await store.get_chunks([1, 2, 3])] == [3]
+
+
 async def test_permission_change_visible_on_next_search(store):
     bob = SearchRequest(filter=all_of(access("bob"), TEXT_ONLY), limit=10)
     assert _ids(await store.search_dense((0.0, 0.0, 1.0, 0.0), bob)) == {3}

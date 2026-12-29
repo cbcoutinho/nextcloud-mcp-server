@@ -19,7 +19,6 @@ from __future__ import annotations
 
 import logging
 
-from qdrant_client import models
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
@@ -30,11 +29,9 @@ from nextcloud_mcp_server.api.management import (
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.providers import get_provider
 from nextcloud_mcp_server.vector import payload_keys
-from nextcloud_mcp_server.vector.collection_metadata import (
-    env_default_metadata,
-    upsert_sentinel,
-)
-from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
+from nextcloud_mcp_server.vector.collection_metadata import env_default_metadata
+from nextcloud_mcp_server.vector.store import IsEmpty, PayloadUpdate
+from nextcloud_mcp_server.vector.store.factory import get_vector_store
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +56,7 @@ async def handle_payload_backfill(request: Request) -> JSONResponse:
     if not settings.vector_sync_enabled:
         return JSONResponse({"error": "vector sync disabled"}, status_code=404)
 
-    client = await get_qdrant_client()
+    store = await get_vector_store()
     collection = settings.get_collection_name()
     meta = env_default_metadata(settings)
 
@@ -69,36 +66,31 @@ async def handle_payload_backfill(request: Request) -> JSONResponse:
         payload_keys.PIPELINE_TIER: "fast",
         payload_keys.EMBEDDING_IDENTITY: meta["embedding_identity"],
     }
+    # One batched store call: one update per key, each limited to the chunks
+    # missing that key (don't clobber existing values).
+    updates = [
+        PayloadUpdate({key: value}, filter=IsEmpty(key))
+        for key, value in defaults.items()
+    ]
     applied: dict[str, str] = {}
-    for key, value in defaults.items():
-        try:
-            await client.set_payload(
-                collection_name=collection,
-                payload={key: value},
-                # Only points missing this key (don't clobber existing values).
-                points=models.Filter(
-                    must=[
-                        models.IsEmptyCondition(is_empty=models.PayloadField(key=key))
-                    ]
-                ),
-                wait=True,
-            )
-            applied[key] = "set-where-missing"
-        except Exception as e:
-            logger.warning("payload backfill failed for key %s: %s", key, e)
-            applied[key] = f"error: {e}"
+    try:
+        await store.update_payloads(updates)
+        applied = dict.fromkeys(defaults, "set-where-missing")
+    except Exception as e:
+        logger.warning("payload backfill failed: %s", e)
+        applied = dict.fromkeys(defaults, f"error: {e}")
 
     # Upsert the collection-metadata sentinel so query-path metadata reads work
     # for this collection even without a control plane.
     sentinel_ok = True
     try:
         dimension = get_provider().get_dimension()
-        await upsert_sentinel(
-            client,
-            collection,
-            embedding_identity=meta["embedding_identity"],
-            chunking_config=meta["chunking_config"],
-            dimension=dimension,
+        await store.set_collection_metadata(
+            {
+                "embedding_identity": meta["embedding_identity"],
+                "chunking_config": meta["chunking_config"],
+                "dimension": dimension,
+            }
         )
     except Exception as e:
         sentinel_ok = False

@@ -74,6 +74,11 @@ class VectorStore(Protocol):
 
     async def delete_where(self, filter: Filter) -> None: ...
 
+    async def delete_chunks(self, ids: Sequence[ChunkId]) -> None:
+        """Delete the chunks with these ids in one store call; ids that are
+        not present are ignored."""
+        ...
+
     async def update_payloads(self, updates: Sequence[PayloadUpdate]) -> None:
         """Apply a batch of payload changes in one store call."""
         ...

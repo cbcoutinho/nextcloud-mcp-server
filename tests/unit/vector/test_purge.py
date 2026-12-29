@@ -2,48 +2,38 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-from unittest.mock import AsyncMock
-
 import pytest
 
-import nextcloud_mcp_server.vector.purge as purge_module
 from nextcloud_mcp_server.vector.purge import purge_doc_types
+from nextcloud_mcp_server.vector.store import Eq, factory
 
 pytestmark = pytest.mark.unit
 
 
+class _FakeStore:
+    """Counts per doc_type from ``counts``; ``delete_where`` optionally raises
+    for given doc_types. Records the delete filters it gets."""
+
+    def __init__(self, counts: dict[str, int], delete_raises) -> None:
+        self.counts = dict(counts)
+        self.delete_raises = delete_raises or set()
+        self.deletes: list = []
+
+    async def count(self, flt):
+        return self.counts.get(flt.value, 0)
+
+    async def delete_where(self, flt):
+        if flt.value in self.delete_raises:
+            raise RuntimeError(f"delete failed for {flt.value}")
+        self.deletes.append(flt)
+        self.counts.pop(flt.value, None)
+
+
 def _patch_qdrant(monkeypatch, *, counts: dict[str, int], delete_raises=None):
-    """Wire a fake Qdrant client whose ``count`` reflects ``counts`` per
-    doc_type (read off the filter's MatchValue) and whose ``delete`` optionally
-    raises for given doc_types."""
-    client = AsyncMock()
-
-    def _doc_type_of(flt):
-        return flt.must[0].match.value
-
-    # Sync side_effects: AsyncMock awaits the call and returns the value, so the
-    # helpers don't need to be coroutines themselves.
-    def fake_count(*, collection_name, count_filter, exact):
-        return SimpleNamespace(count=counts.get(_doc_type_of(count_filter), 0))
-
-    def fake_delete(*, collection_name, points_selector):
-        dt = _doc_type_of(points_selector)
-        if delete_raises and dt in delete_raises:
-            raise RuntimeError(f"delete failed for {dt}")
-
-    client.count.side_effect = fake_count
-    client.delete.side_effect = fake_delete
-
-    monkeypatch.setattr(
-        purge_module, "get_qdrant_client", AsyncMock(return_value=client)
-    )
-    monkeypatch.setattr(
-        purge_module,
-        "get_settings",
-        lambda: SimpleNamespace(get_collection_name=lambda: "test_collection"),
-    )
-    return client
+    """Put a fake store in place of the configured one."""
+    store = _FakeStore(counts, delete_raises)
+    monkeypatch.setattr(factory, "_override", store)
+    return store
 
 
 async def test_purges_each_doc_type_and_reports_counts(monkeypatch):
@@ -52,7 +42,7 @@ async def test_purges_each_doc_type_and_reports_counts(monkeypatch):
     result = await purge_doc_types(["file", "note"])
 
     assert result == {"file": 7, "note": 3}
-    assert client.delete.await_count == 2
+    assert client.deletes == [Eq("doc_type", "file"), Eq("doc_type", "note")]
 
 
 async def test_purge_is_owner_agnostic_global(monkeypatch):
@@ -62,10 +52,8 @@ async def test_purge_is_owner_agnostic_global(monkeypatch):
 
     await purge_doc_types(["file"])
 
-    flt = client.delete.await_args.kwargs["points_selector"]
-    keys = [c.key for c in flt.must]
-    assert keys == ["doc_type"]
-    assert flt.must[0].match.value == "file"
+    # Exactly one condition, on doc_type: the same selection as before.
+    assert client.deletes == [Eq("doc_type", "file")]
 
 
 async def test_dedupes_doc_types(monkeypatch):
@@ -74,7 +62,7 @@ async def test_dedupes_doc_types(monkeypatch):
     result = await purge_doc_types(["file", "file"])
 
     assert result == {"file": 2}
-    assert client.delete.await_count == 1
+    assert len(client.deletes) == 1
 
 
 async def test_zero_points_is_safe(monkeypatch):

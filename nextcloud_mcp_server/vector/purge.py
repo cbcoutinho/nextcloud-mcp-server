@@ -14,18 +14,14 @@ from __future__ import annotations
 
 import logging
 
-from qdrant_client.models import FieldCondition, Filter, MatchValue
-
-from nextcloud_mcp_server.config import get_settings
-from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
+from nextcloud_mcp_server.vector.store import Eq, Filter
+from nextcloud_mcp_server.vector.store.factory import get_vector_store
 
 logger = logging.getLogger(__name__)
 
 
 def _doc_type_filter(doc_type: str) -> Filter:
-    return Filter(
-        must=[FieldCondition(key="doc_type", match=MatchValue(value=doc_type))]
-    )
+    return Eq("doc_type", doc_type)
 
 
 async def purge_doc_types(doc_types: list[str]) -> dict[str, int]:
@@ -36,29 +32,21 @@ async def purge_doc_types(doc_types: list[str]) -> dict[str, int]:
     not abort the rest; failures re-raise after the loop only if every doc type
     failed, otherwise partial progress is returned.
 
-    The count is taken just before the delete (two separate Qdrant calls), so
+    The count is taken just before the delete (two separate store calls), so
     it is approximate — a point indexed in the gap is deleted but not counted.
     This is acceptable: indexing of a disabled source is already gated upstream,
     so the window is effectively empty in practice.
     """
-    qdrant_client = await get_qdrant_client()
-    collection = get_settings().get_collection_name()
+    store = await get_vector_store()
 
     purged: dict[str, int] = {}
     last_error: Exception | None = None
     for doc_type in dict.fromkeys(doc_types):  # de-dupe, preserve order
         flt = _doc_type_filter(doc_type)
         try:
-            count_result = await qdrant_client.count(
-                collection_name=collection,
-                count_filter=flt,
-                exact=True,
-            )
-            await qdrant_client.delete(
-                collection_name=collection,
-                points_selector=flt,
-            )
-            purged[doc_type] = int(count_result.count)
+            count = await store.count(flt)
+            await store.delete_where(flt)
+            purged[doc_type] = int(count)
             logger.info(
                 "Purged %d indexed point(s) for disabled doc_type=%s",
                 purged[doc_type],
