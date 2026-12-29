@@ -610,28 +610,6 @@ services:
     profiles:
       - postgres
 
-  # MinIO: S3-compatible storage with conditional writes for the Lance store
-  # tests marked `minio` (ADR-047). Run them with
-  # `docker compose --profile minio up -d minio-test` and
-  # `LANCE_TEST_S3_ENDPOINT=http://127.0.0.1:9002 uv run pytest -m minio`.
-  # The image is not pinned to a digest yet: no tag could be resolved when
-  # it was added.
-  minio-test:
-    image: docker.io/minio/minio
-    command: ["server", "/data"]
-    environment:
-      MINIO_ROOT_USER: minio-test
-      MINIO_ROOT_PASSWORD: minio-test-secret
-    ports:
-      - 127.0.0.1:9002:9000
-    healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
-    profiles:
-      - minio
-
   # GreenMail: standalone SMTP/IMAP test server for exercising the Nextcloud
   # Mail app end-to-end (#965 follow-up). `greenmail.auth.disabled` makes any
   # login succeed and auto-creates the mailbox, so the Nextcloud Mail account

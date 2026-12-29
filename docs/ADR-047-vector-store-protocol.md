@@ -283,9 +283,12 @@ no lock. The caches are bounded by `LANCE_INDEX_CACHE_SIZE_BYTES` (256 MiB) and
 1 GiB, to fit a 1 GiB pod. An index larger than the index cache is evicted in
 part and read again from storage; per `prewarm_index`'s docstring, preloading
 such an index only wastes I/O. The request counts of a search on a reused
-session against a fresh open are measured by the `minio`-marked test
-(`test_lance_minio.py`, `io_stats_snapshot()`); its numbers are still to be
-recorded here from a run against MinIO.
+session against a fresh open are measured by `test_lance_s3.py`, a unit test
+against moto 5.2.7 in server mode (which honours `If-None-Match: *` with 412),
+with `io_stats_snapshot()`: on a 50-row table without a vector index, a
+5-nearest search made 4 read requests on the reused session and 5 on a fresh
+open. The same test runs the real probe, creates and writes the table, and
+reopens it from a second store under `auto` (no probe, recorded method).
 
 **Candidates.** `LANCE_SEARCH_CANDIDATES` (default 100) controls
 `refine_factor` of pylance 15.0.0's `nearest` on an indexed search: the index
@@ -323,7 +326,6 @@ retries a commit conflict inside the call and does not report it),
 `dense`, `keyword`, `hybrid`, `exact`. The Lance store exports them; Qdrant
 exports no commit metrics.
 
-**Still to do in this part:** the MinIO request counts above.
 
 ### 7. Part 1b: the search path on the protocol
 
