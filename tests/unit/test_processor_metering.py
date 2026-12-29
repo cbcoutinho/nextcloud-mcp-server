@@ -427,3 +427,27 @@ async def test_hybrid_zero_tokens_still_skips_tokens_row(store_spy):
     metrics = {e.metric for e in _events(store_spy)}
     assert "tokens_embedded" not in metrics
     assert metrics == {"bytes_ingested", "bytes_stored", "chunks_ingested"}
+
+
+@pytest.mark.unit
+def test_chunk_record_maps_the_point_vector_onto_the_store_record():
+    """The BM25 dict and the dense list land in the store record's slots."""
+    sparse = {"indices": [3, 9], "values": [0.5, 1.5]}
+    hybrid = processor._chunk_record(
+        "id-1",
+        processor.build_point_vector(sparse, [[0.1, 0.2]], 0, dense_enabled=True),
+        {"doc_id": "1"},
+    )
+    assert hybrid.id == "id-1"
+    assert hybrid.payload == {"doc_id": "1"}
+    assert hybrid.dense == (0.1, 0.2)
+    assert hybrid.sparse == processor.SparseVector((3, 9), (0.5, 1.5))
+    assert hybrid.image is None
+
+    keyword = processor._chunk_record(
+        "id-2",
+        processor.build_point_vector(sparse, [], 0, dense_enabled=False),
+        {},
+    )
+    assert keyword.dense is None
+    assert keyword.sparse == processor.SparseVector((3, 9), (0.5, 1.5))

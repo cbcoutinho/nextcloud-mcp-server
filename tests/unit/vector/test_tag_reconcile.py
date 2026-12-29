@@ -179,7 +179,7 @@ async def test_reconcile_applies_the_tag_policy(tag_policy, policy, path, operat
 @pytest.mark.unit
 async def test_failed_allowlist_lookup_neither_indexes_nor_deletes(tag_policy, mocker):
     tag_policy(excluded=set(), deny_all=True)
-    mocker.patch.object(processor, "get_qdrant_client", AsyncMock())
+    mocker.patch.object(processor, "get_vector_store", AsyncMock())
     index = mocker.patch.object(processor, "_index_document", AsyncMock())
     release = mocker.patch.object(processor, "release_document_for_user", AsyncMock())
     dropped = mocker.patch.object(processor, "record_ingest_dropped")

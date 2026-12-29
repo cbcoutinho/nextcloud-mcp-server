@@ -228,7 +228,7 @@ async def test_processor_skips_and_evicts_a_denied_page(
     from nextcloud_mcp_server.vector import processor
     from nextcloud_mcp_server.vector.scanner import DocumentTask
 
-    mocker.patch.object(processor, "get_qdrant_client", AsyncMock())
+    mocker.patch.object(processor, "get_vector_store", AsyncMock())
     mocker.patch.object(processor, "allowed_doc_types", AsyncMock(return_value=None))
     mocker.patch.object(
         processor, "resolve_collective_id", AsyncMock(return_value=COLLECTIVE_ID)

@@ -19,20 +19,22 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from qdrant_client.models import Filter
 
 from nextcloud_mcp_server.vector.processor import prune_stale_chunks
+from nextcloud_mcp_server.vector.store.types import And, Eq, Range
 
 pytestmark = pytest.mark.unit
 
 
 def _client() -> SimpleNamespace:
-    return SimpleNamespace(delete=AsyncMock())
+    """A fake store: only ``delete_where`` is used by the prune."""
+    return SimpleNamespace(delete_where=AsyncMock())
 
 
-def _conditions(selector: Filter) -> dict:
-    """Flatten the selector's must-conditions into {payload key: condition}."""
-    return {c.key: c for c in selector.must}
+def _conditions(selector: And) -> dict:
+    """Flatten the store filter's AND children into {payload key: condition}."""
+    assert isinstance(selector, And)
+    return {c.field: c for c in selector.children}
 
 
 async def test_prunes_chunks_above_the_new_count():
@@ -41,24 +43,23 @@ async def test_prunes_chunks_above_the_new_count():
 
     await prune_stale_chunks(
         client,
-        collection_name="tenant-x",
         doc_id="1001",
         doc_type="file",
         kept_chunks=3,
     )
 
-    client.delete.assert_awaited_once()
-    kwargs = client.delete.await_args.kwargs
-    assert kwargs["collection_name"] == "tenant-x"
+    client.delete_where.assert_awaited_once()
+    (selector,) = client.delete_where.await_args.args
 
-    by_key = _conditions(kwargs["points_selector"])
+    by_key = _conditions(selector)
+    assert set(by_key) == {"doc_id", "doc_type", "chunk_index"}
     # Scoped to this document only — point IDs are user-agnostic, so a doc_id +
     # doc_type filter is the whole document across every reader.
-    assert by_key["doc_id"].match.value == "1001"
-    assert by_key["doc_type"].match.value == "file"
+    assert by_key["doc_id"] == Eq("doc_id", "1001")
+    assert by_key["doc_type"] == Eq("doc_type", "file")
     # gte (not gt): chunk 3 is the first orphan when 3 chunks (0,1,2) were kept.
-    assert by_key["chunk_index"].range.gte == 3
-    assert by_key["chunk_index"].range.lt is None  # unbounded above
+    # Unbounded above.
+    assert by_key["chunk_index"] == Range("chunk_index", gte=3)
 
 
 async def test_zero_chunks_never_deletes():
@@ -72,13 +73,12 @@ async def test_zero_chunks_never_deletes():
 
     await prune_stale_chunks(
         client,
-        collection_name="tenant-x",
         doc_id="1001",
         doc_type="file",
         kept_chunks=0,
     )
 
-    client.delete.assert_not_awaited()
+    client.delete_where.assert_not_awaited()
 
 
 async def test_delete_failure_never_fails_the_index():
@@ -90,17 +90,18 @@ async def test_delete_failure_never_fails_the_index():
     "re-processing forever" class this function exists to close. Orphans are
     harmless until a read happens to pick one, and the next prune clears them.
     """
-    client = SimpleNamespace(delete=AsyncMock(side_effect=RuntimeError("qdrant down")))
+    client = SimpleNamespace(
+        delete_where=AsyncMock(side_effect=RuntimeError("store down"))
+    )
 
     await prune_stale_chunks(
         client,
-        collection_name="tenant-x",
         doc_id="1001",
         doc_type="file",
         kept_chunks=3,
     )
 
-    client.delete.assert_awaited_once()
+    client.delete_where.assert_awaited_once()
 
 
 async def test_single_chunk_document_still_prunes():
@@ -109,11 +110,10 @@ async def test_single_chunk_document_still_prunes():
 
     await prune_stale_chunks(
         client,
-        collection_name="tenant-x",
         doc_id="1002",
         doc_type="file",
         kept_chunks=1,
     )
 
-    by_key = _conditions(client.delete.await_args.kwargs["points_selector"])
-    assert by_key["chunk_index"].range.gte == 1
+    by_key = _conditions(client.delete_where.await_args.args[0])
+    assert by_key["chunk_index"] == Range("chunk_index", gte=1)

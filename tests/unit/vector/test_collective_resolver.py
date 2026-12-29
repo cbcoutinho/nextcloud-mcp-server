@@ -172,7 +172,7 @@ def _page_task(metadata=None) -> DocumentTask:
 def process_env(mocker):
     mocker.patch.object(
         processor,
-        "get_qdrant_client",
+        "get_vector_store",
         mocker.AsyncMock(return_value=mocker.MagicMock()),
     )
     mocker.patch.object(

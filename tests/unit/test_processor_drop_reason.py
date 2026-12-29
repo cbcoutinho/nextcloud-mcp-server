@@ -97,7 +97,7 @@ async def test_process_document_records_drop_on_exhausted_retries(mocker):
 
     mocker.patch.object(
         processor,
-        "get_qdrant_client",
+        "get_vector_store",
         mocker.AsyncMock(return_value=mocker.MagicMock()),
     )
     mocker.patch.object(
@@ -128,7 +128,7 @@ async def test_process_document_drops_admin_disabled_index_task(mocker):
 
     mocker.patch.object(
         processor,
-        "get_qdrant_client",
+        "get_vector_store",
         mocker.AsyncMock(return_value=mocker.MagicMock()),
     )
     # Admin disabled everything → note is not allowed.
@@ -160,7 +160,7 @@ async def test_process_document_allows_when_doc_type_approved(mocker):
 
     mocker.patch.object(
         processor,
-        "get_qdrant_client",
+        "get_vector_store",
         mocker.AsyncMock(return_value=mocker.MagicMock()),
     )
     mocker.patch.object(

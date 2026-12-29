@@ -18,6 +18,7 @@ from qdrant_client import models as m
 
 from nextcloud_mcp_server.vector import payload_keys
 from nextcloud_mcp_server.vector.processor import prune_stale_chunks
+from nextcloud_mcp_server.vector.store.qdrant import QdrantVectorStore
 
 pytestmark = pytest.mark.integration
 
@@ -67,7 +68,10 @@ async def test_prune_spares_the_image_point_on_a_server():
         )
 
         await prune_stale_chunks(
-            client, collection_name=name, doc_id="7", doc_type="file", kept_chunks=1
+            QdrantVectorStore(client, name),
+            doc_id="7",
+            doc_type="file",
+            kept_chunks=1,
         )
         points, _ = await client.scroll(name, limit=10)
         assert {str(p.id) for p in points} == {"1", image_id}
