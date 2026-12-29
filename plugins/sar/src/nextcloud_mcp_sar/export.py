@@ -192,9 +192,7 @@ async def _index_owners(
     """Whose index entries may hold the item: shared owners for a file the user
     can open right now, else the user only (``None``)."""
     if item.doc_type != "file":
-        # ponytail: non-file items rely on the index's ownership filter
-        # (self-only) without a live existence check; add one per doc type via
-        # search/verification.py if deleted notes/cards ever reach an export.
+        # Live access to these is checked by tag_policy_withholds.
         return None
     # Live check: the file still exists and this user can open it. Only then
     # widen the index lookup to owners who share with the user, as

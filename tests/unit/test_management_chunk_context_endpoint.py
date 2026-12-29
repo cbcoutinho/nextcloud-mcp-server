@@ -22,6 +22,15 @@ from nextcloud_mcp_server.vector.oauth_sync import NotProvisionedError
 pytestmark = pytest.mark.unit
 
 
+@pytest.fixture(autouse=True)
+def indexed_stamp(mocker):
+    """The document is not indexed unless a test says so: no access check runs."""
+    return mocker.patch(
+        "nextcloud_mcp_server.api.visualization.indexed_document_stamp",
+        AsyncMock(return_value=None),
+    )
+
+
 def create_test_app():
     """Create a test Starlette app with the chunk-context endpoint."""
     app = Starlette(
@@ -378,7 +387,7 @@ class TestChunkContextTagPolicy:
     """EXCLUDED_TAGS / ALLOWED_TAGS also cover text already in the index."""
 
     @pytest.fixture
-    def fetch(self, mocker):
+    def fetch(self, mocker, indexed_stamp):
         """GET a chunk; ``kept`` is whether verification keeps the document."""
         api = "nextcloud_mcp_server.api.visualization"
         mocker.patch(
@@ -395,6 +404,7 @@ class TestChunkContextTagPolicy:
             AsyncMock(return_value=(None, None)),
         )
         mocker.patch(f"{api}.resolve_collective_id", AsyncMock(return_value=3))
+        indexed_stamp.return_value = {"user_id": "testuser", "collective_id": 3}
         chunk = mocker.patch(
             f"{api}.get_chunk_with_context",
             AsyncMock(return_value=_make_mock_chunk_context()),
@@ -438,7 +448,9 @@ class TestChunkContextTagPolicy:
         expected = {"collective_id": 3} if doc_type == "collective_page" else None
         assert probe.metadata == expected
 
-    @pytest.mark.parametrize(("doc_type", "policy"), [("file", False), ("note", True)])
+    @pytest.mark.parametrize(
+        ("doc_type", "policy"), [("file", False), ("news_item", True)]
+    )
     def test_no_lookup_when_the_policy_does_not_apply(self, fetch, doc_type, policy):
         response, _, verify = fetch(doc_type, kept=False, policy=policy)
 

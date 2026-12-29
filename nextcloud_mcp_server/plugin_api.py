@@ -241,8 +241,9 @@ _LAZY: dict[str, tuple[str, str]] = {
     # Semantic search and the index (need the semantic extra)
     "semantic_search": ("server.semantic", "nc_semantic_search"),
     "unified_search": ("api.visualization", "unified_search"),
-    # indexed_chunks applies no EXCLUDED_TAGS / ALLOWED_TAGS check: call
-    # tag_policy_withholds before handing its text to anyone.
+    # indexed_chunks checks neither live access nor EXCLUDED_TAGS / ALLOWED_TAGS:
+    # call tag_policy_withholds before handing its text to anyone, and for a file
+    # also check file_accessible_by_id.
     "indexed_chunks": ("search.context", "indexed_chunks"),
     "tag_policy_withholds": ("api.visualization", "_tag_policy_withholds"),
     "list_accessible_owners": (_ACCESS_FILTER, "list_accessible_owners"),

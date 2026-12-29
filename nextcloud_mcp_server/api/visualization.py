@@ -60,6 +60,7 @@ from nextcloud_mcp_server.search.algorithms import (
 from nextcloud_mcp_server.search.context import (
     get_chunk_bbox_and_page_from_qdrant,
     get_chunk_with_context,
+    indexed_document_stamp,
 )
 from nextcloud_mcp_server.search.exact import ExactMatchAlgorithm
 from nextcloud_mcp_server.search.relevance import (
@@ -93,6 +94,7 @@ from nextcloud_mcp_server.vector.oauth_sync import (
     NotProvisionedError,
     get_user_client_basic_auth,
 )
+from nextcloud_mcp_server.vector.sharing_state import SHARED_TEXT_DOC_TYPES
 from nextcloud_mcp_server.vector.store.types import UnsupportedByStore
 from nextcloud_mcp_server.vector.visualization import compute_pca_coordinates
 
@@ -1345,23 +1347,40 @@ async def vector_search(request: Request) -> JSONResponse:
 async def _tag_policy_withholds(
     nc_client: NextcloudClient, user_id: str, doc_type: str, doc_id: str
 ) -> bool:
-    """Whether ``EXCLUDED_TAGS`` / ``ALLOWED_TAGS`` keep this text from the caller.
+    """Whether the caller must not get this document's text from the index.
 
-    Chunk text comes from the index, which can still hold a document that was
-    tagged after it was indexed. Runs the check search results get, without
-    evicting anything, and only while a tag policy is set.
+    The index is not an access check: ``acl_principals`` keeps a former reader
+    until a scan releases them, and a document can be tagged after it was
+    indexed. Runs the check search results get, without evicting anything:
+
+    - notes, Deck cards and Collectives pages: always, on live access and any
+      ``EXCLUDED_TAGS`` / ``ALLOWED_TAGS`` policy;
+    - files: only while a tag policy is set. Callers check file access
+      themselves (``file_accessible_by_id``);
+    - other types are rows of one user, which no second reader can hold.
+
+    The name is older than the access check; plugins import it.
     """
     # Lazy import: same import cycle as in search.verification.
     from nextcloud_mcp_server.server.tag_exclusion import (  # noqa: PLC0415
         tag_policy_configured,
     )
 
-    if doc_type not in _TAG_POLICY_DOC_TYPES or not tag_policy_configured():
+    stamp: dict[str, Any] = {}
+    metadata: dict[str, Any] | None = None
+    if doc_type in SHARED_TEXT_DOC_TYPES:
+        indexed = await indexed_document_stamp(doc_id, doc_type)
+        if indexed is None:
+            # No cached text to withhold: a live fetch is its own access check.
+            return False
+        stamp = metadata = indexed
+        if doc_type == "collective_page":
+            collective_id = await resolve_collective_id(
+                nc_client, user_id, doc_id, indexed
+            )
+            metadata = {COLLECTIVE_ID_KEY: collective_id}
+    elif doc_type != "file" or not tag_policy_configured():
         return False
-    metadata = None
-    if doc_type == "collective_page":
-        collective_id = await resolve_collective_id(nc_client, user_id, doc_id, None)
-        metadata = {COLLECTIVE_ID_KEY: collective_id}
     probe = SearchResult(
         id=doc_id,
         doc_type=doc_type,
@@ -1369,6 +1388,9 @@ async def _tag_policy_withholds(
         excerpt="",
         score=0.0,
         metadata=metadata,
+        # Lets an owner keep their document when Nextcloud cannot be asked.
+        user_id=stamp.get("user_id"),
+        owner_id=stamp.get("owner_id"),
     )
     kept, _ = await verify_search_results(nc_client, [probe], evict_on_missing=False)
     return not kept

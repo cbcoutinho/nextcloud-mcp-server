@@ -453,10 +453,8 @@ async def test_document_text_refuses_inaccessible_file(index):
     assert index.calls == []  # refused before touching the index
 
 
-@pytest.mark.parametrize("doc_type", ["file", "collective_page"])
-async def test_document_text_refuses_a_document_the_tag_policy_hides(
-    index, monkeypatch, doc_type
-):
+@pytest.mark.parametrize("doc_type", ["file", "collective_page", "note", "deck_card"])
+async def test_document_text_refuses_withheld_text(index, monkeypatch, doc_type):
     async def withholds(nc, user_id, kind, doc_id):
         return (user_id, kind, doc_id) == ("dpo", doc_type, "5")
 
