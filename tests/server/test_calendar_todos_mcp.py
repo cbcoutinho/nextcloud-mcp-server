@@ -3,7 +3,7 @@
 import json
 import logging
 import uuid
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from caldav.elements import cdav
@@ -1012,3 +1012,294 @@ async def test_empty_dtstart_with_empty_recurrence_rule_removes_both(
     assert "dtstart" not in stored
     assert "recurrence_rule" not in stored
     assert stored["due"] == "2026-08-01"
+
+
+async def test_mcp_complete_one_occurrence_is_read_back_on_the_series(
+    nc_mcp_client: ClientSession, nc_client: NextcloudClient, temporary_calendar: str
+):
+    """Completing one occurrence writes the override and leaves the series and
+    master alone -- verified against the stored resource.
+
+    The recurrence id is derived from the rule and DTSTART, since
+    nc_calendar_list_todos exposes no per-occurrence ids.
+    """
+    calendar_name = temporary_calendar
+    unique = uuid.uuid4().hex[:8]
+    # Floating local time, as the existing recurring-todo integration tests
+    # store it: the series' own shape is preserved untouched by the completion.
+    created = await nc_mcp_client.call_tool(
+        "nc_calendar_create_todo",
+        {
+            "calendar_name": calendar_name,
+            "summary": f"One occurrence {unique}",
+            "dtstart": "2026-08-01T09:00:00",
+            "due": "2026-08-01T10:00:00",
+            "recurrence_rule": "FREQ=WEEKLY;COUNT=4",
+        },
+    )
+    assert created.is_error is False, created.content[0].text
+    todo_uid = json.loads(created.content[0].text)["uid"]
+
+    try:
+        result = await nc_mcp_client.call_tool(
+            "nc_calendar_complete_todo",
+            {
+                "calendar_name": calendar_name,
+                "todo_uid": todo_uid,
+                "recurrence_id": "20260801T090000",
+            },
+        )
+        assert result.is_error is False, result.content[0].text
+        payload = json.loads(result.content[0].text)
+        assert payload["success"] is True
+        assert payload["recurrence_id"] == "20260801T090000"
+        assert payload["completed"]
+        # The write is confirmed by a re-read, not taken on the PUT's word.
+        assert payload["verified"] is True
+        assert payload["already_complete"] is False
+
+        # The stored resource: the master is untouched, and the completed
+        # occurrence survives as a RECURRENCE-ID override carrying the three
+        # completion properties -- the shape task apps write.
+        raw, _etag = await _raw_calendar_todo(nc_client, calendar_name, todo_uid)
+        assert b"RECURRENCE-ID:20260801T090000" in raw
+        assert b"STATUS:COMPLETED" in raw
+        assert b"PERCENT-COMPLETE:100" in raw
+        # The master still sits on the series' own start.
+        assert b"DTSTART:20260801T090000" in raw
+        stored = await _stored_todo(nc_client, calendar_name, todo_uid)
+        # The listing expands the series and reads the override: the completed
+        # 08-01 instance is out of the backlog, the open ones remain.
+        assert stored["recurrence_resolved"] is True
+        assert stored["pending_count"] >= 1
+    finally:
+        await nc_client.calendar.delete_todo(calendar_name, todo_uid)
+
+
+async def test_mcp_complete_one_occurrence_shrinks_a_backlog(
+    nc_mcp_client: ClientSession, nc_client: NextcloudClient, temporary_calendar: str
+):
+    """A series with earlier open occurrences counts them, and completing the
+    current one shrinks the backlog to exactly what is still open.
+
+    The backlog is what the client-side expansion in nc_calendar_list_todos
+    reports; this pins it against a real server round trip.
+
+    Dates are computed relative to now so the test is deterministic: the series
+    starts 28 days ago and runs weekly for 5 occurrences. With COUNT=5 and a
+    start 28 days ago, the occurrences are at -28, -21, -14, -7, and 0 days
+    from now. All five have started by now (the last one starts today), so
+    pending_count starts at 5. Completing the most recent occurrence (today)
+    shrinks the backlog to 4.
+    """
+    calendar_name = temporary_calendar
+    unique = uuid.uuid4().hex[:8]
+
+    # Compute dates relative to now: series starts 28 days ago, weekly for 5 occurrences.
+    # Occurrences: -28d, -21d, -14d, -7d, 0d (today)
+    start = (datetime.now(timezone.utc) - timedelta(days=28)).replace(
+        hour=9, minute=0, second=0, microsecond=0
+    )
+    dtstart = start.strftime("%Y-%m-%dT%H:%M:%S")
+    due = (start + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S")
+
+    # The most recent occurrence is today (28 days from start).
+    latest_occurrence = start + timedelta(days=28)
+    latest_recurrence_id = latest_occurrence.strftime("%Y%m%dT%H%M%S")
+
+    created = await nc_mcp_client.call_tool(
+        "nc_calendar_create_todo",
+        {
+            "calendar_name": calendar_name,
+            "summary": f"Backlog {unique}",
+            "dtstart": dtstart,
+            "due": due,
+            "recurrence_rule": "FREQ=WEEKLY;COUNT=5",
+        },
+    )
+    assert created.is_error is False, created.content[0].text
+    todo_uid = json.loads(created.content[0].text)["uid"]
+
+    try:
+        listed = await nc_mcp_client.call_tool(
+            "nc_calendar_list_todos", {"calendar_name": calendar_name}
+        )
+        assert listed.is_error is False, listed.content[0].text
+        before = next(
+            t
+            for t in json.loads(listed.content[0].text)["todos"]
+            if t["uid"] == todo_uid
+        )
+        assert before["recurrence_resolved"] is True
+        # All five weekly instances have started (the last one starts today),
+        # none of them done yet.
+        assert before["pending_count"] == 5
+        assert before["oldest_pending_dtstart"] == start.isoformat()
+        assert before["current_dtstart"] == latest_occurrence.isoformat()
+
+        result = await nc_mcp_client.call_tool(
+            "nc_calendar_complete_todo",
+            {
+                "calendar_name": calendar_name,
+                "todo_uid": todo_uid,
+                "recurrence_id": latest_recurrence_id,
+            },
+        )
+        assert result.is_error is False, result.content[0].text
+        payload = json.loads(result.content[0].text)
+        assert payload["verified"] is True
+
+        listed = await nc_mcp_client.call_tool(
+            "nc_calendar_list_todos", {"calendar_name": calendar_name}
+        )
+        after = next(
+            t
+            for t in json.loads(listed.content[0].text)["todos"]
+            if t["uid"] == todo_uid
+        )
+        # The four earlier open occurrences are still pending; the completed
+        # one is gone from the backlog.
+        assert after["pending_count"] == 4
+        # The newest pending is now the one from 7 days ago (21 days from start).
+        previous_occurrence = start + timedelta(days=21)
+        assert after["current_dtstart"] == previous_occurrence.isoformat()
+    finally:
+        await nc_client.calendar.delete_todo(calendar_name, todo_uid)
+
+
+async def test_mcp_complete_last_occurrence_of_a_count_series(
+    nc_mcp_client: ClientSession, nc_client: NextcloudClient, temporary_calendar: str
+):
+    """Finishing every occurrence of a COUNT series leaves it complete,
+    provably exhausted, and reads back with nothing pending -- the exhaustion
+    is proved by the rule's own end, not guessed from an empty scan.
+
+    Dates are computed relative to now so the test is deterministic: the series
+    starts 14 days ago and runs weekly for 3 occurrences. With COUNT=3 and a
+    start 14 days ago, the occurrences are at -14, -7, and 0 days from now, so
+    all three have started by now. Completing each occurrence one by one drains
+    the backlog step by step; completing the last one exhausts the series, so
+    pending_count == 0.
+
+    Note: completing only the final occurrence would leave the earlier two
+    still open (pending_count == 2) -- a COUNT series is exhausted only when
+    every started occurrence is done, not when its last instance is.
+    """
+    calendar_name = temporary_calendar
+    unique = uuid.uuid4().hex[:8]
+
+    # Compute dates relative to now: series starts 14 days ago, weekly for 3 occurrences.
+    # Occurrences: -14d, -7d, 0d (today)
+    start = (datetime.now(timezone.utc) - timedelta(days=14)).replace(
+        hour=9, minute=0, second=0, microsecond=0
+    )
+    dtstart = start.strftime("%Y-%m-%dT%H:%M:%S")
+    due = (start + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%S")
+
+    # All three occurrences: start, start+7d, start+14d (the last is today).
+    occurrence_ids = [
+        (start + timedelta(days=offset)).strftime("%Y%m%dT%H%M%S")
+        for offset in (0, 7, 14)
+    ]
+
+    created = await nc_mcp_client.call_tool(
+        "nc_calendar_create_todo",
+        {
+            "calendar_name": calendar_name,
+            "summary": f"Final instance {unique}",
+            "dtstart": dtstart,
+            "due": due,
+            "recurrence_rule": "FREQ=WEEKLY;COUNT=3",
+        },
+    )
+    assert created.is_error is False, created.content[0].text
+    todo_uid = json.loads(created.content[0].text)["uid"]
+
+    try:
+        # Complete the occurrences one by one; each completion shrinks the
+        # backlog by exactly one.
+        for index, recurrence_id in enumerate(occurrence_ids, start=1):
+            result = await nc_mcp_client.call_tool(
+                "nc_calendar_complete_todo",
+                {
+                    "calendar_name": calendar_name,
+                    "todo_uid": todo_uid,
+                    "recurrence_id": recurrence_id,
+                },
+            )
+            assert result.is_error is False, result.content[0].text
+            payload = json.loads(result.content[0].text)
+            assert payload["verified"] is True
+
+            listed = await nc_mcp_client.call_tool(
+                "nc_calendar_list_todos", {"calendar_name": calendar_name}
+            )
+            current = next(
+                t
+                for t in json.loads(listed.content[0].text)["todos"]
+                if t["uid"] == todo_uid
+            )
+            expected_pending = 3 - index
+            assert current["pending_count"] == expected_pending, (
+                f"After completing occurrence {index} of 3, expected "
+                f"pending_count == {expected_pending}, got {current['pending_count']}"
+            )
+
+        # The final completion exhausts the series: every started occurrence is
+        # done, so nothing is pending.
+        listed = await nc_mcp_client.call_tool(
+            "nc_calendar_list_todos", {"calendar_name": calendar_name}
+        )
+        after = next(
+            t
+            for t in json.loads(listed.content[0].text)["todos"]
+            if t["uid"] == todo_uid
+        )
+        assert after["recurrence_resolved"] is True
+        assert after["pending_count"] == 0
+    finally:
+        await nc_client.calendar.delete_todo(calendar_name, todo_uid)
+
+
+async def test_mcp_complete_one_all_day_occurrence(
+    nc_mcp_client: ClientSession, nc_client: NextcloudClient, temporary_calendar: str
+):
+    """An all-day todo with a DUE date: the occurrence id is the DATE form,
+    and the override carries it -- the master keeps its DATE shape, untouched.
+    """
+    calendar_name = temporary_calendar
+    unique = uuid.uuid4().hex[:8]
+    created = await nc_mcp_client.call_tool(
+        "nc_calendar_create_todo",
+        {
+            "calendar_name": calendar_name,
+            "summary": f"All-day {unique}",
+            "dtstart": "2026-12-14",
+            "due": "2026-12-14",
+            "recurrence_rule": "FREQ=WEEKLY;COUNT=3",
+        },
+    )
+    assert created.is_error is False, created.content[0].text
+    todo_uid = json.loads(created.content[0].text)["uid"]
+
+    try:
+        result = await nc_mcp_client.call_tool(
+            "nc_calendar_complete_todo",
+            {
+                "calendar_name": calendar_name,
+                "todo_uid": todo_uid,
+                "recurrence_id": "20261214",
+            },
+        )
+        assert result.is_error is False, result.content[0].text
+        payload = json.loads(result.content[0].text)
+        assert payload["verified"] is True
+
+        raw, _etag = await _raw_calendar_todo(nc_client, calendar_name, todo_uid)
+        assert b"RECURRENCE-ID;VALUE=DATE:20261214" in raw
+        assert b"STATUS:COMPLETED" in raw
+        # The master's own DTSTART is untouched: still the series' first day,
+        # still date-only.
+        assert b"DTSTART;VALUE=DATE:20261214" in raw
+    finally:
+        await nc_client.calendar.delete_todo(calendar_name, todo_uid)

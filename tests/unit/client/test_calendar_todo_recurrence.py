@@ -207,6 +207,10 @@ def test_non_recurring_todo_has_no_recurrence_fields():
 
     assert "recurring" not in todo
     assert "pending_count" not in todo
+    # ``recurrence_resolved`` is about expansions: a plain todo has no
+    # recurrence to resolve, so the model field stays None rather than
+    # claiming True (resolved) or False (failed).
+    assert "recurrence_resolved" not in todo
     assert todo["due"] == "2023-06-15"
 
 
