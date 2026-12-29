@@ -35,6 +35,7 @@ from hypothesis import example, given
 from hypothesis import strategies as st
 from nextcloud_client.http import nextcloud_httpx_client
 from nextcloud_client.mail import (
+    AttachmentsDroppedError,
     InvalidSearchFilter,
     MailboxNotCachedError,
     MailClient,
@@ -867,13 +868,31 @@ async def test_send_message_outbox_payload(mocker):
     }
 
 
+def _outbox_created(outbox_id: int, kept: list[str]) -> httpx2.Response:
+    """``OutboxController::create``'s answer: the LocalMessage with the
+    attachments Mail kept (``LocalAttachment::jsonSerialize``)."""
+    return create_mock_response(
+        status_code=201,
+        json_data={
+            "status": "success",
+            "data": {
+                "id": outbox_id,
+                "attachments": [
+                    {"id": i, "type": "local", "fileName": name}
+                    for i, name in enumerate(kept, 1)
+                ],
+            },
+        },
+    )
+
+
 async def test_send_message_outbox_payload_with_attachments(mocker):
     """Attachments go out as Mail's ``cloud`` type, which Mail reads from Files."""
     mock_make_request = mocker.patch.object(
         MailClient,
         "_make_request",
         side_effect=[
-            create_mock_response(json_data={"data": {"id": 42}}),
+            _outbox_created(42, ["invoice.pdf", "a.png"]),
             create_mock_response(status_code=204, content=b""),
         ],
     )
@@ -885,6 +904,10 @@ async def test_send_message_outbox_payload_with_attachments(mocker):
         "Hi",
         "body",
         attachment_paths=["/Documents/invoice.pdf", "/Photos/a.png"],
+    )
+    assert mock_make_request.call_args_list[1].args == (
+        "POST",
+        "/apps/mail/api/outbox/42",
     )
 
     payload = mock_make_request.call_args_list[0].kwargs["json"]
@@ -1267,3 +1290,89 @@ async def test_get_message_location_missing_keys_are_none(mocker):
     location = await MailClient(mock_client, "testuser").get_message_location(42)
 
     assert location == {"account_id": None, "mailbox_id": None}
+
+
+# --- Attachments Mail dropped -------------------------------------------------
+
+
+async def test_send_message_discards_the_outbox_message_when_mail_drops_a_file(
+    mocker,
+):
+    """Mail kept one of two files (view-only share, storage failure...).
+
+    The staged message is deleted and never sent, and the error names the
+    file that was dropped.
+    """
+    mock_make_request = mocker.patch.object(
+        MailClient,
+        "_make_request",
+        side_effect=[
+            _outbox_created(42, ["invoice.pdf"]),
+            create_mock_response(status_code=202, json_data={"status": "success"}),
+        ],
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    with pytest.raises(AttachmentsDroppedError) as exc_info:
+        await client.send_message(
+            1,
+            [{"email": "a@b.com"}],
+            "Hi",
+            "body",
+            attachment_paths=["/Documents/invoice.pdf", "/Shared/view-only.pdf"],
+        )
+
+    assert exc_info.value.dropped == ["/Shared/view-only.pdf"]
+    calls = [c.args for c in mock_make_request.call_args_list]
+    assert calls[1] == ("DELETE", "/apps/mail/api/outbox/42")
+    assert ("POST", "/apps/mail/api/outbox/42") not in calls
+
+
+async def test_save_draft_discards_the_staged_draft_when_mail_drops_a_file(mocker):
+    """The draft is deleted before the move, so nothing reaches IMAP."""
+    mock_make_request = mocker.patch.object(
+        MailClient,
+        "_make_request",
+        side_effect=[
+            _staged_draft_response(42),
+            create_mock_response(status_code=202, json_data={"status": "success"}),
+        ],
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    with pytest.raises(AttachmentsDroppedError) as exc_info:
+        await client.save_draft(1, [], "Hi", "body", attachment_paths=["/a.pdf"])
+
+    assert exc_info.value.kept == []
+    calls = [c.args for c in mock_make_request.call_args_list]
+    assert calls[1] == ("DELETE", "/apps/mail/api/drafts/42")
+    assert ("POST", "/apps/mail/api/drafts/move/42") not in calls
+
+
+async def test_a_failed_outbox_cleanup_is_logged_and_the_drop_still_raised(
+    mocker, caplog
+):
+    caplog.set_level(logging.WARNING, logger="nextcloud_client.mail")
+    mocker.patch.object(
+        MailClient,
+        "_make_request",
+        side_effect=[_outbox_created(42, []), _http_error(500)],
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    with pytest.raises(AttachmentsDroppedError):
+        await client.send_message(
+            1, [{"email": "a@b.com"}], "Hi", "body", attachment_paths=["/a.pdf"]
+        )
+
+    assert "Could not discard staged outbox message 42" in caplog.text
+
+
+def test_dropped_tells_same_named_files_apart_by_count():
+    """Mail reports file names only, so two ``report.pdf`` count separately."""
+    error = AttachmentsDroppedError(
+        ["/A/report.pdf", "/B/report.pdf", "/c.png"], ["report.pdf", "c.png"]
+    )
+
+    assert error.dropped == ["/B/report.pdf"]
+    assert "kept 2 of 3" in str(error)

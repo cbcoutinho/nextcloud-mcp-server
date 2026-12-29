@@ -683,3 +683,28 @@ class TestCollectivesTagsInPathPolicy:
         assert policy.excluded == set()
         assert policy.allowed == (set() if allowed else None)
         assert "collectives" not in caplog.text.lower()
+
+
+async def test_resolve_tool_file_info_uses_a_given_policy_without_rebuilding():
+    """A tool checking several paths builds the policy once and passes it."""
+    from nextcloud_mcp_server.server.tag_exclusion import (  # noqa: PLC0415
+        resolve_tool_file_info,
+    )
+
+    webdav = AsyncMock()
+    webdav.get_file_info.return_value = {"id": 7, "is_directory": False}
+    policy = FileAccessPolicy(excluded={"Private"})
+
+    with patch(
+        "nextcloud_mcp_server.server.tag_exclusion.get_file_access_policy"
+    ) as build:
+        info = await resolve_tool_file_info(
+            webdav, "/Docs/a.pdf", "folder", policy=policy
+        )
+        with pytest.raises(ToolError):
+            await resolve_tool_file_info(
+                webdav, "/Private/b.pdf", "folder", policy=policy
+            )
+
+    build.assert_not_called()
+    assert info["id"] == 7

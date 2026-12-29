@@ -16,6 +16,7 @@ from mcp.types import CallToolResult, ToolAnnotations
 from nextcloud_client import NextcloudClient
 from nextcloud_client.mail import (
     DEFAULT_TAG_COLOR,
+    AttachmentsDroppedError,
     InvalidSearchFilter,
     MailboxNotCachedError,
 )
@@ -45,7 +46,10 @@ from nextcloud_mcp_server.models.mail import (
     ViewMailAttachmentResponse,
 )
 from nextcloud_mcp_server.observability.metrics import instrument_tool
-from nextcloud_mcp_server.server.tag_exclusion import resolve_tool_file_info
+from nextcloud_mcp_server.server.tag_exclusion import (
+    get_file_access_policy,
+    resolve_tool_file_info,
+)
 from nextcloud_mcp_server.utils.image_view import (
     DEFAULT_MAX_SIZE,
     MAX_SIZE,
@@ -77,7 +81,8 @@ AttachmentPaths = Annotated[
         description="Paths of files in the user's Nextcloud to attach, e.g. "
         '["/Documents/invoice.pdf"]. Every path is checked before anything is '
         "sent: a missing file, a folder or a file hidden from this server "
-        "fails the call.",
+        "fails the call, and so does a file the Mail app refuses to attach "
+        "(e.g. in a share with download disabled).",
     ),
 ]
 
@@ -595,6 +600,9 @@ async def nc_mail_send_message(
             attach, e.g. ``["/Documents/invoice.pdf"]`` (at most 20). Needs
             the files.read scope. Each path is checked first: if one is
             missing, a folder, or hidden from this server, nothing is sent.
+            If Mail then keeps fewer files than asked (e.g. one in a share
+            with download disabled), the staged message is deleted and
+            nothing is sent either.
 
     Returns:
         SendMessageResponse with success status and optional message
@@ -629,6 +637,8 @@ async def nc_mail_send_message(
             success=True,
             message=f"Message sent successfully{_attachment_note(files)}",
         )
+    except AttachmentsDroppedError as e:
+        raise MCPError(code=-1, message=_dropped_message(e)) from e
     except RequestError as e:
         raise MCPError(code=-1, message=f"Network error sending message: {str(e)}")
     except HTTPStatusError as e:
@@ -668,6 +678,8 @@ async def _resolve_attachments(
             message="Attaching files needs the files.read scope "
             f"(missing: {', '.join(sorted(missing))}). Nothing was sent.",
         )
+    # One policy for the whole call: building it costs requests per tag.
+    policy = await get_file_access_policy(client.webdav)
     infos: list[dict] = []
     seen: set[str] = set()
     for raw in paths:
@@ -679,7 +691,10 @@ async def _resolve_attachments(
         seen.add(path)
         try:
             info = await resolve_tool_file_info(
-                client.webdav, path, f"{path!r} is a folder; only files can be attached"
+                client.webdav,
+                path,
+                f"{path!r} is a folder; only files can be attached",
+                policy=policy,
             )
         except ToolError as e:
             raise MCPError(
@@ -687,6 +702,16 @@ async def _resolve_attachments(
             ) from e
         infos.append({**info, "path": path})
     return infos
+
+
+def _dropped_message(error: AttachmentsDroppedError) -> str:
+    """What to tell the caller when Mail dropped attachments after the check."""
+    return (
+        f"Mail kept {len(error.kept)} of {len(error.requested)} attachment(s) and "
+        f"dropped {', '.join(repr(p) for p in error.dropped) or 'some'}: the file "
+        "may be in a share with download disabled, have been deleted, or Mail "
+        "could not store its copy. Nothing was sent."
+    )
 
 
 def _attachment_note(infos: list[dict]) -> str:
@@ -793,6 +818,8 @@ async def nc_mail_save_draft(
             bcc=bcc_list or None,
             attachment_paths=[f["path"] for f in files] or None,
         )
+    except AttachmentsDroppedError as e:
+        raise MCPError(code=-1, message=_dropped_message(e)) from e
     except RequestError as e:
         raise MCPError(
             code=-1, message=f"Network error saving draft: {e}. Nothing was sent."

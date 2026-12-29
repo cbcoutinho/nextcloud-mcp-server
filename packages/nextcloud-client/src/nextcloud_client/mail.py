@@ -55,6 +55,46 @@ class InvalidSearchFilter(ValueError):
     """A Mail search filter the client refuses to send."""
 
 
+class AttachmentsDroppedError(Exception):
+    """Mail kept fewer attachments than were asked for. Nothing was sent.
+
+    Mail drops a ``cloud`` attachment without any error when it cannot read
+    the file (missing, in a share with download disabled) or cannot store its
+    copy (``UploadException``), see ``AttachmentService::handleCloudAttachment``.
+    The create response lists the attachments it kept, so the staged message is
+    discarded and this is raised instead of sending or saving it without them.
+
+    Attributes:
+        requested: The paths that were asked for, in order.
+        kept: The file names of the attachments Mail kept.
+    """
+
+    def __init__(self, requested: list[str], kept: list[str]):
+        self.requested = requested
+        self.kept = kept
+        super().__init__(
+            f"Mail kept {len(kept)} of {len(requested)} attachment(s); "
+            f"dropped: {', '.join(self.dropped) or 'unknown'}"
+        )
+
+    @property
+    def dropped(self) -> list[str]:
+        """Requested paths whose file name is not among the kept ones.
+
+        Best effort: Mail reports file names, not paths, so two requested
+        files with the same name are told apart by count only.
+        """
+        remaining = list(self.kept)
+        dropped = []
+        for path in self.requested:
+            name = path.rstrip("/").rsplit("/", 1)[-1]
+            if name in remaining:
+                remaining.remove(name)
+            else:
+                dropped.append(path)
+        return dropped
+
+
 class MailboxNotCachedError(Exception):
     """Mail has never copied this mailbox from IMAP into its cache.
 
@@ -675,6 +715,10 @@ class MailClient(BaseNextcloudClient):
 
         Returns:
             The response dict from the send step.
+
+        Raises:
+            AttachmentsDroppedError: Mail kept fewer attachments than
+                requested. The staged message is discarded and not sent.
         """
         create_data = self._local_message_payload(
             account_id,
@@ -698,6 +742,12 @@ class MailClient(BaseNextcloudClient):
                 f"Outbox create returned no id; response: {create_result!r}"
             )
 
+        try:
+            self._check_kept_attachments(create_result["data"], attachment_paths)
+        except AttachmentsDroppedError:
+            await self._discard_staged_outbox(outbox_id)
+            raise
+
         send_result = await self._api_write(
             "POST", f"/outbox/{outbox_id}", json_data={}
         )
@@ -708,6 +758,45 @@ class MailClient(BaseNextcloudClient):
             "outbox_id": outbox_id,
             "response": send_result,
         }
+
+    @staticmethod
+    def _check_kept_attachments(
+        staged: dict[str, Any], attachment_paths: list[str] | None
+    ) -> None:
+        """Raise :class:`AttachmentsDroppedError` if Mail kept fewer files.
+
+        *staged* is the ``LocalMessage`` the create call returned
+        (``LocalMessage::jsonSerialize``, which lists its attachments in
+        every Mail version since 4.2). Its ``attachments`` count is compared
+        with the paths requested.
+        """
+        if not attachment_paths:
+            return
+        kept_list = staged.get("attachments")
+        kept = [
+            a.get("fileName") or ""
+            for a in (kept_list if isinstance(kept_list, list) else [])
+            if isinstance(a, dict)
+        ]
+        if len(kept) < len(attachment_paths):
+            raise AttachmentsDroppedError(list(attachment_paths), kept)
+
+    async def _discard_staged_outbox(self, outbox_id: int) -> None:
+        """Best-effort removal of a staged outbox message that must not be sent.
+
+        Uses ``DELETE /index.php/apps/mail/api/outbox/{id}``
+        (``OutboxController::destroy``). Fail-open like
+        :meth:`_discard_staged_draft`: the reason it is discarded is what the
+        caller needs to see, so a cleanup failure is logged, not raised. A
+        message left behind is not sent on its own: the outbox only sends
+        messages with a send time, and this one was staged without one.
+        """
+        try:
+            await self._api_write("DELETE", f"/outbox/{outbox_id}")
+        except (HTTPStatusError, RequestError) as e:
+            logger.warning(
+                "Could not discard staged outbox message %s: %s", outbox_id, e
+            )
 
     async def create_draft(
         self,
@@ -844,6 +933,10 @@ class MailClient(BaseNextcloudClient):
             ``{"draft", "response"}``: the staged ``LocalMessage`` dict, and the
             move step's response body. The staged record's ``id`` is stale once
             the move succeeds, since Mail deletes the record.
+
+        Raises:
+            AttachmentsDroppedError: Mail kept fewer attachments than
+                requested. The staged draft is discarded, not moved.
         """
         draft = await self.create_draft(
             account_id,
@@ -857,6 +950,11 @@ class MailClient(BaseNextcloudClient):
         )
         draft_id = draft["id"]
         try:
+            self._check_kept_attachments(draft, attachment_paths)
+        except AttachmentsDroppedError:
+            await self._discard_staged_draft(draft_id)
+            raise
+        try:
             move_result = await self.move_draft_to_imap(draft_id)
         except (HTTPStatusError, RequestError):
             await self._discard_staged_draft(draft_id)
@@ -864,17 +962,19 @@ class MailClient(BaseNextcloudClient):
         return {"draft": draft, "response": move_result}
 
     async def _discard_staged_draft(self, draft_id: int) -> None:
-        """Best-effort removal of a staged draft after its move failed.
+        """Best-effort removal of a staged draft that must not reach IMAP.
 
-        Fail-open on purpose: the move error is what the caller needs to see,
-        so a cleanup failure is logged instead of replacing it. A 404 here
-        usually means the move did complete and only its response was lost.
+        Called after the move failed, or before it when Mail dropped an
+        attachment. Fail-open on purpose: the original error is what the caller
+        needs to see, so a cleanup failure is logged instead of replacing it. A
+        404 after a failed move usually means the move did complete and only
+        its response was lost.
         """
         try:
             await self.delete_local_draft(draft_id)
         except (HTTPStatusError, RequestError) as e:
             logger.warning(
-                "Could not discard staged mail draft %s after a failed move: %s",
+                "Could not discard staged mail draft %s: %s",
                 draft_id,
                 e,
             )
