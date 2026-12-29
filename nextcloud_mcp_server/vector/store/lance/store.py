@@ -46,6 +46,7 @@ from lance.query import (
 
 from nextcloud_mcp_server import lance_settings as lance_options
 from nextcloud_mcp_server.observability import metrics
+from nextcloud_mcp_server.vector.store.lance import writer as batching
 from nextcloud_mcp_server.vector.store.lance.keyword import (
     Bm25Params,
     keyword_tokens,
@@ -398,8 +399,12 @@ class LanceVectorStore:
         self.vector_index_partitions = vector_index_partitions
         self.vector_index_num_bits = vector_index_num_bits
         self.vector_index_sample_rate = vector_index_sample_rate
-        self._lock = anyio.Lock()
         self._write_checked = False
+        self.write_batch_max_rows = write_batch_max_rows
+        # The batching writer (ADR-047 §8): one batch commits at a time.
+        self._writer = batching.Writer(
+            self._commit_batch, lambda: self.write_batch_max_rows
+        )
 
     # --- helpers ---------------------------------------------------------
 
@@ -425,30 +430,72 @@ class LanceVectorStore:
         version itself, so it neither waits for nor blocks a write."""
         return await anyio.to_thread.run_sync(fn, *args)
 
-    async def _run_write(self, fn, *args):
-        """A write: one at a time per store, so a read-modify-write of the
-        JSON ``payload`` column never loses a write of this process."""
-        async with self._lock:
-            if fn == self._ensure_ready:
-                return await anyio.to_thread.run_sync(fn, *args)
-            start = time.perf_counter()
-            try:
-                result = await anyio.to_thread.run_sync(fn, *args)
-            except BaseException:
-                metrics.vector_store_commits_total.labels(
-                    store=self.name, result="failed"
-                ).inc()
-                raise
-            finally:
-                metrics.vector_store_commit_duration_seconds.labels(
-                    store=self.name
-                ).observe(time.perf_counter() - start)
-            # Lance retries a commit conflict inside the call and does not
-            # report it, so a call that returned counts as ``success``.
+    async def _run_exclusive(self, fn, *args):
+        """``ensure_ready``: alone, outside the batches and their metrics."""
+        return await self._writer.exclusive(fn, *args)
+
+    async def _submit(self, op: batching.Op) -> None:
+        """Queue one checked write and wait for its commits."""
+        if not self._write_checked:
+            await self._run(self._writable)
+        await self._writer.submit(op)
+
+    def _before_commit(self, kind: str, operations: int) -> None:
+        """Called in the commit thread before each Lance commit (tests)."""
+
+    def _commit(self, kind: str, operations: int, fn, *args) -> None:
+        """One Lance commit, with its metrics."""
+        self._before_commit(kind, operations)
+        metrics.vector_store_commit_operations.labels(store=self.name).observe(
+            operations
+        )
+        start = time.perf_counter()
+        try:
+            fn(*args)
+        except BaseException:
             metrics.vector_store_commits_total.labels(
-                store=self.name, result="success"
+                store=self.name, result="failed"
             ).inc()
-            return result
+            raise
+        finally:
+            metrics.vector_store_commit_duration_seconds.labels(
+                store=self.name
+            ).observe(time.perf_counter() - start)
+        # Lance retries a commit conflict inside the call and does not
+        # report it, so a commit that returned counts as ``success``.
+        metrics.vector_store_commits_total.labels(
+            store=self.name, result="success"
+        ).inc()
+
+    def _commit_batch(self, batch: list[batching.Op]) -> None:
+        """Commit one batch, group by group (``writer.plan``). A failed
+        group fails its operations and every one not committed yet; none
+        of them is applied later."""
+        groups = batching.plan(batch)
+        for n, (kind, ops) in enumerate(groups):
+            try:
+                self._commit_group(kind, ops)
+            except Exception as exc:
+                for _, rest in groups[n:]:
+                    for op in rest:
+                        op.error, op.done = exc, True
+                return
+            for op in ops:
+                op.done = True
+
+    def _commit_group(self, kind: str, ops: list[batching.Op]) -> None:
+        if kind == batching.UPSERT:
+            chunks = [c for op in ops for c in op.args]
+            self._commit(kind, len(ops), self._upsert, chunks)
+        elif kind == batching.DELETE:
+            self._commit(kind, len(ops), self._delete_many, ops)
+        elif kind == batching.UPDATE:
+            self._update_payloads(
+                [(op, u) for op in ops for u in op.args], commit=self._commit
+            )
+        else:
+            for op in ops:
+                self._commit(kind, 1, self._set_metadata, op.args)
 
     async def _timed_search(self, kind: str, call):
         start = time.perf_counter()
@@ -629,7 +676,7 @@ class LanceVectorStore:
 
     async def ensure_ready(self) -> None:
         self._params()
-        await self._run_write(self._ensure_ready)
+        await self._run_exclusive(self._ensure_ready)
 
     def _open_existing(self) -> lance.LanceDataset | None:
         """The table, or None only when Lance reports it as not found.
@@ -846,8 +893,19 @@ class LanceVectorStore:
     # --- writes ----------------------------------------------------------
 
     async def upsert_chunks(self, chunks: Sequence[ChunkRecord]) -> None:
-        if chunks:
-            await self._run_write(self._upsert, list(chunks))
+        if not chunks:
+            return
+        id_docs = {encode_id(c.id): str(c.payload.get("doc_id")) for c in chunks}
+        await self._submit(
+            batching.Op(
+                batching.UPSERT,
+                list(chunks),
+                rows=len(chunks),
+                ids=frozenset(id_docs),
+                docs=frozenset(id_docs.values()),
+                id_docs=id_docs,
+            )
+        )
 
     def _upsert(self, chunks: list[ChunkRecord]) -> None:
         ds = self._writable()
@@ -868,27 +926,78 @@ class LanceVectorStore:
             await self.delete_where(AnyOf("doc_id", tuple(doc_ids)))
 
     async def delete_where(self, filter: Filter) -> None:
-        await self._run_write(self._delete, filter, None)
+        _check_filter(filter)
+        scope = batching.doc_scope(filter)
+        await self._submit(
+            batching.Op(
+                batching.DELETE,
+                ("filter", filter),
+                rows=1,
+                docs=scope or frozenset(),
+                doc_scoped=scope is not None,
+                barrier=scope is None,
+            )
+        )
 
     async def delete_chunks(self, ids: Sequence[ChunkId]) -> None:
-        if ids:
-            await self._run_write(self._delete, None, list(ids))
+        if not ids:
+            return
+        encoded = frozenset(encode_id(i) for i in ids)
+        await self._submit(
+            batching.Op(batching.DELETE, ("ids", encoded), rows=len(ids), ids=encoded)
+        )
 
-    def _delete(self, filter: Filter | None, ids: list[ChunkId] | None) -> None:
+    def _delete_many(self, ops: list[batching.Op]) -> None:
+        """One ``delete`` for a group: its predicates, built now against
+        the version the group is applied to."""
         ds = self._writable()
-        if ids is not None:
-            predicate = "id IN (" + ", ".join(_quote(encode_id(i)) for i in ids) + ")"
-        else:
-            assert filter is not None
-            predicate = self._sql(filter, ds)
+        parts = []
+        ids = sorted(i for op in ops if op.args[0] == "ids" for i in op.args[1])
+        if ids:
+            parts.append("id IN (" + ", ".join(_quote(i) for i in ids) + ")")
+        parts += [self._sql(op.args[1], ds) for op in ops if op.args[0] == "filter"]
         # Idempotent: a repeat matches nothing and removes nothing more.
-        ds.delete(predicate)
+        ds.delete(" OR ".join(f"({p})" for p in parts))
 
     async def update_payloads(self, updates: Sequence[PayloadUpdate]) -> None:
-        if updates:
-            await self._run_write(self._update_payloads, list(updates))
+        if not updates:
+            return
+        ids: set[str] = set()
+        docs: set[str] = set()
+        scoped = barrier = False
+        rows = 0
+        for update in updates:
+            _check_changes(update.changes)
+            if update.ids is not None:
+                ids.update(encode_id(i) for i in update.ids)
+                rows += len(update.ids)
+                continue
+            assert update.filter is not None
+            _check_filter(update.filter)
+            rows += 1
+            scope = batching.doc_scope(update.filter)
+            if scope is None:
+                barrier = True
+            else:
+                docs |= scope
+                scoped = True
+        await self._submit(
+            batching.Op(
+                batching.UPDATE,
+                list(updates),
+                rows=rows,
+                ids=frozenset(ids),
+                docs=frozenset(docs),
+                doc_scoped=scoped,
+                barrier=barrier,
+            )
+        )
 
-    def _update_payloads(self, updates: list[PayloadUpdate]) -> None:
+    def _update_payloads(
+        self,
+        updates: list[tuple[Any, PayloadUpdate]],
+        commit: Callable[..., None],
+    ) -> None:
         """Id-selected updates are grouped by their set of changed fields
         (one ``merge_insert`` each, matched rows only); filter-selected ones
         are one ``update(where=...)`` each.
@@ -900,16 +1009,19 @@ class LanceVectorStore:
         match any row) and no other group holding one of its ids. Otherwise
         it starts a new group. Steps run in the order they were created, and
         within a group a later update of the same row wins.
+
+        ``updates`` pairs each update with the operation that queued it;
+        ``commit(kind, operations, fn, *args)`` makes each step's commit.
         """
-        ds = self._writable()
+        self._writable()
         # Each step: ("filter", update) or ("ids", fieldset, {id: changes}).
         steps: list[tuple[Any, ...]] = []
-        for update in updates:
-            for key in update.changes:
-                if key in _RESERVED or key == "payload":
-                    raise ValueError(f"{key!r} is not a payload field")
+        owners: list[set[int]] = []
+        for owner, update in updates:
+            _check_changes(update.changes)
             if update.ids is None:
                 steps.append(("filter", update))
+                owners.append({id(owner)})
                 continue
             fieldset = frozenset(update.changes)
             ids = [encode_id(i) for i in update.ids]
@@ -917,14 +1029,18 @@ class LanceVectorStore:
             if target is None:
                 target = {}
                 steps.append(("ids", fieldset, target))
+                owners.append(set())
+            owners[next(n for n, s in enumerate(steps) if s[-1] is target)].add(
+                id(owner)
+            )
             for row_id in ids:
                 target[row_id] = dict(update.changes)
-        for step in steps:
+        for step, who in zip(steps, owners, strict=True):
             ds = self._ds()
             if step[0] == "filter":
-                self._update_where(ds, step[1])
+                commit(batching.UPDATE, len(who), self._update_where, ds, step[1])
             else:
-                self._update_ids(ds, step[1], step[2])
+                commit(batching.UPDATE, len(who), self._update_ids, ds, *step[1:])
 
     def _split(self, changes: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
         typed = {k: v for k, v in changes.items() if k in TYPED_FIELDS}
@@ -1319,7 +1435,9 @@ class LanceVectorStore:
         return json.loads(raw) if raw else None
 
     async def set_collection_metadata(self, metadata: dict[str, Any]) -> None:
-        await self._run_write(self._set_metadata, metadata)
+        await self._submit(
+            batching.Op(batching.METADATA, dict(metadata), rows=1, barrier=True)
+        )
 
     def _set_metadata(self, metadata: dict[str, Any]) -> None:
         ds = self._writable()
@@ -1343,6 +1461,34 @@ class LanceVectorStore:
             chunks=ds.count_rows(),
             extra={"version": ds.version, "fragments": len(ds.get_fragments())},
         )
+
+
+def _check_changes(changes: dict[str, Any]) -> None:
+    for key in changes:
+        if key in _RESERVED or key == "payload":
+            raise ValueError(f"{key!r} is not a payload field")
+
+
+def _check_filter(node: Filter) -> None:
+    """Raise what ``_sql`` would for ``node``, with no read: unknown nodes
+    and untyped fields fail before the operation is queued."""
+    match node:
+        case Eq(field=key) | AnyOf(field=key) | IsEmpty(field=key):
+            _column(key)
+        case Range():
+            for bound in (node.gt, node.gte, node.lt, node.lte):
+                if bound is not None:
+                    _bound(node.field, bound)
+            _column(node.field)
+        case TextMatch(field=key) | Phrase(field=key):
+            _text_column(key)
+        case And(children=children) | Or(children=children):
+            for child in children:
+                _check_filter(child)
+        case Not(child=child):
+            _check_filter(child)
+        case _:
+            raise TypeError(f"Unknown filter node: {node!r}")
 
 
 def _text_column(field: str) -> str:

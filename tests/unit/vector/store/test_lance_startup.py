@@ -513,8 +513,15 @@ async def test_store_metrics_move_with_exact_labels(tmp_path):
     assert _sample(durations, "_count", store="lance") == timed + 1
 
     failed = _sample(commits, "_total", store="lance", result="failed")
+    # Checked before it is queued: no commit, so nothing counted.
     with pytest.raises(ValueError):
         await store.update_payloads([PayloadUpdate({"id": "x"}, ids=(1,))])
+    assert _sample(commits, "_total", store="lance", result="failed") == failed
+    # Fails inside its commit: the dense vector has the wrong size.
+    with pytest.raises(Exception):  # noqa: B017
+        await store.upsert_chunks(
+            [ChunkRecord(id=9, payload={"doc_id": "9"}, dense=(1.0,))]
+        )
     assert _sample(commits, "_total", store="lance", result="failed") == failed + 1
 
     request = SearchRequest(limit=3)
