@@ -5,6 +5,21 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.286.0 (2026-12-29)
+
+### BREAKING CHANGE
+
+- resource reads (nc://Notes/{note_id}, the note attachment
+resource, nc://Cookbook/{recipe_id}) now fail with JSON-RPC code -32602 when
+the target does not exist and -32603 for other failures, instead of -1. A
+Deck resource read that Deck refuses with 403 (or 404) now fails with
+-32602 instead of a generic -32603. Clients that match on -1 must adapt.
+
+### Fix
+
+- **auth**: stop using legacy -32001 for a token without a subject
+- **resources**: return MCP error codes from resource reads instead of -1
+
 ## v0.285.0 (2026-12-29)
 
 ### Feat
