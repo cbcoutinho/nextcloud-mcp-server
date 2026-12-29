@@ -200,7 +200,9 @@ scan ends normally. Its tasks are queued in their original order only after
 the write returns, and groups are written one at a time, so the queue's order
 is unchanged and a placeholder is stored before its task is queued. A failed
 write queues none of its group's tasks and leaves the document-type scan
-(earlier groups stay queued); a scan that raises or is cancelled drops its
+(earlier groups stay queued). A failed send of a group's task also leaves
+the scan with that error, even when the timer was writing the group, and no
+later group is written or queued. A scan that raises or is cancelled drops its
 unwritten group, and the next scan finds those documents again.
 
 **Commits per call.** Every store call commits at once, with no batching

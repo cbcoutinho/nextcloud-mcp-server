@@ -1093,7 +1093,8 @@ class PlaceholderGroup:
     also holds while the scan waits for Nextcloud); another task is sent
     through ``send``; the scan leaves the ``async with`` block normally.
     Groups are written one at a time under a lock. A failed write queues none
-    of its tasks and raises out of the scan. A scan that raises or is cancelled
+    of its tasks and raises out of the scan; so does a failed send of a
+    group's task, and no later group is written or sent. A scan that raises or is cancelled
     drops its unwritten group; the next scan finds those documents again.
     """
 
@@ -1171,20 +1172,22 @@ class PlaceholderGroup:
     async def flush(self) -> None:
         """Write the pending group, then send its tasks in order."""
         async with self._lock:
+            if self._error is not None:
+                # An earlier write or send failed: write and queue nothing more.
+                raise self._error
             if not self._entries:
                 return
-            if self._error is not None:
-                # An earlier write failed: write and queue nothing more.
-                raise self._error
             entries, self._entries = self._entries, []
             self._oldest = None
             try:
                 await write_placeholder_points([p for p, _ in entries])
+                for _, task in entries:
+                    await self._inner.send(task)
             except Exception as e:
+                # Stored under the lock, so ``__aexit__`` raises it whatever
+                # the body was doing when the timer's flush failed.
                 self._error = e
                 raise
-            for _, task in entries:
-                await self._inner.send(task)
 
     async def _timer(self) -> None:
         while True:
@@ -1198,7 +1201,7 @@ class PlaceholderGroup:
                 try:
                     await self.flush()
                 except Exception:
-                    # ``flush`` stored the error. End the scan body;
+                    # ``flush`` stored the write or send error. End the body;
                     # ``__aexit__`` raises the error.
                     assert self._tg is not None
                     self._tg.cancel_scope.cancel()

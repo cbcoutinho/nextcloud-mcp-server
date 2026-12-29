@@ -359,3 +359,92 @@ async def test_outside_cancellation_during_a_timed_write_stays_a_cancellation(
     assert outside.cancelled_caught
     assert write.written == []
     producer.send.assert_not_awaited()
+
+
+class _GatedOkWrite:
+    """The first write waits for ``release`` and succeeds; all are recorded."""
+
+    def __init__(self, gated: bool = True):
+        self.started = anyio.Event()
+        self.release = anyio.Event()
+        if not gated:
+            self.release.set()
+        self.written: list[list[str]] = []
+
+    async def __call__(self, placeholders) -> None:
+        if not self.started.is_set():
+            self.started.set()
+            await self.release.wait()
+        await anyio.sleep(0)
+        self.written.append([p.doc_id for p in placeholders])
+
+
+class _FirstSendFails:
+    """A producer whose first ``send`` raises; later sends are recorded."""
+
+    def __init__(self):
+        self.calls = 0
+        self.tasks: list = []
+
+    async def send(self, task, /) -> None:
+        self.calls += 1
+        if self.calls == 1:
+            raise RuntimeError("invented queue failure")
+        self.tasks.append(task)
+
+
+async def test_failed_timed_send_while_the_body_runs_raises_the_send_error(mocker):
+    write = _GatedOkWrite(gated=False)
+    mocker.patch.object(scanner, "write_placeholder_points", write)
+    producer = _FirstSendFails()
+
+    with anyio.fail_after(5):
+        with pytest.raises(RuntimeError, match="invented queue failure"):
+            async with scanner.PlaceholderGroup(
+                producer, size=10, max_wait=0.01
+            ) as group:
+                await group.add(*_entry("1"))
+                await anyio.sleep(1)
+                await group.add(*_entry("2"))
+
+    assert write.written == [["1"]]
+    assert producer.tasks == []
+
+
+async def _run_with_send_failing_while_exit_waits(mocker, *, newer: bool):
+    write = _GatedOkWrite()
+    mocker.patch.object(scanner, "write_placeholder_points", write)
+    producer = _FirstSendFails()
+    reached_after_the_block = False
+
+    async def release_once_exit_waits(group):
+        await _wait_for_lock_waiter(group)
+        write.release.set()
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as outer:
+            with pytest.raises(RuntimeError, match="invented queue failure"):
+                async with scanner.PlaceholderGroup(
+                    producer, size=10, max_wait=0.01
+                ) as group:
+                    await group.add(*_entry("1"))
+                    await write.started.wait()
+                    if newer:
+                        await group.add(*_entry("2"))
+                    outer.start_soon(release_once_exit_waits, group)
+            reached_after_the_block = True
+
+    assert reached_after_the_block
+    return write, producer
+
+
+async def test_failed_timed_send_while_exit_waits_raises_the_send_error(mocker):
+    write, producer = await _run_with_send_failing_while_exit_waits(mocker, newer=False)
+    assert write.written == [["1"]]
+    assert producer.tasks == []
+
+
+async def test_failed_timed_send_writes_and_queues_no_newer_group(mocker):
+    write, producer = await _run_with_send_failing_while_exit_waits(mocker, newer=True)
+    assert write.written == [["1"]]
+    assert producer.tasks == []
