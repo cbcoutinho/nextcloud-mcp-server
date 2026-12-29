@@ -5,6 +5,19 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.290.0 (2026-12-29)
+
+### BREAKING CHANGE
+
+- POST /api/v1/search and /api/v1/vector-viz/search return
+428 "Provisioning required" for a user with no stored app password. They
+used to return unverified results.
+
+### Fix
+
+- **api**: refuse index search for users without an app password
+- **api**: check live access before serving indexed chunk text
+
 ## v0.289.0 (2026-12-29)
 
 ### Feat
