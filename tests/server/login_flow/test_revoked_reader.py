@@ -4,7 +4,8 @@ Against the live ``mcp-login-flow`` server and the real Nextcloud:
 
 - bob reads alice's Deck card, alice unshares the board, and bob's next
   chunk-context request is refused although no scan has released them yet;
-- a user with no app password gets a 428 from search.
+- a user with no app password gets a 428 from search, also right after revoking
+  it while their bearer token is still valid.
 """
 
 import os
@@ -106,21 +107,43 @@ async def test_unsharing_a_board_stops_its_cached_text(
             await alice.deck.delete_board(board.id)
 
 
-@pytest.mark.parametrize("path", ["/api/v1/search", "/api/v1/vector-viz/search"])
-async def test_search_without_an_app_password_is_refused(nc_client, mgmt_token, path):
+async def test_search_needs_a_stored_app_password(nc_client, mgmt_token):
+    """One token throughout: refused, allowed once provisioned, refused on revoke."""
     suffix = uuid.uuid4().hex[:8]
     username, password = f"unprovisioned_{suffix}", f"Unprov-{suffix}-Pass1!"
     await nc_client.users.create_user(userid=username, password=password)
     try:
         token = await mgmt_token(username, password)
         async with httpx2.AsyncClient(timeout=30.0) as http:
-            response = await http.post(
-                f"{MCP}{path}",
-                json={"query": "anything"},
-                headers={"Authorization": f"Bearer {token}"},
+
+            async def assert_searches_answer(status: int) -> None:
+                for path in ("/api/v1/search", "/api/v1/vector-viz/search"):
+                    response = await http.post(
+                        f"{MCP}{path}",
+                        json={"query": "anything"},
+                        headers={"Authorization": f"Bearer {token}"},
+                    )
+                    assert response.status_code == status, (path, response.text)
+                    if status == 428:
+                        assert response.json()["error"] == "Provisioning required"
+
+            await assert_searches_answer(428)
+
+            minted = await http.get(
+                f"{os.environ['NEXTCLOUD_HOST']}/ocs/v2.php/core/getapppassword",
+                params={"format": "json"},
+                headers={"OCS-APIRequest": "true"},
+                auth=(username, password),
             )
+            app_password = minted.json()["ocs"]["data"]["apppassword"]
+            stored = {
+                "url": f"{MCP}/api/v1/users/{username}/app-password",
+                "auth": (username, app_password),
+            }
+            (await http.post(**stored)).raise_for_status()
+            await assert_searches_answer(200)
+
+            (await http.delete(**stored)).raise_for_status()
+            await assert_searches_answer(428)
     finally:
         await nc_client.users.delete_user(username)
-
-    assert response.status_code == 428, response.text
-    assert response.json()["error"] == "Provisioning required"
