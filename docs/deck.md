@@ -7,6 +7,7 @@
 | `deck_get_boards` | List all Deck boards (compact rows by default; `detail="full"` returns the complete board objects) |
 | `deck_get_board` | Get a board (toggle `include_acl` / `include_users` / `include_labels`) |
 | `deck_get_board_overview` | **Compact whole-board snapshot** — board → stacks → summary card rows in one call |
+| `deck_get_cards_by_due_date` | **Open cards by due date across all boards** — overdue cards by default, or a `[due_after, due_before)` range (see below) |
 | `deck_get_stacks` | List stacks in a board (cards as compact summaries by default) |
 | `deck_get_stack` | Get a single stack (cards as compact summaries by default) |
 | `deck_get_archived_stacks` | List archived stacks and their cards |
@@ -107,6 +108,40 @@ is the token-efficient way to see a whole board: it returns the board title,
 its label legend, and every stack with compact card rows in a single call —
 prefer it over `deck_get_board` + `deck_get_stacks` for "show me the board"
 requests. Use `deck_get_card` for the full body of a specific card.
+
+**`deck_get_cards_by_due_date(due_before=…, due_after=…, assigned_to=…, limit=25)`**
+answers due-date questions ("what is overdue?", "what is due this week?") in
+one call across every board the user can access. It reads each active board's
+stacks (at most 4 boards at a time) and lists the open cards with a due date,
+earliest due first (ties by board id, then card id).
+
+| Parameter | Default | Effect |
+|-----------|---------|--------|
+| `due_before` | now | ISO 8601 datetime **with a UTC offset**, e.g. `2027-01-04T00:00:00+01:00`. Only cards due before it, so the default lists everything overdue. |
+| `due_after` | – | ISO 8601 datetime with a UTC offset. Only cards due at or after it. The range is `[due_after, due_before)`; `due_after >= due_before` is an error. |
+| `assigned_to` | – | Only cards assigned to this user UID (as on `deck_get_board_overview`). |
+| `limit` | `25` | Upper bound on the rows returned, 1–50. |
+
+A datetime without an offset is rejected rather than read as UTC. Bounds and
+due dates are compared as exact instants, so a card is overdue as soon as its
+due time has passed, as on Deck's card badge. Done, archived and deleted cards,
+cards without a due date, and every card on an archived or deleted board are
+left out. "Open" follows Deck's done flag only: a card in a column titled
+"Done" without the flag is still listed, and its `stackTitle` shows the column.
+
+Each row carries `id`, `title` (cut to 100 characters), `boardId`,
+`boardTitle` and `stackTitle` (cut to 40 characters), `stackId`, `duedate`
+(UTC), `overdue` and the card's `url`. The result also has `total` (every
+match), `returned`, `omitted` (`total - returned`), the bounds used,
+`failed_board_ids` (boards that could not be read; their cards are not
+counted) and, only when cards were left out, a `note` on how to narrow the
+query.
+
+**`returned` can be lower than `limit`.** The tool stops adding rows before
+the serialized result, links included, would pass 7,500 characters, so it
+stays under the 8,000-character cut Astrolabe applies to a tool result. The
+rows kept are always the earliest-due ones, and at least one row is always
+returned when anything matches.
 
 **Comments** — `deck_get_card_comments` returns compact comments
 (`id`, `actorId`, `message`, `creationDateTime`) by default. Use

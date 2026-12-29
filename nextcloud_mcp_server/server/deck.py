@@ -1,6 +1,7 @@
 import logging
 from collections.abc import Generator
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from typing import Final, Literal, cast
 
 import anyio
@@ -42,7 +43,7 @@ from nextcloud_mcp_server.auth import require_scopes
 from nextcloud_mcp_server.capabilities import require_capability, unmet_capability
 from nextcloud_mcp_server.context import get_client
 from nextcloud_mcp_server.errors import error_code_for_status
-from nextcloud_mcp_server.links import with_links
+from nextcloud_mcp_server.links import attach_urls, with_links
 from nextcloud_mcp_server.models.deck import (
     AttachFileResponse,
     AttachmentOperationResponse,
@@ -51,10 +52,12 @@ from nextcloud_mcp_server.models.deck import (
     CardCommentOperationResponse,
     CardCommentResponse,
     CardOperationResponse,
+    CardsByDueDateResponse,
     CreateBoardResponse,
     CreateCardResponse,
     CreateLabelResponse,
     CreateStackResponse,
+    DueCardRow,
     LabelOperationResponse,
     ListAttachmentsResponse,
     ListBoardsResponse,
@@ -1102,6 +1105,8 @@ async def deck_get_board_overview(
     the token-efficient way to view board *state*. It intentionally omits
     the board-management fields (ACL, user list, full label objects) that
     deck_get_board exposes. Reach for deck_get_board when you need those.
+    For due-date questions ("what is overdue?", "what is due this week?")
+    use deck_get_cards_by_due_date, which looks across all boards at once.
 
     Args:
         board_id: The ID of the board
@@ -1174,6 +1179,227 @@ async def deck_get_board_overview(
         stacks=stack_overviews,
         total_cards=total_cards,
     )
+
+
+# Size budget for deck_get_cards_by_due_date: the whole serialized text must
+# stay below this. Astrolabe cuts a tool result at 8,000 characters; the
+# 500-character margin covers clients that count characters differently.
+_DUE_RESULT_MAX_CHARS: Final = 7500
+_DUE_DEFAULT_LIMIT: Final = 25
+_DUE_MAX_LIMIT: Final = 50
+# Boards read at once. Each get_stacks costs Deck 1-3 comment queries per card
+# (Deck card #2100), so the fan-out is bounded.
+_DUE_BOARD_CONCURRENCY: Final = 4
+_DUE_TITLE_MAX: Final = 100
+_DUE_CONTEXT_TITLE_MAX: Final = 40
+
+
+def _cap_text(text: str, max_length: int) -> str:
+    """Cut ``text`` to ``max_length`` characters plus "…" when it is longer."""
+    return text if len(text) <= max_length else text[:max_length] + "…"
+
+
+def _parse_bound(value: str, name: str) -> datetime:
+    """Parse an ISO 8601 datetime bound; it must carry an explicit offset.
+
+    A naive value is rejected rather than read as UTC: a silent guess shifts
+    the range by the user's offset (see Deck card #874).
+    """
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError as exc:
+        raise ToolError(
+            f"{name} must be an ISO 8601 datetime with a UTC offset "
+            f"(for example 2027-01-04T00:00:00+01:00), got {value!r}"
+        ) from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ToolError(
+            f"{name} has no UTC offset: {value!r}. Pass it with an explicit "
+            "offset, for example 2027-01-04T00:00:00+01:00"
+        )
+    return parsed
+
+
+def _as_utc(value: datetime) -> datetime:
+    # Deck sends due dates with an offset; a naive one is read as UTC so the
+    # comparison with the aware bounds cannot raise.
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _serialized_length(result: CardsByDueDateResponse) -> int:
+    """Length of the tool's text content as the MCP SDK sends it.
+
+    The SDK's ``_convert_to_content`` dumps a returned model with
+    ``pydantic_core.to_json(result, fallback=str)``: compact JSON from the
+    model's own serializer, which is what ``model_dump_json()`` produces
+    (the unit tests check the two agree).
+    """
+    return len(result.model_dump_json())
+
+
+def _due_note(omitted: int, total: int) -> str:
+    return (
+        f"{omitted} of {total} matching cards were left out to keep the result "
+        "small; the earliest-due ones are shown. Narrow the query with a "
+        "smaller due_after/due_before range or with assigned_to."
+    )
+
+
+def _fit_due_rows(result: CardsByDueDateResponse, rows: list[DueCardRow]) -> None:
+    """Fill ``result.cards`` with the leading ``rows`` that fit the size budget.
+
+    Rows are added earliest due first. The candidate is measured with its
+    card links filled in (``@with_links`` adds them only after the tool
+    returns) and its note, so the measure is the text the client receives.
+    At least one row is always kept: its text fields are capped.
+    """
+    _set_due_rows(result, rows)
+    attach_urls(result)
+    kept = 0
+    for count in range(1, len(rows) + 1):
+        _set_due_rows(result, rows[:count])
+        if count > 1 and _serialized_length(result) > _DUE_RESULT_MAX_CHARS:
+            break
+        kept = count
+    _set_due_rows(result, rows[:kept])
+
+
+def _set_due_rows(result: CardsByDueDateResponse, rows: list[DueCardRow]) -> None:
+    result.cards = rows
+    result.returned = len(rows)
+    result.omitted = result.total - len(rows)
+    result.note = _due_note(result.omitted, result.total) if result.omitted else None
+
+
+@require_scopes("deck.read")
+@with_links
+@instrument_tool
+async def deck_get_cards_by_due_date(
+    ctx: Context,
+    due_before: str | None = None,
+    due_after: str | None = None,
+    assigned_to: str | None = None,
+    limit: int = _DUE_DEFAULT_LIMIT,
+) -> CardsByDueDateResponse:
+    """Find open Deck cards by due date across ALL boards in one call.
+
+    Use this for due-date questions: "what is overdue?", "what is due this
+    week?", "what is due before Friday?", "what's due on my boards?". It
+    looks across every board the user can access, so do not read the boards
+    one by one with deck_get_board_overview or deck_get_cards: those
+    per-board tools are for reading a board's state, not for due dates.
+
+    With no bounds it returns everything overdue (due before now). Compute
+    the bounds from today's date in the user's time zone and pass them with
+    that zone's UTC offset. The range is ``[due_after, due_before)``. For
+    "due this week", pass the start of the user's week as ``due_after`` and
+    the start of next week as ``due_before``.
+
+    Only open cards are listed: done, archived and deleted cards, cards
+    without a due date, and cards on archived or deleted boards are left
+    out. Rows are sorted by due date, earliest first, and carry the board
+    and column (``stackTitle``) the card sits in, ``overdue`` (the due time
+    has passed) and a deep link. ``total`` counts every match. When the
+    result is cut (``limit`` or the response-size budget, so ``returned``
+    can be lower than ``limit``), ``omitted`` and ``note`` say how many were
+    left out. Boards that could not be read are named in
+    ``failed_board_ids``.
+
+    Args:
+        due_before: ISO 8601 datetime with a UTC offset, for example
+            2027-01-04T00:00:00+01:00. Only cards due before it. Default:
+            now (everything overdue).
+        due_after: ISO 8601 datetime with a UTC offset. Only cards due at
+            or after it. Must be earlier than due_before.
+        assigned_to: If set, only cards assigned to this user UID.
+        limit: Most rows to return, 1-50 (default 25). The size budget can
+            return fewer.
+    """
+    if not 1 <= limit <= _DUE_MAX_LIMIT:
+        raise ToolError(f"limit must be between 1 and {_DUE_MAX_LIMIT}, got {limit}")
+    now = datetime.now(timezone.utc)
+    upper = _parse_bound(due_before, "due_before") if due_before else now
+    lower = _parse_bound(due_after, "due_after") if due_after else None
+    if lower is not None and lower >= upper:
+        raise ToolError(
+            f"due_after ({lower.isoformat()}) must be earlier than due_before "
+            f"({upper.isoformat()})"
+        )
+    upper_utc = upper.astimezone(timezone.utc)
+    lower_utc = lower.astimezone(timezone.utc) if lower is not None else None
+
+    client = await get_client(ctx)
+    boards = [
+        b for b in await client.deck.get_boards() if not b.archived and not b.deletedAt
+    ]
+
+    stacks_by_board: dict[int, list[DeckStack]] = {}
+    failed: list[int] = []
+    limiter = anyio.CapacityLimiter(_DUE_BOARD_CONCURRENCY)
+
+    async def _read_board(board_id: int) -> None:
+        async with limiter:
+            try:
+                stacks_by_board[board_id] = await client.deck.get_stacks(board_id)
+            except Exception:
+                # Fail open per board: one unreadable board must not hide the
+                # due cards on all the others. The board is named in the
+                # result so the caller knows the answer is partial.
+                logger.warning(
+                    "Could not read the stacks of Deck board %s",
+                    board_id,
+                    exc_info=True,
+                )
+                failed.append(board_id)
+
+    async with anyio.create_task_group() as tg:
+        for board in boards:
+            tg.start_soon(_read_board, board.id)
+
+    rows: list[tuple[datetime, int, int, DueCardRow]] = []
+    for board in boards:
+        for stack in stacks_by_board.get(board.id, []):
+            if stack.deletedAt:
+                continue
+            # get_stacks leaves archived cards out at the SQL level; the
+            # "open" filter also drops done cards (Deck's done flag only).
+            cards = _filter_cards(
+                cast(list[DeckCard], stack.cards or []),
+                status="open",
+                label=None,
+                assigned_to=assigned_to,
+            )
+            for card in cards:
+                if card.deletedAt or card.duedate is None:
+                    continue
+                due = _as_utc(card.duedate)
+                if due >= upper_utc or (lower_utc is not None and due < lower_utc):
+                    continue
+                row = DueCardRow(
+                    id=card.id,
+                    title=_cap_text(card.title, _DUE_TITLE_MAX),
+                    boardId=board.id,
+                    boardTitle=_cap_text(board.title, _DUE_CONTEXT_TITLE_MAX),
+                    stackId=stack.id,
+                    stackTitle=_cap_text(stack.title, _DUE_CONTEXT_TITLE_MAX),
+                    duedate=due,
+                    overdue=due < now,
+                )
+                rows.append((due, board.id, card.id, row))
+    rows.sort(key=lambda r: r[:3])
+
+    result = CardsByDueDateResponse(
+        total=len(rows),
+        returned=0,
+        omitted=len(rows),
+        due_before=upper.isoformat(timespec="seconds"),
+        due_after=lower.isoformat(timespec="seconds") if lower is not None else None,
+        failed_board_ids=sorted(failed),
+    )
+    _fit_due_rows(result, [r[3] for r in rows[:limit]])
+    return result
 
 
 @require_scopes("deck.read")
@@ -2422,6 +2648,11 @@ def configure_deck_tools(mcp: MCPServer):
         title="Get Deck Board Overview",
         annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
     )(deck_get_board_overview)
+
+    mcp.tool(
+        title="Find Deck Cards by Due Date",
+        annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True),
+    )(deck_get_cards_by_due_date)
 
     mcp.tool(
         title="Get Deck Card",
