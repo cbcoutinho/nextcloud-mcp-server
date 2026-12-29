@@ -1275,9 +1275,7 @@ class MailClient(BaseNextcloudClient):
             ``{"account_id": ..., "mailbox_id": ...}``; a value is ``None``
             when the response leaves it out.
         """
-        data = await self._api_get(f"/messages/{message_id}/body")
-        if not isinstance(data, dict):
-            data = {}
+        data = await self.get_message_body(message_id)
         return {
             "account_id": data.get("accountId"),
             "mailbox_id": data.get("mailboxId"),

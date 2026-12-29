@@ -1448,21 +1448,31 @@ async def nc_mail_update_draft(
             f"{e.response.text[:500]}."
         ) from e
 
-    # The new draft is on IMAP; only now may the old one go. This delete is
-    # restricted to the message _load_draft verified to be a draft.
-    old_draft_deleted = True
-    try:
-        await client.mail.delete_message(message_id)
-    except (HTTPStatusError, RequestError) as e:
-        # Fail-open: the revision is saved, so the call must not read as a
-        # failure; the caller is told to remove the duplicate instead.
-        logger.warning("Could not delete replaced draft %s: %s", message_id, e)
-        old_draft_deleted = False
+    # The new draft is on IMAP; only now may the old one go, and only the
+    # message _load_draft verified to be a draft. Trash by move, never DELETE,
+    # as nc_mail_delete_message does: DELETE expunges a message that reached
+    # Trash since the check.
+    trash_id = _int_field(account, "trashMailboxId")
+    old_draft_deleted = False
+    if trash_id is None:
+        logger.warning(
+            "Could not trash replaced draft %s: account %s has no trash mailbox",
+            message_id,
+            account_id,
+        )
+    else:
+        try:
+            await client.mail.move_message(message_id, trash_id)
+            old_draft_deleted = True
+        except (HTTPStatusError, RequestError) as e:
+            # Fail-open: the revision is saved, so the call must not read as a
+            # failure; the caller is told to remove the duplicate instead.
+            logger.warning("Could not trash replaced draft %s: %s", message_id, e)
 
     new_id, unknown_reason = await lookup.resolve(exclude=message_id)
     if not old_draft_deleted:
         warnings.append(
-            f"The old draft (message_id {message_id}) could not be deleted, so "
+            f"The old draft (message_id {message_id}) could not be moved to trash, so "
             "both drafts now exist: the old one and the revised one (message_id "
             f"{new_id if new_id is not None else 'unknown'}). Delete the old one "
             "in the mail client."

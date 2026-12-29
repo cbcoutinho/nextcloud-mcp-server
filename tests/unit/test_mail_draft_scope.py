@@ -19,6 +19,7 @@ from mcp.server.auth.middleware.bearer_auth import AuthenticatedUser
 from mcp.server.auth.provider import AccessToken
 from mcp.server.context import ServerRequestContext
 from mcp.server.mcpserver import Context, MCPServer
+from mcp.shared.exceptions import MCPError
 from mcp.types import LATEST_PROTOCOL_VERSION
 
 from nextcloud_mcp_server.auth.scope_authorization import InsufficientScopeError
@@ -114,7 +115,7 @@ async def test_draft_scope_alone_is_enough_to_save_a_draft(tools, fake_mail):
 
 async def test_draft_scope_alone_is_enough_to_update_a_draft(tools, fake_mail):
     """Revising a draft needs neither mail.read nor mail.write, although the
-    tool reads the draft and deletes it once the revision is stored."""
+    tool reads the draft and trashes it once the revision is stored."""
     fake_mail.get_message_body.return_value = {
         "accountId": 1,
         "mailboxId": 9,
@@ -123,7 +124,9 @@ async def test_draft_scope_alone_is_enough_to_update_a_draft(tools, fake_mail):
         "subject": "Hi",
         "attachments": [],
     }
-    fake_mail.list_accounts.return_value = [{"id": 1, "draftsMailboxId": 9}]
+    fake_mail.list_accounts.return_value = [
+        {"id": 1, "draftsMailboxId": 9, "trashMailboxId": 4}
+    ]
     fake_mail.list_messages.return_value = []
     with _authenticated_with(["openid", "mail.draft"]):
         result = await tools["nc_mail_update_draft"](
@@ -132,8 +135,20 @@ async def test_draft_scope_alone_is_enough_to_update_a_draft(tools, fake_mail):
 
     assert isinstance(result, UpdateDraftResponse)
     fake_mail.save_draft.assert_awaited_once()
-    fake_mail.delete_message.assert_awaited_once_with(77)
+    fake_mail.move_message.assert_awaited_once_with(77, 4)
     fake_mail.send_message.assert_not_awaited()
+
+
+async def test_draft_scope_alone_cannot_add_files_to_a_draft(tools, fake_mail):
+    """Attaching reads the file, so it needs files.read on top of mail.draft."""
+    with _authenticated_with(["openid", "mail.draft"]):
+        with pytest.raises(MCPError, match="files.read"):
+            await tools["nc_mail_update_draft"](
+                message_id=77, add_attachments=["/Documents/a.pdf"], ctx=_make_ctx()
+            )
+
+    fake_mail.save_draft.assert_not_awaited()
+    fake_mail.move_message.assert_not_awaited()
 
 
 @pytest.mark.parametrize("tool", ["nc_mail_save_draft", "nc_mail_update_draft"])

@@ -201,11 +201,12 @@ record, so the tool replaces the draft the way mail clients save an edit:
    [Scopes](#scopes)).
 2. Save a new draft with the changes, through the same two calls as
    `nc_mail_save_draft`.
-3. Only once the new draft is on IMAP, delete the old one
-   (`DELETE /apps/mail/api/messages/{id}`, which moves it to the account's
-   trash). If that fails, the call still succeeds: `old_draft_deleted` is
-   false and `warnings` names both ids, so the duplicate can be removed by
-   hand.
+3. Only once the new draft is on IMAP, move the old one to the account's
+   `trashMailboxId` (`POST /apps/mail/api/messages/{id}/move`, which never
+   expunges, see [Moving and deleting](#moving-and-deleting)). If that fails,
+   or the account has no trash mailbox, the call still succeeds:
+   `old_draft_deleted` is false and `warnings` names both ids, so the
+   duplicate can be removed by hand.
 
 What you omit is kept from the old draft:
 

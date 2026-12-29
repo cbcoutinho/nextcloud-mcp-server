@@ -1082,6 +1082,7 @@ def _drafts_account(**overrides) -> dict:
         "editorMode": "plaintext",
         "signature": "Me",
         "draftsMailboxId": 9,
+        "trashMailboxId": 4,
         **overrides,
     }
 
@@ -1294,7 +1295,7 @@ async def test_update_draft_refuses_a_message_outside_drafts(mail_tools, old_dra
     assert "not in the Drafts mailbox" in message
     assert "Nothing was changed" in message
     old_draft.save_draft.assert_not_awaited()
-    old_draft.delete_message.assert_not_awaited()
+    old_draft.move_message.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -1322,7 +1323,7 @@ async def test_update_draft_refuses_a_draft_not_marked_ai_generated(
     assert "Nothing was changed" in message
     old_draft.get_message_raw.assert_not_awaited()
     old_draft.save_draft.assert_not_awaited()
-    old_draft.delete_message.assert_not_awaited()
+    old_draft.move_message.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -1343,7 +1344,7 @@ async def test_update_draft_refuses_when_drafts_cannot_be_verified(
         await update(ctx=ctx, **kwargs)
 
     old_draft.save_draft.assert_not_awaited()
-    old_draft.delete_message.assert_not_awaited()
+    old_draft.move_message.assert_not_awaited()
 
 
 async def test_update_draft_reports_an_unknown_message(mail_tools, old_draft):
@@ -1358,7 +1359,7 @@ async def test_update_draft_reports_an_unknown_message(mail_tools, old_draft):
     with pytest.raises(MCPError, match="Message 77 not found"):
         await update(ctx=ctx, **kwargs)
 
-    old_draft.delete_message.assert_not_awaited()
+    old_draft.move_message.assert_not_awaited()
 
 
 async def test_update_draft_without_changes_is_an_error(mail_tools, old_draft):
@@ -1375,8 +1376,10 @@ async def test_update_draft_saves_then_deletes_the_old_draft(mail_tools, old_dra
     result = await _update(mail_tools, message_id=77, subject="Offer v2")
 
     names = [c[0] for c in old_draft.mock_calls]
-    assert names.index("save_draft") < names.index("delete_message")
-    old_draft.delete_message.assert_awaited_once_with(77)
+    assert names.index("save_draft") < names.index("move_message")
+    old_draft.move_message.assert_awaited_once_with(77, 4)
+    # DELETE would expunge a message that is already in Trash.
+    old_draft.delete_message.assert_not_awaited()
     assert result.old_message_id == 77
     assert result.old_draft_deleted is True
     assert result.warnings == []
@@ -1453,7 +1456,7 @@ async def test_update_draft_needs_files_read_to_add_attachments(
 
     fake_files.assert_not_awaited()
     old_draft.save_draft.assert_not_awaited()
-    old_draft.delete_message.assert_not_awaited()
+    old_draft.move_message.assert_not_awaited()
 
 
 async def test_update_draft_refuses_to_add_a_file_hidden_by_tag(
@@ -1478,7 +1481,7 @@ async def test_update_draft_refuses_to_add_a_file_hidden_by_tag(
         )
 
     old_draft.save_draft.assert_not_awaited()
-    old_draft.delete_message.assert_not_awaited()
+    old_draft.move_message.assert_not_awaited()
 
 
 async def test_update_draft_without_new_files_needs_only_mail_draft(
@@ -1538,7 +1541,7 @@ async def test_update_draft_leaves_the_old_draft_when_attachments_go_missing(
     assert "kept 2 of 3" in message
     assert "'terms.pdf'" in message
     assert "old draft is unchanged" in message
-    old_draft.delete_message.assert_not_awaited()
+    old_draft.move_message.assert_not_awaited()
 
 
 async def test_update_draft_keeps_the_old_draft_when_the_save_fails(
@@ -1551,15 +1554,15 @@ async def test_update_draft_keeps_the_old_draft_when_the_save_fails(
     with pytest.raises(MCPError, match="Nothing was changed. Nothing was sent."):
         await update(ctx=ctx, **kwargs)
 
-    old_draft.delete_message.assert_not_awaited()
+    old_draft.move_message.assert_not_awaited()
 
 
 async def test_update_draft_warns_when_the_old_draft_cannot_be_deleted(
     mail_tools, old_draft
 ):
     """The revision is saved: report both drafts instead of failing."""
-    request = httpx2.Request("DELETE", "http://test.local/apps/mail/api/messages/77")
-    old_draft.delete_message.side_effect = httpx2.HTTPStatusError(
+    request = httpx2.Request("POST", "http://test.local/apps/mail/api/messages/77/move")
+    old_draft.move_message.side_effect = httpx2.HTTPStatusError(
         "500", request=request, response=httpx2.Response(500, request=request)
     )
 
@@ -1574,6 +1577,18 @@ async def test_update_draft_warns_when_the_old_draft_cannot_be_deleted(
     assert "still there" in result.message
 
 
+async def test_update_draft_without_a_trash_mailbox_keeps_both(mail_tools, old_draft):
+    """Nowhere to move the old draft: say so, and never fall back to DELETE."""
+    old_draft.list_accounts.return_value = [_drafts_account(trashMailboxId=None)]
+
+    result = await _update(mail_tools, message_id=77, body="new text")
+
+    assert result.old_draft_deleted is False
+    assert "both drafts now exist" in result.warnings[0]
+    old_draft.move_message.assert_not_awaited()
+    old_draft.delete_message.assert_not_awaited()
+
+
 async def test_update_draft_returns_the_new_id(mail_tools, old_draft):
     """The replaced draft is never taken for the new one, even with its subject."""
     result = await _update(mail_tools, message_id=77, body="new text")
@@ -1583,8 +1598,8 @@ async def test_update_draft_returns_the_new_id(mail_tools, old_draft):
 
 
 async def test_update_draft_warning_names_both_ids(mail_tools, old_draft):
-    request = httpx2.Request("DELETE", "http://test.local/apps/mail/api/messages/77")
-    old_draft.delete_message.side_effect = httpx2.HTTPStatusError(
+    request = httpx2.Request("POST", "http://test.local/apps/mail/api/messages/77/move")
+    old_draft.move_message.side_effect = httpx2.HTTPStatusError(
         "500", request=request, response=httpx2.Response(500, request=request)
     )
 
@@ -1664,7 +1679,7 @@ async def test_update_draft_refuses_a_body_it_cannot_keep(
     assert reason in message
     assert "Pass body" in message
     old_draft.save_draft.assert_not_awaited()
-    old_draft.delete_message.assert_not_awaited()
+    old_draft.move_message.assert_not_awaited()
 
 
 async def test_update_draft_with_a_new_body_skips_the_source(mail_tools, old_draft):
