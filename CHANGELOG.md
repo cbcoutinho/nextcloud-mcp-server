@@ -5,6 +5,19 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.288.0 (2026-12-29)
+
+### Feat
+
+- **search**: image ranking only on stores that search images
+- **vector**: Lance vector store on a local folder (ADR-047)
+
+### Fix
+
+- **vector**: null-safe Not, lock only writes, later update wins in Lance
+- **vector**: anyio in the Lance store; one store for concurrent first calls
+- **vector**: type fixes; test a concurrent rewrite and payload update
+
 ## v0.287.0 (2026-12-29)
 
 ### Feat
