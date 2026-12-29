@@ -68,7 +68,7 @@ class _FakeStore:
     preload_state = "pending"
 
 
-@pytest.mark.parametrize("outcome", ["done", "failed", "timed_out"])
+@pytest.mark.parametrize("outcome", ["done", "partial", "failed", "timed_out"])
 def test_readiness_is_503_while_the_preload_runs(lance_env, monkeypatch, outcome):
     qdrant_init, qdrant_client = lance_env
     store = _FakeStore()
