@@ -20,6 +20,8 @@ Placeholders contain:
 import logging
 import time
 import uuid
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 import anyio
@@ -75,6 +77,78 @@ def _generate_placeholder_id(doc_type: str, doc_id: str) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_DNS, point_name))
 
 
+@dataclass(frozen=True)
+class Placeholder:
+    """One document's placeholder, as ``write_placeholder_points`` writes it."""
+
+    doc_id: str
+    doc_type: str
+    user_id: str
+    modified_at: int
+    etag: str = ""
+    file_path: str | None = None
+    image_pending: bool = False
+
+
+def _placeholder_record(p: Placeholder, dimension: int, queued_at: int) -> ChunkRecord:
+    payload: dict[str, Any] = {
+        "user_id": p.user_id,
+        "doc_id": p.doc_id,
+        "doc_type": p.doc_type,
+        "is_placeholder": True,
+        "status": "pending",
+        "modified_at": p.modified_at,
+        "etag": p.etag,
+        "queued_at": queued_at,
+        # Pod-process identity. ``sweep_orphan_placeholders`` uses
+        # the (placeholder.instance_id != _INSTANCE_ID) predicate to
+        # detect orphans from a crashed predecessor Pod.
+        "instance_id": _INSTANCE_ID,
+    }
+    # Add file_path for files
+    if p.doc_type == "file" and p.file_path:
+        payload["file_path"] = p.file_path
+    if p.image_pending:
+        # A queued image that will get an image point (sync-status count).
+        payload[payload_keys.IMAGE_PENDING] = True
+    # Placeholder point: a zero dense vector and an empty sparse vector.
+    return ChunkRecord(
+        id=_generate_placeholder_id(p.doc_type, p.doc_id),
+        payload=payload,
+        dense=(0.0,) * dimension,
+        sparse=SparseVector((), ()),
+    )
+
+
+async def write_placeholder_points(placeholders: Sequence[Placeholder]) -> None:
+    """Write the placeholders of many documents with one ``upsert_chunks``.
+
+    On a store whose commits take seconds (Lance on object storage), one
+    call per document is far too slow. A new placeholder id is inserted and
+    an existing one replaced, as with one call per document.
+
+    Raises:
+        Exception: If the store write fails; then none of them is written
+            on a store that commits a call at once.
+    """
+    if not placeholders:
+        return
+    try:
+        store = await get_vector_store()
+        # Size the dense zero-vector to match the collection's dense slot, which
+        # is always sized from the embedding provider (the collection carries a
+        # real dense slot even for keyword-only docs, which just omit the vector).
+        dimension = get_provider().get_dimension()
+        queued_at = int(time.time())
+        await store.upsert_chunks(
+            [_placeholder_record(p, dimension, queued_at) for p in placeholders]
+        )
+        logger.debug("Wrote %d placeholders", len(placeholders))
+    except Exception as e:
+        logger.error("Failed to write %d placeholders: %s", len(placeholders), e)
+        raise
+
+
 async def write_placeholder_point(
     doc_id: str,
     doc_type: str,
@@ -109,38 +183,18 @@ async def write_placeholder_point(
         # real dense slot even for keyword-only docs, which just omit the vector).
         dimension = get_provider().get_dimension()
 
-        # Generate deterministic point ID
-        point_id = _generate_placeholder_id(doc_type, doc_id)
-
-        # Build payload
-        payload = {
-            "user_id": user_id,
-            "doc_id": doc_id,
-            "doc_type": doc_type,
-            "is_placeholder": True,
-            "status": "pending",
-            "modified_at": modified_at,
-            "etag": etag,
-            "queued_at": int(time.time()),
-            # Pod-process identity. ``sweep_orphan_placeholders`` uses
-            # the (placeholder.instance_id != _INSTANCE_ID) predicate to
-            # detect orphans from a crashed predecessor Pod.
-            "instance_id": _INSTANCE_ID,
-        }
-
-        # Add file_path for files
-        if doc_type == "file" and file_path:
-            payload["file_path"] = file_path
-        if image_pending:
-            # A queued image that will get an image point (sync-status count).
-            payload[payload_keys.IMAGE_PENDING] = True
-
-        # Placeholder point: a zero dense vector and an empty sparse vector.
-        point = ChunkRecord(
-            id=point_id,
-            payload=payload,
-            dense=(0.0,) * dimension,
-            sparse=SparseVector((), ()),
+        point = _placeholder_record(
+            Placeholder(
+                doc_id=doc_id,
+                doc_type=doc_type,
+                user_id=user_id,
+                modified_at=modified_at,
+                etag=etag,
+                file_path=file_path,
+                image_pending=image_pending,
+            ),
+            dimension,
+            int(time.time()),
         )
         await store.upsert_chunks([point])
 

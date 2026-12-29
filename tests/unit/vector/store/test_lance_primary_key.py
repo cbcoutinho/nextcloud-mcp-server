@@ -3,11 +3,13 @@
 Every table lives in a pytest ``tmp_path``; all data is invented.
 """
 
+from types import SimpleNamespace
+
 import lance
 import pyarrow as pa
 import pytest
 
-from nextcloud_mcp_server.vector.store import ChunkRecord, SparseVector
+from nextcloud_mcp_server.vector.store import ChunkRecord, PayloadUpdate, SparseVector
 from nextcloud_mcp_server.vector.store.lance import (
     PRIMARY_KEY_METADATA,
     Bm25Params,
@@ -106,3 +108,60 @@ def test_lance_store_reports_its_upsert_batch_rows(tmp_path):
         write_batch_max_rows=1000,
     )
     assert store.capabilities.upsert_batch_rows == 1000
+
+
+async def test_grouped_placeholders_insert_new_and_replace_existing(
+    tmp_path, monkeypatch
+):
+    from nextcloud_mcp_server.vector import placeholder  # noqa: PLC0415
+    from nextcloud_mcp_server.vector.store import factory  # noqa: PLC0415
+
+    store = _store(tmp_path)
+    await store.ensure_ready()
+    monkeypatch.setattr(factory, "_override", store)
+    monkeypatch.setattr(
+        placeholder, "get_provider", lambda: SimpleNamespace(get_dimension=lambda: DIM)
+    )
+
+    def group(doc_ids, modified_at):
+        return [
+            placeholder.Placeholder(
+                doc_id=d, doc_type="note", user_id="alice", modified_at=modified_at
+            )
+            for d in doc_ids
+        ]
+
+    await placeholder.write_placeholder_points(group(["n1", "n2", "n3"], 1))
+    first = _version(store)
+    await placeholder.write_placeholder_points(group(["n2", "n3", "n4", "n5"], 2))
+
+    assert _version(store) == first + 1  # one commit for the whole group
+    ids = [placeholder._generate_placeholder_id("note", f"n{i}") for i in range(1, 6)]
+    got = {c.payload["doc_id"]: c.payload for c in await store.get_chunks(ids)}
+    assert sorted(got) == ["n1", "n2", "n3", "n4", "n5"]
+    assert {d: p["modified_at"] for d, p in got.items()} == {
+        "n1": 1,
+        "n2": 2,
+        "n3": 2,
+        "n4": 2,
+        "n5": 2,
+    }
+    assert await store.count() == 5
+
+
+async def test_matched_only_payload_merge_inserts_no_unknown_id(tmp_path):
+    store = _store(tmp_path)
+    await store.ensure_ready()
+    await store.upsert_chunks([_chunk(1), _chunk(2)])
+
+    # A JSON key outside the typed columns: the read-modify-write merge.
+    await store.update_payloads([PayloadUpdate({"invented_key": "v"}, ids=(1, 2, 99))])
+
+    assert await store.count() == 2
+    got = {c.id: c.payload for c in await store.get_chunks([1, 2, 99])}
+    assert sorted(got) == [1, 2]
+    assert all(p["invented_key"] == "v" for p in got.values())
+
+
+def _version(store: LanceVectorStore) -> int:
+    return lance.dataset(store.uri).version
