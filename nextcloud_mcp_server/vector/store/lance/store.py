@@ -24,7 +24,7 @@ import json
 import logging
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -239,7 +239,7 @@ _FTS_TEXT = {
     "remove_stop_words": False,
     "lower_case": True,
 }
-_SCALAR_INDEXES: tuple[tuple[str, str, dict[str, Any]], ...] = (
+_SCALAR_INDEXES: tuple[tuple[str, Any, dict[str, Any]], ...] = (
     *((f, "BTREE", {}) for f in SCALAR_FIELDS),
     *((f, "LABEL_LIST", {}) for f in LIST_FIELDS),
     ("id", "BTREE", {}),
@@ -285,7 +285,14 @@ class LanceVectorStore:
             lance_options.DEFAULT_METADATA_CACHE_SIZE_BYTES
         ),
         search_candidates: int = lance_options.DEFAULT_SEARCH_CANDIDATES,
+        commit_mode: str = "auto",
+        probe: Callable[[], object] | None = None,
     ) -> None:
+        # ``probe`` checks that an s3:// storage honours conditional writes
+        # (``probe.probe``); None for a local folder, which never probes.
+        self.commit_mode = commit_mode
+        self._probe = probe
+        self.probe_outcome: str | None = None
         if lance_options.is_s3(table_uri):
             self.uri = f"{table_uri.strip().rstrip('/')}/{collection}.lance"
         else:
@@ -541,8 +548,16 @@ class LanceVectorStore:
                     f"{width}, but the configured model gives {expected}"
                 )
 
+    def _run_probe(self) -> None:
+        if self._probe is not None:
+            self.probe_outcome = str(getattr(self._probe(), "value", "honours"))
+
     def _ensure_ready(self) -> None:
         ds = self._open_existing()
+        # LANCE_COMMIT=conditional always probes an s3:// table; auto only
+        # before creating one. An existing table follows its recorded method.
+        if self.commit_mode == "conditional" or ds is None:
+            self._run_probe()
         if ds is not None:
             self._check_widths(ds)
             self._ensure_indexes(ds)
@@ -593,6 +608,21 @@ class LanceVectorStore:
         Runs under the write lock (``ensure_ready``). The vector index is a
         separate build (``build_vector_index``) and is never created here.
         """
+        attempts = 2 * len(_SCALAR_INDEXES) + 2
+        for attempt in range(attempts):
+            try:
+                self._create_missing_indexes(ds)
+                return
+            except Exception as exc:
+                # Another store creating the same index commits first:
+                # reopen, and create only what is still missing.
+                if type(exc).__name__ != "CommitConflictError" or (
+                    attempt == attempts - 1
+                ):
+                    raise
+                ds = self._ds()
+
+    def _create_missing_indexes(self, ds: lance.LanceDataset) -> None:
         have = {
             name
             for idx in ds.describe_indices()

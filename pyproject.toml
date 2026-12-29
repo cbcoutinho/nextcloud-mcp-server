@@ -84,6 +84,7 @@ markers = [
     "ldap: LDAP-backend tests reproducing divergent loginName/UID DAV paths (GH #980)",
     "login_flow_ldap: Login Flow v2 deployment mode against the LDAP backend (GH #980, cross-mode)",
     "postgres: Tests requiring the docker-compose postgres-test service (ADR-026)",
+    "minio: Tests requiring the docker-compose minio-test service; skipped unless LANCE_TEST_S3_ENDPOINT is set (ADR-047)",
     "contract: Pact consumer/provider contract tests (ADR-029)",
     "docling: Tests requiring the docker-compose docling-serve backend (ADR-031)",
     "collabora: Tests requiring the docker-compose Collabora Online converter (ADR-039)",
@@ -282,6 +283,9 @@ lance = [
     "pylance>=15.0.0,<16",
     # The store builds Arrow schemas and tables itself; pylance needs >=14.
     "pyarrow>=14",
+    # The conditional-write probe (put_object IfNoneMatch, botocore 1.35.2).
+    "boto3>=1.35.0",
+    "botocore>=1.35.2",
 ]
 postgres = [
     # Capped in lockstep with the dev group, see the note there.

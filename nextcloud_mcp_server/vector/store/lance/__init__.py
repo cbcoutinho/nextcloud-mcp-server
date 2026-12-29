@@ -11,6 +11,8 @@ import logging
 import anyio
 
 from nextcloud_mcp_server.config import get_settings
+from nextcloud_mcp_server.vector import lance_options
+from nextcloud_mcp_server.vector.store.lance import probe
 from nextcloud_mcp_server.vector.store.lance.keyword import (
     Bm25Params,
     Bm25ParamsUnavailable,
@@ -76,6 +78,17 @@ async def _create_store() -> LanceVectorStore:
     if hasattr(provider, "_detect_dimension"):
         await provider._detect_dimension()  # type: ignore[attr-defined]  # ty: ignore[not-callable]
     width = await _image_width()
+    uri = settings.lance_table_uri or ""
+    storage: dict[str, str] = {}
+    run_probe = None
+    if lance_options.is_s3(uri):
+        s3 = settings.lance_s3_settings()
+        storage = lance_options.storage_options(s3)
+        table_uri = f"{uri.strip().rstrip('/')}/{settings.get_collection_name()}.lance"
+
+        def run_probe() -> object:
+            return probe.probe(table_uri, probe.make_client(s3))
+
     store = LanceVectorStore(
         settings.lance_table_uri or "",
         settings.get_collection_name(),
@@ -88,6 +101,12 @@ async def _create_store() -> LanceVectorStore:
         vector_index_partitions=settings.lance_vector_index_partitions,
         vector_index_num_bits=settings.lance_vector_index_num_bits,
         vector_index_sample_rate=settings.lance_vector_index_sample_rate,
+        storage_options=storage,
+        index_cache_size_bytes=settings.lance_index_cache_size_bytes,
+        metadata_cache_size_bytes=settings.lance_metadata_cache_size_bytes,
+        search_candidates=settings.lance_search_candidates,
+        commit_mode=settings.lance_commit,
+        probe=run_probe,
     )
     await store.ensure_ready()
     _image_vector_ready = width is not None
