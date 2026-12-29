@@ -5,6 +5,28 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.284.0 (2026-12-29)
+
+### BREAKING CHANGE
+
+- the OAuth proxy's refresh_token grant (POST /oauth/token)
+now requires a client_id and answers 400 invalid_request without one. A
+client that dynamic registration issued a secret must send it on the
+authorization_code and refresh_token grants, or gets 401 invalid_client. A
+refresh token issued before this version must be used within 30 days of the
+upgrade; after that it gets 400 invalid_grant and the user signs in again.
+
+### Fix
+
+- **auth**: hold a claimed refresh grant to the secret sent with the claim
+- **auth**: check who holds a refresh grant again when it is rotated
+- **auth**: revoke an AS-proxy refresh grant when a rotated token is reused
+- **auth**: authenticate confidential clients at the AS-proxy token endpoint
+- **auth**: stop accepting refresh tokens of unknown origin after 30 days
+- **auth**: bind AS-proxy refresh tokens to the client they were issued to
+- **mail**: do not wait for a locked mailbox in search and indexing
+- **mail**: wait for a mailbox that another sync has locked
+
 ## v0.283.0 (2026-12-29)
 
 ### Feat
