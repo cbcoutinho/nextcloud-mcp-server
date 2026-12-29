@@ -595,6 +595,25 @@ async def test_search_method_follows_the_filtered_row_count(tmp_path, monkeypatc
     assert seen[-1]["refine_factor"] == 4
     assert not hasattr(store, "last_vector_query")
 
+    # k as large as the setting still re-ranks with full vectors.
+    store.search_candidates = 3
+    await store.search_dense((1.0, 0.5, 0.5, 0.1), wide)
+    assert seen[-1]["refine_factor"] == 1
+    # 0 turns the re-rank off.
+    store.search_candidates = 0
+    await store.search_dense((1.0, 0.5, 0.5, 0.1), wide)
+    assert "refine_factor" not in seen[-1]
+
+
+def test_search_candidates_default_is_100():
+    from nextcloud_mcp_server.config import Settings  # noqa: PLC0415
+    from nextcloud_mcp_server.lance_settings import (  # noqa: PLC0415
+        DEFAULT_SEARCH_CANDIDATES,
+    )
+
+    assert DEFAULT_SEARCH_CANDIDATES == 100
+    assert Settings.lance_search_candidates == 100
+
 
 # --- images (AC-6) --------------------------------------------------------------
 

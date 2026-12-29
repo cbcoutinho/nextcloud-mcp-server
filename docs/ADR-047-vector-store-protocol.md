@@ -223,10 +223,15 @@ still runs its full-text query first and becomes an `id IN (...)` list of
 every hit: the list, the SQL text and the filter evaluation all grow linearly
 with the number of matches, so a phrase matching a large share of a table of
 hundreds of thousands of chunks makes every such search slow. So in
-`list_chunks` (and `search_exact`'s pages) a `Phrase` / `TextMatch` that is the
-whole filter or a direct child of the top-level `And` runs as Lance's own
-full-text query, with the rest of the filter as `filter`, in one scan; the id
-list stays only for full-text nodes nested deeper (under `Or` or `Not`).
+`list_chunks` (and `search_exact`'s pages) a `Phrase` / `TextMatch`, or an `Or`
+whose children are all `Phrase` / `TextMatch`, that is the whole filter or a
+direct child of the top-level `And` runs as Lance's own full-text query (an
+`Or` as a `BooleanQuery` of `Occur.SHOULD` clauses), with the rest of the
+filter as `filter`, in one scan. `search_exact`'s phrase-or-path match takes
+this path, so it builds no id list. The scan passes
+`disable_scoring_autoprojection=True`, since it reads rows, not `_score`. The
+id list stays only for full-text nodes nested deeper (under `Not`, or an `Or`
+that mixes other nodes).
 
 ### 9. Part 2b: Lance on S3-compatible storage
 
@@ -282,10 +287,15 @@ session against a fresh open are measured by the `minio`-marked test
 (`test_lance_minio.py`, `io_stats_snapshot()`); its numbers are still to be
 recorded here from a run against MinIO.
 
-**Candidates.** `LANCE_SEARCH_CANDIDATES` controls `refine_factor` of
-pylance 15.0.0's `nearest`: with a value above the search's `k`, the index
-returns `ceil(candidates / k) * k` candidates that are re-ranked with full
-vectors. `0` (the default) passes no `refine_factor`, as before.
+**Candidates.** `LANCE_SEARCH_CANDIDATES` (default 100) controls
+`refine_factor` of pylance 15.0.0's `nearest` on an indexed search: the index
+returns `refine_factor * k` candidates, with `refine_factor =
+max(1, ceil(candidates / k))`, that are re-ranked with full vectors. So a
+`k` as large as the setting still gets `refine_factor=1`: its results carry
+exact distances, not the approximate ones of the compressed index. Without a
+re-rank, an earlier IVF_PQ benchmark lost recall (recall@10 fell from 1.0 at
+`refine_factor=10` to 0.844 at 1). `0` turns the re-rank off and passes no
+`refine_factor`.
 
 **`last_vector_query`** is removed: tests read the `nearest` argument by
 patching the scan call.
@@ -297,8 +307,12 @@ cannot be cancelled, so it runs in its own thread and the wait is bounded by
 `LANCE_PRELOAD_TIMEOUT_SECONDS` (120): on the limit or an error the store logs
 it and becomes usable with a cold cache; a late end or error is only logged.
 The preload fills the same bounded session, so it stays within the cache
-limit. The store's `preload_state` records the outcome; reporting it through
-the `/health/ready` snapshot is still to do.
+limit. It runs in the background: the lifespan (and the `worker` start) opens
+the store, so its errors stop startup, then starts the preload and goes on,
+so the server answers `/health/live` and requests (with a cold cache) while
+it runs. `/health/ready` reads the store's in-memory `preload_state` (no store
+call) and answers 503 with `checks.lance_preload = "pending"` until the
+preload is `done`, `failed` or `timed_out`; Qdrant readiness is unchanged.
 
 **Metrics** (`observability/metrics.py`, no tenant, user, collection or
 document labels): `mcp_vector_store_commits_total{store, result}` per write
@@ -309,8 +323,7 @@ retries a commit conflict inside the call and does not report it),
 `dense`, `keyword`, `hybrid`, `exact`. The Lance store exports them; Qdrant
 exports no commit metrics.
 
-**Still to do in this part:** the readiness snapshot of the preload and the
-MinIO request counts above.
+**Still to do in this part:** the MinIO request counts above.
 
 ### 7. Part 1b: the search path on the protocol
 

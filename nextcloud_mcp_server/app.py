@@ -701,6 +701,31 @@ async def _init_qdrant_collection_with_retry() -> None:
     logger.info("Qdrant collection ready")
 
 
+async def _init_vector_store() -> None:
+    """Open the configured vector store at startup; its errors stop startup.
+
+    With ``VECTOR_BACKEND=lance`` this opens the Lance table (probe, missing
+    table rule, width and index checks) and starts the index preload in the
+    background; no Qdrant client or collection is created. Qdrant keeps its
+    retrying collection init.
+    """
+    if get_settings().vector_backend != "lance":
+        await _init_qdrant_collection_with_retry()
+        return
+    from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415
+        get_lance_store,
+    )
+
+    try:
+        await get_lance_store()
+    except Exception as exc:
+        logger.error("Failed to open the Lance vector store: %s", exc)
+        raise RuntimeError(
+            f"Cannot start vector sync - Lance store failed to open: {exc}"
+        ) from exc
+    logger.info("Lance vector store ready")
+
+
 async def _load_bm25_model() -> None:
     """Load the BM25 sparse model at startup instead of on the first search.
 
@@ -2432,10 +2457,10 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
             # Create client for vector sync (server-level, not per-session)
             client = nextcloud_client_from_env()
 
-            # Initialize Qdrant collection before starting background tasks
-            logger.info("Initializing Qdrant collection...")
+            # Open the vector store (Qdrant or Lance) before starting background tasks
+            logger.info("Initializing the vector store...")
 
-            await _init_qdrant_collection_with_retry()
+            await _init_vector_store()
             await _load_bm25_model()
 
             # Orphan-sweep before scanner starts — card #101.
@@ -2625,10 +2650,10 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
                         "Token broker added to oauth_context for management API"
                     )
 
-                # Initialize Qdrant collection before starting background tasks
-                logger.info("Initializing Qdrant collection...")
+                # Open the vector store (Qdrant or Lance) before starting background tasks
+                logger.info("Initializing the vector store...")
 
-                await _init_qdrant_collection_with_retry()
+                await _init_vector_store()
                 await _load_bm25_model()
 
                 # Orphan-sweep before scanners spawn — card #101. Runs once
@@ -3036,6 +3061,19 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
         # Read the background-refreshed snapshot; never do I/O on the probe path.
         for name, status in _readiness_cache.snapshot().items():
             checks[name] = status.detail
+
+        # Lance index preload (ADR-047): GATING while it runs, in memory only.
+        # "not ready" until it finished, failed or reached its time limit.
+        if settings.vector_backend == "lance":
+            from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415
+                preload_state,
+            )
+
+            state = preload_state()
+            if state is not None:
+                checks["lance_preload"] = state
+                if state == "pending":
+                    is_ready = False
 
         status_code = 200 if is_ready else 503
         return JSONResponse(

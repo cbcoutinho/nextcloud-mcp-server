@@ -279,6 +279,7 @@ def _fake_settings(**overrides):
     """
     base = dict(
         ingest_queue="postgres",  # for realism / worker() gating; unused by the helper
+        vector_backend="qdrant",
         log_format="json",
         log_level="INFO",
         log_include_trace_context=True,
@@ -625,3 +626,25 @@ def test_worker_propagates_failures_after_startup_completes(runner, monkeypatch)
     assert result.exit_code != 0
     assert state["ran"] == 1, "must not restart the worker loop"
     assert state["shed"] == 0, "guard short-circuits on startup_complete"
+
+
+async def test_worker_opens_the_lance_store_before_the_queue(monkeypatch):
+    """With VECTOR_BACKEND=lance a store error stops the worker at start."""
+    from nextcloud_mcp_server import cli  # noqa: PLC0415
+
+    opened: list[int] = []
+    fake_app = SimpleNamespace(open_async=lambda: _FakePool(0, opened))
+
+    async def failing_store() -> None:
+        raise RuntimeError("Cannot start vector sync - Lance store failed to open")
+
+    monkeypatch.setattr("nextcloud_mcp_server.app._init_vector_store", failing_store)
+    with pytest.raises(RuntimeError, match="Lance store failed to open"):
+        await cli._run_ingest_worker(
+            fake_app,  # ty: ignore[invalid-argument-type]
+            _fake_settings(vector_backend="lance"),  # ty: ignore[invalid-argument-type]
+            queues=["ingest-fast"],
+            workers=1,
+            tier=None,
+        )
+    assert opened == []

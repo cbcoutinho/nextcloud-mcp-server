@@ -277,7 +277,7 @@ _DEFAULTS: dict[str, Any] = {
     "lance_index_cache_size_bytes": 256 * 1024 * 1024,
     "lance_metadata_cache_size_bytes": 64 * 1024 * 1024,
     "lance_preload_timeout_seconds": 120,
-    "lance_search_candidates": 0,
+    "lance_search_candidates": 100,
     # Qdrant
     "qdrant_url": None,
     "qdrant_location": None,
@@ -1629,8 +1629,8 @@ class Settings:
     lance_index_cache_size_bytes: int = 256 * 1024 * 1024
     lance_metadata_cache_size_bytes: int = 64 * 1024 * 1024
     lance_preload_timeout_seconds: int = 120
-    # Candidates the dense search compares with full vectors; 0 = the limit.
-    lance_search_candidates: int = 0
+    # Candidates the dense search re-ranks with full vectors; 0 = off.
+    lance_search_candidates: int = 100
 
     # Qdrant settings (mutually exclusive modes)
     qdrant_url: str | None = None  # Network mode: http://qdrant:6333

@@ -567,12 +567,87 @@ async def test_phrase_under_and_runs_as_one_full_text_query(tmp_path, monkeypatc
     assert len(scans) == 1
     assert scans[0]["full_text_query"] is not None
     assert scans[0]["filter"] == "`doc_id` IN ('\"1\"')"
+    # Rows only: no _score column, so Lance logs no deprecation warning.
+    assert scans[0]["disable_scoring_autoprojection"] is True
     monkeypatch.setattr(lance.LanceDataset, "scanner", original)
 
-    # The id-list path: the same phrase nested where it is not a direct child.
+    # The id-list path: the same phrase under an Or that mixes other nodes.
     from nextcloud_mcp_server.vector.store import Or  # noqa: PLC0415
 
-    nested = And((Eq("doc_id", "1"), Or((Phrase("excerpt", "red apple"),))))
+    nested = And(
+        (Eq("doc_id", "1"), Or((Phrase("excerpt", "red apple"), Eq("doc_id", "x"))))
+    )
     via_ids = await store.list_chunks(nested, limit=50)
     assert [c.id for c in page.chunks] == [c.id for c in via_ids.chunks]
     assert [c.id for c in page.chunks] == [1, 7, 13, 19]
+
+
+async def test_search_exact_or_runs_as_one_boolean_query(tmp_path, monkeypatch):
+    """search_exact's phrase-or-path match builds no id list; same pages."""
+    from nextcloud_mcp_server.vector.store import (  # noqa: PLC0415
+        And,
+        Or,
+        Phrase,
+        TextMatch,
+    )
+
+    store = _store(tmp_path)
+    await store.ensure_ready()
+    rows = [
+        ChunkRecord(
+            i,
+            {
+                "doc_id": str(i % 3),
+                "excerpt": "red apple pie" if i % 4 == 1 else "green pear",
+                "file_path": "/notes/red apple.md" if i % 5 == 0 else f"/n{i}.md",
+            },
+            dense=(1.0, float(i), 0.0, 0.0),
+            sparse=SparseVector((i,), (1.0,)),
+        )
+        for i in range(1, 61)
+    ]
+    await store.upsert_chunks(rows[:40])
+    await asyncio.to_thread(
+        lambda: lance.dataset(store.uri).optimize.optimize_indices()
+    )
+    await store.upsert_chunks(rows[40:])  # rows the index has not seen
+
+    async def pages(node, limit=3):
+        out, cursor = [], None
+        while True:
+            page = await store.list_chunks(node, cursor=cursor, limit=limit)
+            out.append([c.id for c in page.chunks])
+            cursor = page.next_cursor
+            if cursor is None:
+                return out
+
+    match = Or((Phrase("excerpt", "red apple"), TextMatch("file_path", "red apple")))
+    # The id-list path: the same match with a never-true child mixed in.
+    mixed = Or((*match.children, Eq("doc_id", "none")))
+    for extra in (None, Eq("doc_id", "1")):
+        node = match if extra is None else And((extra, match))
+        slow = mixed if extra is None else And((extra, mixed))
+        expected = await pages(slow)
+
+        def no_ids(*_a, **_k):
+            raise AssertionError("id list built")
+
+        monkeypatch.setattr(store, "_fts_ids", no_ids)
+        got = await pages(node)
+        monkeypatch.undo()
+        assert got == expected
+        flat = [i for p in got for i in p]
+        want = sorted(
+            r.id
+            for r in rows
+            if (extra is None or r.payload["doc_id"] == "1")
+            and (
+                "red apple" in r.payload["excerpt"]
+                or "red apple" in r.payload["file_path"]
+            )
+        )
+        assert flat == want and want
+
+    request = SearchRequest(limit=2)
+    first = await store.search_exact("red apple", request)
+    assert len(first.chunks) == 2 and first.next_cursor is not None

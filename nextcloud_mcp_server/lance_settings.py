@@ -29,7 +29,7 @@ DEFAULT_INDEX_CACHE_SIZE_BYTES = 256 * 1024 * 1024
 DEFAULT_METADATA_CACHE_SIZE_BYTES = 64 * 1024 * 1024
 DEFAULT_PRELOAD_TIMEOUT_SECONDS = 120
 # 0 keeps today's behaviour: the search asks ``nearest`` for exactly ``k``.
-DEFAULT_SEARCH_CANDIDATES = 0
+DEFAULT_SEARCH_CANDIDATES = 100
 
 _NO_CONDITIONAL = "storage without conditional writes is not available yet"
 

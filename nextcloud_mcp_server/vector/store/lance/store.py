@@ -35,7 +35,13 @@ import anyio
 import anyio.to_thread
 import lance
 import pyarrow as pa
-from lance.query import FullTextOperator, MatchQuery, PhraseQuery
+from lance.query import (
+    BooleanQuery,
+    FullTextOperator,
+    MatchQuery,
+    Occur,
+    PhraseQuery,
+)
 
 from nextcloud_mcp_server import lance_settings as lance_options
 from nextcloud_mcp_server.observability import metrics
@@ -262,14 +268,25 @@ _SCALAR_INDEXES: tuple[tuple[str, Any, dict[str, Any]], ...] = (
 )
 
 
-def _split_full_text(node: Filter | None) -> tuple[Filter | None, Filter | None]:
-    """The first ``Phrase`` / ``TextMatch`` that is the whole filter or a direct
-    child of the top-level ``And``, and the rest of the filter."""
+def _is_full_text(node: Filter) -> bool:
+    """A ``Phrase`` / ``TextMatch``, or an ``Or`` of only those."""
     if isinstance(node, (Phrase, TextMatch)):
+        return True
+    return (
+        isinstance(node, Or)
+        and bool(node.children)
+        and all(isinstance(c, (Phrase, TextMatch)) for c in node.children)
+    )
+
+
+def _split_full_text(node: Filter | None) -> tuple[Filter | None, Filter | None]:
+    """The first full-text node (``_is_full_text``) that is the whole filter or
+    a direct child of the top-level ``And``, and the rest of the filter."""
+    if node is not None and _is_full_text(node):
         return node, None
     if isinstance(node, And):
         for i, child in enumerate(node.children):
-            if isinstance(child, (Phrase, TextMatch)):
+            if _is_full_text(child):
                 rest = node.children[:i] + node.children[i + 1 :]
                 if not rest:
                     return child, None
@@ -278,6 +295,11 @@ def _split_full_text(node: Filter | None) -> tuple[Filter | None, Filter | None]
 
 
 def _full_text_query(node: Filter) -> Any:
+    if isinstance(node, Or):
+        # Any child matches: SHOULD clauses of one boolean query.
+        return BooleanQuery(
+            [(Occur.SHOULD, _full_text_query(c)) for c in node.children]
+        )
     if isinstance(node, Phrase):
         return PhraseQuery(node.text, _text_column(node.field))
     assert isinstance(node, TextMatch)
@@ -710,12 +732,15 @@ class LanceVectorStore:
             elif field in ("excerpt", "keyword", "file_path") and "INVERTED" in kind:
                 ds.prewarm_index(idx.name, with_position=field == "excerpt")
 
-    async def preload(self, timeout_seconds: float) -> None:
-        """Load the vector and full-text indexes into the shared session.
+    def start_preload(self, timeout_seconds: float) -> threading.Thread:
+        """Start the preload in the background and return its watcher thread.
 
         ``prewarm_index`` blocks and cannot be cancelled, so it runs in a
-        worker thread; the time limit stops the wait, not the thread. A
-        preload still running after the limit is only logged when it ends.
+        worker thread, and a second thread waits for it up to the time limit:
+        the limit stops the wait, not the work. Callers do not wait, so the
+        server already answers (``/health/ready`` says "not ready" while
+        ``preload_state`` is "pending") and requests run with a cold cache.
+        A preload still running after the limit is only logged when it ends.
         Either way the store becomes ready, with a cold cache if need be.
         """
         done = threading.Event()
@@ -727,31 +752,44 @@ class LanceVectorStore:
                 result["error"] = None
             except BaseException as exc:  # noqa: BLE001 -- logged below
                 result["error"] = exc
-                if self.preload_state != "pending":
-                    logger.warning("Lance index preload failed late: %s", exc)
             finally:
-                if self.preload_state != "pending" and "error" in result:
-                    if result["error"] is None:
-                        logger.info("Lance index preload finished late")
                 done.set()
+                if self.preload_state == "timed_out":
+                    if result.get("error") is None:
+                        logger.info("Lance index preload finished late")
+                    else:
+                        logger.warning(
+                            "Lance index preload failed late: %s", result["error"]
+                        )
+
+        def watch() -> None:
+            if not done.wait(timeout_seconds):
+                self.preload_state = "timed_out"
+                logger.warning(
+                    "Lance index preload reached LANCE_PRELOAD_TIMEOUT_SECONDS=%s; "
+                    "ready with a cold cache",
+                    timeout_seconds,
+                )
+            elif result.get("error") is not None:
+                self.preload_state = "failed"
+                logger.warning(
+                    "Lance index preload failed; ready with a cold cache: %s",
+                    result["error"],
+                )
+            else:
+                self.preload_state = "done"
 
         threading.Thread(target=work, name="lance-preload", daemon=True).start()
-        finished = await anyio.to_thread.run_sync(done.wait, timeout_seconds)
-        if not finished:
-            self.preload_state = "timed_out"
-            logger.warning(
-                "Lance index preload reached LANCE_PRELOAD_TIMEOUT_SECONDS=%s; "
-                "ready with a cold cache",
-                timeout_seconds,
-            )
-        elif result.get("error") is not None:
-            self.preload_state = "failed"
-            logger.warning(
-                "Lance index preload failed; ready with a cold cache: %s",
-                result["error"],
-            )
-        else:
-            self.preload_state = "done"
+        watcher = threading.Thread(
+            target=watch, name="lance-preload-watch", daemon=True
+        )
+        watcher.start()
+        return watcher
+
+    async def preload(self, timeout_seconds: float) -> None:
+        """Run the preload and wait until it finished, failed or timed out."""
+        watcher = self.start_preload(timeout_seconds)
+        await anyio.to_thread.run_sync(watcher.join)
 
     def build_vector_index(self) -> None:
         """Build the dense vector index from the LANCE_VECTOR_INDEX_* settings."""
@@ -986,7 +1024,12 @@ class LanceVectorStore:
         if full_text is not None:
             # A phrase or word filter under the top-level And runs as Lance's
             # own full-text query, the rest as its filter, in one scan.
-            scan = {"full_text_query": _full_text_query(full_text), "prefilter": True}
+            scan = {
+                "full_text_query": _full_text_query(full_text),
+                "prefilter": True,
+                # Rows only, no _score: keeps Lance from warning on every page.
+                "disable_scoring_autoprojection": True,
+            }
         # Lance sorts by id and stops after limit + 1 rows (one to tell
         # whether a next page exists), instead of every match in Python.
         table = ds.scanner(
@@ -1039,10 +1082,12 @@ class LanceVectorStore:
         else:
             nearest["use_index"] = True
             nearest["minimum_nprobes"] = self.nprobes
-            if self.search_candidates > nearest["k"]:
-                # Full vectors re-rank this many index candidates.
-                nearest["refine_factor"] = math.ceil(
-                    self.search_candidates / nearest["k"]
+            if self.search_candidates > 0:
+                # Full vectors re-rank at least this many index candidates;
+                # refine_factor=1 still re-ranks the k results when k is as
+                # large. 0 turns the re-rank off (approximate distances).
+                nearest["refine_factor"] = max(
+                    1, math.ceil(self.search_candidates / nearest["k"])
                 )
         table = ds.to_table(
             columns=["id", "_distance"],

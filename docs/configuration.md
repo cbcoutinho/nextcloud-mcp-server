@@ -350,6 +350,7 @@ The server exposes two Kubernetes probe endpoints:
 
 - `GET /health/live` — liveness. Returns `200` whenever the process is running. It does **not** check external dependencies, so it never restarts the Pod on an upstream blip.
 - `GET /health/ready` — readiness. Gates **only** on local configuration (`NEXTCLOUD_HOST` set, auth mode configured). External-dependency reachability (Nextcloud `status.php`, Qdrant `/readyz`) is reported in the response body for observability but is **non-gating**.
+  With `VECTOR_BACKEND=lance` it also answers 503 while the Lance index preload runs (`checks.lance_preload: pending`), read from memory; see `LANCE_PRELOAD_TIMEOUT_SECONDS`.
 
 > **Why non-gating (Deck #302):** the server typically runs as a single replica per tenant. If readiness failed whenever Nextcloud or Qdrant had a transient blip, the only Pod would be pulled from its Service, leaving the gateway with no upstream — turning a *degraded* dependency into a *total* outage and dropping every MCP client's streamable-HTTP session. Dependency health is instead refreshed by a background loop and cached, so the probe path performs no external I/O.
 
@@ -607,14 +608,14 @@ search answers 422 `unsupported_by_store`).
 | `LANCE_TABLE_URI` | — (required) | Where the tables live: a local path, a `file://` URI or an `s3://bucket/prefix` URI. Each collection is `<uri>/<collection>.lance`. Any other scheme stops startup. |
 | `LANCE_EXACT_SCAN_MAX_ROWS` | `1000` | When a search's filter allows at most this many rows, the store scans them exactly instead of using the vector index. Provisional: 1000 is to be measured on object storage. |
 | `LANCE_NPROBES` | `200` | Minimum index partitions probed when the vector index is used. |
-| `LANCE_SEARCH_CANDIDATES` | `0` | Candidates the vector index hands to the exact re-rank of a dense search. `0` keeps the default (the search limit); a larger value sets Lance's `refine_factor` to `ceil(candidates / limit)`. |
+| `LANCE_SEARCH_CANDIDATES` | `100` | Candidates the vector index hands to the exact re-rank of an indexed dense search: Lance's `refine_factor` is `max(1, ceil(candidates / limit))`, so results always carry full-vector distances. `0` turns the re-rank off (approximate distances of the compressed index, lower recall). |
 | `LANCE_VECTOR_INDEX_TYPE` | `IVF_PQ` | One of `IVF_FLAT`, `IVF_PQ`, `IVF_SQ`, `IVF_RQ`, `IVF_HNSW_PQ`, `IVF_HNSW_SQ`. |
 | `LANCE_VECTOR_INDEX_PARTITIONS` | `1024` | IVF partitions of the vector index. |
 | `LANCE_VECTOR_INDEX_NUM_BITS` | `8` | Bits per code, for the PQ and RQ types. |
 | `LANCE_VECTOR_INDEX_SAMPLE_RATE` | `64` | Training sample rate of the vector index. |
 | `LANCE_INDEX_CACHE_SIZE_BYTES` | `268435456` (256 MiB) | Index cache of the store's shared Lance session. Lance's own default is 6 GiB. |
 | `LANCE_METADATA_CACHE_SIZE_BYTES` | `67108864` (64 MiB) | Metadata cache of the shared session. Lance's own default is 1 GiB. |
-| `LANCE_PRELOAD_TIMEOUT_SECONDS` | `120` | At start the store loads the vector index (when one exists) and the full-text indexes into its session cache. When the load fails or reaches this limit, the store logs it and starts with a cold cache. |
+| `LANCE_PRELOAD_TIMEOUT_SECONDS` | `120` | At start the store loads the vector index (when one exists) and the full-text indexes into its session cache, in the background: the server already answers requests (with a cold cache), and `/health/ready` answers 503 (`checks.lance_preload: pending`) until the load is done. When the load fails or reaches this limit, the store logs it and becomes ready with a cold cache. |
 | `LANCE_COMMIT` | `auto` | `auto` or `conditional`; see *Commit method and probe*. `postgres` stops startup: storage without conditional writes is not available yet. |
 
 Used only with an `s3://` table:

@@ -109,10 +109,20 @@ async def _create_store() -> LanceVectorStore:
         probe=run_probe,
     )
     await store.ensure_ready()
-    await store.preload(settings.lance_preload_timeout_seconds)
+    # In the background: the server answers while the indexes load, and
+    # /health/ready reports "not ready" until preload_state leaves "pending".
+    store.start_preload(settings.lance_preload_timeout_seconds)
     _image_vector_ready = width is not None
     _store = store
     return store
+
+
+def preload_state() -> str | None:
+    """The store's preload state, or None before the store exists.
+
+    In memory only: ``/health/ready`` reads it and makes no store call.
+    """
+    return _store.preload_state if _store is not None else None
 
 
 def image_vector_ready() -> bool:
@@ -137,6 +147,7 @@ __all__ = [
     "bm25_params_of",
     "get_lance_store",
     "image_vector_ready",
+    "preload_state",
     "keyword_tokens",
     "recover_counts",
 ]
