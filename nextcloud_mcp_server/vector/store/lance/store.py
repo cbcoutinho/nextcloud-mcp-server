@@ -25,6 +25,7 @@ import logging
 import math
 import re
 import threading
+import time
 from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -36,6 +37,7 @@ import lance
 import pyarrow as pa
 from lance.query import FullTextOperator, MatchQuery, PhraseQuery
 
+from nextcloud_mcp_server.observability import metrics
 from nextcloud_mcp_server.vector import lance_options
 from nextcloud_mcp_server.vector.store.lance.keyword import (
     Bm25Params,
@@ -350,7 +352,35 @@ class LanceVectorStore:
         """A write: one at a time per store, so a read-modify-write of the
         JSON ``payload`` column never loses a write of this process."""
         async with self._lock:
-            return await anyio.to_thread.run_sync(fn, *args)
+            if fn == self._ensure_ready:
+                return await anyio.to_thread.run_sync(fn, *args)
+            start = time.perf_counter()
+            try:
+                result = await anyio.to_thread.run_sync(fn, *args)
+            except BaseException:
+                metrics.vector_store_commits_total.labels(
+                    store=self.name, result="failed"
+                ).inc()
+                raise
+            finally:
+                metrics.vector_store_commit_duration_seconds.labels(
+                    store=self.name
+                ).observe(time.perf_counter() - start)
+            # Lance retries a commit conflict inside the call and does not
+            # report it, so a call that returned counts as ``success``.
+            metrics.vector_store_commits_total.labels(
+                store=self.name, result="success"
+            ).inc()
+            return result
+
+    async def _timed_search(self, kind: str, call):
+        start = time.perf_counter()
+        try:
+            return await call
+        finally:
+            metrics.vector_store_search_duration_seconds.labels(
+                store=self.name, kind=kind
+            ).observe(time.perf_counter() - start)
 
     def _check_writable(self, ds: lance.LanceDataset) -> None:
         if self._write_checked:
@@ -1072,7 +1102,9 @@ class LanceVectorStore:
     async def search_dense(
         self, vector: Sequence[float], request: SearchRequest
     ) -> SearchResult:
-        return await self._run(self._search_dense, list(vector), request)
+        return await self._timed_search(
+            "dense", self._run(self._search_dense, list(vector), request)
+        )
 
     def _search_dense(self, vector, request: SearchRequest) -> SearchResult:
         ds = self._ds()
@@ -1092,7 +1124,9 @@ class LanceVectorStore:
     async def search_keyword(
         self, sparse: SparseVector, request: SearchRequest
     ) -> SearchResult:
-        return await self._run(self._search_keyword, sparse, request)
+        return await self._timed_search(
+            "keyword", self._run(self._search_keyword, sparse, request)
+        )
 
     def _search_keyword(self, sparse, request: SearchRequest) -> SearchResult:
         ds = self._ds()
@@ -1123,8 +1157,9 @@ class LanceVectorStore:
             raise UnsupportedByStore(f"search_hybrid(fusion={fusion})", self.name)
         if image is not None:
             raise UnsupportedByStore("search_hybrid(image)", self.name)
-        return await self._run(
-            self._search_hybrid, request, dense, sparse, k, prefetch_limit
+        return await self._timed_search(
+            "hybrid",
+            self._run(self._search_hybrid, request, dense, sparse, k, prefetch_limit),
         )
 
     def _search_hybrid(self, request, dense, sparse, k, prefetch_limit) -> SearchResult:
@@ -1160,8 +1195,9 @@ class LanceVectorStore:
             raise ValueError("search_exact does not group; the caller dedups the pages")
         match = Or((Phrase("excerpt", query), TextMatch("file_path", query)))
         node = match if request.filter is None else And((request.filter, match))
-        return await self.list_chunks(
-            node, cursor=cursor, limit=request.limit, fields=fields
+        return await self._timed_search(
+            "exact",
+            self.list_chunks(node, cursor=cursor, limit=request.limit, fields=fields),
         )
 
     # --- metadata and stats ----------------------------------------------

@@ -15,7 +15,12 @@ from nextcloud_mcp_server.vector.lance_options import (
     DEFAULT_INDEX_CACHE_SIZE_BYTES,
     DEFAULT_METADATA_CACHE_SIZE_BYTES,
 )
-from nextcloud_mcp_server.vector.store import ChunkRecord, SearchRequest, SparseVector
+from nextcloud_mcp_server.vector.store import (
+    ChunkRecord,
+    PayloadUpdate,
+    SearchRequest,
+    SparseVector,
+)
 from nextcloud_mcp_server.vector.store.lance import probe as probe_mod
 from nextcloud_mcp_server.vector.store.lance.keyword import Bm25Params
 from nextcloud_mcp_server.vector.store.lance.store import (
@@ -453,3 +458,54 @@ async def test_hanging_preload_times_out_and_search_answers(tmp_path, monkeypatc
         assert [h.id for h in hits.hits] == [1]
     finally:
         release.set()
+
+
+# --- store metrics (AC-20) -------------------------------------------------------
+
+
+def _sample(metric, suffix: str, **labels: str) -> float:
+    from prometheus_client import REGISTRY  # noqa: PLC0415
+
+    value = REGISTRY.get_sample_value(metric._name + suffix, labels)
+    return value or 0.0
+
+
+async def test_store_metrics_move_with_exact_labels(tmp_path):
+    from nextcloud_mcp_server.observability import metrics  # noqa: PLC0415
+
+    assert metrics.vector_store_commits_total._labelnames == ("store", "result")
+    assert metrics.vector_store_commit_duration_seconds._labelnames == ("store",)
+    assert metrics.vector_store_search_duration_seconds._labelnames == (
+        "store",
+        "kind",
+    )
+    commits = metrics.vector_store_commits_total
+    durations = metrics.vector_store_commit_duration_seconds
+    searches = metrics.vector_store_search_duration_seconds
+    store = _store(tmp_path)
+    await store.ensure_ready()
+
+    ok = _sample(commits, "_total", store="lance", result="success")
+    timed = _sample(durations, "_count", store="lance")
+    await store.upsert_chunks([_chunk(1)])
+    assert _sample(commits, "_total", store="lance", result="success") == ok + 1
+    assert _sample(durations, "_count", store="lance") == timed + 1
+
+    failed = _sample(commits, "_total", store="lance", result="failed")
+    with pytest.raises(ValueError):
+        await store.update_payloads([PayloadUpdate({"id": "x"}, ids=(1,))])
+    assert _sample(commits, "_total", store="lance", result="failed") == failed + 1
+
+    request = SearchRequest(limit=3)
+    calls = {
+        "dense": store.search_dense((1.0, 1.0, 0.0, 0.0), request),
+        "keyword": store.search_keyword(SparseVector((1,), (1.0,)), request),
+        "hybrid": store.search_hybrid(
+            request, dense=(1.0, 1.0, 0.0, 0.0), sparse=SparseVector((1,), (1.0,))
+        ),
+        "exact": store.search_exact("text", request),
+    }
+    for kind, call in calls.items():
+        before = _sample(searches, "_count", store="lance", kind=kind)
+        await call
+        assert _sample(searches, "_count", store="lance", kind=kind) == before + 1

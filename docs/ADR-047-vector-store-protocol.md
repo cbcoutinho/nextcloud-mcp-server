@@ -298,8 +298,18 @@ The preload fills the same bounded session, so it stays within the cache
 limit. The store's `preload_state` records the outcome; reporting it through
 the `/health/ready` snapshot is still to do.
 
-**Still to do in this part:** the readiness snapshot of the preload, the store
-metrics, and full-text nodes under the top-level `And` as one Lance query.
+**Metrics** (`observability/metrics.py`, no tenant, user, collection or
+document labels): `mcp_vector_store_commits_total{store, result}` per write
+call (`success` or `failed`; `conflict` is reserved, because pylance 15.0.0
+retries a commit conflict inside the call and does not report it),
+`mcp_vector_store_commit_duration_seconds{store}` and
+`mcp_vector_store_search_duration_seconds{store, kind}` with `kind` one of
+`dense`, `keyword`, `hybrid`, `exact`. The Lance store exports them; Qdrant
+exports no commit metrics.
+
+**Still to do in this part:** the readiness snapshot of the preload, full-text
+nodes under the top-level `And` as one Lance query, and the MinIO request
+counts above.
 
 ### 7. Part 1b: the search path on the protocol
 
