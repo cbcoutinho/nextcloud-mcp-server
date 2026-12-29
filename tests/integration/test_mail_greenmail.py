@@ -33,7 +33,6 @@ from email.message import EmailMessage
 from pathlib import Path
 
 import pytest
-from mcp.shared.exceptions import MCPError
 from PIL import Image
 
 pytestmark = [pytest.mark.integration]
@@ -605,10 +604,14 @@ async def test_save_draft_refuses_a_missing_attachment(
         "body": "x",
         "attachments": [f"/no-such-file-{uuid.uuid4().hex}.pdf"],
     }
-    # The tool raises MCPError, which the SDK passes through as a JSON-RPC
-    # error rather than an isError result.
-    with pytest.raises(MCPError, match="Nothing was sent"):
-        await nc_mcp_client.call_tool("nc_mail_save_draft", arguments)
+    # The tool raises MCPError; NextcloudMCPServer.call_tool maps it to an
+    # is_error result (see observability/metrics.py), not a JSON-RPC error.
+    result = await nc_mcp_client.call_tool("nc_mail_save_draft", arguments)
+
+    assert result.is_error is True
+    text = result.content[0].text
+    assert "Nothing was sent" in text
+    assert "File not found" in text
 
 
 async def test_list_messages_fetches_a_new_draft_before_listing(

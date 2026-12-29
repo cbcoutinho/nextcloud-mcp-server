@@ -964,3 +964,37 @@ def test_attachment_count_is_capped(mail_tools):
             body="b",
             attachments=[f"/f{i}.txt" for i in range(21)],
         )
+
+
+async def test_a_refused_attachment_reaches_the_client_as_a_tool_result(
+    fake_mail, fake_files
+):
+    """Over a real client connection, not by calling ``.fn``.
+
+    ``NextcloudMCPServer.call_tool`` turns the tool's MCPError into an
+    ``is_error`` result, so a client (and the integration test) sees the
+    message in the content rather than a raised protocol error. Pinned here so
+    a wrong expectation fails in the unit tier, not only in the GreenMail lane.
+    """
+    from mcp.client import Client  # noqa: PLC0415
+
+    from nextcloud_mcp_server.errors import NextcloudMCPServer  # noqa: PLC0415
+
+    mcp = NextcloudMCPServer("mail-attachment-errors")
+    configure_mail_tools(mcp)
+    arguments = {
+        "account_id": 1,
+        "to": [{"email": "a@example.com"}],
+        "subject": "s",
+        "body": "b",
+        "attachments": ["/Documents/missing.pdf"],
+    }
+
+    async with Client(mcp) as client:
+        result = await client.call_tool("nc_mail_save_draft", arguments)
+
+    assert result.is_error is True
+    text = str(result.content)
+    assert "Nothing was sent" in text, text
+    assert "/Documents/missing.pdf" in text, text
+    fake_mail.save_draft.assert_not_awaited()
