@@ -5,11 +5,15 @@ and Lance on a temporary local folder. Both pass the same tests; Lance's
 capability differences are asserted rather than skipped.
 """
 
+import tempfile
 from collections.abc import AsyncIterator
 
 import pytest
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
 
 from nextcloud_mcp_server.vector.store import (
+    And,
     AnyOf,
     ChunkRecord,
     Eq,
@@ -207,6 +211,13 @@ async def test_list_chunks_pages_in_stable_id_order(store):
         (Not(Eq("doc_id", "1")), {3, 4, 5}),
         # Rows without vector_kind (every text chunk) stay in the result.
         (TEXT_ONLY, {1, 2, 3, 5}),
+        # Negations around more than one condition, on rows that lack
+        # vector_kind (every row but 4): only a matching row is dropped.
+        (Not(Or((Eq("vector_kind", "image"), Eq("doc_id", "3")))), {1, 2, 3}),
+        (Not(And((Eq("vector_kind", "image"), Eq("doc_id", "2")))), {1, 2, 3, 5}),
+        (Not(And((Eq("vector_kind", "image"), Eq("doc_id", "1")))), {1, 2, 3, 4, 5}),
+        (Not(Not(Eq("vector_kind", "image"))), {4}),
+        (Not(Not(Not(Eq("vector_kind", "image")))), {1, 2, 3, 5}),
     ],
 )
 async def test_filter_kinds(store, node, expected):
@@ -465,3 +476,111 @@ async def test_capabilities_by_store(store):
 
 async def test_stats_counts_chunks(store):
     assert (await store.stats()).chunks == len(_ROWS)
+
+
+# --- null-safe negation: Qdrant and Lance agree ------------------------------
+
+# Invented rows that each lack some of the filtered fields.
+_SPARSE_ROWS = [
+    ChunkRecord(
+        id=100 + n,
+        payload={"doc_id": f"d{n}", **fields},
+        dense=(1.0, float(n), 0.0, 0.0),
+        sparse=SparseVector((n + 1,), (1.0,)),
+    )
+    for n, fields in enumerate(
+        [
+            {},
+            {"is_placeholder": True},
+            {"dead_letter": True},
+            {"is_placeholder": True, "dead_letter": True},
+            {"is_placeholder": False, "dead_letter": False},
+            {"is_placeholder": False, "chunk_index": 2},
+            {"dead_letter": True, "chunk_index": 0, "doc_type": "note"},
+            {"doc_type": "file", "chunk_index": 5},
+        ]
+    )
+]
+_ALL_SPARSE = {r.id for r in _SPARSE_ROWS}
+
+
+async def test_negation_of_several_conditions_on_missing_fields(store):
+    await store.upsert_chunks(_SPARSE_ROWS)
+    flags = (Eq("is_placeholder", True), Eq("dead_letter", True))
+    cases = [
+        # Drops every row with either flag set, keeps rows lacking both.
+        (Not(Or(flags)), {100, 104, 105, 107}),
+        (Not(And(flags)), _ALL_SPARSE - {103}),
+        (Not(Not(Eq("dead_letter", True))), {102, 103, 106}),
+    ]
+    for node, expected in cases:
+        scoped = And(
+            (AnyOf("doc_id", tuple(r.payload["doc_id"] for r in _SPARSE_ROWS)), node)
+        )
+        page = await store.list_chunks(scoped, limit=100)
+        assert {c.id for c in page.chunks} == expected, node
+        assert await store.count(scoped) == len(expected), node
+
+
+_leaf = st.one_of(
+    st.builds(Eq, st.sampled_from(["is_placeholder", "dead_letter"]), st.booleans()),
+    st.builds(Eq, st.just("doc_type"), st.sampled_from(["note", "file", "other"])),
+    st.builds(
+        AnyOf,
+        st.just("doc_type"),
+        st.lists(st.sampled_from(["note", "file"]), min_size=1, max_size=2).map(tuple),
+    ),
+    st.builds(Range, st.just("chunk_index"), gte=st.integers(0, 6)),
+    st.builds(Range, st.just("chunk_index"), lt=st.integers(0, 6)),
+)
+_filters = st.recursive(
+    _leaf,
+    lambda inner: st.one_of(
+        st.builds(Not, inner),
+        st.lists(inner, min_size=1, max_size=3).map(lambda c: And(tuple(c))),
+        st.lists(inner, min_size=1, max_size=3).map(lambda c: Or(tuple(c))),
+    ),
+    max_leaves=6,
+)
+_pair: dict[str, VectorStore] = {}
+
+
+async def _both_stores() -> dict[str, VectorStore]:
+    """One Qdrant and one Lance store with ``_SPARSE_ROWS``, built once."""
+    if not _pair:
+        from qdrant_client import AsyncQdrantClient
+
+        from nextcloud_mcp_server.vector.store.lance import (
+            Bm25Params,
+            LanceVectorStore,
+        )
+        from nextcloud_mcp_server.vector.store.qdrant import QdrantVectorStore
+
+        stores: dict[str, VectorStore] = {
+            "qdrant": QdrantVectorStore(
+                AsyncQdrantClient(location=":memory:"), "agree", dense_dimension=DIM
+            ),
+            "lance": LanceVectorStore(
+                tempfile.mkdtemp(prefix="lance-agree-"),
+                "agree",
+                bm25_params=Bm25Params(k=1.2, b=0.75, avg_len=256.0),
+                dense_dimension=DIM,
+            ),
+        }
+        for s in stores.values():
+            await s.ensure_ready()
+            await s.upsert_chunks(_SPARSE_ROWS)
+        _pair.update(stores)
+    return _pair
+
+
+@settings(max_examples=60, suppress_health_check=[HealthCheck.too_slow])
+@given(_filters)
+async def test_generated_filters_match_on_qdrant_and_lance(node):
+    stores = await _both_stores()
+    found = {
+        name: {c.id for c in (await s.list_chunks(node, limit=100)).chunks}
+        for name, s in stores.items()
+    }
+    assert found["lance"] == found["qdrant"], node
+    assert await stores["lance"].count(node) == len(found["qdrant"])

@@ -8,10 +8,13 @@ import tempfile
 from collections import Counter
 from types import SimpleNamespace
 
+import anyio
 import lance
 import pyarrow as pa
 import pytest
 from fastembed.sparse.bm25 import Bm25
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
 
 from nextcloud_mcp_server.providers.bm25 import ScriptStemmer
 from nextcloud_mcp_server.vector.store import (
@@ -276,6 +279,111 @@ async def test_filter_update_changes_only_matching_rows(store):
     # The collection metadata is no row and is left alone.
     assert await store.count() == 3
     assert (await store.get_collection_metadata())["chunking_config"] == {"size": 8}
+
+
+async def test_later_update_of_a_row_wins_across_groups(store):
+    await store.upsert_chunks([_chunk(1), _chunk(2)])
+    await store.update_payloads(
+        [
+            PayloadUpdate({"etag": "a"}, ids=(1,)),
+            PayloadUpdate({"etag": "b", "index_mode": "x"}, ids=(1,)),
+            PayloadUpdate({"etag": "c"}, ids=(1,)),
+        ]
+    )
+    [c] = await store.get_chunks([1])
+    assert (c.payload["etag"], c.payload["index_mode"]) == ("c", "x")
+
+
+async def test_id_update_does_not_move_ahead_of_a_filter_update(store):
+    await store.upsert_chunks([_chunk(1), _chunk(2)])
+    await store.update_payloads(
+        [
+            PayloadUpdate({"etag": "a"}, ids=(1,)),
+            PayloadUpdate({"etag": "f"}, filter=Eq("doc_id", "1")),
+            PayloadUpdate({"etag": "c"}, ids=(1,)),
+            # Selects by a value an earlier update of this call wrote.
+            PayloadUpdate({"index_mode": "seen"}, filter=Eq("etag", "c")),
+        ]
+    )
+    [c] = await store.get_chunks([1])
+    assert (c.payload["etag"], c.payload["index_mode"]) == ("c", "seen")
+
+
+_FIELDS = {
+    "etag": ("e-a", "e-b"),
+    "index_mode": ("full", "light"),
+    "status": ("new", "o'ld"),  # kept in the JSON column
+}
+_change = st.dictionaries(
+    st.sampled_from(sorted(_FIELDS)), st.integers(0, 1), min_size=1, max_size=2
+).map(lambda d: {k: _FIELDS[k][v] for k, v in d.items()})
+_update = st.one_of(
+    st.builds(
+        lambda ch, ids: PayloadUpdate(ch, ids=tuple(ids)),
+        _change,
+        st.lists(st.sampled_from([1, 2, 9]), min_size=1, max_size=2, unique=True),
+    ),
+    st.builds(
+        lambda ch, field, value: PayloadUpdate(ch, filter=Eq(field, value)),
+        _change,
+        st.sampled_from(["etag", "index_mode", "doc_id"]),
+        st.sampled_from(["e-a", "e-b", "full", "1", "2"]),
+    ),
+)
+_ordering_pair: list[LanceVectorStore] = []
+
+
+async def _two_stores() -> list[LanceVectorStore]:
+    if not _ordering_pair:
+        for name in ("batched", "one-by-one"):
+            s = _store(tempfile.mkdtemp(prefix=f"lance-{name}-"))
+            await s.ensure_ready()
+            _ordering_pair.append(s)
+    return _ordering_pair
+
+
+@settings(max_examples=80, suppress_health_check=[HealthCheck.too_slow])
+@given(st.lists(_update, min_size=1, max_size=5))
+async def test_one_call_equals_applying_the_updates_one_by_one(updates):
+    batched, single = await _two_stores()
+    for s in (batched, single):
+        await s.upsert_chunks([_chunk(1), _chunk(2), _chunk(3)])
+    await batched.update_payloads(updates)
+    for update in updates:
+        await single.update_payloads([update])
+    got = [c.payload for c in await batched.get_chunks([1, 2, 3, 9])]
+    want = [c.payload for c in await single.get_chunks([1, 2, 3, 9])]
+    assert got == want
+
+
+# --- the write lock -------------------------------------------------------------
+
+
+async def test_search_and_read_do_not_wait_for_a_held_write(store):
+    await store.upsert_chunks([_chunk(1), _chunk(2)])
+    request = SearchRequest(limit=5)
+    written = anyio.Event()
+
+    async def write():
+        await store.upsert_chunks([_chunk(3)])
+        written.set()
+
+    async with store._lock, anyio.create_task_group() as tg:
+        tg.start_soon(write)  # waits for the lock held here
+        with anyio.fail_after(10):
+            hits = await store.search_dense((1.0, 1.0, 0.0, 0.0), request)
+            await store.search_keyword(SparseVector((1,), (1.0,)), request)
+            assert await store.count() == 2
+            assert len(await store.get_chunks([1, 2])) == 2
+        assert {h.id for h in hits.hits} == {1, 2}
+        assert not written.is_set()
+        store._lock.release()
+        try:
+            with anyio.fail_after(10):
+                await written.wait()
+        finally:
+            await store._lock.acquire()
+    assert await store.count() == 3
 
 
 # --- typed fields (AC-2) --------------------------------------------------------

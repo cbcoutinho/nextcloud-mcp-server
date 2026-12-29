@@ -63,9 +63,15 @@ call per sync batch or per set of share-state changes, not one per document.
 is what Qdrant's `must_not` does today, and text chunks rely on it: they carry
 no `vector_kind`, and every text read excludes images with
 `Not(Eq("vector_kind", "image"))`. In SQL, `field != value` drops null rows,
-so a SQL store (Lance) must generate the null-safe form
-`field IS NULL OR field != value`. The conformance suite asserts that text
-rows without `vector_kind` stay in the result.
+so a SQL store (Lance) must generate a null-safe form. Lance writes
+`NOT COALESCE(<inner>, FALSE)`: an inner result that is unknown because a
+field is null counts as "no match", so the negation keeps the row. This is
+right for any inner filter, nested `And`, `Or` and `Not` included; a guard
+such as `field IS NULL OR ...` for every field below the `Not` is not, as it
+keeps a row that matches through another field. The conformance suite asserts
+that text rows without `vector_kind` stay in the result, checks negations of
+several conditions and double negations on rows that lack some fields, and
+compares generated filter trees on Qdrant and Lance.
 
 ### 3. Thresholds and grouping
 
@@ -166,11 +172,18 @@ of changed fields among its id-selected updates (one matched-only
 is nulled and a concurrent rewrite of text or vectors is kept), plus once per
 filter-selected update (`update(values, where=filter)`, values written as SQL
 literals; lists as `make_array` of JSON texts, quotes doubled). Neither
-inserts a row. Order rule: a group or filter update runs at the position of
-its first update in the call; within a group the later update of a row wins.
-A changed key outside the typed columns is merged into the row's `payload`
-JSON by a read and a matched-only write under the store's lock, so no write
-of the same process is lost in between. Nothing in this part overwrites or
+inserts a row. Order rule: one call gives the same rows as applying its
+updates one by one, so a later update of a row always wins. An id-selected
+update joins the latest earlier group of its field set only when no step
+after that group could touch the same rows (a filter-selected update, or
+another group holding one of its ids); otherwise it starts a new group.
+Steps run in the order they were created. A changed key outside the typed
+columns is merged into the row's `payload` JSON by a read and a matched-only
+write under the store's write lock, so no write of the same process is lost
+in between. Only writes (`ensure_ready`, upserts, deletes, payload updates and
+the metadata write) take that lock, one at a time per store; reads and
+searches open the latest table version on their own and neither wait for a
+write nor block one. Nothing in this part overwrites or
 removes data files.
 
 **Keyword column.** Lance has no sparse index, so the keyword column holds

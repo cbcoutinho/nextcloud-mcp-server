@@ -276,6 +276,13 @@ class LanceVectorStore:
         return lance.dataset(self.uri)
 
     async def _run(self, fn, *args):
+        """A read or search: no lock. Each call opens the latest table
+        version itself, so it neither waits for nor blocks a write."""
+        return await anyio.to_thread.run_sync(fn, *args)
+
+    async def _run_write(self, fn, *args):
+        """A write: one at a time per store, so a read-modify-write of the
+        JSON ``payload`` column never loses a write of this process."""
         async with self._lock:
             return await anyio.to_thread.run_sync(fn, *args)
 
@@ -340,13 +347,9 @@ class LanceVectorStore:
             case Or(children=children):
                 return "(" + " OR ".join(self._sql(c, ds) for c in children) + ")"
             case Not(child=child):
-                # Null-safe: rows missing the tested fields stay in (ADR-047 §2).
-                nulls = " OR ".join(
-                    f"{_column(f)} IS NULL" for f in sorted(_fields_of(child))
-                )
-                inner = self._sql(child, ds)
-                guard = f"{nulls} OR " if nulls else ""
-                return f"({guard}NOT COALESCE({inner}, FALSE))"
+                # Null-safe (ADR-047 §2): an unknown inner result counts as
+                # "no match", so rows missing the tested fields stay in.
+                return f"(NOT COALESCE({self._sql(child, ds)}, FALSE))"
         raise TypeError(f"Unknown filter node: {node!r}")
 
     def _eq(self, key: str, values: tuple[Any, ...]) -> str:
@@ -365,7 +368,7 @@ class LanceVectorStore:
         return f"{column} IN ({literals})"
 
     def _fts_ids(self, ds: lance.LanceDataset, query: Any) -> str:
-        rows = ds.to_table(columns=["id"], full_text_query=query).column("id")
+        rows = ds.to_table(columns=["id", "_score"], full_text_query=query).column("id")
         ids = rows.to_pylist()
         if not ids:
             return "FALSE"
@@ -453,7 +456,7 @@ class LanceVectorStore:
 
     async def ensure_ready(self) -> None:
         self._params()
-        await self._run(self._ensure_ready)
+        await self._run_write(self._ensure_ready)
 
     def _ensure_ready(self) -> None:
         # A local folder: the table is missing exactly when its directory
@@ -539,7 +542,7 @@ class LanceVectorStore:
 
     async def upsert_chunks(self, chunks: Sequence[ChunkRecord]) -> None:
         if chunks:
-            await self._run(self._upsert, list(chunks))
+            await self._run_write(self._upsert, list(chunks))
 
     def _upsert(self, chunks: list[ChunkRecord]) -> None:
         ds = self._writable()
@@ -560,11 +563,11 @@ class LanceVectorStore:
             await self.delete_where(AnyOf("doc_id", tuple(doc_ids)))
 
     async def delete_where(self, filter: Filter) -> None:
-        await self._run(self._delete, filter, None)
+        await self._run_write(self._delete, filter, None)
 
     async def delete_chunks(self, ids: Sequence[ChunkId]) -> None:
         if ids:
-            await self._run(self._delete, None, list(ids))
+            await self._run_write(self._delete, None, list(ids))
 
     def _delete(self, filter: Filter | None, ids: list[ChunkId] | None) -> None:
         ds = self._writable()
@@ -578,20 +581,24 @@ class LanceVectorStore:
 
     async def update_payloads(self, updates: Sequence[PayloadUpdate]) -> None:
         if updates:
-            await self._run(self._update_payloads, list(updates))
+            await self._run_write(self._update_payloads, list(updates))
 
     def _update_payloads(self, updates: list[PayloadUpdate]) -> None:
         """Id-selected updates are grouped by their set of changed fields
         (one ``merge_insert`` each, matched rows only); filter-selected ones
         are one ``update(where=...)`` each.
 
-        Order rule: an id-selected update joins the group of its field set;
-        groups and filter updates run in the order of their first update.
-        Within a group, a later update of the same row wins.
+        Order rule: the result equals applying the updates one by one, so a
+        later update of a row always wins. An id-selected update joins the
+        latest earlier group of its field set only when no step after that
+        group could touch the same rows: no filter-selected update (it may
+        match any row) and no other group holding one of its ids. Otherwise
+        it starts a new group. Steps run in the order they were created, and
+        within a group a later update of the same row wins.
         """
         ds = self._writable()
-        steps: list[tuple[str, Any]] = []
-        groups: dict[frozenset[str], dict[str, dict[str, Any]]] = {}
+        # Each step: ("filter", update) or ("ids", fieldset, {id: changes}).
+        steps: list[tuple[Any, ...]] = []
         for update in updates:
             for key in update.changes:
                 if key in _RESERVED or key == "payload":
@@ -600,17 +607,19 @@ class LanceVectorStore:
                 steps.append(("filter", update))
                 continue
             fieldset = frozenset(update.changes)
-            if fieldset not in groups:
-                groups[fieldset] = {}
-                steps.append(("ids", fieldset))
-            for chunk_id in update.ids:
-                groups[fieldset][encode_id(chunk_id)] = dict(update.changes)
-        for kind, item in steps:
+            ids = [encode_id(i) for i in update.ids]
+            target = _joinable_group(steps, fieldset, set(ids))
+            if target is None:
+                target = {}
+                steps.append(("ids", fieldset, target))
+            for row_id in ids:
+                target[row_id] = dict(update.changes)
+        for step in steps:
             ds = self._ds()
-            if kind == "filter":
-                self._update_where(ds, item)
+            if step[0] == "filter":
+                self._update_where(ds, step[1])
             else:
-                self._update_ids(ds, item, groups[item])
+                self._update_ids(ds, step[1], step[2])
 
     def _split(self, changes: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
         typed = {k: v for k, v in changes.items() if k in TYPED_FIELDS}
@@ -787,7 +796,10 @@ class LanceVectorStore:
             nearest["minimum_nprobes"] = self.nprobes
         self.last_vector_query = dict(nearest, allowed_rows=allowed)
         table = ds.to_table(
-            columns=["id"], nearest=nearest, filter=clause, prefilter=True
+            columns=["id", "_distance"],
+            nearest=nearest,
+            filter=clause,
+            prefilter=True,
         )
         return [
             (i, 1.0 - float(d))
@@ -811,7 +823,7 @@ class LanceVectorStore:
         if not text:
             return []
         table = ds.to_table(
-            columns=["id"],
+            columns=["id", "_score"],
             full_text_query=MatchQuery(text, "keyword"),
             filter=where,
             prefilter=True,
@@ -974,7 +986,7 @@ class LanceVectorStore:
         return json.loads(raw) if raw else None
 
     async def set_collection_metadata(self, metadata: dict[str, Any]) -> None:
-        await self._run(self._set_metadata, metadata)
+        await self._run_write(self._set_metadata, metadata)
 
     def _set_metadata(self, metadata: dict[str, Any]) -> None:
         ds = self._writable()
@@ -1006,15 +1018,19 @@ def _text_column(field: str) -> str:
     return field
 
 
-def _fields_of(node: Filter) -> set[str]:
-    match node:
-        case And(children=children) | Or(children=children):
-            return set().union(*(_fields_of(c) for c in children))
-        case Not(child=child):
-            return _fields_of(child)
-        case IsEmpty():
-            return set()
-    return {node.field}  # type: ignore[union-attr]
+def _joinable_group(
+    steps: list[tuple[Any, ...]], fieldset: frozenset[str], ids: set[str]
+) -> dict[str, dict[str, Any]] | None:
+    """The latest group of ``fieldset`` an update of ``ids`` may join without
+    moving ahead of a step that could touch the same rows, else None."""
+    for step in reversed(steps):
+        if step[0] == "filter":
+            return None
+        if step[1] == fieldset:
+            return step[2]
+        if ids & step[2].keys():
+            return None
+    return None
 
 
 def _without_meta(schema: pa.Schema) -> pa.Schema:
