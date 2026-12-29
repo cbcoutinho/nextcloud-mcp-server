@@ -109,6 +109,7 @@ async def _create_store() -> LanceVectorStore:
         probe=run_probe,
     )
     await store.ensure_ready()
+    await store.preload(settings.lance_preload_timeout_seconds)
     _image_vector_ready = width is not None
     _store = store
     return store

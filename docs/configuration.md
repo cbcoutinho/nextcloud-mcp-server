@@ -614,7 +614,7 @@ search answers 422 `unsupported_by_store`).
 | `LANCE_VECTOR_INDEX_SAMPLE_RATE` | `64` | Training sample rate of the vector index. |
 | `LANCE_INDEX_CACHE_SIZE_BYTES` | `268435456` (256 MiB) | Index cache of the store's shared Lance session. Lance's own default is 6 GiB. |
 | `LANCE_METADATA_CACHE_SIZE_BYTES` | `67108864` (64 MiB) | Metadata cache of the shared session. Lance's own default is 1 GiB. |
-| `LANCE_PRELOAD_TIMEOUT_SECONDS` | `120` | Time limit of the index preload at start. The setting is validated; the preload itself is not wired in yet. |
+| `LANCE_PRELOAD_TIMEOUT_SECONDS` | `120` | At start the store loads the vector index (when one exists) and the full-text indexes into its session cache. When the load fails or reaches this limit, the store logs it and starts with a cold cache. |
 | `LANCE_COMMIT` | `auto` | `auto` or `conditional`; see *Commit method and probe*. `postgres` stops startup: storage without conditional writes is not available yet. |
 
 Used only with an `s3://` table:

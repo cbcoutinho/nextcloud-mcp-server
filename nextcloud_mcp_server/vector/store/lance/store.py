@@ -24,6 +24,7 @@ import json
 import logging
 import math
 import re
+import threading
 from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
@@ -293,6 +294,8 @@ class LanceVectorStore:
         self.commit_mode = commit_mode
         self._probe = probe
         self.probe_outcome: str | None = None
+        # "pending" until the index preload finished, failed or timed out.
+        self.preload_state = "pending"
         if lance_options.is_s3(table_uri):
             self.uri = f"{table_uri.strip().rstrip('/')}/{collection}.lance"
         else:
@@ -637,6 +640,64 @@ class LanceVectorStore:
         self._check_writable(ds)
         for field, kind, opts in missing:
             ds.create_scalar_index(field, kind, **opts)
+
+    @property
+    def preload_done(self) -> bool:
+        """True once the preload finished, failed or reached its limit."""
+        return self.preload_state != "pending"
+
+    def _preload(self) -> None:
+        ds = self._ds()
+        for idx in ds.describe_indices():
+            field = idx.field_names[0] if len(idx.field_names) == 1 else None
+            kind = str(idx.index_type).upper()
+            if field == "dense" and "IVF" in kind:
+                ds.prewarm_index(idx.name)
+            elif field in ("excerpt", "keyword", "file_path") and "INVERTED" in kind:
+                ds.prewarm_index(idx.name, with_position=field == "excerpt")
+
+    async def preload(self, timeout_seconds: float) -> None:
+        """Load the vector and full-text indexes into the shared session.
+
+        ``prewarm_index`` blocks and cannot be cancelled, so it runs in a
+        worker thread; the time limit stops the wait, not the thread. A
+        preload still running after the limit is only logged when it ends.
+        Either way the store becomes ready, with a cold cache if need be.
+        """
+        done = threading.Event()
+        result: dict[str, BaseException | None] = {}
+
+        def work() -> None:
+            try:
+                self._preload()
+                result["error"] = None
+            except BaseException as exc:  # noqa: BLE001 -- logged below
+                result["error"] = exc
+                if self.preload_state != "pending":
+                    logger.warning("Lance index preload failed late: %s", exc)
+            finally:
+                if self.preload_state != "pending" and "error" in result:
+                    if result["error"] is None:
+                        logger.info("Lance index preload finished late")
+                done.set()
+
+        threading.Thread(target=work, name="lance-preload", daemon=True).start()
+        finished = await anyio.to_thread.run_sync(done.wait, timeout_seconds)
+        if not finished:
+            self.preload_state = "timed_out"
+            logger.warning(
+                "Lance index preload reached LANCE_PRELOAD_TIMEOUT_SECONDS=%s; "
+                "ready with a cold cache",
+                timeout_seconds,
+            )
+        elif result.get("error") is not None:
+            self.preload_state = "failed"
+            logger.warning(
+                "Lance index preload failed; ready with a cold cache: %s",
+                result["error"],
+            )
+        else:
+            self.preload_state = "done"
 
     def build_vector_index(self) -> None:
         """Build the dense vector index from the LANCE_VECTOR_INDEX_* settings."""

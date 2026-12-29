@@ -288,9 +288,18 @@ vectors. `0` (the default) passes no `refine_factor`, as before.
 **`last_vector_query`** is removed: tests read the `nearest` argument by
 patching the scan call.
 
-**Still to do in this part:** the index preload at start with
-`LANCE_PRELOAD_TIMEOUT_SECONDS`, the store metrics, and full-text nodes under
-the top-level `And` as one Lance query.
+**Preload.** After `ensure_ready`, store creation calls `prewarm_index` on
+the dense vector index when one exists and on the full-text indexes
+(`excerpt` with positions, `keyword`, `file_path`). `prewarm_index` blocks and
+cannot be cancelled, so it runs in its own thread and the wait is bounded by
+`LANCE_PRELOAD_TIMEOUT_SECONDS` (120): on the limit or an error the store logs
+it and becomes usable with a cold cache; a late end or error is only logged.
+The preload fills the same bounded session, so it stays within the cache
+limit. The store's `preload_state` records the outcome; reporting it through
+the `/health/ready` snapshot is still to do.
+
+**Still to do in this part:** the readiness snapshot of the preload, the store
+metrics, and full-text nodes under the top-level `And` as one Lance query.
 
 ### 7. Part 1b: the search path on the protocol
 

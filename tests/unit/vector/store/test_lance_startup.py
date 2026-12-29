@@ -15,7 +15,7 @@ from nextcloud_mcp_server.vector.lance_options import (
     DEFAULT_INDEX_CACHE_SIZE_BYTES,
     DEFAULT_METADATA_CACHE_SIZE_BYTES,
 )
-from nextcloud_mcp_server.vector.store import ChunkRecord, SparseVector
+from nextcloud_mcp_server.vector.store import ChunkRecord, SearchRequest, SparseVector
 from nextcloud_mcp_server.vector.store.lance import probe as probe_mod
 from nextcloud_mcp_server.vector.store.lance.keyword import Bm25Params
 from nextcloud_mcp_server.vector.store.lance.store import (
@@ -391,3 +391,65 @@ def test_list_asks_lance_for_limit_plus_one_rows(tmp_path_factory, limit):
     assert listed
     assert all(k["limit"] == limit + 1 for k in listed)
     assert all(k["order_by"] == ["id"] for k in listed)
+
+
+# --- index preload with a time limit (AC-16, AC-30) ------------------------------
+
+
+async def test_preload_warms_the_full_text_indexes(tmp_path, monkeypatch):
+    store = _store(tmp_path)
+    await store.ensure_ready()
+    warmed: list[tuple[str, bool]] = []
+    original = lance.LanceDataset.prewarm_index
+
+    def spy(self, name, *, with_position=False, **kwargs):
+        warmed.append((name, with_position))
+        return original(self, name, with_position=with_position, **kwargs)
+
+    monkeypatch.setattr(lance.LanceDataset, "prewarm_index", spy)
+    assert store.preload_done is False
+    await store.preload(30)
+    assert store.preload_state == "done"
+    fields = {
+        i.name: i.field_names[0] for i in lance.dataset(store.uri).describe_indices()
+    }
+    warmed_fields = {fields[name]: pos for name, pos in warmed}
+    assert warmed_fields == {"excerpt": True, "keyword": False, "file_path": False}
+
+
+async def test_preload_error_leaves_the_store_ready(tmp_path, monkeypatch):
+    store = _store(tmp_path)
+    await store.ensure_ready()
+
+    def boom(self, *_a, **_k):
+        raise OSError("storage gone")
+
+    monkeypatch.setattr(lance.LanceDataset, "prewarm_index", boom)
+    await store.preload(30)
+    assert store.preload_state == "failed"
+    assert store.preload_done
+    await store.upsert_chunks([_chunk(1)])
+    assert await store.count() == 1
+
+
+async def test_hanging_preload_times_out_and_search_answers(tmp_path, monkeypatch):
+    store = _store(tmp_path)
+    await store.ensure_ready()
+    await store.upsert_chunks([_chunk(1)])
+    release = threading.Event()
+    logged: list[str] = []
+    monkeypatch.setattr(
+        "nextcloud_mcp_server.vector.store.lance.store.logger.warning",
+        lambda msg, *a, **k: logged.append(msg % a if a else msg),
+    )
+    monkeypatch.setattr(
+        lance.LanceDataset, "prewarm_index", lambda self, *a, **k: release.wait(10)
+    )
+    try:
+        await store.preload(0.2)
+        assert store.preload_state == "timed_out"
+        assert any("LANCE_PRELOAD_TIMEOUT_SECONDS" in m for m in logged)
+        hits = await store.search_dense((1.0, 1.0, 0.0, 0.0), SearchRequest(limit=3))
+        assert [h.id for h in hits.hits] == [1]
+    finally:
+        release.set()
