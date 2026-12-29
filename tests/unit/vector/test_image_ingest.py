@@ -9,6 +9,7 @@ that ``prune_stale_chunks`` never reaches the image point.
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import io
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -26,8 +27,15 @@ from nextcloud_mcp_server.document_processors.escalation import (
 from nextcloud_mcp_server.document_source import MemoryDocumentSource
 from nextcloud_mcp_server.providers.base import ImageInputLimits, ImageInputRejected
 from nextcloud_mcp_server.vector import image_ingest, payload_keys, processor
+from nextcloud_mcp_server.vector.document_chunker import ChunkWithPosition
 from nextcloud_mcp_server.vector.scanner import DocumentTask
 from nextcloud_mcp_server.vector.store.qdrant import QdrantVectorStore
+from nextcloud_mcp_server.vector.store.types import (
+    Capabilities,
+    Grouping,
+    KeywordRanking,
+    ReadAfterWrite,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -444,3 +452,75 @@ class TestIndexDocument:
         assert point.payload[payload_keys.IMAGE_SKIPPED_REASON] == "too_large"
         assert point.payload[payload_keys.IMAGE_EMBEDDING_IDENTITY] == "img-m"
         env.mark.assert_not_awaited()
+
+    @pytest.mark.parametrize(
+        ("rows", "max_calls"),
+        [(1000, 3), (100, None), (None, None)],
+        ids=["lance-1000", "qdrant-100", "no-capabilities"],
+    )
+    async def test_upsert_calls_follow_the_store_rows(
+        self, env, mocker, rows, max_calls
+    ):
+        """An invented 2,500-chunk document: the processor splits it into
+        calls of the store's ``upsert_batch_rows`` (100 without the field)."""
+        n = 2500
+        env.embed.return_value = (None, image_ingest.SKIP_TOO_LARGE)
+        mocker.patch.object(get_registry(), "find_processor", return_value=object())
+        mocker.patch.object(
+            get_registry(),
+            "process_source",
+            AsyncMock(
+                return_value=ProcessingResult(
+                    text="invented text", metadata={}, processor="ocr"
+                )
+            ),
+        )
+        chunks = [
+            ChunkWithPosition(text=f"part {i}", start_offset=i, end_offset=i + 1)
+            for i in range(n)
+        ]
+        mocker.patch.object(
+            processor,
+            "DocumentChunker",
+            lambda **_k: SimpleNamespace(chunk_text=AsyncMock(return_value=chunks)),
+        )
+        mocker.patch.object(
+            processor,
+            "get_provider",
+            lambda: SimpleNamespace(
+                embed_batch_with_usage=AsyncMock(return_value=([[0.1, 0.2]] * n, 3))
+            ),
+        )
+        mocker.patch.object(
+            processor,
+            "get_bm25_service",
+            AsyncMock(
+                return_value=SimpleNamespace(
+                    encode_batch=AsyncMock(
+                        return_value=[{"indices": [1], "values": [1.0]}] * n
+                    )
+                )
+            ),
+        )
+        if rows is not None:
+            env.qdrant.capabilities = Capabilities(
+                keyword_ranking=KeywordRanking.FULL_TEXT,
+                fusions=frozenset(),
+                image_vectors=True,
+                grouping=Grouping.CLIENT,
+                read_after_write=ReadAfterWrite.AFTER_REFRESH,
+                upsert_batch_rows=rows,
+            )
+
+        await processor._index_document(self._task(), env.nc, env.qdrant, tier=None)
+
+        sizes = [len(c.args[0]) for c in env.qdrant.upsert_chunks.await_args_list]
+        assert sum(sizes) == n
+        assert max(sizes) <= (rows or 100)
+        if max_calls is not None:
+            assert len(sizes) <= max_calls
+
+    async def test_processor_names_no_store_type(self):
+        source = inspect.getsource(processor)
+        for name in ("LanceVectorStore", "QdrantVectorStore", "LANCE_CAPABILITIES"):
+            assert name not in source
