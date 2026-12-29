@@ -125,7 +125,8 @@ async def write_placeholder_points(placeholders: Sequence[Placeholder]) -> None:
 
     On a store whose commits take seconds (Lance on object storage), one
     call per document is far too slow. A new placeholder id is inserted and
-    an existing one replaced, as with one call per document.
+    an existing one replaced, as with one call per document. Entries with the
+    same placeholder id are sent once, as the last of them.
 
     Raises:
         Exception: If the store write fails; then none of them is written
@@ -140,10 +141,16 @@ async def write_placeholder_points(placeholders: Sequence[Placeholder]) -> None:
         # real dense slot even for keyword-only docs, which just omit the vector).
         dimension = get_provider().get_dimension()
         queued_at = int(time.time())
-        await store.upsert_chunks(
-            [_placeholder_record(p, dimension, queued_at) for p in placeholders]
-        )
-        logger.debug("Wrote %d placeholders", len(placeholders))
+        # One row per placeholder id: the id leaves out the user, so the same
+        # document can appear twice in a group. The last entry wins.
+        records = {
+            r.id: r
+            for r in (
+                _placeholder_record(p, dimension, queued_at) for p in placeholders
+            )
+        }
+        await store.upsert_chunks(list(records.values()))
+        logger.debug("Wrote %d placeholders", len(records))
     except Exception as e:
         logger.error("Failed to write %d placeholders: %s", len(placeholders), e)
         raise

@@ -273,7 +273,7 @@ def _patch_scan(mocker) -> MagicMock:
             }
         ),
     )
-    mocker.patch.object(scanner, "write_placeholder_point", AsyncMock())
+    mocker.patch.object(scanner, "write_placeholder_points", AsyncMock())
     mocker.patch.dict(
         scanner._potentially_deleted, {(INVENTED_USER, FILE_ID, "file"): 1.0}
     )
