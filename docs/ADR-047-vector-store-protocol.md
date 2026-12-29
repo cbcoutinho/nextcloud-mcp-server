@@ -183,6 +183,11 @@ refuses an existing table whose `id` lacks the metadata, with a message that
 names the key and the table; there is no migration, since no Lance table was
 in use before the metadata was added.
 
+**Placeholders in groups.** `placeholder.write_placeholder_points` writes the
+placeholders of many documents with one `upsert_chunks` call (one commit on
+Lance): new placeholder ids are inserted, existing ones replaced, as with one
+call per document. `write_placeholder_point` stays for single documents.
+
 **Commits per call.** Every store call commits at once, with no batching
 across calls: `upsert_chunks` is one `merge_insert` on `id` (one version), each
 delete one `delete(predicate)` (idempotent; it writes a deletion vector, which
