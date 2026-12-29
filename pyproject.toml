@@ -182,6 +182,9 @@ dev = [
     # published package; the dev group (synced by default) pulls it in so a
     # plain `uv run` / `uv sync` does not strip it from the environment.
     "nextcloud-mcp-server[semantic]",
+    # The Lance store (VECTOR_BACKEND=lance) is an optional extra too; the unit
+    # conformance suite and `ty check` need pylance and pyarrow installed.
+    "nextcloud-mcp-server[lance]",
     # The suite still covers SAR across core (status, scopes, the provider
     # pact's SAR states), so the dev environment installs it.
     "nextcloud-mcp-sar",
@@ -277,6 +280,8 @@ documents = [
 lance = [
     "nextcloud-mcp-server[semantic]",
     "pylance>=15.0.0,<16",
+    # The store builds Arrow schemas and tables itself; pylance needs >=14.
+    "pyarrow>=14",
 ]
 postgres = [
     # Capped in lockstep with the dev group, see the note there.
