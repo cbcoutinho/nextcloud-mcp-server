@@ -213,18 +213,17 @@ async def test_update_and_concurrent_rewrite_keep_both(store):
         )
         for c in await store.get_chunks([1, 2])
     ]
+    # Both calls in flight at once; the rewrite reaches the table first.
     await asyncio.gather(
+        store.upsert_chunks(rewrite),
         store.update_payloads(
             [PayloadUpdate({"etag": "fresh", "status": "done"}, ids=(1, 2))]
         ),
-        store.upsert_chunks(rewrite),
     )
     for c in await store.get_chunks([1, 2], with_vectors=True):
         assert c.payload["excerpt"] == "rewritten text"
         assert c.dense == pytest.approx((0.0, 0.0, 1.0, 0.0))
-        # Whichever ran first, the payload change is kept or the rewrite
-        # carries the payload it read; the update ran on the same rows.
-        assert c.payload["etag"] in ("fresh", "e1", "e2")
+        assert (c.payload["etag"], c.payload["status"]) == ("fresh", "done")
 
 
 async def test_update_after_rewrite_keeps_text_and_vectors(store):

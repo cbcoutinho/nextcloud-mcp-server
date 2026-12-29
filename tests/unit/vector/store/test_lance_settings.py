@@ -59,7 +59,9 @@ def test_plain_path_and_file_uri_are_accepted(tmp_path):
 
 def test_lance_settings_with_qdrant_warn(caplog, tmp_path):
     with caplog.at_level(logging.WARNING, logger="nextcloud_mcp_server.config"):
-        Settings(vector_backend="qdrant", lance_table_uri=str(tmp_path), lance_nprobes=5)
+        Settings(
+            vector_backend="qdrant", lance_table_uri=str(tmp_path), lance_nprobes=5
+        )
     assert "LANCE_TABLE_URI" in caplog.text and "LANCE_NPROBES" in caplog.text
 
 

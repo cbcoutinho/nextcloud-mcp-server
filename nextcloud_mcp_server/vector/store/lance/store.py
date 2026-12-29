@@ -566,7 +566,8 @@ class LanceVectorStore:
         if ids is not None:
             predicate = "id IN (" + ", ".join(_quote(encode_id(i)) for i in ids) + ")"
         else:
-            predicate = self._sql(filter, ds)  # type: ignore[arg-type]
+            assert filter is not None
+            predicate = self._sql(filter, ds)
         # Idempotent: a repeat matches nothing and removes nothing more.
         ds.delete(predicate)
 
@@ -669,7 +670,8 @@ class LanceVectorStore:
 
     def _update_where(self, ds: lance.LanceDataset, update: PayloadUpdate) -> None:
         typed, loose = self._split(update.changes)
-        where = self._sql(update.filter, ds)  # type: ignore[arg-type]
+        assert update.filter is not None
+        where = self._sql(update.filter, ds)
         if loose:
             merged = self._merged_payloads(ds, where, loose, per_row=False)
             if not merged:

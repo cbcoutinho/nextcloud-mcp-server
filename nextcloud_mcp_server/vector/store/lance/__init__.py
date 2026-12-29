@@ -62,7 +62,7 @@ async def get_lance_store() -> LanceVectorStore:
         params = None  # ensure_ready fails with the reason
     provider = get_provider()
     if hasattr(provider, "_detect_dimension"):
-        await provider._detect_dimension()  # type: ignore[attr-defined]  # ty: ignore[call-non-callable]
+        await provider._detect_dimension()  # type: ignore[attr-defined]  # ty: ignore[not-callable]
     width = await _image_width()
     store = LanceVectorStore(
         settings.lance_table_uri or "",
