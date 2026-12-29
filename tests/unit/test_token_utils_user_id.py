@@ -15,6 +15,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from mcp.server.auth.provider import AccessToken
 from mcp.shared.exceptions import MCPError
+from mcp.types import INTERNAL_ERROR
 
 from nextcloud_mcp_server.auth.token_utils import extract_user_id_from_token
 
@@ -69,8 +70,10 @@ async def test_raises_when_token_present_but_resource_empty():
         "nextcloud_mcp_server.auth.token_utils.get_access_token",
         return_value=_token(""),
     ):
-        with pytest.raises(MCPError, match="Cannot determine user identity"):
+        with pytest.raises(MCPError, match="Cannot determine user identity") as exc:
             await extract_user_id_from_token(MagicMock())
+    # Not -32001: that is the SDK's REQUEST_TIMEOUT, in the legacy range.
+    assert exc.value.code == INTERNAL_ERROR
 
 
 async def test_raises_when_resource_is_none():
