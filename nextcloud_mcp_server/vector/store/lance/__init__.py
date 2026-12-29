@@ -25,9 +25,11 @@ from nextcloud_mcp_server.vector.store.lance.store import (
     COMMIT_METHOD_CONDITIONAL,
     COMMIT_METHOD_KEY,
     LANCE_CAPABILITIES,
+    PRIMARY_KEY_METADATA,
     TYPED_FIELDS,
     CommitMethodMismatch,
     LanceVectorStore,
+    PrimaryKeyMissing,
 )
 
 logger = logging.getLogger(__name__)
@@ -112,6 +114,7 @@ async def _create_store(*, preload: bool = True) -> LanceVectorStore:
         search_candidates=settings.lance_search_candidates,
         commit_mode=settings.lance_commit,
         probe=run_probe,
+        write_batch_max_rows=settings.lance_write_batch_max_rows,
     )
     await store.ensure_ready()
     # In the background: the server answers while the indexes load, and
@@ -146,11 +149,13 @@ __all__ = [
     "COMMIT_METHOD_CONDITIONAL",
     "COMMIT_METHOD_KEY",
     "LANCE_CAPABILITIES",
+    "PRIMARY_KEY_METADATA",
     "TYPED_FIELDS",
     "Bm25Params",
     "Bm25ParamsUnavailable",
     "CommitMethodMismatch",
     "LanceVectorStore",
+    "PrimaryKeyMissing",
     "bm25_params_of",
     "get_lance_store",
     "image_vector_ready",

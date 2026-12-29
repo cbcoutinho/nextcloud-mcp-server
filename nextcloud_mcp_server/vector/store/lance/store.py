@@ -20,6 +20,7 @@ a marker row, so no marker ever appears in a read, a count or a search.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import math
@@ -87,6 +88,13 @@ COMMIT_METHOD = (COMMIT_METHOD_KEY, COMMIT_METHOD_CONDITIONAL)
 
 _METADATA_KEY = "nextcloud_mcp.collection_metadata"
 
+# Lance's primary-key marker on the ``id`` field. Without it, two writers that
+# ``merge_insert`` the same new id at once both insert it, and the id is
+# stored twice with no error. With it, the second commit conflicts, Lance
+# replays it on the newer version, and the replay updates the row instead.
+PRIMARY_KEY_METADATA = "lance-schema:unenforced-primary-key"
+_PRIMARY_KEY = {PRIMARY_KEY_METADATA: "true"}
+
 # Filtered payload fields with a typed column (JSON text of the value).
 LIST_FIELDS: tuple[str, ...] = ("acl_principals", "folder_ancestors")
 SCALAR_FIELDS: tuple[str, ...] = (
@@ -137,6 +145,23 @@ _RESERVED = {"id", "dense", "sparse_indices", "sparse_values", "image", "keyword
 
 class CommitMethodMismatch(RuntimeError):
     """The table does not record the commit method this store writes with."""
+
+
+class PrimaryKeyMissing(RuntimeError):
+    """The table's ``id`` field does not carry the primary-key metadata."""
+
+
+def check_primary_key(ds: lance.LanceDataset, collection: str) -> None:
+    """Refuse a table whose ``id`` lacks ``PRIMARY_KEY_METADATA`` = true."""
+    meta = ds.schema.field("id").metadata or {}
+    value = meta.get(PRIMARY_KEY_METADATA.encode())
+    if value is None or value.decode().lower() != "true":
+        raise PrimaryKeyMissing(
+            f"Lance table {collection!r} has no {PRIMARY_KEY_METADATA!r} = "
+            "'true' metadata on its 'id' field, so concurrent inserts of the "
+            "same new id could both be stored. Refusing to use it: recreate "
+            "the table"
+        )
 
 
 class DimensionMismatch(ValueError):
@@ -208,7 +233,7 @@ def _bound(field: str, value: float | datetime) -> tuple[str, str]:
 
 def _schema(dense_dimension: int, image_dimension: int | None) -> pa.Schema:
     fields = [
-        pa.field("id", pa.utf8(), nullable=False),
+        pa.field("id", pa.utf8(), nullable=False, metadata=_PRIMARY_KEY),
         pa.field("dense", pa.list_(pa.float32(), dense_dimension), nullable=True),
         pa.field("sparse_indices", pa.list_(pa.uint32()), nullable=True),
         pa.field("sparse_values", pa.list_(pa.float32()), nullable=True),
@@ -336,7 +361,13 @@ class LanceVectorStore:
         search_candidates: int = lance_options.DEFAULT_SEARCH_CANDIDATES,
         commit_mode: str = "auto",
         probe: Callable[[], object] | None = None,
+        write_batch_max_rows: int = 1000,
     ) -> None:
+        # Each upsert call is at least one commit, which takes seconds on
+        # object storage: the processor sends calls of this many rows.
+        self.capabilities = dataclasses.replace(
+            LANCE_CAPABILITIES, upsert_batch_rows=write_batch_max_rows
+        )
         # ``probe`` checks that an s3:// storage honours conditional writes
         # (``probe.probe``); None for a local folder, which never probes.
         self.commit_mode = commit_mode
@@ -638,6 +669,7 @@ class LanceVectorStore:
         if self.commit_mode == "conditional" or ds is None:
             self._run_probe()
         if ds is not None:
+            check_primary_key(ds, self.collection)
             self._check_widths(ds)
             self._ensure_indexes(ds)
             if self.image_dimension is not None and "image" not in ds.schema.names:
@@ -678,6 +710,7 @@ class LanceVectorStore:
                 raise
             self._check_writable(existing)
             ds = existing
+        check_primary_key(ds, self.collection)
         self._check_widths(ds)
         self._ensure_indexes(ds)
 
@@ -1344,9 +1377,12 @@ __all__ = [
     "LANCE_CAPABILITIES",
     "LIST_FIELDS",
     "TYPED_FIELDS",
+    "PRIMARY_KEY_METADATA",
     "VECTOR_INDEX_TYPES",
     "CommitMethodMismatch",
     "LanceVectorStore",
+    "PrimaryKeyMissing",
+    "check_primary_key",
     "decode_id",
     "encode_id",
 ]

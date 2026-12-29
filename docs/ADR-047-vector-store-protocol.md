@@ -94,6 +94,13 @@ Each store declares `Capabilities`:
 | `image_search` | yes | no |
 | `grouping` | `native` | `client` |
 | `read_after_write` | `immediate` | `after_refresh` |
+| `upsert_batch_rows` | 100 | `LANCE_WRITE_BATCH_MAX_ROWS` (1000) |
+
+`upsert_batch_rows` is how many chunks one `upsert_chunks` call should hold.
+The processor splits a document's chunks into calls of that size and never
+names a store; a store that does not set it gets 100. Each Lance call is at
+least one commit, which takes seconds on object storage, so Lance asks for
+large calls: a document of N chunks needs ceil(N / 1000) upsert commits.
 
 `image_search` says whether the store searches image vectors, separate from
 storing them. The hybrid image ranking and the image search readiness in the
@@ -163,6 +170,23 @@ the key; when it is missing or holds another value, every write (upserts,
 payload updates, the three deletes, the metadata write) is refused with a
 message naming both values. Reads and searches still answer. The key and value
 are one constant (`COMMIT_METHOD`) for the object-storage part to reuse.
+
+**Primary key on `id`.** The `id` field carries the field metadata
+`lance-schema:unenforced-primary-key` = `true`. Without it, two writers that
+`merge_insert` the same new id from the same read version both insert it:
+the id is then stored twice and Lance reports no error. With it, Lance
+records the inserted keys and treats the second commit as a retryable
+conflict; its replay on the newer version finds the row and updates it, so
+every id stays unique. Lance reads the key from the dataset's schema, not
+from the source rows, so `upsert_chunks` needs nothing else. `ensure_ready`
+refuses an existing table whose `id` lacks the metadata, with a message that
+names the key and the table; there is no migration, since no Lance table was
+in use before the metadata was added.
+
+**Placeholders in groups.** `placeholder.write_placeholder_points` writes the
+placeholders of many documents with one `upsert_chunks` call (one commit on
+Lance): new placeholder ids are inserted, existing ones replaced, as with one
+call per document. `write_placeholder_point` stays for single documents.
 
 **Commits per call.** Every store call commits at once, with no batching
 across calls: `upsert_chunks` is one `merge_insert` on `id` (one version), each
