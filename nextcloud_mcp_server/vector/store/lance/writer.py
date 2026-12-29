@@ -46,8 +46,23 @@ class Op:
     doc_scoped: bool = False
     # May span documents: nothing moves across it.
     barrier: bool = False
+    # A live caller waits for it (cleared when that caller drives or leaves).
+    waiter: bool = False
+    # Written in the commit thread, read in the loop once the thread joined.
     done: bool = False
     error: BaseException | None = None
+
+
+def as_error(exc: BaseException) -> Exception:
+    """``exc`` as an ordinary exception for the callers: a commit can raise
+    a ``BaseException`` that is not an ``Exception`` (a Rust panic reaches
+    Python as pyo3's ``PanicException``), which ``except Exception``
+    handlers would miss."""
+    if isinstance(exc, Exception):
+        return exc
+    err = RuntimeError(f"Lance commit failed: {exc!r}")
+    err.__cause__ = exc
+    return err
 
 
 def doc_scope(node: Filter) -> frozenset[str] | None:
@@ -146,8 +161,8 @@ class Writer:
 
     ``commit`` runs in a worker thread with one batch and marks each
     operation done (or failed) as its commit returns. ``lock`` is held
-    while a batch commits; ``ensure_ready`` and index creation take it too,
-    so they run alone.
+    while a batch commits; ``ensure_ready`` takes it too (and creates the
+    indexes inside it), so it runs alone.
     """
 
     def __init__(
@@ -158,7 +173,10 @@ class Writer:
         self.lock = anyio.Lock()
         self._queue: list[Op] = []
         self._tick: anyio.Event | None = None
-        self._waiting = 0
+
+    def _awaited(self) -> bool:
+        """Whether a queued operation has a live caller to drive it."""
+        return any(op.waiter for op in self._queue)
 
     def _wake(self) -> None:
         tick, self._tick = self._tick, None
@@ -178,9 +196,8 @@ class Writer:
 
         Cancelling the caller does not take ``op`` out of the queue: it is
         committed all the same."""
+        op.waiter = True
         self._queue.append(op)
-        self._waiting += 1
-        waiting = True
         try:
             while not op.done:
                 if self.lock.locked():
@@ -188,39 +205,39 @@ class Writer:
                         self._tick = anyio.Event()
                     await self._tick.wait()
                     continue
-                self._waiting -= 1
-                waiting = False
+                op.waiter = False
                 with anyio.CancelScope(shield=True):
                     await self._drive(op)
         except BaseException:
-            if waiting:
-                self._waiting -= 1
-                waiting = False
-            # A cancelled waiter whose operation nobody else will drive.
-            if self._queue and not self.lock.locked() and self._waiting == 0:
+            op.waiter = False
+            # A cancelled waiter whose queue nobody else will drive.
+            if self._queue and not self.lock.locked() and not self._awaited():
                 with anyio.CancelScope(shield=True):
                     await self._drive(None)
             raise
         finally:
-            if waiting:
-                self._waiting -= 1
+            op.waiter = False
         if op.error is not None:
             raise op.error
 
     async def _drive(self, own: Op | None) -> None:
-        """Commit batches until ``own`` is done and another caller waits
-        to take over, or the queue is empty."""
+        """Commit batches until ``own`` is done and a queued operation has
+        a live caller to take over, or the queue is empty. An operation
+        whose caller has left (cancelled) or whose caller is done is never
+        left behind in the queue."""
         self.lock.acquire_nowait()
         try:
             while self._queue:
                 batch = take_batch(self._queue, self._max_rows())
                 try:
                     await anyio.to_thread.run_sync(self._commit, batch)
-                except Exception as exc:  # the commit marks its own errors
+                except BaseException as exc:  # the commit marks its own errors
+                    # Whatever it raised, every operation taken leaves done.
+                    err = as_error(exc)
                     for op in batch:
                         if not op.done:
-                            op.error, op.done = exc, True
-                if (own is None or own.done) and self._waiting:
+                            op.error, op.done = err, True
+                if (own is None or own.done) and self._awaited():
                     break
         finally:
             self.lock.release()

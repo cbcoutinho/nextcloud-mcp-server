@@ -475,10 +475,11 @@ class LanceVectorStore:
         for n, (kind, ops) in enumerate(groups):
             try:
                 self._commit_group(kind, ops)
-            except Exception as exc:
+            except BaseException as exc:
+                err = batching.as_error(exc)
                 for _, rest in groups[n:]:
                     for op in rest:
-                        op.error, op.done = exc, True
+                        op.error, op.done = err, True
                 return
             for op in ops:
                 op.done = True

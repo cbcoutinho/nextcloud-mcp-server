@@ -464,3 +464,90 @@ async def test_a_batch_equals_applying_its_operations_one_by_one(ops):
     got = {c.id: c.payload for c in await batched.get_chunks(every)}
     want = {c.id: c.payload for c in await single.get_chunks(every)}
     assert got == want
+
+
+class _Panic(BaseException):
+    """Stands in for pyo3's PanicException, which is not an Exception."""
+
+
+async def test_a_commit_raising_a_base_exception_fails_its_callers(store):
+    real = store._upsert
+
+    def panicking(chunks):
+        if any(c.id == 2 for c in chunks):
+            raise _Panic("invented panic")
+        real(chunks)
+
+    store._upsert = panicking  # type: ignore[method-assign]
+    gate = Gate(store)
+    errors: dict[str, BaseException | None] = {}
+
+    async def run(name, call):
+        try:
+            await call
+            errors[name] = None
+        except Exception as exc:
+            errors[name] = exc
+
+    with anyio.fail_after(20):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(run, "a", store.upsert_chunks([_chunk(1, "d1")]))
+            await gate.wait_started()
+            # B and C share the second batch, whose commit panics.
+            tg.start_soon(run, "b", store.upsert_chunks([_chunk(2, "d2")]))
+            tg.start_soon(run, "c", store.upsert_chunks([_chunk(3, "d3")]))
+            await _settle()
+            gate.open()
+        await store.upsert_chunks([_chunk(4, "d4")])  # the writer goes on
+    assert errors["a"] is None
+    for name in ("b", "c"):
+        assert isinstance(errors[name], RuntimeError)
+        assert isinstance(errors[name].__cause__, _Panic)
+    assert await _ids(store) == {1, 4}
+
+
+class _Gates:
+    """Holds the first two Lance commits open, each until released."""
+
+    def __init__(self, store: LanceVectorStore):
+        self.commits = 0
+        self.started = [threading.Event(), threading.Event()]
+        self.release = [threading.Event(), threading.Event()]
+        store._before_commit = self  # type: ignore[method-assign]
+
+    def __call__(self, kind: str, operations: int) -> None:
+        n, self.commits = self.commits, self.commits + 1
+        if n < 2:
+            self.started[n].set()
+            if not self.release[n].wait(60):
+                raise RuntimeError("gate never released")
+
+    async def wait_started(self, n: int) -> None:
+        with anyio.fail_after(30):
+            await anyio.to_thread.run_sync(self.started[n].wait)
+
+
+async def test_a_cancelled_write_is_not_left_in_the_queue(store):
+    gates = _Gates(store)
+    cancelled = anyio.CancelScope()
+
+    async def cancellable():
+        with cancelled:
+            await store.upsert_chunks([_chunk(5, "d5")])
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(store.upsert_chunks, [_chunk(1, "d1")])  # A
+        await gates.wait_started(0)
+        tg.start_soon(store.upsert_chunks, [_chunk(2, "d2")])  # B
+        tg.start_soon(store.upsert_chunks, [_chunk(3, "d3")])  # C
+        await _settle()
+        gates.release[0].set()
+        # B (or C) commits B and C together; E queues and is cancelled.
+        await gates.wait_started(1)
+        tg.start_soon(cancellable)  # E
+        await _settle()
+        cancelled.cancel()
+        await _settle()
+        gates.release[1].set()
+    # No further write: E's operation must still have been committed.
+    assert await _ids(store) == {1, 2, 3, 5}

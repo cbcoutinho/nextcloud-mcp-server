@@ -243,11 +243,15 @@ id-selected group of one field set and one per filter-selected update.
 operation has succeeded. A failed commit raises its error to every caller of
 that commit and of every later group of the batch; those operations are
 dropped and no later commit applies them. Callers committed earlier in the
-batch return normally, and the writer goes on with the next batch. It never
+batch return normally, and the writer goes on with the next batch. An error
+that is not an `Exception` (a Rust panic reaching Python as pyo3's
+`PanicException`) reaches the callers as a `RuntimeError` caused by it. It never
 retries a batch; a caller's own retry is the only repeat, and deletes stay
 idempotent. Cancelling a waiting caller does not take its operation out of
 the writer: a committing or queued operation is committed all the same, in
-its place.
+its place: a caller that drives the queue hands it over only to a caller
+still waiting for a queued operation, and otherwise commits until the queue
+is empty.
 
 **Latency bound.** With the defaults, an operation waits at most for the
 commit in flight plus its own batch's commits. A document of N chunks needs
