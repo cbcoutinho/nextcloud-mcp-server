@@ -1,5 +1,6 @@
 """Unit tests for DCR proxy: static client short-circuit and registration_not_supported."""
 
+import hashlib
 import json
 import string
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -334,3 +335,40 @@ async def test_register_refused_with_dcr_off_even_if_idp_offers_it(monkeypatch):
     assert json.loads(response.body)["error"] == "registration_not_supported"
     http.post.assert_not_called()
     assert all(c.is_static for c in registry_mod.get_client_registry().list_clients())
+
+
+async def test_registration_keeps_the_hash_of_the_issued_secret(monkeypatch):
+    """The token endpoint authenticates the client against it."""
+    monkeypatch.delenv("ALLOWED_MCP_CLIENTS", raising=False)
+    accepted = MagicMock(status_code=201)
+    accepted.json.return_value = {
+        "client_id": "idp-issued",
+        "client_secret": "issued-secret",
+        "redirect_uris": _DCR_BODY["redirect_uris"],
+    }
+    http = AsyncMock()
+    http.post = AsyncMock(return_value=accepted)
+    http.__aenter__.return_value = http
+    request = _make_request(
+        body=_DCR_BODY,
+        oauth_config={
+            "discovery_url": "https://idp.example.com/.well-known/openid-configuration"
+        },
+    )
+    discovery = AsyncMock(
+        return_value={"registration_endpoint": "https://idp.example.com/register"}
+    )
+    with (
+        patch("nextcloud_mcp_server.auth.oauth_routes.get_oidc_discovery", discovery),
+        patch(
+            "nextcloud_mcp_server.auth.oauth_routes.nextcloud_httpx_client",
+            return_value=http,
+        ),
+    ):
+        response = await oauth_register_proxy(request)
+
+    assert response.status_code == 201
+    client = registry_mod.get_client_registry().get_client("idp-issued")
+    assert client is not None
+    assert client.is_public is False
+    assert client.client_secret_hash == hashlib.sha256(b"issued-secret").hexdigest()

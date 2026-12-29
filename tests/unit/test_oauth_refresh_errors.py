@@ -36,7 +36,7 @@ def _request(form: dict[str, str] | None = None):
     """
     from unittest.mock import AsyncMock
 
-    from starlette.datastructures import FormData
+    from starlette.datastructures import FormData, Headers
 
     storage = AsyncMock()
     storage.get_refresh_token_client.return_value = None
@@ -57,6 +57,7 @@ def _request(form: dict[str, str] | None = None):
 
     class _Req:
         app = SimpleNamespace(state=SimpleNamespace(oauth_context=oauth_context))
+        headers = Headers()
 
         async def form(self):
             return FormData(data)

@@ -28,6 +28,7 @@ class MCPClientInfo:
     allowed_scopes: List[str]
     is_public: bool = True  # Native clients are public (no client_secret)
     is_static: bool = False  # True for pre-configured clients (ALLOWED_MCP_CLIENTS)
+    client_secret_hash: str | None = None  # SHA-256; None for a public client
     issued_at: int = field(default_factory=lambda: int(time.time()))
     metadata: Optional[Dict] = None
 
@@ -312,7 +313,12 @@ class ClientRegistry:
         return True
 
     def register_proxy_client(
-        self, client_id: str, redirect_uris: list[str], name: str = ""
+        self,
+        client_id: str,
+        redirect_uris: list[str],
+        name: str = "",
+        *,
+        client_secret_hash: str | None = None,
     ) -> None:
         """Register a client discovered via DCR proxy.
 
@@ -324,13 +330,16 @@ class ClientRegistry:
             client_id: Client identifier from Nextcloud DCR response
             redirect_uris: Allowed redirect URIs
             name: Optional human-readable name
+            client_secret_hash: SHA-256 of the secret the IdP issued, for a
+                client that has to authenticate at the token endpoint
         """
         self._clients[client_id] = MCPClientInfo(
             client_id=client_id,
             name=name or f"DCR-{client_id[:8]}",
             redirect_uris=redirect_uris or ["http://localhost:*", "http://127.0.0.1:*"],
             allowed_scopes=["*"],  # Nextcloud enforces actual scopes
-            is_public=True,
+            is_public=client_secret_hash is None,
+            client_secret_hash=client_secret_hash,
         )
         logger.info("Registered proxy client: %s", client_id)
 

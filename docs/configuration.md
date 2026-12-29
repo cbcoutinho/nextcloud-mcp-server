@@ -218,6 +218,12 @@ TOKEN_ENCRYPTION_KEY=<fernet-key>
 | `DATABASE_POOL_SIZE` | Deprecated, no-op | Was per-pod SQLAlchemy pool size for the Postgres backend. The engine now uses `NullPool` (one fresh psycopg connection per checkout) to avoid cross-event-loop crashes under anyio TaskGroups — see [ADR-026 § Connection pool](ADR-026-pluggable-database-backend.md) and [#799](https://github.com/cbcoutinho/nextcloud-mcp-server/pull/799). Still accepted for backward compatibility; setting it has no effect. |
 | `DATABASE_MAX_OVERFLOW` | Deprecated, no-op | Was per-pod burst connection cap on top of `DATABASE_POOL_SIZE`. Now ignored (see above). |
 
+**Set `DATABASE_URL` or `TOKEN_STORAGE_DB` if MCP clients sign in through the
+server's OAuth proxy.** The store also records which client each refresh token belongs to. With the
+tempfile fallback every restart loses that record and reopens the 30-day window
+in which a refresh token without one is accepted and claimed by the first client
+that uses it. See [ADR-023 § 6](ADR-023-oauth-as-proxy.md#6-refresh-tokens-are-bound-to-their-client).
+
 **TLS is configured in the URL, not via env vars.** The server uses
 psycopg3 (libpq) for both the app engine and the procrastinate queue and
 hands `DATABASE_URL` through untouched, so add libpq parameters directly to
