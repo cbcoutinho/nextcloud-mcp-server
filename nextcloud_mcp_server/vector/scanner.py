@@ -1131,17 +1131,28 @@ class PlaceholderGroup:
     ) -> None:
         tg = self._tg
         assert tg is not None
-        try:
-            if exc_type is None and self._error is None:
+        pending = exc
+        if pending is None and self._error is None:
+            try:
                 await self.flush()
-        except Exception as e:
-            self._error = e
-        finally:
-            self._entries.clear()
-            tg.cancel_scope.cancel()
+            except BaseException as e:
+                # A failed write (``flush`` stored it in ``_error``), or a
+                # cancellation: ours when the timer's write failed meanwhile,
+                # or one from outside.
+                pending = e
+        self._entries.clear()
+        tg.cancel_scope.cancel()
+        if isinstance(pending, anyio.get_cancelled_exc_class()):
+            # The task group's scope absorbs its own cancellation (the timer
+            # ended the scan); a cancellation from outside is raised here.
+            await tg.__aexit__(type(pending), pending, pending.__traceback__)
+            pending = None
+        else:
             await tg.__aexit__(None, None, None)
         if self._error is not None:
             raise self._error
+        if pending is not None and pending is not exc:
+            raise pending
 
     async def add(self, placeholder: Placeholder, task: DocumentTask) -> None:
         """Queue ``task`` once ``placeholder`` is written with its group."""
@@ -1162,9 +1173,16 @@ class PlaceholderGroup:
         async with self._lock:
             if not self._entries:
                 return
+            if self._error is not None:
+                # An earlier write failed: write and queue nothing more.
+                raise self._error
             entries, self._entries = self._entries, []
             self._oldest = None
-            await write_placeholder_points([p for p, _ in entries])
+            try:
+                await write_placeholder_points([p for p, _ in entries])
+            except Exception as e:
+                self._error = e
+                raise
             for _, task in entries:
                 await self._inner.send(task)
 
@@ -1179,9 +1197,9 @@ class PlaceholderGroup:
                     continue
                 try:
                     await self.flush()
-                except Exception as e:
-                    # Ends the scan body; ``__aexit__`` raises the error.
-                    self._error = e
+                except Exception:
+                    # ``flush`` stored the error. End the scan body;
+                    # ``__aexit__`` raises the error.
                     assert self._tg is not None
                     self._tg.cancel_scope.cancel()
                     return

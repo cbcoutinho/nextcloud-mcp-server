@@ -266,3 +266,96 @@ def test_setting_defaults():
     settings = config.Settings()
     assert settings.vector_scan_placeholder_group_size == 100
     assert settings.vector_scan_placeholder_max_wait_seconds == pytest.approx(5.0)
+
+
+def _entry(doc_id: str):
+    return (
+        Placeholder(doc_id=doc_id, doc_type="note", user_id=USER, modified_at=1),
+        scanner.DocumentTask(
+            user_id=USER,
+            doc_id=doc_id,
+            doc_type="note",
+            operation="index",
+            modified_at=1,
+        ),
+    )
+
+
+class _GatedWrite:
+    """The first write waits for ``release`` and fails; later ones record."""
+
+    def __init__(self):
+        self.started = anyio.Event()
+        self.release = anyio.Event()
+        self.written: list[list[str]] = []
+
+    async def __call__(self, placeholders) -> None:
+        if not self.started.is_set():
+            self.started.set()
+            await self.release.wait()
+            raise RuntimeError("invented store failure")
+        await anyio.sleep(0.05)  # a real write yields to the event loop
+        self.written.append([p.doc_id for p in placeholders])
+
+
+async def _wait_for_lock_waiter(group: scanner.PlaceholderGroup) -> None:
+    for _ in range(100):
+        if group._lock.statistics().tasks_waiting:
+            return
+        await anyio.sleep(0)
+    raise AssertionError("no flush is waiting for the lock")
+
+
+async def test_failed_timed_write_raises_the_store_error_not_a_cancellation(
+    mocker,
+):
+    """The timer writes p1; the body adds p2 and ends; then p1's write fails."""
+    write = _GatedWrite()
+    mocker.patch.object(scanner, "write_placeholder_points", write)
+    producer = MagicMock(tasks=[])
+    producer.send = AsyncMock(side_effect=producer.tasks.append)
+    reached_after_the_block = False
+
+    async def release_once_exit_waits(group):
+        await _wait_for_lock_waiter(group)
+        write.release.set()
+
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as outer:
+            with pytest.raises(RuntimeError, match="invented store failure"):
+                async with scanner.PlaceholderGroup(
+                    producer, size=10, max_wait=0.01
+                ) as group:
+                    await group.add(*_entry("1"))
+                    await write.started.wait()
+                    await group.add(*_entry("2"))
+                    outer.start_soon(release_once_exit_waits, group)
+            reached_after_the_block = True
+
+    assert reached_after_the_block
+    assert write.written == []
+    assert producer.tasks == []
+
+
+async def test_outside_cancellation_during_a_timed_write_stays_a_cancellation(
+    mocker,
+):
+    write = _GatedWrite()
+    mocker.patch.object(scanner, "write_placeholder_points", write)
+    producer = MagicMock()
+    producer.send = AsyncMock()
+
+    with anyio.fail_after(5):
+        with anyio.CancelScope() as outside:
+            async with scanner.PlaceholderGroup(
+                producer, size=10, max_wait=0.01
+            ) as group:
+                await group.add(*_entry("1"))
+                await write.started.wait()
+                outside.cancel()
+                await anyio.sleep(1)
+            pytest.fail("the cancellation did not leave the block")
+
+    assert outside.cancelled_caught
+    assert write.written == []
+    producer.send.assert_not_awaited()

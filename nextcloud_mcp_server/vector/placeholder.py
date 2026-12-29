@@ -150,7 +150,7 @@ async def write_placeholder_points(placeholders: Sequence[Placeholder]) -> None:
             )
         }
         await store.upsert_chunks(list(records.values()))
-        logger.debug("Wrote %d placeholders", len(placeholders))
+        logger.debug("Wrote %d placeholders", len(records))
     except Exception as e:
         logger.error("Failed to write %d placeholders: %s", len(placeholders), e)
         raise
