@@ -1181,10 +1181,13 @@ async def deck_get_board_overview(
     )
 
 
-# Size budget for deck_get_cards_by_due_date: the whole serialized text must
-# stay below this. Astrolabe cuts a tool result at 8,000 characters; the
-# 500-character margin covers clients that count characters differently.
-_DUE_RESULT_MAX_CHARS: Final = 7500
+# Size budget for deck_get_cards_by_due_date, in UTF-8 bytes: the whole
+# serialized text must stay below this. Astrolabe cuts a tool result at 8,000
+# (its MAX_TOOL_RESULT_CHARS, applied with strlen/substr, so bytes). The SDK
+# sends non-ASCII unescaped, so a character can take 2-4 bytes; counting bytes
+# also keeps the text under 7,500 characters. The 500-byte margin covers
+# clients that count differently.
+_DUE_RESULT_MAX_BYTES: Final = 7500
 _DUE_DEFAULT_LIMIT: Final = 25
 _DUE_MAX_LIMIT: Final = 50
 # Boards read at once. Each get_stacks costs Deck 1-3 comment queries per card
@@ -1229,14 +1232,16 @@ def _as_utc(value: datetime) -> datetime:
 
 
 def _serialized_length(result: CardsByDueDateResponse) -> int:
-    """Length of the tool's text content as the MCP SDK sends it.
+    """Length in UTF-8 bytes of the tool's text content as the MCP SDK sends it.
 
     The SDK's ``_convert_to_content`` dumps a returned model with
     ``pydantic_core.to_json(result, fallback=str)``: compact JSON from the
     model's own serializer, which is what ``model_dump_json()`` produces
-    (the unit tests check the two agree).
+    (the unit tests check the two agree). Non-ASCII characters are sent
+    unescaped, so the byte length, which Astrolabe's cut counts, can be
+    larger than the character length.
     """
-    return len(result.model_dump_json())
+    return len(result.model_dump_json().encode())
 
 
 def _due_note(omitted: int, total: int) -> str:
@@ -1260,7 +1265,7 @@ def _fit_due_rows(result: CardsByDueDateResponse, rows: list[DueCardRow]) -> Non
     kept = 0
     for count in range(1, len(rows) + 1):
         _set_due_rows(result, rows[:count])
-        if count > 1 and _serialized_length(result) > _DUE_RESULT_MAX_CHARS:
+        if count > 1 and _serialized_length(result) > _DUE_RESULT_MAX_BYTES:
             break
         kept = count
     _set_due_rows(result, rows[:kept])

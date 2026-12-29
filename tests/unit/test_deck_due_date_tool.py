@@ -302,6 +302,7 @@ async def test_long_titles_stay_under_the_size_budget(client, limit):
     text = _sdk_text(result)
     assert len(text) < 8000
     assert len(text) <= 7500
+    assert len(text.encode()) <= 7500
     assert len(result.model_dump_json()) == len(text)
     assert result.total == 200
     assert result.returned >= 10
@@ -313,6 +314,31 @@ async def test_long_titles_stay_under_the_size_budget(client, limit):
     assert all(c.url and c.url.startswith(BASE) for c in result.cards)
     assert len(result.cards[0].title) == 101
     assert len(result.cards[0].boardTitle) == len(result.cards[0].stackTitle) == 41
+
+
+@pytest.mark.parametrize("limit", [25, 50])
+@pytest.mark.parametrize("char", ["Ж", "漢", "🗓"])
+async def test_non_latin_titles_stay_under_the_byte_budget(client, limit, char):
+    # Non-ASCII is sent unescaped, and Astrolabe cuts by bytes: the budget
+    # must hold for the UTF-8 encoded text, not only its character count.
+    client.deck.get_boards.return_value = [_board(1, title=char * 300)]
+    cards = [
+        _card(i, NOW - timedelta(days=300 - i), title=f"{i:03d}" + char * 300)
+        for i in range(200)
+    ]
+    client.deck.get_stacks.return_value = [_stack(11, 1, cards, title=char * 300)]
+
+    result = await deck_get_cards_by_due_date(ctx=_ctx(), limit=limit)
+
+    text = _sdk_text(result)
+    assert len(text.encode()) <= 7500
+    assert char in text  # sent unescaped, so the byte count matters
+    assert result.total == 200
+    assert result.returned >= 1
+    assert result.returned == len(result.cards) <= limit
+    assert result.omitted == result.total - result.returned
+    assert result.note and str(result.omitted) in result.note
+    assert [c.id for c in result.cards] == list(range(result.returned))
 
 
 async def test_ordinary_titles_all_fit_at_the_default_limit(client):
