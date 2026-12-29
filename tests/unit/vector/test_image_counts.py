@@ -148,12 +148,10 @@ async def test_a_failed_placeholder_leaves_image_pending(monkeypatch, status, pe
             )
         ],
     )
-    settings = MagicMock()
-    settings.get_collection_name.return_value = "c"
-    monkeypatch.setattr(placeholder, "get_settings", lambda: settings)
-    monkeypatch.setattr(
-        placeholder, "get_qdrant_client", AsyncMock(return_value=client)
-    )
+    from nextcloud_mcp_server.vector.store import factory as store_factory
+    from nextcloud_mcp_server.vector.store.qdrant.store import QdrantVectorStore
+
+    monkeypatch.setattr(store_factory, "_override", QdrantVectorStore(client, "c"))
 
     await placeholder.update_placeholder_status("7", "file", "alice", status)
 

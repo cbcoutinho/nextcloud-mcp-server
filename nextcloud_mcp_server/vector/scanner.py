@@ -18,17 +18,6 @@ from nextcloud_client import NextcloudClient
 from nextcloud_client.log_safety import describe_file
 from nextcloud_client.models.deck import DeckCard
 from nextcloud_client.news import NewsItemType
-from qdrant_client import AsyncQdrantClient
-from qdrant_client.models import (
-    FieldCondition,
-    Filter,
-    IsEmptyCondition,
-    MatchAny,
-    MatchValue,
-    PayloadField,
-    PayloadSelectorExclude,
-    Record,
-)
 
 from nextcloud_mcp_server.capabilities import (
     allowed_doc_types,
@@ -58,12 +47,22 @@ from nextcloud_mcp_server.vector.placeholder import (
     query_document_metadata,
     write_placeholder_point,
 )
-from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
 from nextcloud_mcp_server.vector.queue.ports import TaskProducer
 from nextcloud_mcp_server.vector.scan_snapshot import (
-    EXCLUDED_PAYLOAD_FIELDS,
+    SNAPSHOT_PAYLOAD_FIELDS,
     IndexSnapshot,
 )
+from nextcloud_mcp_server.vector.store import (
+    AnyOf,
+    ChunkRecord,
+    Eq,
+    Filter,
+    IsEmpty,
+    VectorStore,
+    all_of,
+    any_of,
+)
+from nextcloud_mcp_server.vector.store.factory import get_vector_store
 
 if TYPE_CHECKING:
     from nextcloud_mcp_server.search.algorithms import NextcloudClientProtocol
@@ -74,6 +73,7 @@ from nextcloud_mcp_server.models.collectives import (
     page_record_path,
     page_tag_ids,
 )
+from nextcloud_mcp_server.vector import payload_buffer as _payload_buffer
 from nextcloud_mcp_server.vector.collective_content import (
     COLLECTIVE_ID_KEY,
     CollectivePagePolicyUnavailable,
@@ -81,12 +81,16 @@ from nextcloud_mcp_server.vector.collective_content import (
 )
 from nextcloud_mcp_server.vector.document_path_store import DocumentPathStore
 from nextcloud_mcp_server.vector.eviction import evict_document_for_all_readers
+from nextcloud_mcp_server.vector.payload_buffer import PayloadBuffer
 from nextcloud_mcp_server.vector.sharing_state import (
     ACL_PRINCIPALS_KEY,
     VERSION_CLAIMED,
     VERSION_NEEDS_INDEX,
+    activate_payload_buffer,
     claim_existing_index,
     claim_shared_version,
+    deactivate_payload_buffer,
+    flush_active_payload_buffer,
     reconcile_document_path,
     user_principal,
 )
@@ -125,19 +129,18 @@ _DELETION_TRACKING_PAGE_SIZE: int = 1024
 
 
 async def _iter_all_points(
-    qdrant_client: AsyncQdrantClient,
+    store: VectorStore,
     *,
-    collection_name: str,
     scroll_filter: Filter,
-    payload_fields: list[str] | PayloadSelectorExclude,
+    payload_fields: list[str],
     page_size: int = _DELETION_TRACKING_PAGE_SIZE,
-) -> AsyncIterator[Record]:
+) -> AsyncIterator[ChunkRecord]:
     """Yield every point matching the filter, paginating until exhausted.
 
     Replaces the prior single-page ``limit=10_000`` calls that silently
     dropped points beyond the first page. Pagination follows Qdrant's
-    documented contract: ``scroll`` returns ``(points, next_page_offset)``
-    and ``next_page_offset`` is ``None`` once the cursor reaches the end.
+    store contract: ``list_chunks`` returns a page whose ``next_cursor`` is
+    ``None`` once the cursor reaches the end.
     Errors propagate to the caller — the scanner's outer ``try`` already
     handles them by skipping the deletion-tracking pass for this scan
     (worse: extra-scan latency; never: bad data).
@@ -156,19 +159,19 @@ async def _iter_all_points(
     metadata, only for tagged files, and only in local mode, which
     qdrant-client warns against past ~20k points.
     """
-    offset = None
+    cursor = None
     while True:
-        points, offset = await qdrant_client.scroll(
-            collection_name=collection_name,
-            scroll_filter=scroll_filter,
-            with_payload=payload_fields,
+        page = await store.list_chunks(
+            scroll_filter,
+            cursor,
+            page_size,
             with_vectors=False,
-            limit=page_size,
-            offset=offset,
+            fields=payload_fields,
         )
-        for point in points:
+        for point in page.chunks:
             yield point
-        if offset is None:
+        cursor = page.next_cursor
+        if cursor is None:
             break
 
 
@@ -190,17 +193,12 @@ async def _local_mode_file_snapshot(
     if not settings.qdrant_location or not file_ids:
         return None
     try:
-        qdrant_client = await get_qdrant_client()
+        store = await get_vector_store()
         return await IndexSnapshot.collect(
             _iter_all_points(
-                qdrant_client,
-                collection_name=settings.get_collection_name(),
-                scroll_filter=Filter(
-                    must=[
-                        FieldCondition(key="doc_type", match=MatchValue(value="file"))
-                    ]
-                ),
-                payload_fields=PayloadSelectorExclude(exclude=EXCLUDED_PAYLOAD_FIELDS),
+                store,
+                scroll_filter=Eq("doc_type", "file"),
+                payload_fields=list(SNAPSHOT_PAYLOAD_FIELDS),
             ),
             "file",
             file_ids,
@@ -214,9 +212,8 @@ async def _local_mode_file_snapshot(
 
 
 async def _scroll_doc_ids(
-    qdrant_client: AsyncQdrantClient,
+    store: VectorStore,
     *,
-    collection_name: str,
     scroll_filter: Filter,
 ) -> set[str]:
     """Collect the ``doc_id`` payload of every matching point into a set.
@@ -226,8 +223,7 @@ async def _scroll_doc_ids(
     """
     doc_ids: set[str] = set()
     async for point in _iter_all_points(
-        qdrant_client,
-        collection_name=collection_name,
+        store,
         scroll_filter=scroll_filter,
         payload_fields=["doc_id"],
     ):
@@ -546,22 +542,14 @@ def _indexed_files_scroll_filter(user_id: str, doc_type: str = "file") -> Filter
     original-indexer loop for modern points (which always carry the set). This
     mirrors ``release_document_for_user``'s own legacy ``user_id`` fallback.
     """
-    return Filter(
-        must=[FieldCondition(key="doc_type", match=MatchValue(value=doc_type))],
-        should=[
+    return all_of(
+        Eq("doc_type", doc_type),
+        any_of(
             # Modern points: I am an observed reader of this shared document.
-            FieldCondition(
-                key=ACL_PRINCIPALS_KEY,
-                match=MatchAny(any=[user_principal(user_id)]),
-            ),
+            AnyOf(ACL_PRINCIPALS_KEY, (user_principal(user_id),)),
             # Legacy points (no acl_principals): fall back to the indexer stamp.
-            Filter(
-                must=[
-                    FieldCondition(key="user_id", match=MatchValue(value=user_id)),
-                    IsEmptyCondition(is_empty=PayloadField(key=ACL_PRINCIPALS_KEY)),
-                ]
-            ),
-        ],
+            all_of(Eq("user_id", user_id), IsEmpty(ACL_PRINCIPALS_KEY)),
+        ),
     )
 
 
@@ -683,7 +671,7 @@ async def get_last_indexed_timestamp(user_id: str) -> int | None:
     # vector-sync follow-up tracker (referenced by the canonical TODO at
     # ``api/visualization.py``).
     try:
-        qdrant_client = await get_qdrant_client()
+        store = await get_vector_store()
 
         # Scroll across every indexed note for this user — paginated so users
         # with > 10 k indexed notes still produce a correct max (the prior
@@ -692,14 +680,8 @@ async def get_last_indexed_timestamp(user_id: str) -> int | None:
         max_timestamp = 0
         timestamps_sample: list[int] = []
         async for point in _iter_all_points(
-            qdrant_client,
-            collection_name=get_settings().get_collection_name(),
-            scroll_filter=Filter(
-                must=[
-                    FieldCondition(key="user_id", match=MatchValue(value=user_id)),
-                    FieldCondition(key="doc_type", match=MatchValue(value="note")),
-                ]
-            ),
+            store,
+            scroll_filter=all_of(Eq("user_id", user_id), Eq("doc_type", "note")),
             payload_fields=["indexed_at"],
         ):
             num_points += 1
@@ -942,8 +924,7 @@ async def _backstop_delete_doc_type(
     user_id: str,
     send_stream: TaskProducer,
     doc_type: str,
-    qdrant_client: AsyncQdrantClient,
-    collection: str,
+    store: VectorStore,
     scan_id: int,
 ) -> int:
     """Enqueue delete tasks for every indexed point of one disabled doc_type.
@@ -951,14 +932,8 @@ async def _backstop_delete_doc_type(
     Returns the number of delete tasks enqueued.
     """
     doc_ids = await _scroll_doc_ids(
-        qdrant_client,
-        collection_name=collection,
-        scroll_filter=Filter(
-            must=[
-                FieldCondition(key="user_id", match=MatchValue(value=user_id)),
-                FieldCondition(key="doc_type", match=MatchValue(value=doc_type)),
-            ]
-        ),
+        store,
+        scroll_filter=all_of(Eq("user_id", user_id), Eq("doc_type", doc_type)),
     )
     if doc_ids:
         logger.info(
@@ -1011,12 +986,11 @@ async def _enqueue_deletes_for_disabled_types(
     if not disabled:
         return 0
 
-    qdrant_client = await get_qdrant_client()
-    collection = get_settings().get_collection_name()
+    store = await get_vector_store()
     queued = 0
     for doc_type in disabled:
         queued += await _backstop_delete_doc_type(
-            user_id, send_stream, doc_type, qdrant_client, collection, scan_id
+            user_id, send_stream, doc_type, store, scan_id
         )
         # Mark backstopped (even when nothing was found) so subsequent scans
         # don't re-scroll/re-enqueue for this disable episode.
@@ -1081,7 +1055,66 @@ async def _filter_by_file_access(
     return kept
 
 
+class _FlushBeforeDeletes:
+    """A task sink that flushes the scan's payload buffer before a delete.
+
+    Buffered claims and path changes must reach the store before a delete
+    task can release or remove the same documents (Deck #2697), so every
+    ``operation="delete"`` task is preceded by a flush. Index tasks pass
+    straight through.
+    """
+
+    def __init__(self, inner: TaskProducer, buffer: PayloadBuffer):
+        self._inner = inner
+        self._buffer = buffer
+
+    async def send(self, task: DocumentTask, /) -> None:
+        if task.operation == "delete":
+            await self._buffer.flush()
+        await self._inner.send(task)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
 async def scan_user_documents(
+    user_id: str,
+    send_stream: TaskProducer,
+    nc_client: NextcloudClient,
+    initial_sync: bool = False,
+):
+    """Scan a single user's documents; see ``_scan_user_documents``.
+
+    Path reconciles, folder ancestors and claims of the scan are buffered in
+    one :class:`PayloadBuffer` and written in batches (Deck #2697): at the
+    end of each per-type scan or discovered page, at the buffer's cap, before
+    any delete, and at the end of the scan. The last flush also runs when
+    the scan raises; when it is cancelled, it runs shielded with the deadline
+    ``payload_buffer.CANCEL_FLUSH_DEADLINE_S``. The exception or
+    cancellation then propagates.
+    """
+    buffer = PayloadBuffer()
+    token = activate_payload_buffer(buffer)
+    try:
+        await _scan_user_documents(
+            user_id,
+            cast(TaskProducer, _FlushBeforeDeletes(send_stream, buffer)),
+            nc_client,
+            initial_sync,
+        )
+    except anyio.get_cancelled_exc_class():
+        await buffer.flush_on_cancel(_payload_buffer.CANCEL_FLUSH_DEADLINE_S)
+        raise
+    except BaseException:
+        await buffer.flush()
+        raise
+    else:
+        await buffer.flush()
+    finally:
+        deactivate_payload_buffer(token)
+
+
+async def _scan_user_documents(
     user_id: str,
     send_stream: TaskProducer,
     nc_client: NextcloudClient,
@@ -1129,9 +1162,9 @@ async def scan_user_documents(
         # Hoisted to function scope so the file-scroll block below doesn't
         # depend on a name bound inside the notes-scroll block; future
         # refactors that add an early return between the two blocks would
-        # otherwise hit an UnboundLocalError. get_qdrant_client is a
+        # otherwise hit an UnboundLocalError. get_vector_store is a
         # singleton call, so the cost is identical.
-        qdrant_client = await get_qdrant_client() if not initial_sync else None
+        store = await get_vector_store() if not initial_sync else None
         indexed_doc_ids = set()
         if not initial_sync:
             # ``assert ... is not None`` would also narrow but raises an
@@ -1139,10 +1172,9 @@ async def scan_user_documents(
             # is the conventional zero-cost narrower for branches the type
             # checker can't infer from the surrounding ``if not
             # initial_sync`` (the ternary above ties the two together).
-            qdrant_client = cast(AsyncQdrantClient, qdrant_client)
+            store = cast(VectorStore, store)
             indexed_doc_ids = await _scroll_doc_ids(
-                qdrant_client,
-                collection_name=get_settings().get_collection_name(),
+                store,
                 # Keyed on acl_principals, not user_id: a note in a shared
                 # folder has one user-agnostic point set (see
                 # _indexed_files_scroll_filter).
@@ -1178,6 +1210,7 @@ async def scan_user_documents(
         # they'd linger if Astrolabe's eager purge failed. Enqueue deletes for
         # any indexed points of a now-disallowed type. Gated on a concrete
         # allow-set, so a fail-open None never triggers deletion.
+        await flush_active_payload_buffer()
         queued += await _enqueue_deletes_for_disabled_types(
             user_id, send_stream, allowed, scan_id
         )
@@ -1205,6 +1238,7 @@ async def scan_user_documents(
                     logger.warning("Failed to scan notes: %s", e)
             except Exception as e:
                 logger.warning("Failed to scan notes: %s", e)
+            await flush_active_payload_buffer()
         else:
             await _log_scan_skip(
                 app_id="notes",
@@ -1229,7 +1263,7 @@ async def scan_user_documents(
         # reader who lost access releases its own principal on the next scan.
         indexed_by_mode: dict[str, set[str]] = {}
         if not initial_sync:
-            assert qdrant_client is not None  # narrow for the type checker
+            assert store is not None  # narrow for the type checker
             # Bucket indexed file points by index mode so the deletion fail-safe
             # can reason per mode (a flaky read can zero one tag but not the
             # other). Points written before INDEX_MODE existed carry no key and
@@ -1240,8 +1274,7 @@ async def scan_user_documents(
             # scanner (every indexed chunk of every readable file, not one point
             # per document), so it is the one that must never be materialised.
             async for point in _iter_all_points(
-                qdrant_client,
-                collection_name=settings.get_collection_name(),
+                store,
                 scroll_filter=_indexed_files_scroll_filter(user_id),
                 payload_fields=["doc_id", payload_keys.INDEX_MODE],
             ):
@@ -1617,6 +1650,9 @@ async def scan_user_documents(
 
             logger.info("[SCAN-%s] Found %s tagged files", scan_id, file_count)
             record_vector_sync_scan(file_count)
+            # End of the discovered files: write their buffered claims and
+            # path changes before the deletion phase below.
+            await flush_active_payload_buffer()
 
             # Check for deleted files (not initial sync). Fail-safe: an empty
             # tag-discovery read (a flaky Nextcloud systemtag REPORT returning an
@@ -1681,6 +1717,7 @@ async def scan_user_documents(
 
         except Exception as e:
             logger.warning("Failed to scan tagged files: %s", e)
+        await flush_active_payload_buffer()
 
         queued += file_queued
 
@@ -1698,6 +1735,7 @@ async def scan_user_documents(
                 queued += news_queued
             except Exception as e:
                 logger.warning("Failed to scan news items: %s", e)
+            await flush_active_payload_buffer()
         else:
             await _log_scan_skip(
                 app_id="news",
@@ -1723,6 +1761,7 @@ async def scan_user_documents(
                 queued += deck_queued
             except Exception as e:
                 logger.warning("Failed to scan deck cards: %s", e)
+            await flush_active_payload_buffer()
         else:
             await _log_scan_skip(
                 app_id="deck",
@@ -1752,6 +1791,7 @@ async def scan_user_documents(
                     e,
                     exc_info=True,
                 )
+            await flush_active_payload_buffer()
         else:
             await _log_scan_skip(
                 app_id="collectives",
@@ -1777,6 +1817,7 @@ async def scan_user_documents(
                 queued += mail_queued
             except Exception as e:
                 logger.warning("Failed to scan mail messages: %s", e)
+            await flush_active_payload_buffer()
         else:
             await _log_scan_skip(
                 app_id="mail",
@@ -1990,16 +2031,10 @@ async def scan_news_items(
     # Get indexed news item IDs from Qdrant (for deletion tracking)
     indexed_item_ids: set[str] = set()
     if not initial_sync:
-        qdrant_client = await get_qdrant_client()
+        store = await get_vector_store()
         indexed_item_ids = await _scroll_doc_ids(
-            qdrant_client,
-            collection_name=settings.get_collection_name(),
-            scroll_filter=Filter(
-                must=[
-                    FieldCondition(key="user_id", match=MatchValue(value=user_id)),
-                    FieldCondition(key="doc_type", match=MatchValue(value="news_item")),
-                ]
-            ),
+            store,
+            scroll_filter=all_of(Eq("user_id", user_id), Eq("doc_type", "news_item")),
         )
         logger.debug("Found %s indexed news items in Qdrant", len(indexed_item_ids))
 
@@ -2188,10 +2223,9 @@ async def scan_collective_pages(
 
     indexed_page_ids: set[str] = set()
     if not initial_sync:
-        qdrant_client = await get_qdrant_client()
+        store = await get_vector_store()
         indexed_page_ids = await _scroll_doc_ids(
-            qdrant_client,
-            collection_name=settings.get_collection_name(),
+            store,
             # Keyed on acl_principals, like Deck cards: a page has one
             # user-agnostic point set shared by every member who can read it.
             scroll_filter=_indexed_files_scroll_filter(user_id, "collective_page"),
@@ -2255,6 +2289,7 @@ async def scan_collective_pages(
                     # fails, the deletion reconcile is the backstop.
                     denied += 1
                     if initial_sync or doc_id in indexed_page_ids:
+                        await flush_active_payload_buffer()
                         try:
                             await evict_document_for_all_readers(
                                 doc_id, "collective_page"
@@ -2428,17 +2463,11 @@ async def scan_mail_messages(
     # Get indexed mail message IDs from Qdrant (for deletion tracking)
     indexed_message_ids: set[str] = set()
     if not initial_sync:
-        qdrant_client = await get_qdrant_client()
+        store = await get_vector_store()
         indexed_message_ids = await _scroll_doc_ids(
-            qdrant_client,
-            collection_name=settings.get_collection_name(),
-            scroll_filter=Filter(
-                must=[
-                    FieldCondition(key="user_id", match=MatchValue(value=user_id)),
-                    FieldCondition(
-                        key="doc_type", match=MatchValue(value="mail_message")
-                    ),
-                ]
+            store,
+            scroll_filter=all_of(
+                Eq("user_id", user_id), Eq("doc_type", "mail_message")
             ),
         )
         logger.debug(
@@ -2739,10 +2768,9 @@ async def scan_deck_cards(
     # Get indexed deck card IDs from Qdrant (for deletion tracking)
     indexed_card_ids: set[str] = set()
     if not initial_sync:
-        qdrant_client = await get_qdrant_client()
+        store = await get_vector_store()
         indexed_card_ids = await _scroll_doc_ids(
-            qdrant_client,
-            collection_name=settings.get_collection_name(),
+            store,
             # Keyed on acl_principals, not user_id: a card on a shared board has
             # one user-agnostic point set, so a reader who never embedded it
             # must still release its access when the card leaves its view.

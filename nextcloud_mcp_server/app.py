@@ -2303,14 +2303,14 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
         from nextcloud_mcp_server.vector.placeholder import (  # noqa: PLC0415
             sweep_orphan_placeholders,
         )
-        from nextcloud_mcp_server.vector.qdrant_client import (  # noqa: PLC0415
-            get_qdrant_client,
+        from nextcloud_mcp_server.vector.store.factory import (  # noqa: PLC0415
+            get_vector_store,
         )
 
         try:
-            qdrant_client = await get_qdrant_client()
+            store = await get_vector_store()
             collection = settings.get_collection_name()
-            swept, kept = await sweep_orphan_placeholders(qdrant_client, collection)
+            swept, kept = await sweep_orphan_placeholders(store)
             logger.info(
                 "vector_sync.orphan_sweep",
                 extra={

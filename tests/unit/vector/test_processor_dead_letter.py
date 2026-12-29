@@ -411,7 +411,7 @@ async def test_delete_clears_dead_letter_marker(mocker):
     """Deleting a file must also drop its dead-letter marker, else a
     dead-lettered-then-deleted file leaves an orphan accumulating in Qdrant
     (release_document_for_user's filter misses the user-agnostic marker)."""
-    mocker.patch.object(processor, "get_qdrant_client", AsyncMock())
+    mocker.patch.object(processor, "get_vector_store", AsyncMock())
     mocker.patch.object(processor, "release_document_for_user", AsyncMock())
     clear = mocker.patch.object(processor, "clear_dead_letter", AsyncMock())
 
@@ -536,7 +536,7 @@ class TestIndexFailureIsBounded:
         mocker.patch.object(
             processor, "get_settings", lambda: _settings(ocr_enabled=False)
         )
-        mocker.patch.object(processor, "get_qdrant_client", AsyncMock())
+        mocker.patch.object(processor, "get_vector_store", AsyncMock())
         mocker.patch.object(
             processor, "allowed_doc_types", AsyncMock(return_value=None)
         )

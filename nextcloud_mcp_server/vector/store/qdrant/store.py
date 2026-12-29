@@ -282,6 +282,15 @@ class QdrantVectorStore:
             wait=True,
         )
 
+    async def delete_chunks(self, ids: Sequence[ChunkId]) -> None:
+        if not ids:
+            return
+        await self.client.delete(
+            collection_name=self.collection,
+            points_selector=models.PointIdsList(points=list(ids)),
+            wait=True,
+        )
+
     async def update_payloads(self, updates: Sequence[PayloadUpdate]) -> None:
         if not updates:
             return
@@ -491,7 +500,10 @@ class QdrantVectorStore:
         }
 
     async def set_collection_metadata(self, metadata: dict[str, Any]) -> None:
-        if self.dense_dimension is None:
+        # The marker's dense slot is sized from the store's dimension, or from
+        # ``metadata["dimension"]`` for a store built without one.
+        dimension = self.dense_dimension or metadata.get("dimension")
+        if not dimension:
             raise ValueError("set_collection_metadata needs the dense dimension")
         await self.client.upsert(
             collection_name=self.collection,
@@ -500,7 +512,7 @@ class QdrantVectorStore:
                     id=SENTINEL_POINT_ID,
                     vector={
                         # Cosine is undefined for the zero vector.
-                        DENSE: [1e-9] + [0.0] * (self.dense_dimension - 1),
+                        DENSE: [1e-9] + [0.0] * (int(dimension) - 1),
                         SPARSE: models.SparseVector(indices=[], values=[]),
                     },
                     payload={

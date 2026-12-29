@@ -18,7 +18,7 @@ from qdrant_client import AsyncQdrantClient, models
 
 from nextcloud_mcp_server.search.access_filter import build_base_filter_conditions
 from nextcloud_mcp_server.vector import payload_keys
-from nextcloud_mcp_server.vector.placeholder import exclude_image_points
+from nextcloud_mcp_server.vector.metrics_publisher import exclude_image_points
 
 pytestmark = pytest.mark.unit
 
@@ -72,24 +72,21 @@ ALLOWED = {
     "vector/placeholder.py::query_document_metadata._first": (
         "'is it indexed?' must see a document whose only point is its image"
     ),
+    "vector/payload_buffer.py::_reread": (
+        "reads a document's readers; an image-only file has only its image point"
+    ),
     "vector/placeholder.py::sweep_orphan_placeholders": "placeholders only",
     "vector/purge.py::purge_doc_types": "document-scoped purge",
     "vector/qdrant_client.py::_backfill_doc_id_to_string": "migration of every point",
     "vector/scanner.py::_iter_all_points": (
         "the scanner must see a document whose only point is its image"
     ),
-    "vector/sharing_state.py::find_indexed_content": (
-        "freshness check; the image point carries the full document payload"
-    ),
-    "vector/sharing_state.py::existing_principals": "document-scoped ACL state",
-    "vector/sharing_state.py::_shared_document_state": (
-        "Deck cards and notes have no image points; document-scoped state"
+    "vector/sharing_state.py::_first_payload": (
+        "one point of one document (freshness check, ACL state, release); the "
+        "image point carries the full document payload and its ACL"
     ),
     "vector/sharing_state.py::_text_unchanged": (
         "Deck cards and notes have no image points; reads their text chunks"
-    ),
-    "vector/sharing_state.py::release_document_for_user": (
-        "ACL release must update the image point too"
     ),
     # ADR-047: the store is store-neutral and runs the caller's filter as
     # given; text callers build it with build_base_filter_conditions, and

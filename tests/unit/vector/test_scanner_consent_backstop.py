@@ -17,6 +17,7 @@ import pytest
 from nextcloud_mcp_server.vector import scanner as scanner_module
 from nextcloud_mcp_server.vector.queue.ports import TaskProducer
 from nextcloud_mcp_server.vector.scanner import _enqueue_deletes_for_disabled_types
+from nextcloud_mcp_server.vector.store import ChunkPage
 
 pytestmark = pytest.mark.unit
 
@@ -35,22 +36,20 @@ def _producer(send: AsyncMock) -> TaskProducer:
 
 
 def _patch_qdrant(monkeypatch, points_by_type: dict[str, list[str]]):
-    client = AsyncMock()
+    store = AsyncMock()
 
-    def fake_scroll(
-        *, collection_name, scroll_filter, with_payload, with_vectors, limit, offset
-    ):
-        # must=[user_id, doc_type] — doc_type is the second condition.
-        doc_type = scroll_filter.must[1].match.value
+    def fake_list_chunks(filter, cursor, limit, *, with_vectors, fields):
+        # all_of(user_id, doc_type) — doc_type is the second condition.
+        doc_type = filter.children[1].value
         points = [
             SimpleNamespace(payload={"doc_id": doc_id})
             for doc_id in points_by_type.get(doc_type, [])
         ]
-        return (points, None)
+        return ChunkPage(chunks=points, next_cursor=None)
 
-    client.scroll.side_effect = fake_scroll
+    store.list_chunks.side_effect = fake_list_chunks
     monkeypatch.setattr(
-        scanner_module, "get_qdrant_client", AsyncMock(return_value=client)
+        scanner_module, "get_vector_store", AsyncMock(return_value=store)
     )
     monkeypatch.setattr(
         scanner_module,

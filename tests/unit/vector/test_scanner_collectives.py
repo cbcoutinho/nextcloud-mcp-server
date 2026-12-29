@@ -15,12 +15,13 @@ from unittest.mock import AsyncMock
 import pytest
 
 from nextcloud_mcp_server.server import tag_exclusion
-from nextcloud_mcp_server.vector import eviction as eviction_mod
 from nextcloud_mcp_server.vector import scanner as scanner_mod
 from nextcloud_mcp_server.vector.scanner import (
     AllowlistUnavailable,
     scan_collective_pages,
 )
+from nextcloud_mcp_server.vector.store import factory
+from nextcloud_mcp_server.vector.store.qdrant import QdrantVectorStore
 from tests.unit.vector.test_shared_text_dedup import (  # noqa: F401 (fixture)
     ALICE,
     BOB,
@@ -133,9 +134,10 @@ def pages(env: _Env) -> _PageEnv:  # noqa: F811
 def tag_policy(pages: _PageEnv, monkeypatch):
     """Set EXCLUDED_TAGS / ALLOWED_TAGS; eviction writes to the harness."""
     monkeypatch.setattr(
-        eviction_mod, "get_qdrant_client", AsyncMock(return_value=pages.client)
+        factory,
+        "_override",
+        QdrantVectorStore(pages.client, pages.settings.get_collection_name()),
     )
-    monkeypatch.setattr(eviction_mod, "get_settings", lambda: pages.settings)
 
     def _set(*, excluded: str = "", allowed: str = "") -> None:
         monkeypatch.setattr(
@@ -486,3 +488,34 @@ def test_consent_skip_tracking_is_bounded(monkeypatch: pytest.MonkeyPatch) -> No
 
     assert len(scanner_mod._consent_skip_logged) <= 4
     assert ("user9", "collective_page") in scanner_mod._consent_skip_logged
+
+
+async def test_buffer_is_flushed_before_a_direct_eviction(
+    pages: _PageEnv, tag_policy, monkeypatch
+) -> None:
+    """Deck #2697 AC-17: buffered changes reach the store before the scan
+    evicts a denied page."""
+    from nextcloud_mcp_server.vector import sharing_state
+    from nextcloud_mcp_server.vector.payload_buffer import PayloadBuffer
+
+    await pages.round(ALICE, BOB)
+    tag_policy(excluded=EXCLUDED_TAG)
+    pages.tagged = {EXCLUDED_TAG: [PAGE_FOLDER]}
+    buffer = PayloadBuffer()
+    buffer.add_reader("777", "file", "user:invented")  # pending at eviction
+    pending_at_evict: list[int] = []
+    real_evict = scanner_mod.evict_document_for_all_readers
+
+    async def _evict(doc_id: str, doc_type: str) -> None:
+        pending_at_evict.append(len(buffer))
+        await real_evict(doc_id, doc_type)
+
+    monkeypatch.setattr(scanner_mod, "evict_document_for_all_readers", _evict)
+    token = sharing_state.activate_payload_buffer(buffer)
+    try:
+        await pages.scan(ALICE)
+    finally:
+        sharing_state.deactivate_payload_buffer(token)
+
+    assert pending_at_evict == [0]
+    assert not await pages.visible_to(BOB)

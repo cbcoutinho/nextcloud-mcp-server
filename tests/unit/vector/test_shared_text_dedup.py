@@ -28,7 +28,11 @@ from nextcloud_mcp_server.vector import placeholder as placeholder_mod
 from nextcloud_mcp_server.vector import scanner as scanner_mod
 from nextcloud_mcp_server.vector import sharing_state as ss
 from nextcloud_mcp_server.vector.scanner import DocumentTask, scan_deck_cards
-from nextcloud_mcp_server.vector.store.qdrant import to_qdrant_condition
+from nextcloud_mcp_server.vector.store import factory as store_factory
+from nextcloud_mcp_server.vector.store.qdrant import (
+    QdrantVectorStore,
+    to_qdrant_condition,
+)
 from nextcloud_mcp_server.vector.text_content import (
     content_hash,
     deck_card_location,
@@ -242,10 +246,11 @@ async def env(monkeypatch) -> _Env:
         sparse_vectors_config={"sparse": models.SparseVectorParams()},
     )
     settings = _Settings()
-    get_client = AsyncMock(return_value=client)
-    for mod in (ss, scanner_mod, placeholder_mod):
-        monkeypatch.setattr(mod, "get_qdrant_client", get_client)
+    for mod in (ss, scanner_mod):
         monkeypatch.setattr(mod, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        store_factory, "_override", QdrantVectorStore(client, _COLLECTION)
+    )
     monkeypatch.setattr(
         placeholder_mod,
         "get_provider",
@@ -664,7 +669,7 @@ async def test_note_in_shared_folder_is_queued_once(env: _Env) -> None:
 
 async def test_lookup_failure_falls_back_to_indexing(monkeypatch) -> None:
     monkeypatch.setattr(
-        ss, "get_qdrant_client", AsyncMock(side_effect=RuntimeError("down"))
+        ss, "get_vector_store", AsyncMock(side_effect=RuntimeError("down"))
     )
     outcome = await ss.claim_shared_version(
         CARD_ID, "deck_card", ALICE, 1, stale_after=60

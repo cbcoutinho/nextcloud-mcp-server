@@ -343,7 +343,7 @@ class TestProcessDocumentMetricCounting:
 
         with (
             patch.object(
-                proc, "get_qdrant_client", new=AsyncMock(return_value=MagicMock())
+                proc, "get_vector_store", new=AsyncMock(return_value=MagicMock())
             ),
             patch.object(
                 proc, "_index_document", new=AsyncMock(side_effect=RuntimeError("boom"))
@@ -379,7 +379,7 @@ class TestProcessDocumentMetricCounting:
         # Deletion now delegates to release_document_for_user (release-one-user
         # semantics); stub it so the test exercises only the metric accounting.
         with (
-            patch.object(proc, "get_qdrant_client", new=AsyncMock(return_value=qmock)),
+            patch.object(proc, "get_vector_store", new=AsyncMock(return_value=qmock)),
             patch.object(proc, "release_document_for_user", new=AsyncMock()),
         ):
             await proc.process_document(task, MagicMock())
@@ -410,7 +410,7 @@ class TestProcessDocumentMetricCounting:
         # A failed release still counts as a processed (error) delete and must
         # not touch the indexed counter.
         with (
-            patch.object(proc, "get_qdrant_client", new=AsyncMock(return_value=qmock)),
+            patch.object(proc, "get_vector_store", new=AsyncMock(return_value=qmock)),
             patch.object(
                 proc,
                 "release_document_for_user",

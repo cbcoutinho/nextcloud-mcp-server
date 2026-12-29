@@ -12,14 +12,6 @@ import anyio
 import httpx2
 from anyio.abc import TaskStatus
 from anyio.streams.memory import MemoryObjectReceiveStream
-from qdrant_client.models import (
-    FieldCondition,
-    Filter,
-    MatchValue,
-    PointIdsList,
-    PointStruct,
-    Range,
-)
 
 if TYPE_CHECKING:
     # Type-only: the document stack is heavy (pymupdf/_isolation) and must stay
@@ -101,11 +93,6 @@ from nextcloud_mcp_server.vector.placeholder import (
     delete_placeholder_point,
     update_placeholder_status,
 )
-from nextcloud_mcp_server.vector.qdrant_client import (
-    IMAGE_VECTOR_NAME,
-    get_qdrant_client,
-    image_vector_ready,
-)
 from nextcloud_mcp_server.vector.scanner import (
     AllowlistUnavailable,
     DocumentTask,
@@ -122,6 +109,18 @@ from nextcloud_mcp_server.vector.sharing_state import (
     release_document_for_user,
 )
 from nextcloud_mcp_server.vector.spool import download_ceiling, spooled_document
+from nextcloud_mcp_server.vector.store.factory import (
+    get_vector_store,
+    image_vector_ready,
+)
+from nextcloud_mcp_server.vector.store.protocol import VectorStore
+from nextcloud_mcp_server.vector.store.types import (
+    ChunkRecord,
+    Eq,
+    Range,
+    SparseVector,
+    all_of,
+)
 from nextcloud_mcp_server.vector.text_content import (
     content_hash,
     deck_card_location,
@@ -396,9 +395,8 @@ def resolve_page_end(chunk: ChunkWithPosition) -> int | None:
 
 
 async def prune_stale_chunks(
-    qdrant_client: Any,
+    store: VectorStore,
     *,
-    collection_name: str,
     doc_id: str,
     doc_type: str,
     kept_chunks: int,
@@ -454,15 +452,12 @@ async def prune_stale_chunks(
     if kept_chunks <= 0:
         return
     try:
-        await qdrant_client.delete(
-            collection_name=collection_name,
-            points_selector=Filter(
-                must=[
-                    FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
-                    FieldCondition(key="doc_type", match=MatchValue(value=doc_type)),
-                    FieldCondition(key="chunk_index", range=Range(gte=kept_chunks)),
-                ]
-            ),
+        await store.delete_where(
+            all_of(
+                Eq("doc_id", doc_id),
+                Eq("doc_type", doc_type),
+                Range("chunk_index", gte=kept_chunks),
+            )
         )
         record_qdrant_operation("delete", "success")
     except Exception as e:  # noqa: BLE001 — never fail a successful index
@@ -620,7 +615,7 @@ def ingested_byte_size(source_size: int | None, content: str) -> int:
 
 
 async def _drop_stale_image_point(
-    qdrant_client: Any, doc_task: Any, content_type: str | None
+    store: VectorStore, doc_task: Any, content_type: str | None
 ) -> None:
     """Delete an image file's old image point when this run wrote none.
 
@@ -636,13 +631,7 @@ async def _drop_stale_image_point(
     ):
         return
     try:
-        await qdrant_client.delete(
-            collection_name=get_settings().get_collection_name(),
-            points_selector=PointIdsList(
-                points=[payload_keys.image_point_id(doc_task.doc_id)]
-            ),
-            wait=True,
-        )
+        await store.delete_chunks([payload_keys.image_point_id(doc_task.doc_id)])
     except Exception:  # noqa: BLE001
         # Best-effort: raising would retry the whole document and pay for its
         # embeddings again, or be suppressed by a dead-letter marker already
@@ -653,6 +642,23 @@ async def _drop_stale_image_point(
             doc_task.doc_id,
             exc_info=True,
         )
+
+
+def _chunk_record(
+    point_id: Any, point_vector: dict[str, Any], payload: dict[str, Any]
+) -> ChunkRecord:
+    """A text chunk as a store record, from :func:`build_point_vector`'s dict.
+
+    The sparse slot holds the BM25 provider's ``{"indices", "values"}`` dict.
+    """
+    sparse = point_vector["sparse"]
+    dense = point_vector.get("dense")
+    return ChunkRecord(
+        id=point_id,
+        payload=payload,
+        dense=tuple(dense) if dense is not None else None,
+        sparse=SparseVector(tuple(sparse["indices"]), tuple(sparse["values"])),
+    )
 
 
 def build_point_vector(
@@ -1094,7 +1100,7 @@ async def process_document(
     ):
         failure_logged = False
         try:
-            qdrant_client = await get_qdrant_client()
+            store = await get_vector_store()
 
             # Webhook reconcile: a SystemTag MapperEvent or a file node event
             # enqueues a file task carrying only a fileid (file_path is None —
@@ -1208,7 +1214,7 @@ async def process_document(
             for attempt in range(max_retries):
                 try:
                     indexed = await _index_document(
-                        doc_task, nc_client, qdrant_client, tier=tier
+                        doc_task, nc_client, store, tier=tier
                     )
 
                     # A permanent parse failure returns False: it was already
@@ -1370,7 +1376,7 @@ async def process_document(
             if isinstance(e, control_flow_excs):
                 raise
             if not failure_logged:
-                # A delete or setup failure (get_qdrant_client, the consent
+                # A delete or setup failure (get_vector_store, the consent
                 # gate, ...) that the retry loop did not log: one line for it
                 # too, still inside the span.
                 error_class = _error_class(e)
@@ -1390,7 +1396,7 @@ async def process_document(
                     },
                 )
             # Single processing-error call site: catches exhausted-retry
-            # re-raises, delete failures, and setup errors (get_qdrant_client /
+            # re-raises, delete failures, and setup errors (get_vector_store /
             # get_settings) — each counted exactly once. A failed delete is not
             # an indexing event either, so doc_type is omitted for deletes to
             # keep them out of astrolabe_documents_indexed_total.
@@ -1405,7 +1411,7 @@ async def process_document(
 async def _index_document(
     doc_task: DocumentTask,
     nc_client: NextcloudClient,
-    qdrant_client,
+    store: VectorStore,
     *,
     tier: str | None = None,
 ) -> bool | None:
@@ -1419,7 +1425,7 @@ async def _index_document(
     """
     async with AsyncExitStack() as stack:
         return await _index_document_inner(
-            doc_task, nc_client, qdrant_client, tier=tier, exit_stack=stack
+            doc_task, nc_client, store, tier=tier, exit_stack=stack
         )
     return None  # pragma: no cover - AsyncExitStack never swallows here
 
@@ -1427,7 +1433,7 @@ async def _index_document(
 async def _index_document_inner(
     doc_task: DocumentTask,
     nc_client: NextcloudClient,
-    qdrant_client,
+    store: VectorStore,
     *,
     tier: str | None,
     exit_stack: AsyncExitStack,
@@ -1446,7 +1452,7 @@ async def _index_document_inner(
     Args:
         doc_task: Document task to index
         nc_client: Authenticated Nextcloud client
-        qdrant_client: Qdrant client instance
+        store: the configured vector store
     """
     settings = get_settings()
     # Set (files only) when a document is rejected before anything parses it —
@@ -2127,7 +2133,7 @@ async def _index_document_inner(
                                 "Could not mark placeholder failed for %s",
                                 doc_task.doc_id,
                             )
-                    await _drop_stale_image_point(qdrant_client, doc_task, content_type)
+                    await _drop_stale_image_point(store, doc_task, content_type)
                     return False
 
                 content = result.text
@@ -2851,10 +2857,10 @@ async def _index_document_inner(
         page_end = resolve_page_end(chunk)
 
         points.append(
-            PointStruct(
-                id=point_id,
-                vector=point_vector,
-                payload={
+            _chunk_record(
+                point_id,
+                point_vector,
+                {
                     **doc_payload,
                     "excerpt": chunk.text,  # Full chunk text (up to chunk_size, default 2048 chars)
                     "chunk_index": i,
@@ -2887,9 +2893,9 @@ async def _index_document_inner(
         # One point per file, no chunk_index: prune_stale_chunks' range filter
         # never matches it, and whole-document deletes (by doc_id) still do.
         points.append(
-            PointStruct(
+            ChunkRecord(
                 id=payload_keys.image_point_id(doc_task.doc_id),
-                vector={IMAGE_VECTOR_NAME: image_vector},
+                image=tuple(image_vector),
                 payload={
                     **doc_payload,
                     payload_keys.VECTOR_KIND: payload_keys.VECTOR_KIND_IMAGE,
@@ -2931,11 +2937,7 @@ async def _index_document_inner(
         for batch_start in range(0, len(points), BATCH_SIZE):
             batch_end = min(batch_start + BATCH_SIZE, len(points))
             batch = points[batch_start:batch_end]
-            await qdrant_client.upsert(
-                collection_name=settings.get_collection_name(),
-                points=batch,
-                wait=True,
-            )
+            await store.upsert_chunks(batch)
             if batch_end < len(points):
                 logger.debug(
                     "Upserted batch %s/%s",
@@ -2944,11 +2946,10 @@ async def _index_document_inner(
                 )
 
     if image_vector is None:
-        await _drop_stale_image_point(qdrant_client, doc_task, content_type)
+        await _drop_stale_image_point(store, doc_task, content_type)
 
     await prune_stale_chunks(
-        qdrant_client,
-        collection_name=settings.get_collection_name(),
+        store,
         doc_id=doc_task.doc_id,
         doc_type=doc_task.doc_type,
         kept_chunks=text_point_count,

@@ -29,19 +29,24 @@ from __future__ import annotations
 
 import logging
 import time
+from contextvars import ContextVar, Token
 from typing import TYPE_CHECKING, Any
-
-from qdrant_client.models import FieldCondition, Filter, MatchValue
 
 if TYPE_CHECKING:
     from nextcloud_mcp_server.vector.folder_ancestors import FileIdResolver
+    from nextcloud_mcp_server.vector.payload_buffer import PayloadBuffer
     from nextcloud_mcp_server.vector.scan_snapshot import IndexSnapshot
 
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.vector import payload_keys
 from nextcloud_mcp_server.vector.collection_metadata import build_embedding_identity
-from nextcloud_mcp_server.vector.placeholder import get_placeholder_filter
-from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
+from nextcloud_mcp_server.vector.store import (
+    Eq,
+    Filter,
+    PayloadUpdate,
+    all_of,
+)
+from nextcloud_mcp_server.vector.store.factory import get_vector_store
 
 logger = logging.getLogger(__name__)
 
@@ -65,13 +70,52 @@ def file_title_from_path(file_path: str) -> str:
 
 def _document_filter(doc_id: str, doc_type: str, *, real_only: bool) -> Filter:
     """Match every chunk of one document; optionally exclude placeholder points."""
-    must: list = [
-        FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
-        FieldCondition(key="doc_type", match=MatchValue(value=doc_type)),
-    ]
+    must: list[Filter] = [Eq("doc_id", doc_id), Eq("doc_type", doc_type)]
     if real_only:
-        must.append(get_placeholder_filter())
-    return Filter(must=must)
+        must.append(payload_keys.placeholder_filter())
+    return all_of(*must)
+
+
+async def _first_payload(flt: Filter) -> dict | None:
+    """The payload of one point matching ``flt`` (no vectors), or None."""
+    store = await get_vector_store()
+    page = await store.list_chunks(flt, limit=1)
+    return dict(page.chunks[0].payload or {}) if page.chunks else None
+
+
+# The payload buffer of the running user scan (Deck #2697). While one is set,
+# path reconciles, folder ancestors and claims go into it instead of being
+# written one document at a time; the scanner flushes it in batches. Unset
+# (None) everywhere else, so the processor and the tools write at once.
+_ACTIVE_BUFFER: ContextVar[PayloadBuffer | None] = ContextVar(
+    "vector_payload_buffer", default=None
+)
+
+
+def activate_payload_buffer(buffer: PayloadBuffer) -> Token:
+    """Route this task's payload changes into ``buffer`` (see ``_ACTIVE_BUFFER``)."""
+    return _ACTIVE_BUFFER.set(buffer)
+
+
+def deactivate_payload_buffer(token: Token) -> None:
+    _ACTIVE_BUFFER.reset(token)
+
+
+def active_payload_buffer() -> PayloadBuffer | None:
+    return _ACTIVE_BUFFER.get()
+
+
+async def flush_active_payload_buffer() -> None:
+    """Flush the running scan's buffer, if any (before deletes, per page)."""
+    buffer = _ACTIVE_BUFFER.get()
+    if buffer is not None:
+        await buffer.flush()
+
+
+async def _set_payload(changes: dict[str, Any], flt: Filter) -> None:
+    """One payload change on the points ``flt`` selects."""
+    store = await get_vector_store()
+    await store.update_payloads([PayloadUpdate(changes, filter=flt)])
 
 
 async def find_indexed_content(
@@ -115,23 +159,14 @@ async def find_indexed_content(
     if snapshot is not None and snapshot.answers(doc_type):
         found = snapshot.real_by_etag.get((doc_id, etag))
     else:
-        qdrant_client = await get_qdrant_client()
-        settings = get_settings()
-        points, _ = await qdrant_client.scroll(
-            collection_name=settings.get_collection_name(),
-            scroll_filter=Filter(
-                must=[
-                    FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
-                    FieldCondition(key="doc_type", match=MatchValue(value=doc_type)),
-                    FieldCondition(key="etag", match=MatchValue(value=etag)),
-                    get_placeholder_filter(),
-                ]
-            ),
-            limit=1,
-            with_payload=True,
-            with_vectors=False,
+        found = await _first_payload(
+            all_of(
+                Eq("doc_id", doc_id),
+                Eq("doc_type", doc_type),
+                Eq("etag", etag),
+                payload_keys.placeholder_filter(),
+            )
         )
-        found = (points[0].payload or {}) if points else None
     if found is None:
         return None
     payload = dict(found)
@@ -169,18 +204,10 @@ async def existing_principals(doc_id: str, doc_type: str) -> list[str]:
     with the prior principal set preserves visibility for readers who had
     already claimed the file, instead of resetting it to just the indexer.
     """
-    qdrant_client = await get_qdrant_client()
-    settings = get_settings()
-    points, _ = await qdrant_client.scroll(
-        collection_name=settings.get_collection_name(),
-        scroll_filter=_document_filter(doc_id, doc_type, real_only=True),
-        limit=1,
-        with_payload=True,
-        with_vectors=False,
-    )
-    if not points:
+    payload = await _first_payload(_document_filter(doc_id, doc_type, real_only=True))
+    if payload is None:
         return []
-    return _recorded_readers(dict(points[0].payload or {}))
+    return _recorded_readers(payload)
 
 
 def _recorded_readers(payload: dict) -> list[str]:
@@ -220,31 +247,13 @@ async def _shared_document_state(
     No ``user_id`` filter: the points are shared by every reader, so whoever
     indexed or queued the document last is irrelevant to whether it is current.
     """
-    qdrant_client = await get_qdrant_client()
-    collection = get_settings().get_collection_name()
-    real_points, _ = await qdrant_client.scroll(
-        collection_name=collection,
-        scroll_filter=_document_filter(doc_id, doc_type, real_only=True),
-        limit=1,
-        with_payload=True,
-        with_vectors=False,
-    )
-    placeholder_points, _ = await qdrant_client.scroll(
-        collection_name=collection,
-        scroll_filter=Filter(
-            must=[
-                FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
-                FieldCondition(key="doc_type", match=MatchValue(value=doc_type)),
-                FieldCondition(key="is_placeholder", match=MatchValue(value=True)),
-            ]
-        ),
-        limit=1,
-        with_payload=True,
-        with_vectors=False,
-    )
-    real = dict(real_points[0].payload or {}) if real_points else None
-    placeholder = (
-        dict(placeholder_points[0].payload or {}) if placeholder_points else None
+    real = await _first_payload(_document_filter(doc_id, doc_type, real_only=True))
+    placeholder = await _first_payload(
+        all_of(
+            Eq("doc_id", doc_id),
+            Eq("doc_type", doc_type),
+            Eq("is_placeholder", True),
+        )
     )
     return real, placeholder
 
@@ -267,19 +276,18 @@ async def _text_unchanged(doc_id: str, doc_type: str, content_hash: str) -> bool
     "changed", so the document is embedded again.
     """
     try:
-        qdrant_client = await get_qdrant_client()
-        points, next_offset = await qdrant_client.scroll(
-            collection_name=get_settings().get_collection_name(),
-            scroll_filter=_document_filter(doc_id, doc_type, real_only=True),
+        store = await get_vector_store()
+        page = await store.list_chunks(
+            _document_filter(doc_id, doc_type, real_only=True),
             limit=_MAX_CHUNKS_CHECKED,
-            with_payload=[
+            fields=[
                 payload_keys.CONTENT_HASH,
                 payload_keys.EMBEDDING_IDENTITY,
                 "chunk_index",
                 "total_chunks",
             ],
-            with_vectors=False,
         )
+        points, next_offset = page.chunks, page.next_cursor
     except Exception as exc:  # noqa: BLE001 — degrade to "embed it again"
         logger.warning(
             "Chunk lookup failed for %s_%s (%s); embedding it again",
@@ -330,6 +338,16 @@ async def _refresh_claimed(
     state. A failure is logged and left to the next scan, which retries.
     """
     update = {k: v for k, v in refresh.items() if real.get(k) != v}
+    buffer = _ACTIVE_BUFFER.get()
+    if buffer is not None:
+        await buffer.make_room(doc_id, doc_type)
+        # Readers are computed at flush from a fresh read, never from ``real``.
+        if update:
+            buffer.set_fields(doc_id, doc_type, update)
+        if modified_at is not None:
+            buffer.set_modified_at(doc_id, doc_type, modified_at)
+        buffer.add_reader(doc_id, doc_type, user_principal(user_id))
+        return
     if modified_at is not None:
         update["modified_at"] = modified_at
     # Read-modify-write, as add_principal did before: two readers claiming at
@@ -341,13 +359,7 @@ async def _refresh_claimed(
     if not update:
         return
     try:
-        qdrant_client = await get_qdrant_client()
-        await qdrant_client.set_payload(
-            collection_name=get_settings().get_collection_name(),
-            payload=update,
-            points=_document_filter(doc_id, doc_type, real_only=True),
-            wait=True,
-        )
+        await _set_payload(update, _document_filter(doc_id, doc_type, real_only=True))
     except Exception as exc:  # noqa: BLE001 — non-fatal; next scan retries
         logger.warning(
             "Failed to update %s on %s_%s (%s); the next scan retries",
@@ -476,14 +488,15 @@ async def add_principal(
     existing = current_principals or []
     if principal in existing:
         return False
+    buffer = _ACTIVE_BUFFER.get()
+    if buffer is not None:
+        await buffer.make_room(doc_id, doc_type)
+        buffer.add_reader(doc_id, doc_type, principal)
+        return True
     new_principals = sorted(set(existing) | {principal})
-    qdrant_client = await get_qdrant_client()
-    settings = get_settings()
-    await qdrant_client.set_payload(
-        collection_name=settings.get_collection_name(),
-        payload={ACL_PRINCIPALS_KEY: new_principals},
-        points=_document_filter(doc_id, doc_type, real_only=True),
-        wait=True,
+    await _set_payload(
+        {ACL_PRINCIPALS_KEY: new_principals},
+        _document_filter(doc_id, doc_type, real_only=True),
     )
     logger.debug(
         "Granted read principal %s on %s_%s (now %d principal(s))",
@@ -551,17 +564,13 @@ async def reconcile_document_path(
             doc_id,
         )
         return False
-    qdrant_client = await get_qdrant_client()
-    settings = get_settings()
-    await qdrant_client.set_payload(
-        collection_name=settings.get_collection_name(),
-        payload={
-            "file_path": current_path,
-            "title": file_title_from_path(current_path),
-        },
-        points=_document_filter(doc_id, doc_type, real_only=True),
-        wait=True,
-    )
+    changes = {"file_path": current_path, "title": file_title_from_path(current_path)}
+    buffer = _ACTIVE_BUFFER.get()
+    if buffer is not None:
+        await buffer.make_room(doc_id, doc_type)
+        buffer.set_fields(doc_id, doc_type, changes)
+        return True
+    await _set_payload(changes, _document_filter(doc_id, doc_type, real_only=True))
     logger.info(
         "Reconciled path for %s_%s after rename/move",
         doc_type,
@@ -582,14 +591,13 @@ async def set_folder_ancestors(
     ``claim_existing_index`` to populate the ADR-033 Phase 3 folder-scope key on
     documents indexed before it shipped.
     """
-    qdrant_client = await get_qdrant_client()
-    settings = get_settings()
-    await qdrant_client.set_payload(
-        collection_name=settings.get_collection_name(),
-        payload={payload_keys.FOLDER_ANCESTORS: ancestors},
-        points=_document_filter(doc_id, doc_type, real_only=True),
-        wait=True,
-    )
+    changes = {payload_keys.FOLDER_ANCESTORS: ancestors}
+    buffer = _ACTIVE_BUFFER.get()
+    if buffer is not None:
+        await buffer.make_room(doc_id, doc_type)
+        buffer.set_fields(doc_id, doc_type, changes)
+        return
+    await _set_payload(changes, _document_filter(doc_id, doc_type, real_only=True))
 
 
 async def claim_existing_index(
@@ -743,9 +751,7 @@ async def release_document_for_user(
     set; for those we preserve the original behaviour (delete by
     ``user_id``/``doc_id``/``doc_type``) so a single-owner delete still works.
     """
-    qdrant_client = await get_qdrant_client()
-    settings = get_settings()
-    collection = settings.get_collection_name()
+    store = await get_vector_store()
 
     # ADR-033 Phase 2: drop this reader's per-user display-path row (hygiene). A
     # stale row is harmless — a released doc no longer surfaces to the user, so
@@ -767,39 +773,25 @@ async def release_document_for_user(
             exc,
         )
 
-    points, _ = await qdrant_client.scroll(
-        collection_name=collection,
-        scroll_filter=_document_filter(doc_id, doc_type, real_only=True),
-        limit=1,
-        with_payload=True,
-        with_vectors=False,
-    )
-    principals = (
-        (dict(points[0].payload or {}).get(ACL_PRINCIPALS_KEY)) if points else None
-    )
+    real = await _first_payload(_document_filter(doc_id, doc_type, real_only=True))
+    principals = real.get(ACL_PRINCIPALS_KEY) if real is not None else None
 
     if not principals:
         # No real points, or legacy points without a principal set: fall back to
         # the original per-user delete (also clears this user's placeholder).
-        await qdrant_client.delete(
-            collection_name=collection,
-            points_selector=Filter(
-                must=[
-                    FieldCondition(key="user_id", match=MatchValue(value=user_id)),
-                    FieldCondition(key="doc_id", match=MatchValue(value=doc_id)),
-                    FieldCondition(key="doc_type", match=MatchValue(value=doc_type)),
-                ]
-            ),
+        await store.delete_where(
+            all_of(
+                Eq("user_id", user_id),
+                Eq("doc_id", doc_id),
+                Eq("doc_type", doc_type),
+            )
         )
         return
 
     remaining = sorted(p for p in principals if p != user_principal(user_id))
     if not remaining:
         # Last reader released — remove every point (real + placeholder).
-        await qdrant_client.delete(
-            collection_name=collection,
-            points_selector=_document_filter(doc_id, doc_type, real_only=False),
-        )
+        await store.delete_where(_document_filter(doc_id, doc_type, real_only=False))
         logger.info(
             "Released last principal for %s_%s — document removed from index",
             doc_type,
@@ -807,7 +799,7 @@ async def release_document_for_user(
         )
     else:
         update: dict = {ACL_PRINCIPALS_KEY: remaining}
-        stamped = dict(points[0].payload or {}).get("user_id")
+        stamped = (real or {}).get("user_id")
         if doc_type in SHARED_TEXT_DOC_TYPES and stamped == user_id:
             # The leaver is the indexer stamp, which the search filter's
             # ``user_id`` branch matches on its own. Hand the stamp to a reader
@@ -815,11 +807,12 @@ async def release_document_for_user(
             # searches. Files keep theirs: ``owner_id`` pins their path.
             heir = remaining[0].removeprefix("user:")
             update.update({"user_id": heir, "owner_id": heir})
-        await qdrant_client.set_payload(
-            collection_name=collection,
-            payload=update,
-            points=_document_filter(doc_id, doc_type, real_only=True),
-            wait=True,
+        await store.update_payloads(
+            [
+                PayloadUpdate(
+                    update, filter=_document_filter(doc_id, doc_type, real_only=True)
+                )
+            ]
         )
         logger.info(
             "Released a principal for %s_%s — %d reader(s) remain",

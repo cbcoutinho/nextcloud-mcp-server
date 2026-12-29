@@ -88,7 +88,7 @@ def point_id(tenant_id: str, doc_id: str, chunk_index: int) -> str:
 # ADR-042 §4: an image embedding is a point of the same file document, marked
 # ``vector_kind="image"``. Text points carry no ``vector_kind`` at all, so a
 # ``must_not vector_kind == image`` filter keeps them (see
-# ``vector.placeholder.exclude_image_points``).
+# ``vector.metrics_publisher.exclude_image_points``).
 VECTOR_KIND = "vector_kind"
 VECTOR_KIND_IMAGE = "image"
 # The image model that produced (or permanently skipped) a document's image
@@ -123,7 +123,7 @@ def exclude_image_points() -> Not:
     Text points carry no ``vector_kind``, and ``Not`` keeps rows that lack the
     field. Every text read adds it, directly or through the search filters;
     ``tests/unit/vector/test_image_point_exclusion.py`` checks the call sites.
-    ``vector.placeholder.exclude_image_points`` is its Qdrant form.
+    ``vector.metrics_publisher.exclude_image_points`` is its Qdrant form.
     """
     return Not(Eq(VECTOR_KIND, VECTOR_KIND_IMAGE))
 
@@ -131,6 +131,6 @@ def exclude_image_points() -> Not:
 def placeholder_filter() -> Eq:
     """Store-neutral filter that drops placeholder points (``is_placeholder``).
 
-    ``vector.placeholder.get_placeholder_filter`` is its Qdrant form.
+    ``vector.metrics_publisher.get_placeholder_filter`` is its Qdrant form.
     """
     return Eq(IS_PLACEHOLDER, False)

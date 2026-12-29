@@ -15,8 +15,14 @@ from hypothesis import strategies as st
 from qdrant_client import AsyncQdrantClient, models
 
 from nextcloud_mcp_server.vector import dead_letter, placeholder, scanner, sharing_state
-from nextcloud_mcp_server.vector.scan_snapshot import IndexSnapshot
+from nextcloud_mcp_server.vector.scan_snapshot import (
+    SNAPSHOT_PAYLOAD_FIELDS,
+    IndexSnapshot,
+)
 from nextcloud_mcp_server.vector.scanner import _iter_all_points
+from nextcloud_mcp_server.vector.store import Eq
+from nextcloud_mcp_server.vector.store import factory as store_factory
+from nextcloud_mcp_server.vector.store.qdrant import QdrantVectorStore
 
 pytestmark = pytest.mark.unit
 
@@ -71,26 +77,18 @@ async def _check(points, monkeypatch):
             ],
         )
 
-    async def get_client():
-        return client
-
     fake_settings = SimpleNamespace(get_collection_name=lambda: COLLECTION)
-    for module in (dead_letter, placeholder, sharing_state):
-        monkeypatch.setattr(module, "get_qdrant_client", get_client)
+    for module in (dead_letter, sharing_state):
         monkeypatch.setattr(module, "get_settings", lambda: fake_settings)
+    monkeypatch.setattr(
+        store_factory, "_override", QdrantVectorStore(client, COLLECTION)
+    )
 
     snapshot = await IndexSnapshot.collect(
         _iter_all_points(
-            client,
-            collection_name=COLLECTION,
-            scroll_filter=models.Filter(
-                must=[
-                    models.FieldCondition(
-                        key="doc_type", match=models.MatchValue(value="file")
-                    )
-                ]
-            ),
-            payload_fields=models.PayloadSelectorExclude(exclude=["excerpt"]),
+            QdrantVectorStore(client, COLLECTION),
+            scroll_filter=Eq("doc_type", "file"),
+            payload_fields=list(SNAPSHOT_PAYLOAD_FIELDS),
         ),
         "file",
         set(DOC_IDS),
@@ -141,7 +139,7 @@ async def test_snapshot_only_in_local_mode_and_fails_open(monkeypatch):
     async def broken():
         raise RuntimeError("qdrant down")
 
-    monkeypatch.setattr(scanner, "get_qdrant_client", broken)
+    monkeypatch.setattr(scanner, "get_vector_store", broken)
     local = SimpleNamespace(
         qdrant_location=":memory:", get_collection_name=lambda: COLLECTION
     )

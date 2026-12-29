@@ -48,7 +48,8 @@ library (`tests/unit/test_core_import_boundary.py` checks it):
 - **Writes**: `PayloadUpdate` (changes, selected by ids or by a filter).
 - **`VectorStore`**: `ensure_ready`, `upsert_chunks`, `get_chunks`,
   `list_chunks` (stable order by id, cursor paging), `count`,
-  `delete_documents`, `delete_where`, `update_payloads` (a batch),
+  `delete_documents`, `delete_where`, `delete_chunks` (by id),
+  `update_payloads` (a batch),
   `search_dense`, `search_keyword`, `search_hybrid` (fusion and `k`, optional
   image ranking with its own `image_score_threshold`), `search_exact`,
   `get_collection_metadata` / `set_collection_metadata`, and `stats`.

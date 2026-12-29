@@ -27,6 +27,7 @@ from nextcloud_mcp_server.document_source import MemoryDocumentSource
 from nextcloud_mcp_server.providers.base import ImageInputLimits, ImageInputRejected
 from nextcloud_mcp_server.vector import image_ingest, payload_keys, processor
 from nextcloud_mcp_server.vector.scanner import DocumentTask
+from nextcloud_mcp_server.vector.store.qdrant import QdrantVectorStore
 
 pytestmark = pytest.mark.unit
 
@@ -215,7 +216,7 @@ async def test_prune_spares_the_image_point_but_document_delete_does_not():
     )
 
     await processor.prune_stale_chunks(
-        client, collection_name="c", doc_id="7", doc_type="file", kept_chunks=1
+        QdrantVectorStore(client, "c"), doc_id="7", doc_type="file", kept_chunks=1
     )
     points, _ = await client.scroll("c", limit=10)
     assert {str(p.id) for p in points} == {"1", image_id}
@@ -268,7 +269,11 @@ class TestIndexDocument:
         return SimpleNamespace(
             settings=settings,
             nc=nc,
-            qdrant=SimpleNamespace(upsert=AsyncMock(), delete=AsyncMock()),
+            qdrant=SimpleNamespace(
+                upsert_chunks=AsyncMock(),
+                delete_chunks=AsyncMock(),
+                delete_where=AsyncMock(),
+            ),
             mark=mocker.patch.object(processor, "mark_dead_letter", AsyncMock()),
             clear=clear,
             embed=mocker.patch.object(
@@ -293,10 +298,11 @@ class TestIndexDocument:
     async def test_image_only_file_writes_one_full_payload_image_point(self, env):
         await processor._index_document(self._task(), env.nc, env.qdrant, tier=None)
 
-        (call,) = env.qdrant.upsert.await_args_list
-        (point,) = call.kwargs["points"]
+        (call,) = env.qdrant.upsert_chunks.await_args_list
+        (point,) = call.args[0]
         assert point.id == payload_keys.image_point_id("7")
-        assert point.vector == {"image": [0.5, 0.5]}
+        assert point.image == (0.5, 0.5)
+        assert point.dense is None and point.sparse is None
         payload = point.payload
         assert payload[payload_keys.VECTOR_KIND] == payload_keys.VECTOR_KIND_IMAGE
         assert payload[payload_keys.IMAGE_EMBEDDING_IDENTITY] == "img-m"
@@ -307,7 +313,9 @@ class TestIndexDocument:
         assert payload["mime_type"] == PNG
         assert "chunk_index" not in payload and "excerpt" not in payload
         env.mark.assert_not_awaited()
-        env.qdrant.delete.assert_not_awaited()  # nothing stale to drop
+        # Nothing stale to drop.
+        env.qdrant.delete_chunks.assert_not_awaited()
+        env.qdrant.delete_where.assert_not_awaited()
 
     # A successful (re-)index clears the file's dead-letter marker, so a file
     # that was fixed, replaced (new etag) or is now parsed by a newer tier is
@@ -322,7 +330,7 @@ class TestIndexDocument:
 
     async def test_dead_letter_clear_runs_after_the_upsert(self, env):
         order: list[str] = []
-        env.qdrant.upsert.side_effect = lambda *a, **k: order.append("upsert")
+        env.qdrant.upsert_chunks.side_effect = lambda *a, **k: order.append("upsert")
         env.clear.side_effect = lambda *a, **k: order.append("clear")
 
         await processor._index_document(self._task(), env.nc, env.qdrant, tier=None)
@@ -330,7 +338,7 @@ class TestIndexDocument:
         assert order == ["upsert", "clear"]
 
     async def test_failed_upsert_keeps_the_dead_letter_marker(self, env):
-        env.qdrant.upsert.side_effect = RuntimeError("qdrant down")
+        env.qdrant.upsert_chunks.side_effect = RuntimeError("qdrant down")
         task = self._task()
 
         with pytest.raises(RuntimeError, match="qdrant down"):
@@ -343,7 +351,7 @@ class TestIndexDocument:
             self._task(etag=""), env.nc, env.qdrant, tier=None
         )
 
-        env.qdrant.upsert.assert_awaited_once()
+        env.qdrant.upsert_chunks.assert_awaited_once()
         env.clear.assert_not_awaited()
 
     async def test_failed_text_processor_still_indexes_the_image(self, env, mocker):
@@ -363,8 +371,8 @@ class TestIndexDocument:
         )
         await processor._index_document(self._task(), env.nc, env.qdrant, tier=None)
 
-        (call,) = env.qdrant.upsert.await_args_list
-        (point,) = call.kwargs["points"]
+        (call,) = env.qdrant.upsert_chunks.await_args_list
+        (point,) = call.args[0]
         assert point.id == payload_keys.image_point_id("7")
         env.mark.assert_not_awaited()
 
@@ -376,12 +384,14 @@ class TestIndexDocument:
             is False
         )
 
-        env.qdrant.upsert.assert_not_awaited()
+        env.qdrant.upsert_chunks.assert_not_awaited()
         args = env.mark.await_args.args
         assert args[4] == "image_rejected"
         assert args[3].endswith(";img=img-m;mode=hybrid")
         # The old image point of the previous content goes too.
-        env.qdrant.delete.assert_awaited_once()
+        env.qdrant.delete_chunks.assert_awaited_once_with(
+            [payload_keys.image_point_id("7")]
+        )
 
     async def test_keyword_retag_drops_the_image_point(self, env):
         assert (
@@ -391,8 +401,10 @@ class TestIndexDocument:
             is False  # no text processor, no image vector: dead-lettered
         )
         env.embed.assert_not_awaited()  # keyword opts out of paid embeddings
-        selector = env.qdrant.delete.await_args.kwargs["points_selector"]
-        assert selector.points == [payload_keys.image_point_id("7")]
+        # By point id, the image point only.
+        env.qdrant.delete_chunks.assert_awaited_once_with(
+            [payload_keys.image_point_id("7")]
+        )
 
     async def test_skip_with_text_marks_the_text_points(self, env, mocker):
         env.embed.return_value = (None, image_ingest.SKIP_TOO_LARGE)
@@ -427,7 +439,7 @@ class TestIndexDocument:
 
         await processor._index_document(self._task(), env.nc, env.qdrant, tier=None)
 
-        (point,) = env.qdrant.upsert.await_args.kwargs["points"]
+        (point,) = env.qdrant.upsert_chunks.await_args.args[0]
         assert point.payload["chunk_index"] == 0
         assert point.payload[payload_keys.IMAGE_SKIPPED_REASON] == "too_large"
         assert point.payload[payload_keys.IMAGE_EMBEDDING_IDENTITY] == "img-m"

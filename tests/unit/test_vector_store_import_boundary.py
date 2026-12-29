@@ -31,20 +31,11 @@ HISTORICAL = frozenset({"alembic/versions/20260721_1200_009_add_document_paths.p
 
 NOT_YET_MIGRATED = frozenset(
     {
-        "admin/payload_backfill.py",
         "app.py",
         "vector/collection_metadata.py",
-        "vector/dead_letter.py",
-        "vector/eviction.py",
         "vector/image_ingest.py",
         "vector/metrics_publisher.py",
-        "vector/placeholder.py",
-        "vector/processor.py",
-        "vector/purge.py",
         "vector/qdrant_client.py",
-        "vector/scan_snapshot.py",
-        "vector/scanner.py",
-        "vector/sharing_state.py",
         "vector/visualization.py",
     }
 )
@@ -101,8 +92,8 @@ def store_import_violations(
 ) -> list[str]:
     """Modules outside vector/store/ importing the Qdrant store directly.
 
-    Not-yet-migrated modules are Qdrant-bound anyway (``vector/placeholder.py``
-    derives its Qdrant filters with ``to_qdrant_filter``); once one leaves
+    Not-yet-migrated modules are Qdrant-bound anyway (``vector/metrics_publisher.py``
+    derives its Qdrant filters with ``to_qdrant_condition``); once one leaves
     ``NOT_YET_MIGRATED``, this check holds for it too."""
     return [
         f"{module} imports the Qdrant store; get the store from "

@@ -14,7 +14,6 @@ async), passing fresh `grace_state` / `streak_state` dicts per test.
 """
 
 import pytest
-from qdrant_client.models import FieldCondition, IsEmptyCondition
 
 from nextcloud_mcp_server.vector import payload_keys
 from nextcloud_mcp_server.vector import scanner as scanner_module
@@ -29,6 +28,7 @@ from nextcloud_mcp_server.vector.sharing_state import (
     ACL_PRINCIPALS_KEY,
     user_principal,
 )
+from nextcloud_mcp_server.vector.store import And, AnyOf, Eq, IsEmpty, Or
 
 pytestmark = pytest.mark.unit
 
@@ -327,39 +327,25 @@ def test_bump_streak_evicts_oldest_when_bounded(monkeypatch):
 def test_indexed_files_filter_keys_on_acl_principal_not_user_id():
     """Primary branch selects by the reader's principal, scoped to files."""
     f = _indexed_files_scroll_filter("Demo-User")
+    assert isinstance(f, And)
     # doc_type=file is a hard requirement.
-    assert any(
-        isinstance(c, FieldCondition)
-        and c.key == "doc_type"
-        and c.match.value == "file"
-        for c in f.must
-    )
-    # The principal (acl) branch — NOT a bare user_id match — is the primary one.
-    acl_branch = next(
-        c
-        for c in f.should
-        if isinstance(c, FieldCondition) and c.key == ACL_PRINCIPALS_KEY
-    )
-    assert acl_branch.match.any == [user_principal("Demo-User")]
+    assert Eq("doc_type", "file") in f.children
     # No top-level user_id condition (that stamp is what caused the loop).
-    assert not any(isinstance(c, FieldCondition) and c.key == "user_id" for c in f.must)
+    assert not any(isinstance(c, Eq) and c.field == "user_id" for c in f.children)
+    branches = next(c for c in f.children if isinstance(c, Or)).children
+    # The principal (acl) branch — NOT a bare user_id match — is the primary one.
+    assert AnyOf(ACL_PRINCIPALS_KEY, (user_principal("Demo-User"),)) in branches
 
 
 def test_indexed_files_filter_legacy_branch_is_user_id_scoped_to_empty_acl():
     """Legacy points (no acl_principals) fall back to user_id — but only then."""
     f = _indexed_files_scroll_filter("Demo-User")
-    legacy = next(c for c in f.should if not isinstance(c, FieldCondition))
-    keys = {
-        c.key
-        for c in legacy.must
-        if isinstance(c, FieldCondition) and c.match is not None
-    }
-    assert "user_id" in keys  # legacy fallback keys on the indexer stamp
+    branches = next(c for c in f.children if isinstance(c, Or)).children
+    legacy = next(c for c in branches if isinstance(c, And))
+    # legacy fallback keys on the indexer stamp…
+    assert Eq("user_id", "Demo-User") in legacy.children
     # …but is gated on acl_principals being empty, so it can't re-loop modern pts.
-    assert any(
-        isinstance(c, IsEmptyCondition) and c.is_empty.key == ACL_PRINCIPALS_KEY
-        for c in legacy.must
-    )
+    assert IsEmpty(ACL_PRINCIPALS_KEY) in legacy.children
 
 
 # ---------------------------------------------------------------------------

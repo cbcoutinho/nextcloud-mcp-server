@@ -85,7 +85,7 @@ def _file_task(**overrides) -> DocumentTask:
 
 def _patch_process_document(mocker, index_side_effect) -> None:
     mocker.patch.object(
-        processor, "get_qdrant_client", AsyncMock(return_value=MagicMock())
+        processor, "get_vector_store", AsyncMock(return_value=MagicMock())
     )
     mocker.patch.object(
         processor,
@@ -148,7 +148,7 @@ async def test_process_document_logs_hold_no_tenant_data(mocker, caplog, exporte
 async def test_process_document_skip_and_delete_logs_hold_no_user(mocker, caplog):
     caplog.set_level(logging.DEBUG, logger=_LOGGERS[0])
     mocker.patch.object(
-        processor, "get_qdrant_client", AsyncMock(return_value=MagicMock())
+        processor, "get_vector_store", AsyncMock(return_value=MagicMock())
     )
     mocker.patch.object(
         processor, "allowed_doc_types", AsyncMock(return_value=frozenset({"note"}))
@@ -211,7 +211,7 @@ def _patch_scan(mocker) -> MagicMock:
         scanner, "get_last_indexed_timestamp", AsyncMock(return_value=None)
     )
     mocker.patch.object(
-        scanner, "get_qdrant_client", AsyncMock(return_value=MagicMock())
+        scanner, "get_vector_store", AsyncMock(return_value=MagicMock())
     )
     mocker.patch.object(scanner, "_scroll_doc_ids", AsyncMock(return_value=set()))
 
@@ -386,7 +386,7 @@ async def test_setup_failure_also_leaves_one_failure_line(mocker, exporter, capl
     caplog.set_level(logging.DEBUG, logger=_LOGGERS[0])
     mocker.patch.object(
         processor,
-        "get_qdrant_client",
+        "get_vector_store",
         AsyncMock(side_effect=ConnectionError("qdrant unreachable")),
     )
 

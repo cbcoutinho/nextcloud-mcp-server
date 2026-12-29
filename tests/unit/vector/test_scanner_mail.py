@@ -42,7 +42,7 @@ _UP_TO_DATE = {
 
 def _patch_incremental(mocker, *, indexed_ids, existing_metadata, interval=1):
     """Patch the Qdrant-facing helpers for the incremental scan path."""
-    mocker.patch.object(scanner_module, "get_qdrant_client", new=AsyncMock())
+    mocker.patch.object(scanner_module, "get_vector_store", new=AsyncMock())
     mocker.patch.object(
         scanner_module,
         "_scroll_doc_ids",

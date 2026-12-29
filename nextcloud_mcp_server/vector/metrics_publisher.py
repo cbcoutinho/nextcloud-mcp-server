@@ -57,17 +57,41 @@ from nextcloud_mcp_server.usage import UsageEvent, UsageEventStore
 from nextcloud_mcp_server.vector import payload_keys
 from nextcloud_mcp_server.vector.dead_letter import DEAD_LETTER_KEY
 from nextcloud_mcp_server.vector.ingest_status import get_ingest_pending
-from nextcloud_mcp_server.vector.placeholder import (
-    exclude_image_points,
-    get_placeholder_filter,
-)
 from nextcloud_mcp_server.vector.qdrant_client import (
     get_qdrant_client,
     image_vector_ready,
 )
 from nextcloud_mcp_server.vector.status_counts import ImageCounts
+from nextcloud_mcp_server.vector.store.qdrant.store import to_qdrant_condition
 
 logger = logging.getLogger(__name__)
+
+
+# Qdrant forms of the store-neutral filters in ``payload_keys``, for this
+# module's direct Qdrant counts until it moves onto the store (Part 1d). They
+# lived in ``vector/placeholder.py``, which no longer imports ``qdrant_client``.
+def exclude_image_points() -> Filter:
+    """``must`` condition that drops image points and keeps text points.
+
+    Text points carry no ``vector_kind``, and a ``must_not`` on a ``match``
+    keeps points that lack the field. Derived from the store-neutral filter,
+    so the two cannot drift.
+    """
+    condition = to_qdrant_condition(payload_keys.exclude_image_points())
+    if not isinstance(condition, Filter):
+        raise TypeError(f"expected a Qdrant Filter, got {condition!r}")
+    return condition
+
+
+def get_placeholder_filter() -> FieldCondition:
+    """Condition that leaves out placeholder points (``is_placeholder``).
+
+    Derived from the store-neutral filter, so the two cannot drift.
+    """
+    condition = to_qdrant_condition(payload_keys.placeholder_filter())
+    if not isinstance(condition, FieldCondition):
+        raise TypeError(f"expected a Qdrant FieldCondition, got {condition!r}")
+    return condition
 
 
 async def count_indexed(
