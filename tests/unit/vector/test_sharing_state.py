@@ -5,8 +5,8 @@ shared/group-folder file be parsed+embedded once per tenant instead of once per
 user, and the ``acl_principals`` maintenance (grant/release) that keeps a
 deduplicated point findable by every reader without re-indexing.
 
-All functions reach Qdrant via ``get_qdrant_client`` and resolve the collection
-via ``get_settings``; both are monkeypatched here so the logic is exercised
+All functions reach the index through the store factory, whose override is a
+mock here, and ``get_settings`` is monkeypatched, so the logic is exercised
 without a live Qdrant.
 """
 
@@ -19,6 +19,7 @@ import pytest
 
 from nextcloud_mcp_server.vector import payload_keys
 from nextcloud_mcp_server.vector import sharing_state as ss
+from nextcloud_mcp_server.vector.store import ChunkPage, factory
 
 pytestmark = pytest.mark.unit
 
@@ -47,18 +48,25 @@ def client(monkeypatch) -> AsyncMock:
     """An AsyncMock Qdrant client wired into sharing_state, with a stub Settings.
 
     ``scroll`` defaults to "no points"; individual tests override
-    ``client.scroll.return_value``/``side_effect``.
+    ``client.list_chunks.return_value``/``side_effect``.
     """
     qc = AsyncMock()
-    qc.scroll.return_value = ([], None)
-    monkeypatch.setattr(ss, "get_qdrant_client", AsyncMock(return_value=qc))
+    qc.list_chunks.return_value = ChunkPage([], None)
+    monkeypatch.setattr(factory, "_override", qc)
     monkeypatch.setattr(ss, "get_settings", lambda: _Settings())
     return qc
 
 
 def _must_keys(flt) -> list[str | None]:
-    """Collect the FieldCondition keys in a Filter's ``must`` clause."""
-    return [getattr(c, "key", None) for c in (flt.must or [])]
+    """Collect the fields of an ``all_of`` filter's conditions."""
+    return [getattr(c, "field", None) for c in flt.children]
+
+
+def _set_kwargs(call) -> dict:
+    """The one ``PayloadUpdate`` of an ``update_payloads`` call, in the shape of
+    the old ``set_payload`` keyword arguments."""
+    [update] = call.args[0]
+    return {"payload": update.changes, "points": update.filter}
 
 
 class TestFindIndexedContent:
@@ -69,19 +77,19 @@ class TestFindIndexedContent:
             payload_keys.EMBEDDING_IDENTITY: _MODEL,
             ss.ACL_PRINCIPALS_KEY: ["user:alice"],
         }
-        client.scroll.return_value = ([_point(payload)], None)
+        client.list_chunks.return_value = ChunkPage([_point(payload)], None)
 
         result = await ss.find_indexed_content("42", "file", "abc", _MODEL)
         assert result == payload
 
     async def test_none_when_no_points(self, client) -> None:
-        client.scroll.return_value = ([], None)
+        client.list_chunks.return_value = ChunkPage([], None)
         assert await ss.find_indexed_content("42", "file", "abc", _MODEL) is None
 
     async def test_none_on_embedding_model_mismatch(self, client) -> None:
         # A model switch overwrites the same point IDs; existing vectors made by
         # a different model must be re-embedded, so this reports "not indexed".
-        client.scroll.return_value = (
+        client.list_chunks.return_value = ChunkPage(
             [_point({payload_keys.EMBEDDING_IDENTITY: "other-model"})],
             None,
         )
@@ -89,20 +97,20 @@ class TestFindIndexedContent:
 
     async def test_empty_etag_short_circuits_without_query(self, client) -> None:
         assert await ss.find_indexed_content("42", "file", "", _MODEL) is None
-        client.scroll.assert_not_called()
+        client.list_chunks.assert_not_called()
 
 
 class TestAddPrincipal:
     async def test_noop_when_principal_already_present(self, client) -> None:
         added = await ss.add_principal("42", "file", "alice", ["user:alice"])
         assert added is False
-        client.set_payload.assert_not_called()
+        client.update_payloads.assert_not_called()
 
     async def test_unions_principal_when_absent(self, client) -> None:
         added = await ss.add_principal("42", "file", "bob", ["user:alice"])
         assert added is True
-        client.set_payload.assert_awaited_once()
-        kwargs = client.set_payload.await_args.kwargs
+        client.update_payloads.assert_awaited_once()
+        kwargs = _set_kwargs(client.update_payloads.await_args)
         assert kwargs["payload"][ss.ACL_PRINCIPALS_KEY] == ["user:alice", "user:bob"]
         # Updates only real (non-placeholder) chunks of this document.
         assert _must_keys(kwargs["points"]) == ["doc_id", "doc_type", "is_placeholder"]
@@ -110,7 +118,7 @@ class TestAddPrincipal:
     async def test_handles_none_current_principals(self, client) -> None:
         added = await ss.add_principal("42", "file", "alice", None)
         assert added is True
-        kwargs = client.set_payload.await_args.kwargs
+        kwargs = _set_kwargs(client.update_payloads.await_args)
         assert kwargs["payload"][ss.ACL_PRINCIPALS_KEY] == ["user:alice"]
 
 
@@ -135,20 +143,20 @@ class TestReconcileDocumentPath:
             "42", "file", "/a/old.pdf", "/a/old.pdf"
         )
         assert changed is False
-        client.set_payload.assert_not_called()
+        client.update_payloads.assert_not_called()
 
     async def test_noop_when_current_path_empty(self, client) -> None:
         changed = await ss.reconcile_document_path("42", "file", "/a/old.pdf", "")
         assert changed is False
-        client.set_payload.assert_not_called()
+        client.update_payloads.assert_not_called()
 
     async def test_rewrites_path_and_title_on_rename(self, client) -> None:
         changed = await ss.reconcile_document_path(
             "42", "file", "/a/old.pdf", "/a/new-name.pdf"
         )
         assert changed is True
-        client.set_payload.assert_awaited_once()
-        kwargs = client.set_payload.await_args.kwargs
+        client.update_payloads.assert_awaited_once()
+        kwargs = _set_kwargs(client.update_payloads.await_args)
         assert kwargs["payload"]["file_path"] == "/a/new-name.pdf"
         assert kwargs["payload"]["title"] == "new-name.pdf"
         # Only real (non-placeholder) chunks of this document are updated.
@@ -158,7 +166,7 @@ class TestReconcileDocumentPath:
         # Legacy point with no stored file_path -> treated as changed (backfill).
         changed = await ss.reconcile_document_path("42", "file", None, "/a/new.pdf")
         assert changed is True
-        kwargs = client.set_payload.await_args.kwargs
+        kwargs = _set_kwargs(client.update_payloads.await_args)
         assert kwargs["payload"]["title"] == "new.pdf"
 
     async def test_suppresses_non_owner_divergent_path(self, client) -> None:
@@ -174,7 +182,7 @@ class TestReconcileDocumentPath:
             owner_id="alice",
         )
         assert changed is False
-        client.set_payload.assert_not_called()
+        client.update_payloads.assert_not_called()
 
     async def test_rewrites_for_owner_rename(self, client) -> None:
         # The owner renaming their own file is a genuine change -> reconcile.
@@ -187,7 +195,7 @@ class TestReconcileDocumentPath:
             owner_id="alice",
         )
         assert changed is True
-        kwargs = client.set_payload.await_args.kwargs
+        kwargs = _set_kwargs(client.update_payloads.await_args)
         assert kwargs["payload"]["file_path"] == "/alice/new.pdf"
 
     async def test_legacy_point_without_owner_still_reconciles(self, client) -> None:
@@ -202,7 +210,7 @@ class TestReconcileDocumentPath:
             owner_id=None,
         )
         assert changed is True
-        client.set_payload.assert_awaited_once()
+        client.update_payloads.assert_awaited_once()
 
     async def test_backfill_empty_stored_path_regardless_of_caller(
         self, client
@@ -218,12 +226,12 @@ class TestReconcileDocumentPath:
             owner_id="alice",
         )
         assert changed is True
-        client.set_payload.assert_awaited_once()
+        client.update_payloads.assert_awaited_once()
 
 
 class TestClaimExistingIndex:
     async def test_true_and_grants_principal_on_hit(self, client) -> None:
-        client.scroll.return_value = (
+        client.list_chunks.return_value = ChunkPage(
             [
                 _point(
                     {
@@ -237,21 +245,21 @@ class TestClaimExistingIndex:
         claimed = await ss.claim_existing_index("42", "file", "abc", "bob")
         assert claimed is True
         # bob was added to the existing point's principals.
-        client.set_payload.assert_awaited_once()
-        assert client.set_payload.await_args.kwargs["payload"][
+        client.update_payloads.assert_awaited_once()
+        assert _set_kwargs(client.update_payloads.await_args)["payload"][
             ss.ACL_PRINCIPALS_KEY
         ] == ["user:alice", "user:bob"]
 
     async def test_false_when_not_indexed(self, client) -> None:
-        client.scroll.return_value = ([], None)
+        client.list_chunks.return_value = ChunkPage([], None)
         assert await ss.claim_existing_index("42", "file", "abc", "bob") is False
-        client.set_payload.assert_not_called()
+        client.update_payloads.assert_not_called()
 
     async def test_dedup_hit_reconciles_stale_path(self, client) -> None:
         # Same content (etag) at a new path = a rename the dedup would otherwise
         # skip. The user is already a principal, so the only write is the path
         # reconcile (one set_payload with the refreshed file_path + title).
-        client.scroll.return_value = (
+        client.list_chunks.return_value = ChunkPage(
             [
                 _point(
                     {
@@ -267,15 +275,15 @@ class TestClaimExistingIndex:
             "42", "file", "abc", "bob", current_path="/a/new.pdf"
         )
         assert claimed is True
-        client.set_payload.assert_awaited_once()
-        payload = client.set_payload.await_args.kwargs["payload"]
+        client.update_payloads.assert_awaited_once()
+        payload = _set_kwargs(client.update_payloads.await_args)["payload"]
         assert payload["file_path"] == "/a/new.pdf"
         assert payload["title"] == "new.pdf"
 
     async def test_dedup_hit_reconciles_and_grants_new_principal(self, client) -> None:
         # Renamed file (stale path) AND a user not yet in the ACL: both writes
         # fire — one set_payload for file_path/title, one for acl_principals.
-        client.scroll.return_value = (
+        client.list_chunks.return_value = ChunkPage(
             [
                 _point(
                     {
@@ -291,15 +299,17 @@ class TestClaimExistingIndex:
             "42", "file", "abc", "bob", current_path="/a/new.pdf"
         )
         assert claimed is True
-        assert client.set_payload.await_count == 2
-        payloads = [c.kwargs["payload"] for c in client.set_payload.await_args_list]
+        assert client.update_payloads.await_count == 2
+        payloads = [
+            _set_kwargs(c)["payload"] for c in client.update_payloads.await_args_list
+        ]
         # One write refreshes the path/title, the other unions the new principal.
         assert {"file_path": "/a/new.pdf", "title": "new.pdf"} in payloads
         assert {ss.ACL_PRINCIPALS_KEY: ["user:alice", "user:bob"]} in payloads
 
     async def test_dedup_hit_without_current_path_skips_reconcile(self, client) -> None:
         # No current_path (non-file callers) -> never touches file_path/title.
-        client.scroll.return_value = (
+        client.list_chunks.return_value = ChunkPage(
             [
                 _point(
                     {
@@ -312,10 +322,10 @@ class TestClaimExistingIndex:
             None,
         )
         assert await ss.claim_existing_index("42", "file", "abc", "bob") is True
-        client.set_payload.assert_not_called()
+        client.update_payloads.assert_not_called()
 
     async def test_hit_for_already_listed_user_writes_nothing(self, client) -> None:
-        client.scroll.return_value = (
+        client.list_chunks.return_value = ChunkPage(
             [
                 _point(
                     {
@@ -328,14 +338,14 @@ class TestClaimExistingIndex:
         )
         # alice already present -> claim still True (skip reprocess) but no write.
         assert await ss.claim_existing_index("42", "file", "abc", "alice") is True
-        client.set_payload.assert_not_called()
+        client.update_payloads.assert_not_called()
 
     async def test_hybrid_claim_misses_existing_keyword_point(self, client) -> None:
         # Monotonic keyword→hybrid upgrade: a hybrid claim cannot reuse a
         # sparse-only keyword point (it lacks the dense vector), so — even though
         # the embedding identity matches (same model) — it MUST miss and force a
         # reprocess that adds the dense vector. No principal is granted on a miss.
-        client.scroll.return_value = (
+        client.list_chunks.return_value = ChunkPage(
             [
                 _point(
                     {
@@ -359,13 +369,13 @@ class TestClaimExistingIndex:
         )
         # claim_existing_index defaults to index_mode="hybrid" → same miss → False.
         assert await ss.claim_existing_index("42", "file", "abc", "bob") is False
-        client.set_payload.assert_not_called()
+        client.update_payloads.assert_not_called()
 
     async def test_keyword_claim_hits_existing_hybrid_point(self, client) -> None:
         # hybrid ⊇ keyword: a keyword claim reuses an existing hybrid point rather
         # than downgrading/stripping the dense vector while a hybrid reader holds
         # the tag. alice already listed → HIT (skip reprocess), no write.
-        client.scroll.return_value = (
+        client.list_chunks.return_value = ChunkPage(
             [
                 _point(
                     {
@@ -387,12 +397,12 @@ class TestClaimExistingIndex:
             )
             is True
         )
-        client.set_payload.assert_not_called()
+        client.update_payloads.assert_not_called()
 
     async def test_same_mode_claim_hits(self, client) -> None:
         # Same-mode (keyword claim vs existing keyword point) is a hit as before —
         # the monotonic rule only forces a miss for hybrid-over-keyword.
-        client.scroll.return_value = (
+        client.list_chunks.return_value = ChunkPage(
             [
                 _point(
                     {
@@ -414,12 +424,12 @@ class TestClaimExistingIndex:
             )
             is True
         )
-        client.set_payload.assert_not_called()
+        client.update_payloads.assert_not_called()
 
     async def test_missing_index_mode_defaults_to_hybrid(self, client) -> None:
         # A legacy point written before INDEX_MODE existed has no key; it defaults
         # to "hybrid", so a hybrid claim still dedups against it (HIT).
-        client.scroll.return_value = (
+        client.list_chunks.return_value = ChunkPage(
             [
                 _point(
                     {
@@ -444,30 +454,30 @@ class TestClaimExistingIndex:
     async def test_lookup_error_degrades_to_process_normally(self, client) -> None:
         # A Qdrant hiccup during dedup must not abort the scan — fall back to
         # processing the document (return False), not raise.
-        client.scroll.side_effect = RuntimeError("qdrant down")
+        client.list_chunks.side_effect = RuntimeError("qdrant down")
         assert await ss.claim_existing_index("42", "file", "abc", "bob") is False
 
     async def test_principal_grant_failure_after_hit_is_non_fatal(self, client) -> None:
         # The content IS indexed (skip reprocess), so a failure to record the
         # principal still returns True; verify-on-read + next scan reconcile.
-        client.scroll.return_value = (
+        client.list_chunks.return_value = ChunkPage(
             [_point({payload_keys.EMBEDDING_IDENTITY: _MODEL})],
             None,
         )
-        client.set_payload.side_effect = RuntimeError("set_payload failed")
+        client.update_payloads.side_effect = RuntimeError("set_payload failed")
         assert await ss.claim_existing_index("42", "file", "abc", "bob") is True
 
 
 class TestExistingPrincipals:
     async def test_returns_recorded_principals(self, client) -> None:
-        client.scroll.return_value = (
+        client.list_chunks.return_value = ChunkPage(
             [_point({ss.ACL_PRINCIPALS_KEY: ["user:alice", "user:bob"]})],
             None,
         )
         assert await ss.existing_principals("42", "file") == ["user:alice", "user:bob"]
 
     async def test_empty_when_no_points(self, client) -> None:
-        client.scroll.return_value = ([], None)
+        client.list_chunks.return_value = ChunkPage([], None)
         assert await ss.existing_principals("42", "file") == []
 
 
@@ -475,26 +485,26 @@ class TestReleaseDocumentForUser:
     async def test_keeps_points_and_trims_principals_when_readers_remain(
         self, client
     ) -> None:
-        client.scroll.return_value = (
+        client.list_chunks.return_value = ChunkPage(
             [_point({ss.ACL_PRINCIPALS_KEY: ["user:alice", "user:bob"]})],
             None,
         )
         await ss.release_document_for_user("42", "file", "alice")
 
-        client.delete.assert_not_called()
-        kwargs = client.set_payload.await_args.kwargs
+        client.delete_where.assert_not_called()
+        kwargs = _set_kwargs(client.update_payloads.await_args)
         assert kwargs["payload"][ss.ACL_PRINCIPALS_KEY] == ["user:bob"]
 
     async def test_deletes_all_points_when_last_reader_released(self, client) -> None:
-        client.scroll.return_value = (
+        client.list_chunks.return_value = ChunkPage(
             [_point({ss.ACL_PRINCIPALS_KEY: ["user:alice"]})],
             None,
         )
         await ss.release_document_for_user("42", "file", "alice")
 
-        client.set_payload.assert_not_called()
-        client.delete.assert_awaited_once()
-        selector = client.delete.await_args.kwargs["points_selector"]
+        client.update_payloads.assert_not_called()
+        client.delete_where.assert_awaited_once()
+        selector = client.delete_where.await_args.args[0]
         # Whole document removed: doc_id + doc_type, no user_id, no placeholder gate.
         assert _must_keys(selector) == ["doc_id", "doc_type"]
 
@@ -502,18 +512,18 @@ class TestReleaseDocumentForUser:
         self, client
     ) -> None:
         # Pre-acl_principals points: preserve the original per-user delete.
-        client.scroll.return_value = ([_point({"doc_id": "42"})], None)
+        client.list_chunks.return_value = ChunkPage([_point({"doc_id": "42"})], None)
         await ss.release_document_for_user("42", "file", "alice")
 
-        client.set_payload.assert_not_called()
-        selector = client.delete.await_args.kwargs["points_selector"]
+        client.update_payloads.assert_not_called()
+        selector = client.delete_where.await_args.args[0]
         assert _must_keys(selector) == ["user_id", "doc_id", "doc_type"]
 
     async def test_no_points_falls_back_to_per_user_delete(self, client) -> None:
-        client.scroll.return_value = ([], None)
+        client.list_chunks.return_value = ChunkPage([], None)
         await ss.release_document_for_user("42", "file", "alice")
 
-        selector = client.delete.await_args.kwargs["points_selector"]
+        selector = client.delete_where.await_args.args[0]
         assert _must_keys(selector) == ["user_id", "doc_id", "doc_type"]
 
 
@@ -530,9 +540,9 @@ class _StubWebdav:
 def _folder_ancestor_payloads(client) -> list[list]:
     """The folder_ancestors values from every set_payload call, in order."""
     return [
-        call.kwargs["payload"][payload_keys.FOLDER_ANCESTORS]
-        for call in client.set_payload.await_args_list
-        if payload_keys.FOLDER_ANCESTORS in call.kwargs["payload"]
+        _set_kwargs(call)["payload"][payload_keys.FOLDER_ANCESTORS]
+        for call in client.update_payloads.await_args_list
+        if payload_keys.FOLDER_ANCESTORS in _set_kwargs(call)["payload"]
     ]
 
 
@@ -550,7 +560,7 @@ class TestClaimFolderAncestorBackfill:
     async def test_backfills_folder_ancestors_for_owner(self, client) -> None:
         # Owner (alice) re-scans a pre-Phase-3 doc (no folder_ancestors); the
         # ancestors are resolved from her canonical path and written once.
-        client.scroll.return_value = ([_point(self._hit())], None)
+        client.list_chunks.return_value = ChunkPage([_point(self._hit())], None)
         webdav = _StubWebdav({"/A": "100"})
 
         claimed = await ss.claim_existing_index(
@@ -562,7 +572,7 @@ class TestClaimFolderAncestorBackfill:
     async def test_skips_backfill_for_non_owner(self, client) -> None:
         # A reader (bob) must NOT backfill — his mount prefix would pollute the
         # canonical, user-agnostic ancestor set.
-        client.scroll.return_value = ([_point(self._hit())], None)
+        client.list_chunks.return_value = ChunkPage([_point(self._hit())], None)
         webdav = _StubWebdav({"/bob/A": "999"})
 
         await ss.claim_existing_index(
@@ -571,7 +581,7 @@ class TestClaimFolderAncestorBackfill:
         assert _folder_ancestor_payloads(client) == []
 
     async def test_skips_backfill_when_already_present(self, client) -> None:
-        client.scroll.return_value = (
+        client.list_chunks.return_value = ChunkPage(
             [_point(self._hit(**{payload_keys.FOLDER_ANCESTORS: ["777"]}))],
             None,
         )
@@ -583,7 +593,7 @@ class TestClaimFolderAncestorBackfill:
         assert _folder_ancestor_payloads(client) == []
 
     async def test_no_backfill_without_webdav(self, client) -> None:
-        client.scroll.return_value = ([_point(self._hit())], None)
+        client.list_chunks.return_value = ChunkPage([_point(self._hit())], None)
         await ss.claim_existing_index(
             "42", "file", "abc", "alice", current_path="/A/doc.pdf"
         )
@@ -593,7 +603,7 @@ class TestClaimFolderAncestorBackfill:
         # owner_id unknown (pre-owner_id point) -> single-owner, safe to backfill.
         payload = self._hit()
         del payload["owner_id"]
-        client.scroll.return_value = ([_point(payload)], None)
+        client.list_chunks.return_value = ChunkPage([_point(payload)], None)
         webdav = _StubWebdav({"/A": "100"})
 
         await ss.claim_existing_index(
@@ -623,7 +633,7 @@ class TestBackfillCacheThreading:
             ss.ACL_PRINCIPALS_KEY: ["user:alice"],
             "owner_id": "alice",
         }
-        client.scroll.return_value = ([_point(dict(payload))], None)
+        client.list_chunks.return_value = ChunkPage([_point(dict(payload))], None)
         webdav = _CountingWebdav({"/A": "100"})
         cache: dict = {}
 
@@ -658,7 +668,7 @@ class TestImageIdentity:
             payload_keys.EMBEDDING_IDENTITY: _MODEL,
             payload_keys.IMAGE_EMBEDDING_IDENTITY: "img-a",
         }
-        client.scroll.return_value = ([_point(payload)], None)
+        client.list_chunks.return_value = ChunkPage([_point(payload)], None)
         found = await ss.find_indexed_content(
             "42", "file", "abc", _MODEL, image_identity="img-a"
         )
@@ -672,7 +682,7 @@ class TestImageIdentity:
         payload = {payload_keys.EMBEDDING_IDENTITY: _MODEL}
         if stored:
             payload[payload_keys.IMAGE_EMBEDDING_IDENTITY] = stored
-        client.scroll.return_value = ([_point(payload)], None)
+        client.list_chunks.return_value = ChunkPage([_point(payload)], None)
         found = await ss.find_indexed_content(
             "42", "file", "abc", _MODEL, image_identity="img-a"
         )
@@ -690,5 +700,5 @@ class TestImageIdentity:
             payload_keys.EMBEDDING_IDENTITY: _MODEL,
             payload_keys.IMAGE_EMBEDDING_IDENTITY: "img-old",
         }
-        client.scroll.return_value = ([_point(payload)], None)
+        client.list_chunks.return_value = ChunkPage([_point(payload)], None)
         assert await ss.find_indexed_content("42", "file", "abc", _MODEL) == payload

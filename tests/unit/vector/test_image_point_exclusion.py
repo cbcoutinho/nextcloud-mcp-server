@@ -78,18 +78,12 @@ ALLOWED = {
     "vector/scanner.py::_iter_all_points": (
         "the scanner must see a document whose only point is its image"
     ),
-    "vector/sharing_state.py::find_indexed_content": (
-        "freshness check; the image point carries the full document payload"
-    ),
-    "vector/sharing_state.py::existing_principals": "document-scoped ACL state",
-    "vector/sharing_state.py::_shared_document_state": (
-        "Deck cards and notes have no image points; document-scoped state"
+    "vector/sharing_state.py::_first_payload": (
+        "one point of one document (freshness check, ACL state, release); the "
+        "image point carries the full document payload and its ACL"
     ),
     "vector/sharing_state.py::_text_unchanged": (
         "Deck cards and notes have no image points; reads their text chunks"
-    ),
-    "vector/sharing_state.py::release_document_for_user": (
-        "ACL release must update the image point too"
     ),
     # ADR-047: the store is store-neutral and runs the caller's filter as
     # given; text callers build it with build_base_filter_conditions, and

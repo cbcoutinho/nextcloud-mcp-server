@@ -17,6 +17,8 @@ from qdrant_client import AsyncQdrantClient, models
 from nextcloud_mcp_server.vector import dead_letter, placeholder, scanner, sharing_state
 from nextcloud_mcp_server.vector.scan_snapshot import IndexSnapshot
 from nextcloud_mcp_server.vector.scanner import _iter_all_points
+from nextcloud_mcp_server.vector.store import factory as store_factory
+from nextcloud_mcp_server.vector.store.qdrant import QdrantVectorStore
 
 pytestmark = pytest.mark.unit
 
@@ -75,9 +77,12 @@ async def _check(points, monkeypatch):
         return client
 
     fake_settings = SimpleNamespace(get_collection_name=lambda: COLLECTION)
+    monkeypatch.setattr(placeholder, "get_qdrant_client", get_client)
     for module in (dead_letter, placeholder, sharing_state):
-        monkeypatch.setattr(module, "get_qdrant_client", get_client)
         monkeypatch.setattr(module, "get_settings", lambda: fake_settings)
+    monkeypatch.setattr(
+        store_factory, "_override", QdrantVectorStore(client, COLLECTION)
+    )
 
     snapshot = await IndexSnapshot.collect(
         _iter_all_points(
