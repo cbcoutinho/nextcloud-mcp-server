@@ -635,7 +635,7 @@ async def test_worker_opens_the_lance_store_before_the_queue(monkeypatch):
     opened: list[int] = []
     fake_app = SimpleNamespace(open_async=lambda: _FakePool(0, opened))
 
-    async def failing_store() -> None:
+    async def failing_store(*, preload: bool = True) -> None:
         raise RuntimeError("Cannot start vector sync - Lance store failed to open")
 
     monkeypatch.setattr("nextcloud_mcp_server.app._init_vector_store", failing_store)

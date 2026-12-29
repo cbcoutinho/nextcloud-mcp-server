@@ -660,7 +660,7 @@ async def test_concurrent_first_calls_build_one_store(monkeypatch):
 
     built: list[object] = []
 
-    async def create():
+    async def create(*, preload=True):
         await anyio.sleep(0.01)  # both callers are waiting here at once
         store = object()
         built.append(store)

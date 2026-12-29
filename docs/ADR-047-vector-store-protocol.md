@@ -310,7 +310,9 @@ cannot be cancelled, so it runs in its own thread and the wait is bounded by
 `LANCE_PRELOAD_TIMEOUT_SECONDS` (120): on the limit or an error the store logs
 it and becomes usable with a cold cache; a late end or error is only logged.
 The preload fills the same bounded session, so it stays within the cache
-limit. It runs in the background: the lifespan (and the `worker` start) opens
+limit. Only the API server preloads: the `worker` start opens the store, so
+its errors stop the worker, but skips the preload, because the ingest worker
+only writes and never searches. It runs in the background: the lifespan opens
 the store, so its errors stop startup, then starts the preload and goes on,
 so the server answers `/health/live` and requests (with a cold cache) while
 it runs. `/health/ready` reads the store's in-memory `preload_state` (no store

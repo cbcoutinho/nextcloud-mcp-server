@@ -701,13 +701,14 @@ async def _init_qdrant_collection_with_retry() -> None:
     logger.info("Qdrant collection ready")
 
 
-async def _init_vector_store() -> None:
+async def _init_vector_store(*, preload: bool = True) -> None:
     """Open the configured vector store at startup; its errors stop startup.
 
     With ``VECTOR_BACKEND=lance`` this opens the Lance table (probe, missing
-    table rule, width and index checks) and starts the index preload in the
-    background; no Qdrant client or collection is created. Qdrant keeps its
-    retrying collection init.
+    table rule, width and index checks) and, with ``preload``, starts the
+    index preload in the background; no Qdrant client or collection is
+    created. The ingest worker passes ``preload=False``: it only writes.
+    Qdrant keeps its retrying collection init.
     """
     if get_settings().vector_backend != "lance":
         await _init_qdrant_collection_with_retry()
@@ -717,7 +718,7 @@ async def _init_vector_store() -> None:
     )
 
     try:
-        await get_lance_store()
+        await get_lance_store(preload=preload)
     except Exception as exc:
         logger.error("Failed to open the Lance vector store: %s", exc)
         raise RuntimeError(

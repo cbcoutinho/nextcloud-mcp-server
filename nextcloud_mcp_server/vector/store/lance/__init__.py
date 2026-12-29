@@ -52,8 +52,13 @@ async def _image_width() -> int | None:
     return None
 
 
-async def get_lance_store() -> LanceVectorStore:
-    """The store over the configured collection, created on first use."""
+async def get_lance_store(*, preload: bool = True) -> LanceVectorStore:
+    """The store over the configured collection, created on first use.
+
+    ``preload=False`` opens the store (all startup checks run) without the
+    index preload: the ingest worker only writes, so it never loads indexes
+    into its session cache. It only matters on the call that creates the store.
+    """
     if _store is not None:
         return _store
     # Concurrent first calls build one store: each store has its own write
@@ -61,10 +66,10 @@ async def get_lance_store() -> LanceVectorStore:
     async with _store_lock:
         if _store is not None:
             return _store
-        return await _create_store()
+        return await _create_store(preload=preload)
 
 
-async def _create_store() -> LanceVectorStore:
+async def _create_store(*, preload: bool = True) -> LanceVectorStore:
     global _store, _image_vector_ready
     from nextcloud_mcp_server.providers import get_provider  # noqa: PLC0415
     from nextcloud_mcp_server.providers.bm25 import get_bm25_service  # noqa: PLC0415
@@ -111,7 +116,9 @@ async def _create_store() -> LanceVectorStore:
     await store.ensure_ready()
     # In the background: the server answers while the indexes load, and
     # /health/ready reports "not ready" until preload_state leaves "pending".
-    store.start_preload(settings.lance_preload_timeout_seconds)
+    # Only the API server preloads; the ingest worker never searches.
+    if preload:
+        store.start_preload(settings.lance_preload_timeout_seconds)
     _image_vector_ready = width is not None
     _store = store
     return store
