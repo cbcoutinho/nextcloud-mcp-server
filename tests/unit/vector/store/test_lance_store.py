@@ -5,6 +5,7 @@ Every table lives in a pytest ``tmp_path``; all data is invented.
 
 import asyncio
 import tempfile
+import threading
 from collections import Counter
 from types import SimpleNamespace
 
@@ -362,27 +363,25 @@ async def test_one_call_equals_applying_the_updates_one_by_one(updates):
 async def test_search_and_read_do_not_wait_for_a_held_write(store):
     await store.upsert_chunks([_chunk(1), _chunk(2)])
     request = SearchRequest(limit=5)
-    written = anyio.Event()
+    started, release = threading.Event(), threading.Event()
 
-    async def write():
-        await store.upsert_chunks([_chunk(3)])
-        written.set()
+    def hold(kind, operations):  # the writer's commit, held open
+        started.set()
+        release.wait(30)
 
-    async with store._lock, anyio.create_task_group() as tg:
-        tg.start_soon(write)  # waits for the lock held here
-        with anyio.fail_after(10):
-            hits = await store.search_dense((1.0, 1.0, 0.0, 0.0), request)
-            await store.search_keyword(SparseVector((1,), (1.0,)), request)
-            assert await store.count() == 2
-            assert len(await store.get_chunks([1, 2])) == 2
-        assert {h.id for h in hits.hits} == {1, 2}
-        assert not written.is_set()
-        store._lock.release()
+    store._before_commit = hold
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(store.upsert_chunks, [_chunk(3)])
+        await anyio.to_thread.run_sync(started.wait, 10)
         try:
             with anyio.fail_after(10):
-                await written.wait()
+                hits = await store.search_dense((1.0, 1.0, 0.0, 0.0), request)
+                await store.search_keyword(SparseVector((1,), (1.0,)), request)
+                assert await store.count() == 2
+                assert len(await store.get_chunks([1, 2])) == 2
+            assert {h.id for h in hits.hits} == {1, 2}
         finally:
-            await store._lock.acquire()
+            release.set()
     assert await store.count() == 3
 
 

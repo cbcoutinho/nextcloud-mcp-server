@@ -188,9 +188,81 @@ placeholders of many documents with one `upsert_chunks` call (one commit on
 Lance): new placeholder ids are inserted, existing ones replaced, as with one
 call per document. `write_placeholder_point` stays for single documents.
 
-**Commits per call.** Every store call commits at once, with no batching
-across calls: `upsert_chunks` is one `merge_insert` on `id` (one version), each
-delete one `delete(predicate)` (idempotent; it writes a deletion vector, which
+**Batched writes.** Each store has one batching writer per process
+(`vector/store/lance/writer.py`). The write calls (`upsert_chunks`,
+`delete_documents`, `delete_where`, `delete_chunks`, `update_payloads`,
+`set_collection_metadata`) check their input before they queue it: reserved
+keys and the `payload` key, unknown filter nodes, untyped fields, and the
+recorded commit method (read once per store). A call that fails its check
+raises at once and never joins a batch, so one caller's bad input fails no
+other caller. A writer with no commit running commits a new operation at
+once, with no batching delay. Operations that arrive while a commit runs wait
+and share the next batch, of at most `LANCE_WRITE_BATCH_MAX_ROWS` rows
+(chunks for an upsert, ids for an id-selected delete or update, 1 for a
+filter-selected operation or a metadata write); a single larger operation is
+a batch of its own and is not split. One batch commits at a time per store.
+The writer is driven by its callers: a caller that finds no commit running
+commits the queue in a worker thread and wakes the others, and no background
+task outlives a call. `ensure_ready` runs outside the batches but alone. The
+writer uses only Lance's own write calls and dataset versions.
+
+**One document per id.** A chunk id belongs to one `doc_id` for good and never
+moves to another document. This holds for chunk, placeholder, dead-letter and
+image ids, which are all derived from the document's id. It is a rule of the
+protocol, and the writer's order rules rely on it.
+
+**Order.** A batch gives the same rows as applying its operations one by one
+in arrival order. An upsert names its ids and their `doc_id`s; a delete or
+payload update by ids names only ids; `delete_documents`, and a `delete_where`
+or filter-selected update whose filter is a top-level `Eq`/`AnyOf` on
+`doc_id` (alone or in an `And`), name only documents. The scope key is
+`doc_id` alone. Operations that share an id or a `doc_id` keep their order. An
+operation that names only ids and one that names only documents keep their
+order too, because the store cannot see whether they overlap, unless an
+upsert of the same batch shows the ids' `doc_id` and that `doc_id` is not one
+the other names. An upsert is never a barrier. A barrier is an operation
+that can span documents: any other `delete_where`, a filter-selected payload
+update without a document scope, and `set_collection_metadata`. Nothing
+crosses a barrier in either direction. Other operations may be merged and
+reordered within a batch. A filter's SQL is built against the table version
+at which its group is applied, not when it is queued, which matters for
+`TextMatch` and `Phrase` (an id list from a read).
+
+**Commits per batch.** The writer orders a batch into groups of one kind
+(upserts, deletes, payload updates, a metadata write): each operation joins
+the first group of its kind after the last group holding an operation it must
+follow. A group of upserts is one `merge_insert`, a group of deletes one
+`delete` of the OR of their predicates, so upserts and deletes on disjoint
+documents never need a commit per operation. Indexing alternates each
+document's placeholder delete with its upsert, so documents indexed at the
+same time share two commits: all the deletes, then all the upserts. Payload
+updates keep their grouping inside the writer for now (below): one commit per
+id-selected group of one field set and one per filter-selected update.
+
+**Acknowledgement.** A caller returns only after every commit that holds its
+operation has succeeded. A failed commit raises its error to every caller of
+that commit and of every later group of the batch; those operations are
+dropped and no later commit applies them. Callers committed earlier in the
+batch return normally, and the writer goes on with the next batch. An error
+that is not an `Exception` (a Rust panic reaching Python as pyo3's
+`PanicException`) reaches the callers as a `RuntimeError` caused by it. It never
+retries a batch; a caller's own retry is the only repeat, and deletes stay
+idempotent. Cancelling a waiting caller does not take its operation out of
+the writer: a committing or queued operation is committed all the same, in
+its place: a caller that drives the queue hands it over only to a caller
+still waiting for a queued operation, and otherwise commits until the queue
+is empty.
+
+**Latency bound.** With the defaults, an operation waits at most for the
+commit in flight plus its own batch's commits. A document of N chunks needs
+ceil(N / 1000) upsert commits plus its placeholder delete; at 3 s per commit
+on object storage, a document of up to 10,000 chunks needs about 36 s of store
+writes (11 commits plus the one in flight), which leaves the rest of a minute
+for embedding. A larger document, or a store busy with other documents'
+batches, can exceed it. Embedding time is not part of the bound.
+
+**Commits per group.** `upsert_chunks` is one `merge_insert` on `id` (one
+version), each delete one `delete(predicate)` (idempotent; it writes a deletion vector, which
 a later compaction removes). `update_payloads` commits once per distinct set
 of changed fields among its id-selected updates (one matched-only
 `merge_insert` whose source holds `id` and those columns, so no other column
@@ -204,9 +276,9 @@ after that group could touch the same rows (a filter-selected update, or
 another group holding one of its ids); otherwise it starts a new group.
 Steps run in the order they were created. A changed key outside the typed
 columns is merged into the row's `payload` JSON by a read and a matched-only
-write under the store's write lock, so no write of the same process is lost
-in between. Only writes (`ensure_ready`, upserts, deletes, payload updates and
-the metadata write) take that lock, one at a time per store; reads and
+write while the writer's batch commits, so no write of the same process is
+lost in between. Only writes go through the writer, one batch at a time per
+store; reads and
 searches open the latest table version on their own and neither wait for a
 write nor block one. Nothing in this part overwrites or
 removes data files.
@@ -345,10 +417,12 @@ call) and answers 503 with `checks.lance_preload = "pending"` until the
 preload is `done`, `failed` or `timed_out`; Qdrant readiness is unchanged.
 
 **Metrics** (`observability/metrics.py`, no tenant, user, collection or
-document labels): `mcp_vector_store_commits_total{store, result}` per write
-call (`success` or `failed`; `conflict` is reserved, because pylance 15.0.0
+document labels): `mcp_vector_store_commits_total{store, result}` per Lance
+commit, not per store call (`success` or `failed`; `conflict` is reserved, because pylance 15.0.0
 retries a commit conflict inside the call and does not report it),
-`mcp_vector_store_commit_duration_seconds{store}` and
+`mcp_vector_store_commit_duration_seconds{store}` per Lance commit,
+`mcp_vector_store_commit_operations{store}` (the number of store operations
+in each Lance commit; buckets from 1 to 2000), and
 `mcp_vector_store_search_duration_seconds{store, kind}` with `kind` one of
 `dense`, `keyword`, `hybrid`, `exact`. The Lance store exports them; Qdrant
 exports no commit metrics.

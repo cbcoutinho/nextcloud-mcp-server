@@ -374,15 +374,23 @@ qdrant_operations_total = Counter(
 
 # Store-neutral vector store metrics (ADR-047). No tenant, user, collection
 # or document labels. Exported by the Lance store; Qdrant has no commits.
+# Counted once per Lance commit, not per store call: the writer batches
+# calls (ADR-047 §8).
 vector_store_commits_total = Counter(
     "mcp_vector_store_commits_total",
-    "Commits of the vector store's write calls",
+    "Lance commits of the vector store, counted once per commit",
     ["store", "result"],  # result: success | conflict | failed
 )
 vector_store_commit_duration_seconds = Histogram(
     "mcp_vector_store_commit_duration_seconds",
-    "Duration of one vector store write call, its commit included",
+    "Duration of one Lance commit of the vector store",
     ["store"],
+)
+vector_store_commit_operations = Histogram(
+    "mcp_vector_store_commit_operations",
+    "Number of store operations in one Lance commit of the vector store",
+    ["store"],
+    buckets=(1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000),
 )
 vector_store_search_duration_seconds = Histogram(
     "mcp_vector_store_search_duration_seconds",
