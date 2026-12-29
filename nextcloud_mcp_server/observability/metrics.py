@@ -372,6 +372,24 @@ qdrant_operations_total = Counter(
     ],  # operation: upsert | search | delete; status: success | error
 )
 
+# Store-neutral vector store metrics (ADR-047). No tenant, user, collection
+# or document labels. Exported by the Lance store; Qdrant has no commits.
+vector_store_commits_total = Counter(
+    "mcp_vector_store_commits_total",
+    "Commits of the vector store's write calls",
+    ["store", "result"],  # result: success | conflict | failed
+)
+vector_store_commit_duration_seconds = Histogram(
+    "mcp_vector_store_commit_duration_seconds",
+    "Duration of one vector store write call, its commit included",
+    ["store"],
+)
+vector_store_search_duration_seconds = Histogram(
+    "mcp_vector_store_search_duration_seconds",
+    "Duration of one vector store search",
+    ["store", "kind"],  # kind: dense | keyword | hybrid | exact
+)
+
 # =============================================================================
 # Astrolabe Document-Processing Pipeline Metrics
 # =============================================================================

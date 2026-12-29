@@ -10,7 +10,9 @@ import logging
 
 import anyio
 
+from nextcloud_mcp_server import lance_settings as lance_options
 from nextcloud_mcp_server.config import get_settings
+from nextcloud_mcp_server.vector.store.lance import probe
 from nextcloud_mcp_server.vector.store.lance.keyword import (
     Bm25Params,
     Bm25ParamsUnavailable,
@@ -50,8 +52,13 @@ async def _image_width() -> int | None:
     return None
 
 
-async def get_lance_store() -> LanceVectorStore:
-    """The store over the configured collection, created on first use."""
+async def get_lance_store(*, preload: bool = True) -> LanceVectorStore:
+    """The store over the configured collection, created on first use.
+
+    ``preload=False`` opens the store (all startup checks run) without the
+    index preload: the ingest worker only writes, so it never loads indexes
+    into its session cache. It only matters on the call that creates the store.
+    """
     if _store is not None:
         return _store
     # Concurrent first calls build one store: each store has its own write
@@ -59,10 +66,10 @@ async def get_lance_store() -> LanceVectorStore:
     async with _store_lock:
         if _store is not None:
             return _store
-        return await _create_store()
+        return await _create_store(preload=preload)
 
 
-async def _create_store() -> LanceVectorStore:
+async def _create_store(*, preload: bool = True) -> LanceVectorStore:
     global _store, _image_vector_ready
     from nextcloud_mcp_server.providers import get_provider  # noqa: PLC0415
     from nextcloud_mcp_server.providers.bm25 import get_bm25_service  # noqa: PLC0415
@@ -76,6 +83,17 @@ async def _create_store() -> LanceVectorStore:
     if hasattr(provider, "_detect_dimension"):
         await provider._detect_dimension()  # type: ignore[attr-defined]  # ty: ignore[not-callable]
     width = await _image_width()
+    uri = settings.lance_table_uri or ""
+    storage: dict[str, str] = {}
+    run_probe = None
+    if lance_options.is_s3(uri):
+        s3 = settings.lance_s3_settings()
+        storage = lance_options.storage_options(s3)
+        table_uri = f"{uri.strip().rstrip('/')}/{settings.get_collection_name()}.lance"
+
+        def run_probe() -> object:
+            return probe.probe(table_uri, probe.make_client(s3))
+
     store = LanceVectorStore(
         settings.lance_table_uri or "",
         settings.get_collection_name(),
@@ -88,11 +106,30 @@ async def _create_store() -> LanceVectorStore:
         vector_index_partitions=settings.lance_vector_index_partitions,
         vector_index_num_bits=settings.lance_vector_index_num_bits,
         vector_index_sample_rate=settings.lance_vector_index_sample_rate,
+        storage_options=storage,
+        index_cache_size_bytes=settings.lance_index_cache_size_bytes,
+        metadata_cache_size_bytes=settings.lance_metadata_cache_size_bytes,
+        search_candidates=settings.lance_search_candidates,
+        commit_mode=settings.lance_commit,
+        probe=run_probe,
     )
     await store.ensure_ready()
+    # In the background: the server answers while the indexes load, and
+    # /health/ready reports "not ready" until preload_state leaves "pending".
+    # Only the API server preloads; the ingest worker never searches.
+    if preload:
+        store.start_preload(settings.lance_preload_timeout_seconds)
     _image_vector_ready = width is not None
     _store = store
     return store
+
+
+def preload_state() -> str | None:
+    """The store's preload state, or None before the store exists.
+
+    In memory only: ``/health/ready`` reads it and makes no store call.
+    """
+    return _store.preload_state if _store is not None else None
 
 
 def image_vector_ready() -> bool:
@@ -117,6 +154,7 @@ __all__ = [
     "bm25_params_of",
     "get_lance_store",
     "image_vector_ready",
+    "preload_state",
     "keyword_tokens",
     "recover_counts",
 ]

@@ -1,0 +1,122 @@
+"""Lance settings shared by ``config`` and the Lance store (ADR-047).
+
+This module imports neither ``lance`` nor ``boto3``: ``config`` validates the
+``LANCE_*`` settings with it whatever backend is configured. It lives outside
+``nextcloud_mcp_server.vector`` so that the core install never loads that package.
+"""
+
+from __future__ import annotations
+
+import os
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+
+VECTOR_INDEX_TYPES: tuple[str, ...] = (
+    "IVF_FLAT",
+    "IVF_PQ",
+    "IVF_SQ",
+    "IVF_RQ",
+    "IVF_HNSW_PQ",
+    "IVF_HNSW_SQ",
+)
+
+COMMIT_MODES: tuple[str, ...] = ("auto", "conditional")
+
+# Session cache defaults: they fit a 1 GiB pod together with the rest of the
+# server (pylance's own defaults are 6 GiB and 1 GiB).
+DEFAULT_INDEX_CACHE_SIZE_BYTES = 256 * 1024 * 1024
+DEFAULT_METADATA_CACHE_SIZE_BYTES = 64 * 1024 * 1024
+DEFAULT_PRELOAD_TIMEOUT_SECONDS = 120
+# 0 keeps today's behaviour: the search asks ``nearest`` for exactly ``k``.
+DEFAULT_SEARCH_CANDIDATES = 100
+
+_NO_CONDITIONAL = "storage without conditional writes is not available yet"
+
+
+@dataclass(frozen=True)
+class S3Settings:
+    """What the store and the probe client need to reach an ``s3://`` table."""
+
+    endpoint: str | None = None
+    region: str | None = None
+    access_key_id: str | None = None
+    secret_access_key: str | None = None
+    path_style: bool = False
+    unsigned_payload: bool = False
+
+
+def is_s3(uri: str) -> bool:
+    return uri.strip().lower().startswith("s3://")
+
+
+def check_table_uri(uri: str) -> None:
+    """Local paths, ``file://`` and ``s3://`` only."""
+    scheme, sep, _rest = uri.partition("://")
+    if sep and scheme.lower() not in ("file", "s3"):
+        raise ValueError(
+            f"LANCE_TABLE_URI must be a local folder, a file:// URI or an "
+            f"s3:// URI; got a {scheme}:// URI"
+        )
+
+
+def check_commit_mode(value: str) -> None:
+    if value == "postgres":
+        raise ValueError(f"LANCE_COMMIT=postgres: {_NO_CONDITIONAL}")
+    if value not in COMMIT_MODES:
+        raise ValueError(
+            f"LANCE_COMMIT must be one of: {', '.join(COMMIT_MODES)}; got {value!r}"
+        )
+
+
+def check_credentials(s3: S3Settings, environ: Mapping[str, str] | None = None) -> None:
+    """Both ``LANCE_*`` keys or neither; ambient ``AWS_*`` keys stop startup.
+
+    Without ``LANCE_*`` keys, Lance's credential chain would read
+    ``AWS_ACCESS_KEY_ID`` / ``AWS_SECRET_ACCESS_KEY`` first, which may be the
+    keys of another service (for example the Bedrock provider).
+    """
+    env = os.environ if environ is None else environ
+    has_id, has_secret = bool(s3.access_key_id), bool(s3.secret_access_key)
+    if has_id != has_secret:
+        raise ValueError(
+            "LANCE_ACCESS_KEY_ID and LANCE_SECRET_ACCESS_KEY must be set "
+            "together, or neither"
+        )
+    if has_id:
+        return
+    ambient = [k for k in ("AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY") if env.get(k)]
+    if ambient:
+        raise ValueError(
+            f"{' and '.join(ambient)} set without LANCE_ACCESS_KEY_ID and "
+            "LANCE_SECRET_ACCESS_KEY: set LANCE_ACCESS_KEY_ID and "
+            "LANCE_SECRET_ACCESS_KEY for the Lance table, or remove the AWS_* keys"
+        )
+
+
+def check_positive(name: str, value: Any) -> None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be a positive integer; got {value!r}")
+
+
+def storage_options(s3: S3Settings) -> dict[str, str]:
+    """The ``storage_options`` dict Lance gets for an ``s3://`` table.
+
+    Without keys, none are passed: Lance's own credential chain logs in and
+    renews (web identity from the standard variables).
+    """
+    opts: dict[str, str] = {}
+    if s3.endpoint:
+        opts["aws_endpoint"] = s3.endpoint
+        if s3.endpoint.lower().startswith("http://"):
+            opts["allow_http"] = "true"
+    if s3.region:
+        opts["aws_region"] = s3.region
+    if s3.access_key_id and s3.secret_access_key:
+        opts["aws_access_key_id"] = s3.access_key_id
+        opts["aws_secret_access_key"] = s3.secret_access_key
+    if s3.path_style:
+        opts["aws_virtual_hosted_style_request"] = "false"
+    if s3.unsigned_payload:
+        opts["aws_unsigned_payload"] = "true"
+    return opts

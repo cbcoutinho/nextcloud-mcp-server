@@ -224,6 +224,7 @@ dev = [
     # Upper bound is renovate-managed (one minor at a time), so a bump arrives
     # as a PR whose CI run shows whether new strategies/shrinking surface failures.
     "hypothesis>=6.179,<6.180",
+    "moto[server]>=5.2.7",
 ]
 # Local-only lint tools, kept out of the default `dev` group on purpose.
 # actionlint-py ships only an sdist, which downloads the actionlint binary when
@@ -282,6 +283,9 @@ lance = [
     "pylance>=15.0.0,<16",
     # The store builds Arrow schemas and tables itself; pylance needs >=14.
     "pyarrow>=14",
+    # The conditional-write probe (put_object IfNoneMatch, botocore 1.35.2).
+    "boto3>=1.35.0",
+    "botocore>=1.35.2",
 ]
 postgres = [
     # Capped in lockstep with the dev group, see the note there.

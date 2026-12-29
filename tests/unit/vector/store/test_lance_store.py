@@ -537,13 +537,29 @@ async def test_placeholder_without_sparse_has_an_empty_keyword(store):
 # --- search method (AC-5) -------------------------------------------------------
 
 
-async def test_search_method_follows_the_filtered_row_count(tmp_path):
+def _capture_nearest(monkeypatch) -> list[dict]:
+    """Record the ``nearest`` argument of every dense scan."""
+    seen: list[dict] = []
+    original = lance.LanceDataset.to_table
+
+    def to_table(self, *args, **kwargs):
+        if kwargs.get("nearest") is not None:
+            seen.append(dict(kwargs["nearest"]))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(lance.LanceDataset, "to_table", to_table)
+    return seen
+
+
+async def test_search_method_follows_the_filtered_row_count(tmp_path, monkeypatch):
+    seen = _capture_nearest(monkeypatch)
     store = _store(
         tmp_path,
         exact_scan_max_rows=50,
         nprobes=3,
         vector_index_type="IVF_FLAT",
         vector_index_partitions=4,
+        search_candidates=12,
     )
     await store.ensure_ready()
     rows = [
@@ -568,12 +584,35 @@ async def test_search_method_follows_the_filtered_row_count(tmp_path):
     narrow = SearchRequest(filter=Eq("doc_type", "rare"), limit=3)
     hits = await store.search_dense((0.0, 0.0, 0.0, 1.0), narrow)
     assert [h.id for h in hits.hits] == ["late"]
-    assert store.last_vector_query["use_index"] is False
+    assert seen[-1]["use_index"] is False
+    assert "refine_factor" not in seen[-1]
 
     wide = SearchRequest(filter=Eq("doc_type", "note"), limit=3)
     await store.search_dense((1.0, 0.5, 0.5, 0.1), wide)
-    assert store.last_vector_query["use_index"] is True
-    assert store.last_vector_query["minimum_nprobes"] == 3
+    assert seen[-1]["use_index"] is True
+    assert seen[-1]["minimum_nprobes"] == 3
+    # LANCE_SEARCH_CANDIDATES=12 with k=3: full vectors re-rank 4 * 3.
+    assert seen[-1]["refine_factor"] == 4
+    assert not hasattr(store, "last_vector_query")
+
+    # k as large as the setting still re-ranks with full vectors.
+    store.search_candidates = 3
+    await store.search_dense((1.0, 0.5, 0.5, 0.1), wide)
+    assert seen[-1]["refine_factor"] == 1
+    # 0 turns the re-rank off.
+    store.search_candidates = 0
+    await store.search_dense((1.0, 0.5, 0.5, 0.1), wide)
+    assert "refine_factor" not in seen[-1]
+
+
+def test_search_candidates_default_is_100():
+    from nextcloud_mcp_server.config import Settings  # noqa: PLC0415
+    from nextcloud_mcp_server.lance_settings import (  # noqa: PLC0415
+        DEFAULT_SEARCH_CANDIDATES,
+    )
+
+    assert DEFAULT_SEARCH_CANDIDATES == 100
+    assert Settings.lance_search_candidates == 100
 
 
 # --- images (AC-6) --------------------------------------------------------------
@@ -621,7 +660,7 @@ async def test_concurrent_first_calls_build_one_store(monkeypatch):
 
     built: list[object] = []
 
-    async def create():
+    async def create(*, preload=True):
         await anyio.sleep(0.01)  # both callers are waiting here at once
         store = object()
         built.append(store)

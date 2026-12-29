@@ -464,6 +464,15 @@ async def _run_ingest_worker(
     # profiling_shed: shutdown_profiling() clears setup_profiling()'s
     # idempotence guard, so without this the retry would re-arm the very thing
     # that just prevented startup.
+    # Lance: open the table at worker start, so a failed probe, a width
+    # mismatch or a permission error stops the worker (ADR-047). No index
+    # preload: the worker only writes and never searches, so loading the
+    # indexes would only fill its session cache. Qdrant opens on first use.
+    if settings.vector_backend == "lance":
+        from nextcloud_mcp_server.app import _init_vector_store  # noqa: PLC0415
+
+        await _init_vector_store(preload=False)
+
     state = {"startup_complete": False, "profiling_shed": False}
 
     def _start_profiling() -> None:

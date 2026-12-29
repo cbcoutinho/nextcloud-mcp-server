@@ -23,7 +23,10 @@ from __future__ import annotations
 import json
 import logging
 import math
-from collections.abc import Sequence
+import re
+import threading
+import time
+from collections.abc import Callable, Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -32,8 +35,16 @@ import anyio
 import anyio.to_thread
 import lance
 import pyarrow as pa
-from lance.query import FullTextOperator, MatchQuery, PhraseQuery
+from lance.query import (
+    BooleanQuery,
+    FullTextOperator,
+    MatchQuery,
+    Occur,
+    PhraseQuery,
+)
 
+from nextcloud_mcp_server import lance_settings as lance_options
+from nextcloud_mcp_server.observability import metrics
 from nextcloud_mcp_server.vector.store.lance.keyword import (
     Bm25Params,
     keyword_tokens,
@@ -105,14 +116,12 @@ TEXT_FIELDS: tuple[str, ...] = ("excerpt", "file_path")
 TYPED_FIELDS: tuple[str, ...] = SCALAR_FIELDS + LIST_FIELDS + TEXT_FIELDS
 """Every payload field a filter may name on Lance (Q-4 A)."""
 
-VECTOR_INDEX_TYPES = (
-    "IVF_FLAT",
-    "IVF_PQ",
-    "IVF_SQ",
-    "IVF_RQ",
-    "IVF_HNSW_PQ",
-    "IVF_HNSW_SQ",
-)
+VECTOR_INDEX_TYPES = lance_options.VECTOR_INDEX_TYPES
+
+# pylance 15.0.0 raises DatasetNotFound (an object-store NotFound on the
+# manifest) as a ValueError with this message; every other open error
+# (permission, login, network, corrupt manifest) has another class or text.
+_NOT_FOUND = re.compile(r"^Dataset at path .* was not found")
 
 LANCE_CAPABILITIES = Capabilities(
     keyword_ranking=KeywordRanking.FULL_TEXT,
@@ -128,6 +137,15 @@ _RESERVED = {"id", "dense", "sparse_indices", "sparse_values", "image", "keyword
 
 class CommitMethodMismatch(RuntimeError):
     """The table does not record the commit method this store writes with."""
+
+
+class DimensionMismatch(ValueError):
+    """A vector column's width differs from the configured model's."""
+
+
+def is_dataset_not_found(exc: BaseException) -> bool:
+    """True only for Lance's "dataset not found" (ADR-047, missing table)."""
+    return isinstance(exc, ValueError) and bool(_NOT_FOUND.match(str(exc)))
 
 
 # --- ids ----------------------------------------------------------------------
@@ -224,6 +242,72 @@ def _untyped_value(field: str, value: Any) -> Any:
     return json.loads(value)
 
 
+_FTS_TEXT = {
+    "base_tokenizer": "simple",
+    "stem": False,
+    "remove_stop_words": False,
+    "lower_case": True,
+}
+_SCALAR_INDEXES: tuple[tuple[str, Any, dict[str, Any]], ...] = (
+    *((f, "BTREE", {}) for f in SCALAR_FIELDS),
+    *((f, "LABEL_LIST", {}) for f in LIST_FIELDS),
+    ("id", "BTREE", {}),
+    ("excerpt", "INVERTED", {**_FTS_TEXT, "with_position": True}),
+    ("file_path", "INVERTED", {**_FTS_TEXT, "with_position": False}),
+    (
+        "keyword",
+        "INVERTED",
+        {
+            "base_tokenizer": "whitespace",
+            "with_position": False,
+            "stem": False,
+            "remove_stop_words": False,
+            "lower_case": False,
+        },
+    ),
+)
+
+
+def _is_full_text(node: Filter) -> bool:
+    """A ``Phrase`` / ``TextMatch``, or an ``Or`` of only those."""
+    if isinstance(node, (Phrase, TextMatch)):
+        return True
+    return (
+        isinstance(node, Or)
+        and bool(node.children)
+        and all(isinstance(c, (Phrase, TextMatch)) for c in node.children)
+    )
+
+
+def _split_full_text(node: Filter | None) -> tuple[Filter | None, Filter | None]:
+    """The first full-text node (``_is_full_text``) that is the whole filter or
+    a direct child of the top-level ``And``, and the rest of the filter."""
+    if node is not None and _is_full_text(node):
+        return node, None
+    if isinstance(node, And):
+        for i, child in enumerate(node.children):
+            if _is_full_text(child):
+                rest = node.children[:i] + node.children[i + 1 :]
+                if not rest:
+                    return child, None
+                return child, rest[0] if len(rest) == 1 else And(tuple(rest))
+    return None, node
+
+
+def _full_text_query(node: Filter) -> Any:
+    if isinstance(node, Or):
+        # Any child matches: SHOULD clauses of one boolean query.
+        return BooleanQuery(
+            [(Occur.SHOULD, _full_text_query(c)) for c in node.children]
+        )
+    if isinstance(node, Phrase):
+        return PhraseQuery(node.text, _text_column(node.field))
+    assert isinstance(node, TextMatch)
+    return MatchQuery(
+        node.text, _text_column(node.field), operator=FullTextOperator.AND
+    )
+
+
 class LanceVectorStore:
     """``VectorStore`` over one Lance table in a local folder."""
 
@@ -244,9 +328,35 @@ class LanceVectorStore:
         vector_index_partitions: int = 1024,
         vector_index_num_bits: int = 8,
         vector_index_sample_rate: int = 64,
+        storage_options: dict[str, str] | None = None,
+        index_cache_size_bytes: int = lance_options.DEFAULT_INDEX_CACHE_SIZE_BYTES,
+        metadata_cache_size_bytes: int = (
+            lance_options.DEFAULT_METADATA_CACHE_SIZE_BYTES
+        ),
+        search_candidates: int = lance_options.DEFAULT_SEARCH_CANDIDATES,
+        commit_mode: str = "auto",
+        probe: Callable[[], object] | None = None,
     ) -> None:
-        base = table_uri.removeprefix("file://")
-        self.uri = str(Path(base) / f"{collection}.lance")
+        # ``probe`` checks that an s3:// storage honours conditional writes
+        # (``probe.probe``); None for a local folder, which never probes.
+        self.commit_mode = commit_mode
+        self._probe = probe
+        self.probe_outcome: str | None = None
+        # "pending" until the index preload finished, failed or timed out.
+        self.preload_state = "pending"
+        if lance_options.is_s3(table_uri):
+            self.uri = f"{table_uri.strip().rstrip('/')}/{collection}.lance"
+        else:
+            base = table_uri.removeprefix("file://")
+            self.uri = str(Path(base) / f"{collection}.lance")
+        self.storage_options = dict(storage_options or {})
+        self.search_candidates = search_candidates
+        # One session for the store's lifetime: index and metadata caches
+        # survive between opens, bounded by the LANCE_*_CACHE_SIZE_BYTES.
+        self.session = lance.Session(
+            index_cache_size_bytes=index_cache_size_bytes,
+            metadata_cache_size_bytes=metadata_cache_size_bytes,
+        )
         self.collection = collection
         self.bm25_params = bm25_params
         self.dense_dimension = dense_dimension
@@ -259,7 +369,6 @@ class LanceVectorStore:
         self.vector_index_sample_rate = vector_index_sample_rate
         self._lock = anyio.Lock()
         self._write_checked = False
-        self.last_vector_query: dict[str, Any] | None = None
 
     # --- helpers ---------------------------------------------------------
 
@@ -272,8 +381,13 @@ class LanceVectorStore:
         return self.bm25_params
 
     def _ds(self) -> lance.LanceDataset:
-        # Opened per call: every read and search sees the latest version.
-        return lance.dataset(self.uri)
+        # Opened per call through the shared session: every read and search
+        # sees the latest version, while the session's caches are reused.
+        return lance.dataset(
+            self.uri,
+            session=self.session,
+            storage_options=self.storage_options or None,
+        )
 
     async def _run(self, fn, *args):
         """A read or search: no lock. Each call opens the latest table
@@ -284,7 +398,35 @@ class LanceVectorStore:
         """A write: one at a time per store, so a read-modify-write of the
         JSON ``payload`` column never loses a write of this process."""
         async with self._lock:
-            return await anyio.to_thread.run_sync(fn, *args)
+            if fn == self._ensure_ready:
+                return await anyio.to_thread.run_sync(fn, *args)
+            start = time.perf_counter()
+            try:
+                result = await anyio.to_thread.run_sync(fn, *args)
+            except BaseException:
+                metrics.vector_store_commits_total.labels(
+                    store=self.name, result="failed"
+                ).inc()
+                raise
+            finally:
+                metrics.vector_store_commit_duration_seconds.labels(
+                    store=self.name
+                ).observe(time.perf_counter() - start)
+            # Lance retries a commit conflict inside the call and does not
+            # report it, so a call that returned counts as ``success``.
+            metrics.vector_store_commits_total.labels(
+                store=self.name, result="success"
+            ).inc()
+            return result
+
+    async def _timed_search(self, kind: str, call):
+        start = time.perf_counter()
+        try:
+            return await call
+        finally:
+            metrics.vector_store_search_duration_seconds.labels(
+                store=self.name, kind=kind
+            ).observe(time.perf_counter() - start)
 
     def _check_writable(self, ds: lance.LanceDataset) -> None:
         if self._write_checked:
@@ -458,12 +600,46 @@ class LanceVectorStore:
         self._params()
         await self._run_write(self._ensure_ready)
 
+    def _open_existing(self) -> lance.LanceDataset | None:
+        """The table, or None only when Lance reports it as not found.
+
+        Any other error opening it (permission, login, network, a corrupt
+        manifest) propagates instead of being taken for "missing".
+        """
+        try:
+            return self._ds()
+        except ValueError as exc:
+            if is_dataset_not_found(exc):
+                return None
+            raise
+
+    def _check_widths(self, ds: lance.LanceDataset) -> None:
+        for column, expected in (
+            ("dense", self.dense_dimension),
+            ("image", self.image_dimension),
+        ):
+            if expected is None or column not in ds.schema.names:
+                continue
+            width = ds.schema.field(column).type.list_size
+            if width != expected:
+                raise DimensionMismatch(
+                    f"Lance table {self.collection!r} has a {column!r} width of "
+                    f"{width}, but the configured model gives {expected}"
+                )
+
+    def _run_probe(self) -> None:
+        if self._probe is not None:
+            self.probe_outcome = str(getattr(self._probe(), "value", "honours"))
+
     def _ensure_ready(self) -> None:
-        # A local folder: the table is missing exactly when its directory
-        # is. Any error opening an existing table (a corrupt one included)
-        # propagates instead of being taken for "missing" and overwritten.
-        ds = self._ds() if Path(self.uri).exists() else None
+        ds = self._open_existing()
+        # LANCE_COMMIT=conditional always probes an s3:// table; auto only
+        # before creating one. An existing table follows its recorded method.
+        if self.commit_mode == "conditional" or ds is None:
+            self._run_probe()
         if ds is not None:
+            self._check_widths(ds)
+            self._ensure_indexes(ds)
             if self.image_dimension is not None and "image" not in ds.schema.names:
                 self._check_writable(ds)
                 ds.add_columns(
@@ -485,39 +661,135 @@ class LanceVectorStore:
             )
         schema = _schema(self.dense_dimension, self.image_dimension)
         # The commit method is in the schema metadata of the creation commit.
-        ds = lance.write_dataset(schema.empty_table(), self.uri, schema=schema)
-        for field in SCALAR_FIELDS:
-            ds.create_scalar_index(field, "BTREE")
-        for field in LIST_FIELDS:
-            ds.create_scalar_index(field, "LABEL_LIST")
-        ds.create_scalar_index("id", "BTREE")
-        ds.create_scalar_index(
-            "excerpt",
-            "INVERTED",
-            base_tokenizer="simple",
-            with_position=True,
-            stem=False,
-            remove_stop_words=False,
-            lower_case=True,
+        # mode="create" never overwrites: when another server created the
+        # table first, its version 1 wins and this one opens it instead.
+        try:
+            ds = lance.write_dataset(
+                schema.empty_table(),
+                self.uri,
+                schema=schema,
+                mode="create",
+                session=self.session,
+                storage_options=self.storage_options or None,
+            )
+        except OSError:
+            existing = self._open_existing()
+            if existing is None:
+                raise
+            self._check_writable(existing)
+            ds = existing
+        self._check_widths(ds)
+        self._ensure_indexes(ds)
+
+    def _ensure_indexes(self, ds: lance.LanceDataset) -> None:
+        """Create the scalar and full-text indexes the table lacks.
+
+        Runs under the write lock (``ensure_ready``). The vector index is a
+        separate build (``build_vector_index``) and is never created here.
+        """
+        attempts = 2 * len(_SCALAR_INDEXES) + 2
+        for attempt in range(attempts):
+            try:
+                self._create_missing_indexes(ds)
+                return
+            except Exception as exc:
+                # Another store creating the same index commits first:
+                # reopen, and create only what is still missing.
+                if type(exc).__name__ != "CommitConflictError" or (
+                    attempt == attempts - 1
+                ):
+                    raise
+                ds = self._ds()
+
+    def _create_missing_indexes(self, ds: lance.LanceDataset) -> None:
+        have = {
+            name
+            for idx in ds.describe_indices()
+            if len(idx.field_names) == 1
+            for name in idx.field_names
+        }
+        missing = [
+            (f, kind, opts) for f, kind, opts in _SCALAR_INDEXES if f not in have
+        ]
+        if not missing:
+            return
+        self._check_writable(ds)
+        for field, kind, opts in missing:
+            ds.create_scalar_index(field, kind, **opts)
+
+    @property
+    def preload_done(self) -> bool:
+        """True once the preload finished, failed or reached its limit."""
+        return self.preload_state != "pending"
+
+    def _preload(self) -> None:
+        ds = self._ds()
+        for idx in ds.describe_indices():
+            field = idx.field_names[0] if len(idx.field_names) == 1 else None
+            kind = str(idx.index_type).upper()
+            if field == "dense" and "IVF" in kind:
+                ds.prewarm_index(idx.name)
+            elif field in ("excerpt", "keyword", "file_path") and "INVERTED" in kind:
+                ds.prewarm_index(idx.name, with_position=field == "excerpt")
+
+    def start_preload(self, timeout_seconds: float) -> threading.Thread:
+        """Start the preload in the background and return its watcher thread.
+
+        ``prewarm_index`` blocks and cannot be cancelled, so it runs in a
+        worker thread, and a second thread waits for it up to the time limit:
+        the limit stops the wait, not the work. Callers do not wait, so the
+        server already answers (``/health/ready`` says "not ready" while
+        ``preload_state`` is "pending") and requests run with a cold cache.
+        A preload still running after the limit is only logged when it ends.
+        Either way the store becomes ready, with a cold cache if need be.
+        """
+        done = threading.Event()
+        result: dict[str, BaseException | None] = {}
+
+        def work() -> None:
+            try:
+                self._preload()
+                result["error"] = None
+            except BaseException as exc:  # noqa: BLE001 -- logged below
+                result["error"] = exc
+            finally:
+                done.set()
+                if self.preload_state == "timed_out":
+                    if result.get("error") is None:
+                        logger.info("Lance index preload finished late")
+                    else:
+                        logger.warning(
+                            "Lance index preload failed late: %s", result["error"]
+                        )
+
+        def watch() -> None:
+            if not done.wait(timeout_seconds):
+                self.preload_state = "timed_out"
+                logger.warning(
+                    "Lance index preload reached LANCE_PRELOAD_TIMEOUT_SECONDS=%s; "
+                    "ready with a cold cache",
+                    timeout_seconds,
+                )
+            elif result.get("error") is not None:
+                self.preload_state = "failed"
+                logger.warning(
+                    "Lance index preload failed; ready with a cold cache: %s",
+                    result["error"],
+                )
+            else:
+                self.preload_state = "done"
+
+        threading.Thread(target=work, name="lance-preload", daemon=True).start()
+        watcher = threading.Thread(
+            target=watch, name="lance-preload-watch", daemon=True
         )
-        ds.create_scalar_index(
-            "file_path",
-            "INVERTED",
-            base_tokenizer="simple",
-            with_position=False,
-            stem=False,
-            remove_stop_words=False,
-            lower_case=True,
-        )
-        ds.create_scalar_index(
-            "keyword",
-            "INVERTED",
-            base_tokenizer="whitespace",
-            with_position=False,
-            stem=False,
-            remove_stop_words=False,
-            lower_case=False,
-        )
+        watcher.start()
+        return watcher
+
+    async def preload(self, timeout_seconds: float) -> None:
+        """Run the preload and wait until it finished, failed or timed out."""
+        watcher = self.start_preload(timeout_seconds)
+        await anyio.to_thread.run_sync(watcher.join)
 
     def build_vector_index(self) -> None:
         """Build the dense vector index from the LANCE_VECTOR_INDEX_* settings."""
@@ -742,16 +1014,32 @@ class LanceVectorStore:
 
     def _list(self, filter, cursor, limit, with_vectors, fields) -> ChunkPage:
         ds = self._ds()
+        full_text, filter = _split_full_text(filter)
         parts = []
         if filter is not None:
             parts.append(self._sql(filter, ds))
         if cursor is not None:
             parts.append(f"id >= {_quote(encode_id(cursor))}")
-        table = ds.to_table(
+        scan: dict[str, Any] = {}
+        if full_text is not None:
+            # A phrase or word filter under the top-level And runs as Lance's
+            # own full-text query, the rest as its filter, in one scan.
+            scan = {
+                "full_text_query": _full_text_query(full_text),
+                "prefilter": True,
+                # Rows only, no _score: keeps Lance from warning on every page.
+                "disable_scoring_autoprojection": True,
+            }
+        # Lance sorts by id and stops after limit + 1 rows (one to tell
+        # whether a next page exists), instead of every match in Python.
+        table = ds.scanner(
             columns=self._read_columns(ds, with_vectors=with_vectors, fields=fields),
             filter=" AND ".join(parts) or None,
-        )
-        rows = sorted(table.to_pylist(), key=lambda r: r["id"])
+            order_by=["id"],
+            limit=limit + 1,
+            **scan,
+        ).to_table()
+        rows = table.to_pylist()
         page, rest = rows[:limit], rows[limit:]
         return ChunkPage(
             chunks=[
@@ -794,7 +1082,13 @@ class LanceVectorStore:
         else:
             nearest["use_index"] = True
             nearest["minimum_nprobes"] = self.nprobes
-        self.last_vector_query = dict(nearest, allowed_rows=allowed)
+            if self.search_candidates > 0:
+                # Full vectors re-rank at least this many index candidates;
+                # refine_factor=1 still re-ranks the k results when k is as
+                # large. 0 turns the re-rank off (approximate distances).
+                nearest["refine_factor"] = max(
+                    1, math.ceil(self.search_candidates / nearest["k"])
+                )
         table = ds.to_table(
             columns=["id", "_distance"],
             nearest=nearest,
@@ -884,7 +1178,9 @@ class LanceVectorStore:
     async def search_dense(
         self, vector: Sequence[float], request: SearchRequest
     ) -> SearchResult:
-        return await self._run(self._search_dense, list(vector), request)
+        return await self._timed_search(
+            "dense", self._run(self._search_dense, list(vector), request)
+        )
 
     def _search_dense(self, vector, request: SearchRequest) -> SearchResult:
         ds = self._ds()
@@ -904,7 +1200,9 @@ class LanceVectorStore:
     async def search_keyword(
         self, sparse: SparseVector, request: SearchRequest
     ) -> SearchResult:
-        return await self._run(self._search_keyword, sparse, request)
+        return await self._timed_search(
+            "keyword", self._run(self._search_keyword, sparse, request)
+        )
 
     def _search_keyword(self, sparse, request: SearchRequest) -> SearchResult:
         ds = self._ds()
@@ -935,8 +1233,9 @@ class LanceVectorStore:
             raise UnsupportedByStore(f"search_hybrid(fusion={fusion})", self.name)
         if image is not None:
             raise UnsupportedByStore("search_hybrid(image)", self.name)
-        return await self._run(
-            self._search_hybrid, request, dense, sparse, k, prefetch_limit
+        return await self._timed_search(
+            "hybrid",
+            self._run(self._search_hybrid, request, dense, sparse, k, prefetch_limit),
         )
 
     def _search_hybrid(self, request, dense, sparse, k, prefetch_limit) -> SearchResult:
@@ -972,8 +1271,9 @@ class LanceVectorStore:
             raise ValueError("search_exact does not group; the caller dedups the pages")
         match = Or((Phrase("excerpt", query), TextMatch("file_path", query)))
         node = match if request.filter is None else And((request.filter, match))
-        return await self.list_chunks(
-            node, cursor=cursor, limit=request.limit, fields=fields
+        return await self._timed_search(
+            "exact",
+            self.list_chunks(node, cursor=cursor, limit=request.limit, fields=fields),
         )
 
     # --- metadata and stats ----------------------------------------------
