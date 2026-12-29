@@ -146,6 +146,17 @@ def _state_missing_search_folder() -> None:
     # Intentionally empty: no bearer/provisioning hook in the provider yet (phase 4).
 
 
+def _state_no_app_password() -> None:
+    """Provider state for astrolabe's pact on ``POST /api/v1/search`` by a user
+    with no stored app password, answered 428.
+
+    Bearer-authenticated, so it rides the broker's pending flow like the other
+    search pacts until the ADR-029 phase-4 test hook. Registered so the state is
+    recognised by name.
+    """
+    # Intentionally empty: no bearer hook in the provider yet (phase 4).
+
+
 #: How long the webhook state waits for vector sync to come up on the provider.
 _WEBHOOK_READY_TIMEOUT_SECONDS = 60.0
 
@@ -186,6 +197,7 @@ def _state_webhook_ingress_configured() -> None:
 _PROVIDER_STATES: dict[str, Callable[[], None]] = {
     "the webhook ingress is configured": _state_webhook_ingress_configured,
     "the requested search folder does not exist": _state_missing_search_folder,
+    "the calling user has no stored app password": _state_no_app_password,
     "the server has reranking configured": _state_reranking_configured,
     "an admin can purge indexed documents": _state_admin_can_purge,
     # Search advertisement states for GET /api/v1/status (ADR-031); the astrolabe
