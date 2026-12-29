@@ -222,9 +222,11 @@ memory in proportion to the matching rows. A `Phrase` or `TextMatch` filter
 still runs its full-text query first and becomes an `id IN (...)` list of
 every hit: the list, the SQL text and the filter evaluation all grow linearly
 with the number of matches, so a phrase matching a large share of a table of
-hundreds of thousands of chunks makes every such search slow. Running a
-full-text node under the top-level `And` as Lance's own full-text query is
-still to do.
+hundreds of thousands of chunks makes every such search slow. So in
+`list_chunks` (and `search_exact`'s pages) a `Phrase` / `TextMatch` that is the
+whole filter or a direct child of the top-level `And` runs as Lance's own
+full-text query, with the rest of the filter as `filter`, in one scan; the id
+list stays only for full-text nodes nested deeper (under `Or` or `Not`).
 
 ### 9. Part 2b: Lance on S3-compatible storage
 
@@ -307,9 +309,8 @@ retries a commit conflict inside the call and does not report it),
 `dense`, `keyword`, `hybrid`, `exact`. The Lance store exports them; Qdrant
 exports no commit metrics.
 
-**Still to do in this part:** the readiness snapshot of the preload, full-text
-nodes under the top-level `And` as one Lance query, and the MinIO request
-counts above.
+**Still to do in this part:** the readiness snapshot of the preload and the
+MinIO request counts above.
 
 ### 7. Part 1b: the search path on the protocol
 

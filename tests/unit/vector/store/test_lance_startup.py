@@ -17,6 +17,7 @@ from nextcloud_mcp_server.vector.lance_options import (
 )
 from nextcloud_mcp_server.vector.store import (
     ChunkRecord,
+    Eq,
     PayloadUpdate,
     SearchRequest,
     SparseVector,
@@ -509,3 +510,49 @@ async def test_store_metrics_move_with_exact_labels(tmp_path):
         before = _sample(searches, "_count", store="lance", kind=kind)
         await call
         assert _sample(searches, "_count", store="lance", kind=kind) == before + 1
+
+
+# --- full-text node under the top-level And (AC-31) ------------------------------
+
+
+async def test_phrase_under_and_runs_as_one_full_text_query(tmp_path, monkeypatch):
+    from nextcloud_mcp_server.vector.store import And, Phrase  # noqa: PLC0415
+
+    store = _store(tmp_path)
+    await store.ensure_ready()
+    await store.upsert_chunks(
+        [
+            ChunkRecord(
+                i,
+                {
+                    "doc_id": str(i % 3),
+                    "excerpt": "red apple pie" if i % 2 else "green pear",
+                },
+                dense=(1.0, float(i), 0.0, 0.0),
+                sparse=SparseVector((i,), (1.0,)),
+            )
+            for i in range(1, 21)
+        ]
+    )
+    node = And((Eq("doc_id", "1"), Phrase("excerpt", "red apple")))
+    scans: list[dict[str, Any]] = []
+    original = lance.LanceDataset.scanner
+
+    def spy(self, *args: Any, **kwargs: Any) -> Any:
+        scans.append(kwargs)
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(lance.LanceDataset, "scanner", spy)
+    page = await store.list_chunks(node, limit=50)
+    assert len(scans) == 1
+    assert scans[0]["full_text_query"] is not None
+    assert scans[0]["filter"] == "`doc_id` IN ('\"1\"')"
+    monkeypatch.setattr(lance.LanceDataset, "scanner", original)
+
+    # The id-list path: the same phrase nested where it is not a direct child.
+    from nextcloud_mcp_server.vector.store import Or  # noqa: PLC0415
+
+    nested = And((Eq("doc_id", "1"), Or((Phrase("excerpt", "red apple"),))))
+    via_ids = await store.list_chunks(nested, limit=50)
+    assert [c.id for c in page.chunks] == [c.id for c in via_ids.chunks]
+    assert [c.id for c in page.chunks] == [1, 7, 13, 19]

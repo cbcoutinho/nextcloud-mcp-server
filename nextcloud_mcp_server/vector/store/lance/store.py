@@ -262,6 +262,30 @@ _SCALAR_INDEXES: tuple[tuple[str, Any, dict[str, Any]], ...] = (
 )
 
 
+def _split_full_text(node: Filter | None) -> tuple[Filter | None, Filter | None]:
+    """The first ``Phrase`` / ``TextMatch`` that is the whole filter or a direct
+    child of the top-level ``And``, and the rest of the filter."""
+    if isinstance(node, (Phrase, TextMatch)):
+        return node, None
+    if isinstance(node, And):
+        for i, child in enumerate(node.children):
+            if isinstance(child, (Phrase, TextMatch)):
+                rest = node.children[:i] + node.children[i + 1 :]
+                if not rest:
+                    return child, None
+                return child, rest[0] if len(rest) == 1 else And(tuple(rest))
+    return None, node
+
+
+def _full_text_query(node: Filter) -> Any:
+    if isinstance(node, Phrase):
+        return PhraseQuery(node.text, _text_column(node.field))
+    assert isinstance(node, TextMatch)
+    return MatchQuery(
+        node.text, _text_column(node.field), operator=FullTextOperator.AND
+    )
+
+
 class LanceVectorStore:
     """``VectorStore`` over one Lance table in a local folder."""
 
@@ -952,11 +976,17 @@ class LanceVectorStore:
 
     def _list(self, filter, cursor, limit, with_vectors, fields) -> ChunkPage:
         ds = self._ds()
+        full_text, filter = _split_full_text(filter)
         parts = []
         if filter is not None:
             parts.append(self._sql(filter, ds))
         if cursor is not None:
             parts.append(f"id >= {_quote(encode_id(cursor))}")
+        scan: dict[str, Any] = {}
+        if full_text is not None:
+            # A phrase or word filter under the top-level And runs as Lance's
+            # own full-text query, the rest as its filter, in one scan.
+            scan = {"full_text_query": _full_text_query(full_text), "prefilter": True}
         # Lance sorts by id and stops after limit + 1 rows (one to tell
         # whether a next page exists), instead of every match in Python.
         table = ds.scanner(
@@ -964,6 +994,7 @@ class LanceVectorStore:
             filter=" AND ".join(parts) or None,
             order_by=["id"],
             limit=limit + 1,
+            **scan,
         ).to_table()
         rows = table.to_pylist()
         page, rest = rows[:limit], rows[limit:]
