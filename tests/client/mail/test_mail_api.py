@@ -40,6 +40,7 @@ from nextcloud_client.mail import (
     InvalidSearchFilter,
     MailboxNotCachedError,
     MailClient,
+    message_attachment,
     normalize_date_bounds,
 )
 from nextcloud_client.mail import _ocs_response as _unwrap_ocs
@@ -1241,6 +1242,140 @@ async def test_save_draft_reports_the_move_error_when_cleanup_also_fails(
 
     assert exc_info.value is move_error
     assert "Could not discard staged mail draft 42" in caplog.text
+
+
+# --- Draft attachments ------------------------------------------------------
+
+
+def _staged_with_attachments(*names: str, draft_id: int = 42) -> httpx2.Response:
+    """A create answer whose LocalMessage carries ``names`` as stored attachments."""
+    return create_mock_response(
+        status_code=201,
+        json_data={
+            "status": "success",
+            "data": {
+                "id": draft_id,
+                "accountId": 1,
+                "subject": "Hi",
+                "attachments": [
+                    {"id": i, "type": "local", "fileName": name}
+                    for i, name in enumerate(names, start=100)
+                ],
+            },
+        },
+    )
+
+
+async def test_create_draft_sends_attachments_and_never_a_draft_id(mocker):
+    """Attachments go in ``attachments``; ``draftId`` is never sent.
+
+    ``draftId`` would make Mail flag that UID as deleted in the Drafts mailbox
+    at create time, without checking the message is there.
+    """
+    mock_make_request = mocker.patch.object(
+        MailClient, "_make_request", return_value=_staged_with_attachments("a.pdf")
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    await client.create_draft(
+        1,
+        [],
+        "Hi",
+        "body",
+        attachment_paths=["/Documents/a.pdf"],
+        copied_attachments=[message_attachment(9, 501, "2", "offer.pdf")],
+    )
+
+    body = mock_make_request.call_args.kwargs["json"]
+    assert body["attachments"] == [
+        {
+            "type": "message-attachment",
+            "mailboxId": 9,
+            "uid": 501,
+            "id": "2",
+            "fileName": "offer.pdf",
+        },
+        {"type": "cloud", "fileName": "/Documents/a.pdf"},
+    ]
+    assert "draftId" not in body
+
+
+async def test_create_draft_without_attachments_sends_no_key(mocker):
+    mock_make_request = mocker.patch.object(
+        MailClient, "_make_request", return_value=_staged_draft_response()
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    await client.create_draft(
+        1, [], "Hi", "body", attachment_paths=[], copied_attachments=[]
+    )
+
+    assert "attachments" not in mock_make_request.call_args.kwargs["json"]
+
+
+@pytest.mark.parametrize(
+    ("kept", "dropped"),
+    [
+        pytest.param(["offer.pdf", "unknown", "a.pdf"], None, id="all-kept"),
+        pytest.param(["offer.pdf", "unknown"], ["/x/a.pdf"], id="file-dropped"),
+        pytest.param(["unknown", "a.pdf"], ["offer.pdf"], id="copy-dropped"),
+        pytest.param(["offer.pdf", "a.pdf"], ["unknown"], id="nameless-copy-dropped"),
+    ],
+)
+async def test_save_draft_counts_copied_attachments_and_files(mocker, kept, dropped):
+    """Both kinds count: a draft short of either is deleted, never moved."""
+    mock_make_request = mocker.patch.object(
+        MailClient,
+        "_make_request",
+        side_effect=[_staged_with_attachments(*kept), _moved_response()],
+    )
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+
+    async def save():
+        return await client.save_draft(
+            1,
+            [],
+            "Hi",
+            "body",
+            attachment_paths=["/x/a.pdf"],
+            copied_attachments=[
+                message_attachment(9, 501, "2", "offer.pdf"),
+                message_attachment(9, 501, "3", None),
+            ],
+        )
+
+    if dropped is None:
+        await save()
+        last = ("POST", "/apps/mail/api/drafts/move/42")
+    else:
+        with pytest.raises(AttachmentsDroppedError) as exc_info:
+            await save()
+        assert exc_info.value.dropped == dropped
+        last = ("DELETE", "/apps/mail/api/drafts/42")
+    assert [call.args for call in mock_make_request.call_args_list] == [
+        ("POST", "/apps/mail/api/drafts"),
+        last,
+    ]
+
+
+async def test_get_message_body_reads_the_direct_route(mocker):
+    """The body route carries the location the OCS message route leaves out."""
+    mock_make_request = mocker.patch.object(
+        MailClient,
+        "_make_request",
+        return_value=create_mock_response(
+            json_data={"databaseId": 77, "accountId": 1, "mailboxId": 9, "uid": 5}
+        ),
+    )
+
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "testuser")
+    message = await client.get_message_body(77)
+
+    assert message["mailboxId"] == 9
+    assert mock_make_request.call_args.args == (
+        "GET",
+        "/apps/mail/api/messages/77/body",
+    )
 
 
 # ── Response parsing properties ─────────────────────────────────────────
