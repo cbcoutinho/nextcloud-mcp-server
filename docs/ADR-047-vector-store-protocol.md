@@ -187,6 +187,21 @@ in use before the metadata was added.
 placeholders of many documents with one `upsert_chunks` call (one commit on
 Lance): new placeholder ids are inserted, existing ones replaced, as with one
 call per document. `write_placeholder_point` stays for single documents.
+Entries with the same placeholder id (the id leaves out the user, so one
+document can appear twice) are sent as one row, the last entry winning; every
+caller is covered. The scanner collects each document's placeholder and task
+in one group per user and document type (the file pass and the mail scan
+across mailboxes are one group each). A group is written at the first of: it
+holds `VECTOR_SCAN_PLACEHOLDER_GROUP_SIZE` documents (default 100); its
+oldest document has waited `VECTOR_SCAN_PLACEHOLDER_MAX_WAIT_SECONDS`
+(default 5; a timer, so it also fires while the scan waits for Nextcloud);
+the scan is about to queue another task such as a delete; the document-type
+scan ends normally. Its tasks are queued in their original order only after
+the write returns, and groups are written one at a time, so the queue's order
+is unchanged and a placeholder is stored before its task is queued. A failed
+write queues none of its group's tasks and leaves the document-type scan
+(earlier groups stay queued); a scan that raises or is cancelled drops its
+unwritten group, and the next scan finds those documents again.
 
 **Commits per call.** Every store call commits at once, with no batching
 across calls: `upsert_chunks` is one `merge_insert` on `id` (one version), each
