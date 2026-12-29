@@ -18,8 +18,9 @@ The work is split in dependency order:
 - **Part 2**: a Lance store (tables on S3-compatible storage or a local
   folder), its settings, commit method and maintenance. This ADR is updated
   with the results of the gate spike (#2690).
-- **Part 3**: a command that copies an index between the stores, a startup
-  guard and a write pause.
+- **Part 3**: the server reports which store it uses, in a status endpoint and
+  in its usage events. Moving an index between the stores is not part of this
+  server (§10).
 
 ## Context
 
@@ -372,6 +373,28 @@ exports no commit metrics.
   store, the REST search endpoints answer 422 with
   `{"error": "unsupported_by_store", "operation": ..., "store": ...}`, and
   every other caller of a search algorithm lets it propagate.
+
+### 10. Moving an index is not the server's job
+
+The server reads and writes the one store its settings name. It has no command
+that copies an index, no notion of a move in progress, no write pause and no
+startup check for one. An earlier version of this ADR planned those as Part 3.
+
+Whoever operates the server moves an index from outside, the way a collection
+is moved between two Qdrant clusters: create the target, copy, verify, change
+the settings, restart the server, and delete the source only after the server
+answers from the target.
+
+- **The settings change only after the copy is verified.** With an empty or
+  missing target the server does what it does on a first start: it creates the
+  table or collection and indexes everything again.
+- **The table format stays defined here.** A copy tool imports
+  `vector/store/` as a library, at the version of the server that will read
+  the target, and does not write the format a second time. Columns, id encoding
+  and keyword tokens can then not drift apart.
+- **Changes made during a copy** are left to the scanner, which compares the
+  index with Nextcloud after the restart. This is expected, not yet tested for
+  every kind of change. The operator's move must test it before it is used.
 
 ## Generalisation table
 
