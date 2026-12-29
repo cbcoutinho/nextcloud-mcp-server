@@ -60,7 +60,11 @@ ARG PLUGINS=""
 # workspace's own packages are still built by the second sync: their backend
 # is uv_build, which runs inside uv, and --no-build only forbids *editable*
 # installs of them, so --no-editable keeps both syncs under the flag.
+#
+# TEMPORARY (Deck card #1488): mcp comes from a git branch and has no wheel, so
+# the first sync skips it and the second one builds it, without --no-build.
 RUN uv sync --locked --no-dev --no-install-workspace --no-build --no-cache \
+    --no-install-package mcp --no-install-package mcp-types \
     --extra semantic --extra postgres --extra observability \
     $(for p in $PLUGINS; do printf -- '--group plugin-%s ' "$p"; done)
 
@@ -70,7 +74,7 @@ COPY nextcloud_mcp_server/ nextcloud_mcp_server/
 COPY packages/ packages/
 COPY plugins/ plugins/
 
-RUN uv sync --locked --no-dev --no-editable --no-build --no-cache \
+RUN uv sync --locked --no-dev --no-editable --no-cache \
     --extra semantic --extra postgres --extra observability \
     $(for p in $PLUGINS; do printf -- '--group plugin-%s ' "$p"; done)
 

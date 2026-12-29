@@ -166,6 +166,10 @@ module-root = ""
 members = ["packages/nextcloud-client", "plugins/*"]
 
 [tool.uv.sources]
+# TEMPORARY: the unreleased MCP Files extension, python-sdk PR #4223 (Deck card
+# #1488). The PR ref outlives its branch, and uv.lock pins the commit. Drop this
+# once an mcp release ships `mcp.extensions.files`.
+mcp = { git = "https://github.com/modelcontextprotocol/python-sdk", rev = "refs/pull/4223/head" }
 nextcloud-client = { workspace = true }
 nextcloud-mcp-example = { workspace = true }
 nextcloud-mcp-sar = { workspace = true }
