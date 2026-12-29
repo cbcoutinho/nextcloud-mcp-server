@@ -5,6 +5,27 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.285.0 (2026-12-29)
+
+### Feat
+
+- **vector**: batch the scan's payload changes through the buffer
+- **vector**: add the scan payload buffer
+- **vector**: add delete_chunks and move eviction, purge, dead letters and payload backfill onto the store
+
+### Fix
+
+- **vector**: keep buffered updates when a flush is cancelled mid-write
+- **admin**: report the batched payload backfill as a whole
+
+### Refactor
+
+- **vector**: annotate _placeholder_selection's return type
+- **vector**: move scanner onto the store protocol
+- **vector**: move processor onto the store protocol
+- **vector**: move placeholder onto the store protocol
+- **vector**: move sharing_state onto the store protocol
+
 ## v0.284.1 (2026-12-29)
 
 ### Fix
