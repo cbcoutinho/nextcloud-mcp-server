@@ -591,28 +591,78 @@ default) or `lance`. Any other value stops startup with an error naming the
 setting. The store protocol behind it is described in
 [ADR-047](ADR-047-vector-store-protocol.md).
 
-#### Lance on a local folder — `VECTOR_BACKEND=lance`
+#### Lance — `VECTOR_BACKEND=lance`
 
-Lance keeps the index in a folder on the server's local disk. It needs the
-`lance` extra (`pip install "nextcloud-mcp-server[lance]"`); without it,
-startup fails with a message naming the extra. **Object storage (S3 and
-similar) is not available yet**: `LANCE_TABLE_URI` must be a local path, and
-any other URI scheme stops startup. Lance stores image vectors but does not
-search them, and does not offer DBSF fusion (such a search answers 422
-`unsupported_by_store`).
+Lance keeps the index in a folder on the server's local disk or on
+S3-compatible object storage **with conditional writes** (AWS S3, MinIO). It
+needs the `lance` extra (`pip install "nextcloud-mcp-server[lance]"`);
+without it, startup fails with a message naming the extra. **Storage without
+conditional writes is not available yet**: startup stops when the probe
+(below) shows that the storage ignores or does not support them. Lance stores
+image vectors but does not search them, and does not offer DBSF fusion (such a
+search answers 422 `unsupported_by_store`).
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `LANCE_TABLE_URI` | — (required) | Local folder for the tables, as a path or a `file://` URI. Each collection is `<folder>/<collection>.lance`. |
+| `LANCE_TABLE_URI` | — (required) | Where the tables live: a local path, a `file://` URI or an `s3://bucket/prefix` URI. Each collection is `<uri>/<collection>.lance`. Any other scheme stops startup. |
 | `LANCE_EXACT_SCAN_MAX_ROWS` | `1000` | When a search's filter allows at most this many rows, the store scans them exactly instead of using the vector index. Provisional: 1000 is to be measured on object storage. |
 | `LANCE_NPROBES` | `200` | Minimum index partitions probed when the vector index is used. |
+| `LANCE_SEARCH_CANDIDATES` | `0` | Candidates the vector index hands to the exact re-rank of a dense search. `0` keeps the default (the search limit); a larger value sets Lance's `refine_factor` to `ceil(candidates / limit)`. |
 | `LANCE_VECTOR_INDEX_TYPE` | `IVF_PQ` | One of `IVF_FLAT`, `IVF_PQ`, `IVF_SQ`, `IVF_RQ`, `IVF_HNSW_PQ`, `IVF_HNSW_SQ`. |
 | `LANCE_VECTOR_INDEX_PARTITIONS` | `1024` | IVF partitions of the vector index. |
 | `LANCE_VECTOR_INDEX_NUM_BITS` | `8` | Bits per code, for the PQ and RQ types. |
 | `LANCE_VECTOR_INDEX_SAMPLE_RATE` | `64` | Training sample rate of the vector index. |
+| `LANCE_INDEX_CACHE_SIZE_BYTES` | `268435456` (256 MiB) | Index cache of the store's shared Lance session. Lance's own default is 6 GiB. |
+| `LANCE_METADATA_CACHE_SIZE_BYTES` | `67108864` (64 MiB) | Metadata cache of the shared session. Lance's own default is 1 GiB. |
+| `LANCE_PRELOAD_TIMEOUT_SECONDS` | `120` | Time limit of the index preload at start. The setting is validated; the preload itself is not wired in yet. |
+| `LANCE_COMMIT` | `auto` | `auto` or `conditional`; see *Commit method and probe*. `postgres` stops startup: storage without conditional writes is not available yet. |
 
-The numeric settings must be positive integers. `LANCE_*` settings set while
-`VECTOR_BACKEND=qdrant` are ignored with a warning.
+Used only with an `s3://` table:
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `LANCE_ENDPOINT` | — | Endpoint URL (for MinIO and other S3-compatible storage). An `http://` endpoint also allows plain HTTP. |
+| `LANCE_REGION` | — | Region of the bucket. |
+| `LANCE_ACCESS_KEY_ID` / `LANCE_SECRET_ACCESS_KEY` | — | Fixed keys. Set both or neither. |
+| `LANCE_PATH_STYLE` | `false` | Path-style addressing (`http://host/bucket/key`), as MinIO usually needs. |
+| `LANCE_S3_UNSIGNED_PAYLOAD` | `false` | Sends `aws_unsigned_payload=true`: request bodies are not hashed into the signature. |
+
+All of them reach Lance through one `storage_options` dict, and the probe
+client uses the same settings and the same login.
+
+**Credentials.** With both `LANCE_*` keys set, Lance and the probe use them.
+With neither, login is left to the standard AWS credential chain (for example
+web identity from `AWS_ROLE_ARN` and `AWS_WEB_IDENTITY_TOKEN_FILE`, renewed by
+Lance). Because that chain reads `AWS_ACCESS_KEY_ID` /
+`AWS_SECRET_ACCESS_KEY` first, and those may belong to another service such
+as the Bedrock provider, **startup fails when either `AWS_*` key is set
+without the `LANCE_*` keys**: set `LANCE_ACCESS_KEY_ID` and
+`LANCE_SECRET_ACCESS_KEY`, or remove the `AWS_*` keys.
+
+**Redirects.** A read may be answered with a redirect (HTTP 307); Lance
+follows it for reads.
+
+**Commit method and probe.** Lance commits to `s3://` with put-if-absent and
+trusts the storage to honour it. So before a table is created (`auto`), or at
+every start (`conditional`), the server writes a new object
+`<table uri>/_probe/<random uuid>` with `If-None-Match: *` and tries the same
+create again. A refusal with 412 means the storage honours conditional writes.
+An accepted second create, or a 501, stops startup. Any other answer (409, a
+5xx, a timeout, a network or login error) stops startup without choosing a
+method and without creating a table. The probe deletes only its own object; a
+failed clean-up is only logged. An existing table follows the commit method it
+records; a local folder never probes.
+
+**Memory.** The store keeps one Lance session for its lifetime, so the index
+and metadata caches survive between searches. The defaults (256 MiB and
+64 MiB) fit a 1 GiB pod together with the rest of the server. To keep more of a
+large vector index in memory, raise `LANCE_INDEX_CACHE_SIZE_BYTES` together
+with the pod's memory limit, leaving at least about 600 MiB for the rest of
+the process.
+
+The numeric settings must be positive integers (`LANCE_SEARCH_CANDIDATES` may
+be `0`). `LANCE_*` settings set while `VECTOR_BACKEND=qdrant` are ignored with
+a warning.
 
 Qdrant (the default; no `LANCE_*` setting):
 
@@ -630,6 +680,29 @@ LANCE_TABLE_URI=/app/data/lance
 LANCE_EXACT_SCAN_MAX_ROWS=1000
 LANCE_NPROBES=200
 LANCE_VECTOR_INDEX_TYPE=IVF_PQ
+```
+
+Lance on MinIO (fixed keys):
+
+```bash
+VECTOR_BACKEND=lance
+LANCE_TABLE_URI=s3://search-index/lance
+LANCE_ENDPOINT=http://minio:9000
+LANCE_REGION=us-east-1
+LANCE_PATH_STYLE=true
+LANCE_ACCESS_KEY_ID=example-access-key
+LANCE_SECRET_ACCESS_KEY=example-secret-key
+```
+
+Lance on S3 without a key (web identity from the standard variables, which
+the platform usually sets; no `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`):
+
+```bash
+VECTOR_BACKEND=lance
+LANCE_TABLE_URI=s3://search-index/lance
+LANCE_REGION=eu-central-1
+AWS_ROLE_ARN=arn:aws:iam::123456789012:role/search-index
+AWS_WEB_IDENTITY_TOKEN_FILE=/var/run/secrets/tokens/aws
 ```
 
 ### Qdrant Vector Database Modes

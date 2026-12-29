@@ -216,12 +216,81 @@ code. Images are stored but not searched: a hybrid search with an image
 vector raises `UnsupportedByStore("search_hybrid(image)", "lance")`.
 
 **Known scale limits.** `list_chunks` (and so every page of `search_exact`)
-reads all rows the filter and cursor allow, sorts them by id in our code and
-keeps one page, so a page costs memory in proportion to the matching rows. A
-`Phrase` or `TextMatch` filter runs its full-text query first and becomes an
-`id IN (...)` list of every hit. Both are fine on the local folders this part
-targets; pushing the order and limit into the scan is left to the object
-storage work.
+asks Lance's scanner for the rows in `id` order and at most `limit + 1` of them
+(one extra row tells whether a next page exists), so a page no longer costs
+memory in proportion to the matching rows. A `Phrase` or `TextMatch` filter
+still runs its full-text query first and becomes an `id IN (...)` list of
+every hit: the list, the SQL text and the filter evaluation all grow linearly
+with the number of matches, so a phrase matching a large share of a table of
+hundreds of thousands of chunks makes every such search slow. Running a
+full-text node under the top-level `And` as Lance's own full-text query is
+still to do.
+
+### 9. Part 2b: Lance on S3-compatible storage
+
+**Settings.** `LANCE_TABLE_URI` accepts `s3://bucket/prefix`. `LANCE_ENDPOINT`,
+`LANCE_REGION`, `LANCE_ACCESS_KEY_ID` / `LANCE_SECRET_ACCESS_KEY` (both or
+neither), `LANCE_PATH_STYLE` and `LANCE_S3_UNSIGNED_PAYLOAD` reach Lance
+through one function, `vector/lance_options.storage_options`, and the probe's
+boto3 client is built from the same settings. Without `LANCE_*` keys, login is
+left to the AWS default credential chain (web identity, renewed by Lance).
+That chain reads `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` first, so those
+set without `LANCE_*` keys stop startup: a key meant for another service is
+never used for the index by accident.
+
+**Probe and commit method.** pylance 15.0.0 uses its conditional-put commit
+handler for `s3://` and does no check of its own. The probe writes
+`<table uri>/_probe/<uuid4>` with `put_object(IfNoneMatch="*")` and creates it
+again. Outcomes: the second create refused with 412 → *honours*
+(`conditional`); accepted → *ignores*; 501 on either → *not supported*; any
+other answer (409, other 4xx/5xx, timeout, network or login error) →
+*unclear*. Only *honours* lets startup go on; *unclear* stops it without
+choosing a method or creating a table. `LANCE_COMMIT=conditional` always
+probes, `auto` probes only before creating a table; an existing table follows
+its recorded method (`_check_writable`). The probe deletes only its own random
+key. `LANCE_COMMIT=postgres` is refused until a commit store for storage
+without conditional writes exists.
+
+**Missing table.** A table is missing only when Lance reports
+`DatasetNotFound`, which it raises only for an object-store `NotFound` on the
+manifest. pylance 15.0.0 surfaces it as a `ValueError` whose message starts
+`Dataset at path … was not found` (`is_dataset_not_found`, checked against a
+real missing table in `test_lance_startup.py`). Every other error opening the
+table propagates and creates nothing. The table is created with
+`mode="create"`: when two servers create it at once, the conditional put of
+version 1 lets one win, and the other opens the existing table. Index
+creation conflicts between two creators are retried (each conflict means the
+other made progress).
+
+**Existing tables.** A `dense` or `image` width that differs from the
+configured model stops startup naming both sizes. Scalar and full-text indexes
+that `ensure_ready` would create but that are missing are created at start
+under the write lock; the vector index stays a separate build.
+
+**Session and caches.** The store creates one `lance.Session` for its lifetime
+and passes it to every `lance.dataset(...)` open, so index and metadata caches
+survive between calls. Each call still opens the latest committed version, so
+a version written by another process is seen on the next read, and reads take
+no lock. The caches are bounded by `LANCE_INDEX_CACHE_SIZE_BYTES` (256 MiB) and
+`LANCE_METADATA_CACHE_SIZE_BYTES` (64 MiB), well below pylance's 6 GiB and
+1 GiB, to fit a 1 GiB pod. An index larger than the index cache is evicted in
+part and read again from storage; per `prewarm_index`'s docstring, preloading
+such an index only wastes I/O. The request counts of a search on a reused
+session against a fresh open are measured by the `minio`-marked test
+(`test_lance_minio.py`, `io_stats_snapshot()`); its numbers are still to be
+recorded here from a run against MinIO.
+
+**Candidates.** `LANCE_SEARCH_CANDIDATES` controls `refine_factor` of
+pylance 15.0.0's `nearest`: with a value above the search's `k`, the index
+returns `ceil(candidates / k) * k` candidates that are re-ranked with full
+vectors. `0` (the default) passes no `refine_factor`, as before.
+
+**`last_vector_query`** is removed: tests read the `nearest` argument by
+patching the scan call.
+
+**Still to do in this part:** the index preload at start with
+`LANCE_PRELOAD_TIMEOUT_SECONDS`, the store metrics, and full-text nodes under
+the top-level `And` as one Lance query.
 
 ### 7. Part 1b: the search path on the protocol
 
