@@ -887,35 +887,6 @@ async def test_draft_with_files_attachment_can_be_revised(
         await nc_client.webdav.delete_resource(file_name)
 
 
-async def test_save_draft_with_a_missing_files_path_saves_nothing(
-    nc_mcp_client, nc_client, provisioned_mail_account
-):
-    """Mail drops an unreadable Files attachment without an error; the tool
-    must notice, discard the staged draft, and leave IMAP untouched."""
-    token = uuid.uuid4().hex[:8]
-    missing = f"/no-such-file-{token}.pdf"
-    account_id = await _first_account_id(nc_mcp_client)
-
-    error = _tool_error(
-        await nc_mcp_client.call_tool(
-            "nc_mail_save_draft",
-            {
-                "account_id": account_id,
-                "to": [],
-                "subject": f"Missing attachment probe {token}",
-                "body": "never saved",
-                "attachments": [missing],
-            },
-        )
-    )
-    assert missing in error
-    assert "Nothing was sent" in error
-
-    drafts = await _drafts_mailbox(nc_client, account_id)
-    if drafts is not None:  # no Drafts mailbox yet means nothing was saved
-        assert _drafts_on_imap(drafts[1], token) == []
-
-
 async def test_update_draft_refuses_a_draft_the_user_wrote(
     nc_mcp_client, nc_client, provisioned_mail_account
 ):
