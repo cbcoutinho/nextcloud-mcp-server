@@ -14,11 +14,12 @@ from typing import Annotated
 from httpx2 import HTTPStatusError, RequestError, Response
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.shared.exceptions import MCPError
-from mcp.types import ToolAnnotations
+from mcp.types import INTERNAL_ERROR, ToolAnnotations
 from pydantic import Field
 
 from nextcloud_mcp_server.auth import require_scopes
 from nextcloud_mcp_server.context import get_client
+from nextcloud_mcp_server.errors import error_code_for_status
 from nextcloud_mcp_server.models.lucarne import (
     AddLucarnePlaylistVideoResponse,
     DeleteLucarneCatalogResponse,
@@ -66,7 +67,7 @@ def _lucarne_errors(action: str) -> Generator[None]:
     try:
         yield
     except RequestError as e:
-        raise MCPError(code=-1, message=f"Network error {action}: {e}")
+        raise MCPError(code=INTERNAL_ERROR, message=f"Network error {action}: {e}")
     except HTTPStatusError as e:
         status = e.response.status_code
         reason = _reason(e.response)
@@ -76,7 +77,8 @@ def _lucarne_errors(action: str) -> Generator[None]:
                 "or is too old for this tool)"
             )
         raise MCPError(
-            code=-1, message=f"Failed {action}: {reason or f'HTTP {status}'}"
+            code=error_code_for_status(status),
+            message=f"Failed {action}: {reason or f'HTTP {status}'}",
         )
 
 

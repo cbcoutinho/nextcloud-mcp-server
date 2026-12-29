@@ -18,6 +18,7 @@ import httpx2
 import pytest
 from mcp.client import Client
 from mcp.shared.exceptions import MCPError
+from mcp.types import INVALID_PARAMS
 
 from nextcloud_mcp_server.errors import NextcloudMCPServer
 
@@ -37,7 +38,7 @@ def _server() -> NextcloudMCPServer:
     @mcp.tool()
     async def raises_mcp_error() -> str:
         """The shape ~140 of our tool raise sites use."""
-        raise MCPError(code=-1, message="Note 5 not found")
+        raise MCPError(code=INVALID_PARAMS, message="Note 5 not found")
 
     @mcp.tool()
     async def raises_nextcloud_404() -> str:

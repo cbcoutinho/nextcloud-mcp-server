@@ -14,10 +14,11 @@ from typing import Any
 from httpx2 import HTTPStatusError, RequestError
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.shared.exceptions import MCPError
-from mcp.types import ToolAnnotations
+from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, ToolAnnotations
 
 from nextcloud_mcp_server.auth import require_scopes
 from nextcloud_mcp_server.context import get_client
+from nextcloud_mcp_server.errors import error_code_for_status
 from nextcloud_mcp_server.models.shopping_list import (
     AddShoppingListItemsResponse,
     BulkItemActionResponse,
@@ -42,7 +43,7 @@ def _shopping_list_errors(action: str) -> Generator[None]:
     try:
         yield
     except RequestError as e:
-        raise MCPError(code=-1, message=f"Network error {action}: {e}")
+        raise MCPError(code=INTERNAL_ERROR, message=f"Network error {action}: {e}")
     except HTTPStatusError as e:
         status = e.response.status_code
         if status == 404:
@@ -51,7 +52,9 @@ def _shopping_list_errors(action: str) -> Generator[None]:
             detail = "you do not have write access to this list"
         else:
             detail = f"server error ({status})"
-        raise MCPError(code=-1, message=f"Failed {action}: {detail}")
+        raise MCPError(
+            code=error_code_for_status(status), message=f"Failed {action}: {detail}"
+        )
 
 
 def configure_shopping_list_tools(mcp: MCPServer):
@@ -190,7 +193,7 @@ def configure_shopping_list_tools(mcp: MCPServer):
         ``nc_shopping_list_update_item``.
         """
         if not items:
-            raise MCPError(code=-1, message="No items given to add")
+            raise MCPError(code=INVALID_PARAMS, message="No items given to add")
 
         client = await get_client(ctx)
         added: list[ShoppingListItem] = []
@@ -249,7 +252,7 @@ def configure_shopping_list_tools(mcp: MCPServer):
         }
         fields = {key: value for key, value in given.items() if value is not None}
         if not fields:
-            raise MCPError(code=-1, message="No fields given to update")
+            raise MCPError(code=INVALID_PARAMS, message="No fields given to update")
 
         client = await get_client(ctx)
         with _shopping_list_errors(f"updating item {item_id} on list {list_id}"):

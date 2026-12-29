@@ -5,7 +5,7 @@ import logging
 from httpx2 import HTTPStatusError, RequestError
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.shared.exceptions import MCPError
-from mcp.types import ToolAnnotations
+from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, ToolAnnotations
 from nextcloud_client.news import NewsItemType
 
 from nextcloud_mcp_server.auth import require_scopes
@@ -44,10 +44,12 @@ def configure_news_tools(mcp: MCPServer):
             folders = [NewsFolder(**f) for f in folders_data]
             return ListFoldersResponse(results=folders, total_count=len(folders))
         except RequestError as e:
-            raise MCPError(code=-1, message=f"Network error listing folders: {str(e)}")
+            raise MCPError(
+                code=INTERNAL_ERROR, message=f"Network error listing folders: {str(e)}"
+            )
         except HTTPStatusError as e:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Failed to list folders: {e.response.status_code}",
             )
 
@@ -73,10 +75,12 @@ def configure_news_tools(mcp: MCPServer):
                 total_count=len(feeds),
             )
         except RequestError as e:
-            raise MCPError(code=-1, message=f"Network error listing feeds: {str(e)}")
+            raise MCPError(
+                code=INTERNAL_ERROR, message=f"Network error listing feeds: {str(e)}"
+            )
         except HTTPStatusError as e:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Failed to list feeds: {e.response.status_code}",
             )
 
@@ -143,10 +147,12 @@ def configure_news_tools(mcp: MCPServer):
                 oldest_id=oldest_id,
             )
         except RequestError as e:
-            raise MCPError(code=-1, message=f"Network error listing items: {str(e)}")
+            raise MCPError(
+                code=INTERNAL_ERROR, message=f"Network error listing items: {str(e)}"
+            )
         except HTTPStatusError as e:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Failed to list items: {e.response.status_code}",
             )
 
@@ -171,16 +177,17 @@ def configure_news_tools(mcp: MCPServer):
             item = NewsItem(**item_data)
             return GetItemResponse(item=item)
         except ValueError as e:
-            raise MCPError(code=-1, message=str(e))
+            raise MCPError(code=INVALID_PARAMS, message=str(e))
         except RequestError as e:
             raise MCPError(
-                code=-1, message=f"Network error getting item {item_id}: {str(e)}"
+                code=INTERNAL_ERROR,
+                message=f"Network error getting item {item_id}: {str(e)}",
             )
         except HTTPStatusError as e:
             if e.response.status_code == 404:
-                raise MCPError(code=-1, message=f"Item {item_id} not found")
+                raise MCPError(code=INVALID_PARAMS, message=f"Item {item_id} not found")
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Failed to get item {item_id}: {e.response.status_code}",
             )
 
@@ -225,11 +232,12 @@ def configure_news_tools(mcp: MCPServer):
             )
         except RequestError as e:
             raise MCPError(
-                code=-1, message=f"Network error getting starred items: {str(e)}"
+                code=INTERNAL_ERROR,
+                message=f"Network error getting starred items: {str(e)}",
             )
         except HTTPStatusError as e:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Failed to get starred items: {e.response.status_code}",
             )
 
@@ -274,11 +282,12 @@ def configure_news_tools(mcp: MCPServer):
             )
         except RequestError as e:
             raise MCPError(
-                code=-1, message=f"Network error getting unread items: {str(e)}"
+                code=INTERNAL_ERROR,
+                message=f"Network error getting unread items: {str(e)}",
             )
         except HTTPStatusError as e:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Failed to get unread items: {e.response.status_code}",
             )
 
@@ -313,15 +322,15 @@ def configure_news_tools(mcp: MCPServer):
                         error_count=feed.update_error_count,
                         last_error=feed.last_update_error,
                     )
-            raise MCPError(code=-1, message=f"Feed {feed_id} not found")
+            raise MCPError(code=INVALID_PARAMS, message=f"Feed {feed_id} not found")
         except RequestError as e:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Network error getting feed health: {str(e)}",
             )
         except HTTPStatusError as e:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Failed to get feed health: {e.response.status_code}",
             )
 
@@ -344,9 +353,11 @@ def configure_news_tools(mcp: MCPServer):
                 warnings=status_data.get("warnings", {}),
             )
         except RequestError as e:
-            raise MCPError(code=-1, message=f"Network error getting status: {str(e)}")
+            raise MCPError(
+                code=INTERNAL_ERROR, message=f"Network error getting status: {str(e)}"
+            )
         except HTTPStatusError as e:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Failed to get status: {e.response.status_code}",
             )

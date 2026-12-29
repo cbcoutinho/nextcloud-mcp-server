@@ -12,7 +12,7 @@ from httpx2 import HTTPStatusError, RequestError
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import MCPError
-from mcp.types import CallToolResult, ToolAnnotations
+from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, CallToolResult, ToolAnnotations
 from nextcloud_client import NextcloudClient
 from nextcloud_client.mail import (
     DEFAULT_TAG_COLOR,
@@ -26,6 +26,7 @@ from pydantic import Field
 from nextcloud_mcp_server.auth import require_scopes
 from nextcloud_mcp_server.auth.scope_authorization import check_scopes
 from nextcloud_mcp_server.context import get_client
+from nextcloud_mcp_server.errors import error_code_for_status
 from nextcloud_mcp_server.models.mail import (
     GetAttachmentResponse,
     GetMessageResponse,
@@ -106,10 +107,13 @@ def _mail_errors(action: str) -> Generator[None]:
     try:
         yield
     except RequestError as e:
-        raise MCPError(code=-1, message=f"Network error {action}: {str(e)}") from e
+        raise MCPError(
+            code=INTERNAL_ERROR, message=f"Network error {action}: {str(e)}"
+        ) from e
     except HTTPStatusError as e:
         raise MCPError(
-            code=-1, message=f"Failed {action}: HTTP {e.response.status_code}"
+            code=error_code_for_status(e.response.status_code),
+            message=f"Failed {action}: HTTP {e.response.status_code}",
         ) from e
 
 
@@ -251,10 +255,12 @@ async def nc_mail_list_accounts(ctx: Context) -> ListAccountsResponse:
         accounts = [MailAccount(**a) for a in accounts_data]
         return ListAccountsResponse(results=accounts, total_count=len(accounts))
     except RequestError as e:
-        raise MCPError(code=-1, message=f"Network error listing accounts: {str(e)}")
+        raise MCPError(
+            code=INTERNAL_ERROR, message=f"Network error listing accounts: {str(e)}"
+        )
     except HTTPStatusError as e:
         raise MCPError(
-            code=-1,
+            code=INTERNAL_ERROR,
             message=f"Failed to list accounts: {e.response.status_code}",
         )
 
@@ -279,10 +285,12 @@ async def nc_mail_list_mailboxes(
         mailboxes = [MailMailbox(**m) for m in mailboxes_data]
         return ListMailboxesResponse(results=mailboxes, total_count=len(mailboxes))
     except RequestError as e:
-        raise MCPError(code=-1, message=f"Network error listing mailboxes: {str(e)}")
+        raise MCPError(
+            code=INTERNAL_ERROR, message=f"Network error listing mailboxes: {str(e)}"
+        )
     except HTTPStatusError as e:
         raise MCPError(
-            code=-1,
+            code=INTERNAL_ERROR,
             message=f"Failed to list mailboxes: {e.response.status_code}",
         )
 
@@ -410,19 +418,25 @@ async def nc_mail_list_messages(
         # The mailbox was cached a moment ago and is gone from the cache now
         # (reset by Mail). Rare; report it like a failed first load.
         raise MCPError(
-            code=-1, message=_not_cached_message(mailbox_id, budget, force_sync)
+            code=INTERNAL_ERROR,
+            message=_not_cached_message(mailbox_id, budget, force_sync),
         ) from e
     except InvalidSearchFilter as e:
-        raise MCPError(code=-1, message=f"Invalid search_filter: {e}") from e
+        raise MCPError(
+            code=INVALID_PARAMS, message=f"Invalid search_filter: {e}"
+        ) from e
     except RequestError as e:
-        raise MCPError(code=-1, message=f"Network error listing messages: {str(e)}")
+        raise MCPError(
+            code=INTERNAL_ERROR, message=f"Network error listing messages: {str(e)}"
+        )
     except HTTPStatusError as e:
         if is_mailbox_locked_error(e):
             raise MCPError(
-                code=-1, message=_locked_message(mailbox_id, budget, force_sync)
+                code=INTERNAL_ERROR,
+                message=_locked_message(mailbox_id, budget, force_sync),
             ) from e
         raise MCPError(
-            code=-1,
+            code=INTERNAL_ERROR,
             message=f"Failed to list messages: {e.response.status_code}",
         )
 
@@ -443,7 +457,7 @@ async def _read_first_page_synced(
     except MailboxNotCachedError:
         if not await client.mail.sync_mailbox(mailbox_id, deadline=budget):
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=_not_cached_message(mailbox_id, budget, force_sync),
             ) from None
         return await read_page(sync_if_uncached=False), "initial_sync", None
@@ -574,19 +588,23 @@ async def nc_mail_get_message(message_id: int, ctx: Context) -> GetMessageRespon
         # MailMessage(**{}) raise an uncaught ValidationError; treat it as
         # not-found instead.
         if not message_data:
-            raise MCPError(code=-1, message=f"Message {message_id} not found")
+            raise MCPError(
+                code=INVALID_PARAMS, message=f"Message {message_id} not found"
+            )
         message = MailMessage(**message_data)
         return GetMessageResponse(message=message)
     except RequestError as e:
         raise MCPError(
-            code=-1,
+            code=INTERNAL_ERROR,
             message=f"Network error getting message {message_id}: {str(e)}",
         )
     except HTTPStatusError as e:
         if e.response.status_code == 404:
-            raise MCPError(code=-1, message=f"Message {message_id} not found")
+            raise MCPError(
+                code=INVALID_PARAMS, message=f"Message {message_id} not found"
+            )
         raise MCPError(
-            code=-1,
+            code=INTERNAL_ERROR,
             message=f"Failed to get message {message_id}: {e.response.status_code}",
         )
 
@@ -646,7 +664,7 @@ async def nc_mail_send_message(
     bcc_list = _recipient_dicts(bcc)
     if not (to_list or cc_list or bcc_list):
         raise MCPError(
-            code=-1,
+            code=INVALID_PARAMS,
             message="No recipients: to, cc and bcc are all empty. Nothing was sent.",
         )
 
@@ -672,12 +690,14 @@ async def nc_mail_send_message(
             message=f"Message sent successfully{_attachment_note(files)}",
         )
     except AttachmentsDroppedError as e:
-        raise MCPError(code=-1, message=_dropped_message(e)) from e
+        raise MCPError(code=INTERNAL_ERROR, message=_dropped_message(e)) from e
     except RequestError as e:
-        raise MCPError(code=-1, message=f"Network error sending message: {str(e)}")
+        raise MCPError(
+            code=INTERNAL_ERROR, message=f"Network error sending message: {str(e)}"
+        )
     except HTTPStatusError as e:
         raise MCPError(
-            code=-1,
+            code=INTERNAL_ERROR,
             message=f"Failed to send message: {e.response.status_code} "
             f"{e.response.text[:500]}",
         )
@@ -708,7 +728,7 @@ async def _resolve_attachments(
     allowed, missing = await check_scopes(ctx, "files.read")
     if not allowed:
         raise MCPError(
-            code=-1,
+            code=INTERNAL_ERROR,
             message="Attaching files needs the files.read scope "
             f"(missing: {', '.join(sorted(missing))}). Nothing was sent.",
         )
@@ -719,7 +739,9 @@ async def _resolve_attachments(
     for raw in paths:
         path = "/" + raw.strip().strip("/")
         if path == "/":
-            raise MCPError(code=-1, message="Empty attachment path. Nothing was sent.")
+            raise MCPError(
+                code=INVALID_PARAMS, message="Empty attachment path. Nothing was sent."
+            )
         if path in seen:
             continue
         seen.add(path)
@@ -732,7 +754,8 @@ async def _resolve_attachments(
             )
         except ToolError as e:
             raise MCPError(
-                code=-1, message=f"Cannot attach {path!r}: {e}. Nothing was sent."
+                code=INVALID_PARAMS,
+                message=f"Cannot attach {path!r}: {e}. Nothing was sent.",
             ) from e
         infos.append({**info, "path": path})
     return infos
@@ -853,14 +876,15 @@ async def nc_mail_save_draft(
             attachment_paths=[f["path"] for f in files] or None,
         )
     except AttachmentsDroppedError as e:
-        raise MCPError(code=-1, message=_dropped_message(e)) from e
+        raise MCPError(code=INTERNAL_ERROR, message=_dropped_message(e)) from e
     except RequestError as e:
         raise MCPError(
-            code=-1, message=f"Network error saving draft: {e}. Nothing was sent."
+            code=INTERNAL_ERROR,
+            message=f"Network error saving draft: {e}. Nothing was sent.",
         ) from e
     except HTTPStatusError as e:
         raise MCPError(
-            code=-1,
+            code=INTERNAL_ERROR,
             message=f"Failed to save draft: {e.response.status_code} "
             f"{e.response.text[:500]}. Nothing was sent.",
         ) from e
@@ -909,12 +933,14 @@ async def nc_mail_get_attachment(
             content=_cap_attachment_content(data.get("content")),
         )
     except RequestError as e:
-        raise MCPError(code=-1, message=f"Network error getting attachment: {str(e)}")
+        raise MCPError(
+            code=INTERNAL_ERROR, message=f"Network error getting attachment: {str(e)}"
+        )
     except HTTPStatusError as e:
         if e.response.status_code == 404:
-            raise MCPError(code=-1, message="Attachment not found")
+            raise MCPError(code=INVALID_PARAMS, message="Attachment not found")
         raise MCPError(
-            code=-1,
+            code=INTERNAL_ERROR,
             message=f"Failed to get attachment: {e.response.status_code}",
         )
 
@@ -981,20 +1007,20 @@ async def nc_mail_view_attachment(
         )
     except RequestError as e:
         raise MCPError(
-            code=-1, message=f"Network error getting attachment: {str(e)}"
+            code=INTERNAL_ERROR, message=f"Network error getting attachment: {str(e)}"
         ) from e
     except HTTPStatusError as e:
         if e.response.status_code == 404:
-            raise MCPError(code=-1, message="Attachment not found") from e
+            raise MCPError(code=INVALID_PARAMS, message="Attachment not found") from e
         raise MCPError(
-            code=-1,
+            code=INTERNAL_ERROR,
             message=f"Failed to get attachment: {e.response.status_code}",
         ) from e
 
     refused = _not_an_image(mime, name)
     if refused is not None:
         raise MCPError(
-            code=-1,
+            code=INVALID_PARAMS,
             message=f"Attachment {name!r} is not an image ({refused}). "
             "Use nc_mail_get_attachment to fetch it.",
         )
@@ -1002,7 +1028,9 @@ async def nc_mail_view_attachment(
     try:
         prepared: PreparedImage = await prepare_image_in_thread(raw, max_size)
     except ImageError as e:
-        raise MCPError(code=-1, message=f"Cannot show attachment {name!r}: {e}.") from e
+        raise MCPError(
+            code=INVALID_PARAMS, message=f"Cannot show attachment {name!r}: {e}."
+        ) from e
 
     return image_tool_result(
         prepared,
@@ -1085,7 +1113,7 @@ async def nc_mail_set_flags(
     }
     if not flags:
         raise MCPError(
-            code=-1,
+            code=INVALID_PARAMS,
             message="No flags given; pass at least one of seen, flagged, "
             "answered, junk",
         )
@@ -1224,14 +1252,14 @@ async def _trash_mailbox_for(
     except HTTPStatusError as e:
         if e.response.status_code in (403, 404):
             raise MCPError(
-                code=-1,
+                code=error_code_for_status(e.response.status_code),
                 message=(
                     f"Failed deleting message {message_id}: "
                     f"HTTP {e.response.status_code}"
                 ),
             ) from e
         raise MCPError(
-            code=-1,
+            code=INTERNAL_ERROR,
             message=(
                 f"{refuse} could not look up its mailbox "
                 f"(HTTP {e.response.status_code})"
@@ -1239,14 +1267,14 @@ async def _trash_mailbox_for(
         ) from e
     except RequestError as e:
         raise MCPError(
-            code=-1, message=f"{refuse} could not look up its mailbox ({e})"
+            code=INTERNAL_ERROR, message=f"{refuse} could not look up its mailbox ({e})"
         ) from e
 
     mailbox_id = location.get("mailbox_id")
     account_id = location.get("account_id")
     if mailbox_id is None or account_id is None:
         raise MCPError(
-            code=-1,
+            code=INTERNAL_ERROR,
             message=f"{refuse} the Mail app did not report its mailbox or account",
         )
 
@@ -1255,13 +1283,13 @@ async def _trash_mailbox_for(
     account = next((a for a in accounts if a.get("id") == account_id), None)
     if account is None:
         raise MCPError(
-            code=-1,
+            code=INTERNAL_ERROR,
             message=f"{refuse} its account {account_id} is not in the account list",
         )
     trash_id = account.get("trashMailboxId")
     if trash_id is None:
         raise MCPError(
-            code=-1,
+            code=INTERNAL_ERROR,
             message=f"{refuse} account {account_id} has no trash mailbox configured",
         )
     return mailbox_id, trash_id
@@ -1311,7 +1339,7 @@ async def nc_mail_delete_message(
 
     if not permanent:
         raise MCPError(
-            code=-1,
+            code=INVALID_PARAMS,
             message=(
                 f"Message {message_id} is already in Trash; nothing was changed. "
                 "Pass permanent=true to delete it for good, only if the user "

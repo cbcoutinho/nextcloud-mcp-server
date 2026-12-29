@@ -12,6 +12,7 @@ from typing import Callable
 from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.mcpserver import Context
 from mcp.shared.exceptions import MCPError
+from mcp.types import INTERNAL_ERROR
 
 from nextcloud_mcp_server.auth.storage import get_shared_storage
 
@@ -49,7 +50,7 @@ def require_provisioning(func: Callable) -> Callable:
 
         if not ctx:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message="Context not found - cannot verify provisioning",
             )
 
@@ -71,7 +72,7 @@ def require_provisioning(func: Callable) -> Callable:
 
         if not user_id:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message="Cannot determine user identity for provisioning check",
             )
 
@@ -87,7 +88,7 @@ def require_provisioning(func: Callable) -> Callable:
                 "User %s attempted to use Nextcloud tool without provisioning", user_id
             )
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=(
                     "Nextcloud access not provisioned. "
                     "Please run the 'provision_nextcloud_access' tool first to authorize "

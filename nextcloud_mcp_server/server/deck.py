@@ -11,7 +11,7 @@ from mcp.server.mcpserver.exceptions import (
     ToolError,
 )
 from mcp.shared.exceptions import MCPError
-from mcp.types import ToolAnnotations
+from mcp.types import INTERNAL_ERROR, ToolAnnotations
 from nextcloud_client import NextcloudClient
 from nextcloud_client.comments import (
     COMMENT_MAX_LENGTH,
@@ -41,6 +41,7 @@ from nextcloud_client.models.deck import (
 from nextcloud_mcp_server.auth import require_scopes
 from nextcloud_mcp_server.capabilities import require_capability, unmet_capability
 from nextcloud_mcp_server.context import get_client
+from nextcloud_mcp_server.errors import error_code_for_status
 from nextcloud_mcp_server.links import with_links
 from nextcloud_mcp_server.models.deck import (
     AttachFileResponse,
@@ -330,7 +331,7 @@ def _comment_http_error(
         )
 
     logger.warning("Deck comment error (%s while %s): %s", status, phrase, reason)
-    return MCPError(code=-32603, message=reason)
+    return MCPError(code=error_code_for_status(status), message=reason)
 
 
 def _partial_split_error(error: PartialSplitCommentError) -> MCPError:
@@ -384,7 +385,7 @@ def _partial_split_error(error: PartialSplitCommentError) -> MCPError:
         total_parts,
         posted_ids,
     )
-    return MCPError(code=-32603, message=message)
+    return MCPError(code=INTERNAL_ERROR, message=message)
 
 
 async def _post_split_comment(
@@ -1950,7 +1951,7 @@ async def deck_get_card_comments(
         raise _comment_http_error(e, operation="list", card_id=card_id) from e
     except RequestError as e:
         raise MCPError(
-            code=-32603,
+            code=INTERNAL_ERROR,
             message=(f"Network error listing comments on card {card_id}: {e}"),
         ) from e
     shaped = _shape_comments(
@@ -2028,7 +2029,7 @@ async def deck_create_card_comment(
             raise _comment_http_error(e, operation="create", card_id=card_id) from e
         except RequestError as e:
             raise MCPError(
-                code=-32603,
+                code=INTERNAL_ERROR,
                 message=(f"Network error creating a comment on card {card_id}: {e}"),
             ) from e
         return CardCommentResponse(comment=comment)
@@ -2072,7 +2073,7 @@ async def deck_update_card_comment(
         ) from e
     except RequestError as e:
         raise MCPError(
-            code=-32603,
+            code=INTERNAL_ERROR,
             message=(
                 f"Network error updating comment {comment_id} on card {card_id}: {e}"
             ),
@@ -2102,7 +2103,7 @@ async def deck_delete_card_comment(
         ) from e
     except RequestError as e:
         raise MCPError(
-            code=-32603,
+            code=INTERNAL_ERROR,
             message=(
                 f"Network error deleting comment {comment_id} on card {card_id}: {e}"
             ),
