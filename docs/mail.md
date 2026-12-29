@@ -83,6 +83,33 @@ parameter, before any request reaches the Mail app. Surrounding spaces are
 stripped from addresses. `nc_mail_send_message` needs at least one recipient
 across `to`, `cc` and `bcc`, so a Bcc-only message is fine.
 
+### Attachments
+
+`nc_mail_send_message` and `nc_mail_save_draft` take an optional
+`attachments` list of paths to files in the user's Nextcloud
+(`["/Documents/invoice.pdf"]`, at most 20). They are passed to the Mail app as
+its `cloud` attachment type, and Mail copies each file into the message.
+
+Mail drops a `cloud` attachment it cannot use and still sends the message,
+raising no error: the file is missing, sits in a share with download disabled,
+or Mail could not store its copy. Two checks keep that from passing silently:
+
+1. **Before anything is staged**, every path goes through the same guard as the
+   file tools: the file must exist, must not be a folder, and must not be
+   hidden by `EXCLUDED_TAGS`/`ALLOWED_TAGS`. This gives a clear error per path.
+2. **After Mail stages the message**, the attachments it reports keeping are
+   counted against the paths requested. If any is missing (for example a
+   view-only share, which the first check cannot see, or a file deleted in
+   between), the staged message or draft is deleted and the call fails.
+
+Either way, nothing is sent or saved when an attachment is refused. Attaching
+reads the files, so a call with attachments also needs `files.read`; a call
+without them still needs only `mail.send` or `mail.draft`.
+
+Cost: one PROPFIND per path, plus building the tag policy once per call. With
+no tag list set that is free; with `EXCLUDED_TAGS` or `ALLOWED_TAGS` set it
+costs a few requests per configured tag, however many files are attached.
+
 ### Saving drafts
 
 `nc_mail_save_draft` prepares a message without sending it. It takes the same

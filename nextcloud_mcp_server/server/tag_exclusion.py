@@ -173,18 +173,25 @@ async def get_excluded_file_paths(webdav: WebDAVClient) -> set[str]:
 
 
 async def resolve_tool_file_info(
-    webdav: WebDAVClient, path: str, folder_message: str
+    webdav: WebDAVClient,
+    path: str,
+    folder_message: str,
+    *,
+    policy: "FileAccessPolicy | None" = None,
 ) -> dict[str, Any]:
     """DAV properties of the file at *path*, for a tool called by path.
 
     Shared by the tools that take a path and need the file's id and etag.
+    A tool resolving several paths in one call passes the *policy* it built
+    once, since building it costs requests per configured tag.
 
     Raises:
         ToolError: If the path is excluded by tag, does not exist, the
             server's answer carries no file id, or it is a folder (with the
             caller's *folder_message*).
     """
-    policy = await get_file_access_policy(webdav)
+    if policy is None:
+        policy = await get_file_access_policy(webdav)
     policy.check(path)
 
     try:

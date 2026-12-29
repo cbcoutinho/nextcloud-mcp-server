@@ -60,7 +60,7 @@ def fake_mail(mocker):
     """Install a mock mail client and hand back its ``mail`` namespace."""
     mail = AsyncMock()
     mail.list_accounts.return_value = []
-    client = SimpleNamespace(mail=mail)
+    client = SimpleNamespace(mail=mail, webdav=AsyncMock())
 
     async def fake_get_client(ctx):
         return client
@@ -387,6 +387,7 @@ async def test_save_draft_parses_recipients_and_returns_a_typed_response(
         is_html=False,
         cc=[{"email": "bob@example.com"}],
         bcc=None,
+        attachment_paths=None,
     )
     fake_mail.send_message.assert_not_awaited()
 
@@ -542,6 +543,7 @@ async def test_send_message_forwards_references(mail_tools, fake_mail):
         cc=None,
         bcc=None,
         references="<abc@example.com>",
+        attachment_paths=None,
     )
 
 
@@ -817,3 +819,231 @@ async def test_unknown_account_falls_back_with_a_warning(mail_tools, fake_mail, 
     kwargs = fake_mail.save_draft.await_args.kwargs
     assert (kwargs["body"], kwargs["is_html"]) == ("Hi", False)
     assert "not in the account list" in caplog.text
+
+
+# --- Attachments --------------------------------------------------------------
+
+
+@pytest.fixture
+def fake_files(mocker, fake_mail):
+    """Give the fake client a WebDAV side and stub the per-path file check.
+
+    ``resolve_tool_file_info`` is the same guard the file tools use (tag
+    policy, existence, not-a-folder); its own behaviour is covered by the
+    tag-exclusion tests, so here it only has to answer or refuse.
+    """
+    from mcp.server.mcpserver.exceptions import ToolError
+
+    known = {
+        "/Documents/invoice.pdf": {"id": 7, "name": "invoice.pdf"},
+        "/Photos/a.png": {"id": 8, "name": "a.png"},
+    }
+
+    async def resolve(webdav, path, folder_message, *, policy=None):
+        assert policy is shared_policy, "each path must reuse the call's policy"
+        if path == "/Documents":
+            raise ToolError(folder_message)
+        if path not in known:
+            raise ToolError(f"File not found: {path!r}")
+        return {**known[path], "path": path, "is_directory": False}
+
+    shared_policy = object()
+    resolver = mocker.patch(
+        "nextcloud_mcp_server.server.mail.resolve_tool_file_info",
+        side_effect=resolve,
+    )
+    resolver.policy_builder = mocker.patch(
+        "nextcloud_mcp_server.server.mail.get_file_access_policy",
+        return_value=shared_policy,
+    )
+    fake_mail.save_draft.return_value = _saved_draft()
+    return resolver
+
+
+@pytest.mark.parametrize("tool_name", WRITE_TOOLS)
+async def test_attachments_reach_the_mail_client(
+    mail_tools, fake_mail, fake_files, tool_name
+):
+    """Paths are normalised, de-duplicated, checked, then forwarded in order."""
+    result = await _call(
+        mail_tools[tool_name],
+        account_id=1,
+        to=[{"email": "a@example.com"}],
+        subject="Invoice",
+        body="Attached.",
+        attachments=[
+            "Documents/invoice.pdf",
+            "/Photos/a.png",
+            "/Documents/invoice.pdf/",
+        ],
+    )
+
+    client_call = getattr(fake_mail, tool_name.removeprefix("nc_mail_"))
+    assert client_call.await_args.kwargs["attachment_paths"] == [
+        "/Documents/invoice.pdf",
+        "/Photos/a.png",
+    ]
+    assert fake_files.await_count == 2
+    assert "2 attachment(s): invoice.pdf, a.png" in result.message
+
+
+@pytest.mark.parametrize("tool_name", WRITE_TOOLS)
+@pytest.mark.parametrize(
+    ("path", "reason"),
+    [("/Documents/missing.pdf", "File not found"), ("/Documents", "is a folder")],
+)
+async def test_a_bad_attachment_sends_nothing(
+    mail_tools, fake_mail, fake_files, tool_name, path, reason
+):
+    """Mail would drop the file silently and send anyway, so the tool refuses."""
+    with pytest.raises(MCPError) as exc:
+        await _call(
+            mail_tools[tool_name],
+            account_id=1,
+            to=[{"email": "a@example.com"}],
+            subject="Invoice",
+            body="Attached.",
+            attachments=["/Photos/a.png", path],
+        )
+
+    assert reason in str(exc.value)
+    assert "Nothing was sent" in str(exc.value)
+    fake_mail.send_message.assert_not_awaited()
+    fake_mail.save_draft.assert_not_awaited()
+
+
+async def test_blank_attachment_path_is_refused(mail_tools, fake_mail, fake_files):
+    with pytest.raises(MCPError, match="Empty attachment path"):
+        await _call(
+            mail_tools["nc_mail_send_message"],
+            account_id=1,
+            to=[{"email": "a@example.com"}],
+            subject="s",
+            body="b",
+            attachments=["  /  "],
+        )
+    fake_mail.send_message.assert_not_awaited()
+
+
+async def test_attachments_need_the_files_read_scope(
+    mail_tools, fake_mail, fake_files, mocker
+):
+    """Attaching reads the file, so mail.send alone must not be enough."""
+    mocker.patch(
+        "nextcloud_mcp_server.server.mail.check_scopes",
+        return_value=(False, {"files.read"}),
+    )
+    with pytest.raises(MCPError, match="files.read"):
+        await _call(
+            mail_tools["nc_mail_send_message"],
+            account_id=1,
+            to=[{"email": "a@example.com"}],
+            subject="s",
+            body="b",
+            attachments=["/Documents/invoice.pdf"],
+        )
+    fake_files.assert_not_awaited()
+    fake_mail.send_message.assert_not_awaited()
+
+
+async def test_no_attachments_touches_no_files(mail_tools, fake_mail, fake_files):
+    """A plain send keeps needing only mail.send and makes no file requests."""
+    await _call(
+        mail_tools["nc_mail_send_message"],
+        account_id=1,
+        to=[{"email": "a@example.com"}],
+        subject="s",
+        body="b",
+    )
+    fake_files.assert_not_awaited()
+    assert fake_mail.send_message.await_args.kwargs["attachment_paths"] is None
+    assert list(mail_tools["nc_mail_send_message"].fn._required_scopes) == ["mail.send"]
+
+
+def test_attachment_count_is_capped(mail_tools):
+    with pytest.raises(ValidationError):
+        _validated(
+            mail_tools["nc_mail_send_message"],
+            account_id=1,
+            to=[{"email": "a@example.com"}],
+            subject="s",
+            body="b",
+            attachments=[f"/f{i}.txt" for i in range(21)],
+        )
+
+
+async def test_a_refused_attachment_reaches_the_client_as_a_tool_result(
+    fake_mail, fake_files
+):
+    """Over a real client connection, not by calling ``.fn``.
+
+    ``NextcloudMCPServer.call_tool`` turns the tool's MCPError into an
+    ``is_error`` result, so a client (and the integration test) sees the
+    message in the content rather than a raised protocol error. Pinned here so
+    a wrong expectation fails in the unit tier, not only in the GreenMail lane.
+    """
+    from mcp.client import Client  # noqa: PLC0415
+
+    from nextcloud_mcp_server.errors import NextcloudMCPServer  # noqa: PLC0415
+
+    mcp = NextcloudMCPServer("mail-attachment-errors")
+    configure_mail_tools(mcp)
+    arguments = {
+        "account_id": 1,
+        "to": [{"email": "a@example.com"}],
+        "subject": "s",
+        "body": "b",
+        "attachments": ["/Documents/missing.pdf"],
+    }
+
+    async with Client(mcp) as client:
+        result = await client.call_tool("nc_mail_save_draft", arguments)
+
+    assert result.is_error is True
+    text = str(result.content)
+    assert "Nothing was sent" in text, text
+    assert "/Documents/missing.pdf" in text, text
+    fake_mail.save_draft.assert_not_awaited()
+
+
+async def test_the_tag_policy_is_built_once_per_call(mail_tools, fake_mail, fake_files):
+    """Building it costs requests per configured tag, so not once per file."""
+    await _call(
+        mail_tools["nc_mail_send_message"],
+        account_id=1,
+        to=[{"email": "a@example.com"}],
+        subject="s",
+        body="b",
+        attachments=["/Documents/invoice.pdf", "/Photos/a.png"],
+    )
+
+    assert fake_files.policy_builder.await_count == 1
+    assert fake_files.await_count == 2
+
+
+@pytest.mark.parametrize("tool_name", WRITE_TOOLS)
+async def test_attachments_mail_dropped_are_reported_not_sent(
+    mail_tools, fake_mail, fake_files, tool_name
+):
+    """The pre-check passed, but Mail kept fewer files (e.g. view-only share)."""
+    from nextcloud_client.mail import AttachmentsDroppedError  # noqa: PLC0415
+
+    client_call = getattr(fake_mail, tool_name.removeprefix("nc_mail_"))
+    client_call.side_effect = AttachmentsDroppedError(
+        ["/Documents/invoice.pdf", "/Photos/a.png"], ["invoice.pdf"]
+    )
+
+    with pytest.raises(MCPError) as exc:
+        await _call(
+            mail_tools[tool_name],
+            account_id=1,
+            to=[{"email": "a@example.com"}],
+            subject="s",
+            body="b",
+            attachments=["/Documents/invoice.pdf", "/Photos/a.png"],
+        )
+
+    text = str(exc.value)
+    assert "kept 1 of 2" in text
+    assert "'/Photos/a.png'" in text
+    assert "Nothing was sent" in text
