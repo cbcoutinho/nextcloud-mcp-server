@@ -258,6 +258,18 @@ loaded, so a retry continues where the last one stopped. Mail also counts the
 sync as use of the app, which keeps its background sync of the account at the
 15-minute interval.
 
+Mail refuses to list a mailbox (HTTP 409) while a sync holds it: its own
+background job, the web UI, or an earlier call that answered `timed_out` and
+whose sync is still running. The tool retries for up to 5 seconds, or 120 with
+`force_sync=true`, and then fails with an error that says the mailbox is busy.
+
+These limits apply to each step, not to the whole call. A mailbox Mail has
+never cached takes three: reading it, loading it and reading it again. If each
+one meets a lock, the call can take about 15 seconds, or 6 minutes with
+`force_sync=true`. Semantic search and its indexer do not wait: search keeps
+the results of a locked mailbox unverified, and the indexer lists it again on
+its next scan.
+
 ### Filtering messages
 
 `nc_mail_list_messages` accepts the Mail app's own filter grammar in

@@ -99,6 +99,10 @@ async def list_index_window(
     matching message would silently drop out of the listing as soon as a reply
     arrived, because the thread self-join carries no filter predicate.
 
+    A mailbox another sync holds fails at once with a 409 (``lock_wait``
+    defaults to 0): search verification runs inside a query and keeps the
+    results unverified, and the scanner lists the mailbox again next time.
+
     Args:
         mail_client: The ``mail`` attribute of a Nextcloud client. Typed
             concretely so a signature change in ``MailClient.list_messages``

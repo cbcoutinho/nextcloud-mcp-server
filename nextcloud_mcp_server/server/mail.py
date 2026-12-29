@@ -19,6 +19,7 @@ from nextcloud_client.mail import (
     AttachmentsDroppedError,
     InvalidSearchFilter,
     MailboxNotCachedError,
+    is_mailbox_locked_error,
 )
 from pydantic import Field
 
@@ -324,6 +325,9 @@ async def nc_mail_list_messages(
     ``force_sync=true`` to wait longer. Mail keeps what it loaded, so a
     retry continues where the last one stopped.
 
+    Mail does not list a mailbox while another sync holds it. The tool waits
+    for that sync as long as for its own, then fails with an error saying so.
+
     Args:
         mailbox_id: Numeric mailbox id (``database_id`` from nc_mail_list_mailboxes)
         cursor: Pagination cursor from a prior page
@@ -368,13 +372,16 @@ async def nc_mail_list_messages(
     effective_limit = min(max(1, limit), 100)
     budget = FORCE_SYNC_TIMEOUT_SECONDS if force_sync else SYNC_TIMEOUT_SECONDS
 
-    async def read_page(*, sync_if_uncached: bool) -> list[dict]:
+    async def read_page(
+        *, sync_if_uncached: bool, lock_wait: float = budget
+    ) -> list[dict]:
         return await client.mail.list_messages(
             mailbox_id,
             cursor=cursor,
             search_filter=search_filter,
             limit=effective_limit,
             sync_if_uncached=sync_if_uncached,
+            lock_wait=lock_wait,
         )
 
     sync_status: ListSyncStatus = "skipped"
@@ -410,6 +417,10 @@ async def nc_mail_list_messages(
     except RequestError as e:
         raise MCPError(code=-1, message=f"Network error listing messages: {str(e)}")
     except HTTPStatusError as e:
+        if is_mailbox_locked_error(e):
+            raise MCPError(
+                code=-1, message=_locked_message(mailbox_id, budget, force_sync)
+            ) from e
         raise MCPError(
             code=-1,
             message=f"Failed to list messages: {e.response.status_code}",
@@ -442,7 +453,15 @@ async def _read_first_page_synced(
     ]
     result = await _sync_changes(client, mailbox_id, known_ids, budget)
     if result == "synced":
-        return await read_page(sync_if_uncached=False), "synced", None
+        try:
+            # No waiting for a lock here: there is already a page to return.
+            messages = await read_page(sync_if_uncached=False, lock_wait=0)
+            return messages, "synced", None
+        except HTTPStatusError as e:
+            if not is_mailbox_locked_error(e):
+                raise
+            logger.debug("Mailbox %s was locked again after its sync", mailbox_id)
+            result = "busy"
     sync_status, notice = _stale_notice(result, budget, force_sync)
     return messages_data, sync_status, notice
 
@@ -479,6 +498,21 @@ def _not_cached_message(mailbox_id: int, budget: float, force_sync: bool) -> str
         f"Mailbox {mailbox_id} has no cached messages yet, and loading it from "
         f"IMAP did not finish within {budget:.0f} seconds, so there is nothing "
         f"to list. This is not an empty mailbox. {retry}"
+    )
+
+
+def _locked_message(mailbox_id: int, budget: float, force_sync: bool) -> str:
+    """The error for a mailbox another sync held for the whole time budget."""
+    retry = (
+        "Call again later."
+        if force_sync
+        else "Call again in a moment, or with force_sync=true to wait up to "
+        f"{FORCE_SYNC_TIMEOUT_SECONDS:.0f} seconds."
+    )
+    return (
+        f"Another sync of mailbox {mailbox_id} was still running after "
+        f"{budget:.0f} seconds, and Mail does not list a mailbox during a "
+        f"sync. {retry}"
     )
 
 

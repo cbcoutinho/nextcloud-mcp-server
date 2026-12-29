@@ -662,6 +662,59 @@ async def test_list_messages_fetches_a_new_draft_before_listing(
     assert subject in subjects, f"new draft missing from {subjects}"
 
 
+def _set_sync_lock(mailbox_id: int, value: str) -> None:
+    """Set a mailbox's sync lock (a Unix time, as SQL) as another sync would."""
+    subprocess.run(
+        ["docker", "compose", "exec", "-T", "db"]
+        + ["mariadb", "-u", "root", "-ppassword", "nextcloud", "-e"]
+        + [
+            f"UPDATE oc_mail_mailboxes SET sync_new_lock = {value} "
+            f"WHERE id = {mailbox_id}"
+        ],
+        cwd=str(_REPO_ROOT),
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+async def test_list_messages_waits_for_another_sync_of_the_mailbox(
+    nc_mcp_client, provisioned_mail_account
+):
+    """Mail answers 409 while a sync holds the mailbox. The tool waits for it,
+    and names the reason when the mailbox stays locked."""
+    account_id = await _first_account_id(nc_mcp_client)
+    mailboxes = _tool_payload(
+        await nc_mcp_client.call_tool(
+            "nc_mail_list_mailboxes", {"account_id": account_id}
+        )
+    )["results"]
+    inbox = next(m for m in mailboxes if m["name"].upper() == "INBOX")
+    inbox_id = inbox["databaseId"]
+
+    try:
+        _set_sync_lock(inbox_id, "UNIX_TIMESTAMP()")
+        locked = await nc_mcp_client.call_tool(
+            "nc_mail_list_messages", {"mailbox_id": inbox_id}
+        )
+        assert locked.is_error
+        assert "Another sync of mailbox" in locked.content[0].text
+
+        # Mail ignores a lock older than 300 seconds, so this one is released
+        # about 8 seconds from now.
+        _set_sync_lock(inbox_id, "UNIX_TIMESTAMP() - 292")
+        data = _tool_payload(
+            await nc_mcp_client.call_tool(
+                "nc_mail_list_messages",
+                {"mailbox_id": inbox_id, "force_sync": True},
+            )
+        )
+        assert data["sync_status"] in ("synced", "initial_sync"), data.get("notice")
+    finally:
+        _set_sync_lock(inbox_id, "NULL")
+
+
 async def test_save_draft_follows_editor_mode_and_appends_signature(
     nc_mcp_client, nc_client, provisioned_mail_account
 ):

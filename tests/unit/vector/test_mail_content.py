@@ -9,7 +9,9 @@ separators or header order can't silently misalign every indexed message.
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import httpx2
 import pytest
+from nextcloud_client.mail import MailClient
 
 from nextcloud_mcp_server.vector.mail_content import (
     MAIL_SCAN_MAX_PER_MAILBOX,
@@ -49,6 +51,31 @@ async def test_list_index_window_passes_filter_through():
     await list_index_window(mail_client, 10, "tags:7")
 
     assert mail_client.list_messages.await_args.kwargs["search_filter"] == "tags:7"
+
+
+@pytest.mark.parametrize("not_cached", [False, True], ids=["cached", "uncached"])
+async def test_list_index_window_does_not_wait_for_a_locked_mailbox(mocker, not_cached):
+    """Verification runs inside a search, so a 409 has to come back at once."""
+
+    def error(status: int, body: bytes = b"") -> httpx2.HTTPStatusError:
+        request = httpx2.Request("GET", "http://test.local")
+        response = httpx2.Response(status, content=body, request=request)
+        return httpx2.HTTPStatusError(str(status), request=request, response=response)
+
+    answers = [error(409)]
+    if not_cached:
+        answers.insert(0, error(400, b"MailboxNotCachedException"))
+    make_request = mocker.patch.object(MailClient, "_make_request", side_effect=answers)
+    sleep = mocker.AsyncMock()
+    mocker.patch("nextcloud_client.mail.anyio", SimpleNamespace(sleep=sleep))
+    client = MailClient(mocker.AsyncMock(spec=httpx2.AsyncClient), "alice")
+
+    with pytest.raises(httpx2.HTTPStatusError) as exc_info:
+        await list_index_window(client, 10)
+
+    assert exc_info.value.response.status_code == 409
+    assert make_request.await_count == len(answers)
+    sleep.assert_not_awaited()
 
 
 async def test_mail_index_filter_is_none_when_unset(mocker):
