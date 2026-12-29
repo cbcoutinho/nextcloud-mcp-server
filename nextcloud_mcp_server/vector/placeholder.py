@@ -30,6 +30,7 @@ from nextcloud_mcp_server.vector.store import (
     ChunkId,
     ChunkRecord,
     Eq,
+    Filter,
     PayloadUpdate,
     SparseVector,
     VectorStore,
@@ -50,7 +51,7 @@ logger = logging.getLogger(__name__)
 _INSTANCE_ID = str(uuid.uuid4())
 
 
-def _placeholder_selection(doc_id: str, doc_type: str, user_id: str):
+def _placeholder_selection(doc_id: str, doc_type: str, user_id: str) -> Filter:
     """This user's placeholder points of one document."""
     return all_of(
         Eq("user_id", user_id),
