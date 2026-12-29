@@ -27,13 +27,60 @@ from __future__ import annotations
 from collections.abc import AsyncIterable
 from dataclasses import dataclass, field
 
-from qdrant_client.models import Record
+from nextcloud_mcp_server.vector import payload_keys
+from nextcloud_mcp_server.vector.dead_letter import (
+    ATTEMPTS_KEY,
+    DEAD_LETTER_KEY,
+    PARSE_REV_KEY,
+)
+from nextcloud_mcp_server.vector.store import ChunkRecord
 
-from nextcloud_mcp_server.vector.dead_letter import DEAD_LETTER_KEY
-
-# Per-chunk fields that none of the lookups read. Excluding them keeps the
+# Every payload field the snapshot's lookups or their callers read
+# (``find_indexed_content``, ``query_document_metadata``, ``is_dead_lettered``,
+# ``claim_existing_index`` and the scanner's tagged-file loop). An explicit
+# list rather than an exclude list, so any store can serve it: it keeps the
 # snapshot to metadata (``excerpt`` alone is up to chunk_size chars per point).
-EXCLUDED_PAYLOAD_FIELDS = ["excerpt", "chunk_bbox", "bbox_source"]
+# A field a caller starts reading must be added here.
+SNAPSHOT_PAYLOAD_FIELDS: tuple[str, ...] = (
+    "doc_id",
+    "doc_type",
+    "user_id",
+    "owner_id",
+    "is_placeholder",
+    "etag",
+    "modified_at",
+    "indexed_at",
+    "queued_at",
+    "status",
+    "reason",
+    "failed_at",
+    "file_path",
+    "path",
+    "size",
+    "content_type",
+    "chunk_index",
+    "total_chunks",
+    "tiers_sig",
+    "instance_id",
+    DEAD_LETTER_KEY,
+    ATTEMPTS_KEY,
+    PARSE_REV_KEY,
+    "acl_principals",
+    payload_keys.ACL_HASH,
+    payload_keys.CONTENT_HASH,
+    payload_keys.EMBEDDING_IDENTITY,
+    payload_keys.FOLDER_ANCESTORS,
+    payload_keys.IMAGE_EMBEDDING_IDENTITY,
+    payload_keys.IMAGE_ONLY,
+    payload_keys.IMAGE_PENDING,
+    payload_keys.IMAGE_SKIPPED_REASON,
+    payload_keys.INDEX_MODE,
+    payload_keys.PARSED_AT,
+    payload_keys.PIPELINE_TIER,
+    payload_keys.PROCESSOR_VERSION,
+    payload_keys.SOURCE_BYTES,
+    payload_keys.VECTOR_KIND,
+)
 
 
 @dataclass
@@ -58,7 +105,7 @@ class IndexSnapshot:
 
     @classmethod
     async def collect(
-        cls, points: AsyncIterable[Record], doc_type: str, doc_ids: set[str]
+        cls, points: AsyncIterable[ChunkRecord], doc_type: str, doc_ids: set[str]
     ) -> IndexSnapshot:
         """Index ``points`` of ``doc_type``, keeping only documents in ``doc_ids``.
 

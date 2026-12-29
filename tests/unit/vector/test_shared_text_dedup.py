@@ -246,8 +246,6 @@ async def env(monkeypatch) -> _Env:
         sparse_vectors_config={"sparse": models.SparseVectorParams()},
     )
     settings = _Settings()
-    get_client = AsyncMock(return_value=client)
-    monkeypatch.setattr(scanner_mod, "get_qdrant_client", get_client)
     for mod in (ss, scanner_mod):
         monkeypatch.setattr(mod, "get_settings", lambda: settings)
     monkeypatch.setattr(

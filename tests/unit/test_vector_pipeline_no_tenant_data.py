@@ -211,7 +211,7 @@ def _patch_scan(mocker) -> MagicMock:
         scanner, "get_last_indexed_timestamp", AsyncMock(return_value=None)
     )
     mocker.patch.object(
-        scanner, "get_qdrant_client", AsyncMock(return_value=MagicMock())
+        scanner, "get_vector_store", AsyncMock(return_value=MagicMock())
     )
     mocker.patch.object(scanner, "_scroll_doc_ids", AsyncMock(return_value=set()))
 

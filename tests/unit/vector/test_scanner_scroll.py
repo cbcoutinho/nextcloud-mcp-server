@@ -11,33 +11,33 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from qdrant_client.models import Filter
 
 from nextcloud_mcp_server.vector.scanner import _iter_all_points, _scroll_doc_ids
+from nextcloud_mcp_server.vector.store import ChunkPage, Eq
 
 pytestmark = pytest.mark.unit
 
 
 def _point(doc_id: str | None) -> SimpleNamespace:
-    """A Record stand-in: only ``.payload`` is read by the helpers."""
+    """A ChunkRecord stand-in: only ``.payload`` is read by the helpers."""
     return SimpleNamespace(payload=None if doc_id is None else {"doc_id": doc_id})
 
 
 def _paged_client(pages: list[list[Any]]) -> SimpleNamespace:
-    """Fake AsyncQdrantClient whose scroll() hands back one page per call.
+    """Fake VectorStore whose list_chunks() hands back one page per call.
 
-    ``calls`` records every scroll() invocation so a test can assert how many
-    round-trips happened at a given point in the consumption.
+    ``calls`` records every list_chunks() invocation so a test can assert how
+    many round-trips happened at a given point in the consumption.
     """
     calls: list[dict[str, Any]] = []
 
-    async def scroll(**kwargs: Any):
-        calls.append(kwargs)
-        index = kwargs.get("offset") or 0
-        next_offset = index + 1 if index + 1 < len(pages) else None
-        return pages[index], next_offset
+    async def list_chunks(filter=None, cursor=None, limit=100, **kwargs: Any):
+        calls.append({"filter": filter, "cursor": cursor, "limit": limit, **kwargs})
+        index = cursor or 0
+        next_cursor = index + 1 if index + 1 < len(pages) else None
+        return ChunkPage(chunks=pages[index], next_cursor=next_cursor)
 
-    return SimpleNamespace(scroll=scroll, calls=calls)
+    return SimpleNamespace(list_chunks=list_chunks, calls=calls)
 
 
 async def test_scroll_doc_ids_collects_every_page():
@@ -45,8 +45,7 @@ async def test_scroll_doc_ids_collects_every_page():
 
     doc_ids = await _scroll_doc_ids(
         client,  # ty: ignore[invalid-argument-type]
-        collection_name="col",
-        scroll_filter=Filter(must=[]),
+        scroll_filter=Eq("doc_type", "file"),
     )
 
     assert doc_ids == {"a", "b", "c", "d"}
@@ -58,8 +57,7 @@ async def test_scroll_doc_ids_skips_points_without_a_doc_id():
 
     doc_ids = await _scroll_doc_ids(
         client,  # ty: ignore[invalid-argument-type]
-        collection_name="col",
-        scroll_filter=Filter(must=[]),
+        scroll_filter=Eq("doc_type", "file"),
     )
 
     assert doc_ids == {"a"}
@@ -76,8 +74,7 @@ async def test_iter_all_points_yields_before_fetching_later_pages():
 
     points = _iter_all_points(
         client,  # ty: ignore[invalid-argument-type]
-        collection_name="col",
-        scroll_filter=Filter(must=[]),
+        scroll_filter=Eq("doc_type", "file"),
         payload_fields=["doc_id"],
     )
     try:
@@ -95,8 +92,7 @@ async def test_iter_all_points_requests_the_configured_page_size():
         point.payload["doc_id"]
         async for point in _iter_all_points(
             client,  # ty: ignore[invalid-argument-type]
-            collection_name="col",
-            scroll_filter=Filter(must=[]),
+            scroll_filter=Eq("doc_type", "file"),
             payload_fields=["doc_id"],
             page_size=7,
         )
@@ -105,3 +101,4 @@ async def test_iter_all_points_requests_the_configured_page_size():
     assert collected == ["a"]
     assert client.calls[0]["limit"] == 7
     assert client.calls[0]["with_vectors"] is False
+    assert client.calls[0]["fields"] == ["doc_id"]

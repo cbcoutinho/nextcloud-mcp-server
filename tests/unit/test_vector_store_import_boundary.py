@@ -36,8 +36,6 @@ NOT_YET_MIGRATED = frozenset(
         "vector/image_ingest.py",
         "vector/metrics_publisher.py",
         "vector/qdrant_client.py",
-        "vector/scan_snapshot.py",
-        "vector/scanner.py",
         "vector/visualization.py",
     }
 )
