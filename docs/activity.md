@@ -10,8 +10,10 @@ installed. Supported on Nextcloud 33 and later.
 
 ## Finding what changed since the last session
 
-1. To start, read the newest activity with `sort="desc", limit=1` and keep its
-   `activity_id`.
+1. To start, read a page with `sort="desc"` and keep the `activity_id` of its
+   first activity. Do not use `limit=1`: Nextcloud leaves out an activity no app
+   can describe any more, and `EXCLUDED_TAGS` hides others, so a page of one can
+   be empty.
 2. Next session, call `nc_activity_list(sort="asc", since=<kept id>)`. Read on
    with each response's `next_since` while `has_more` is true.
 3. Keep the last `next_since` for next time.

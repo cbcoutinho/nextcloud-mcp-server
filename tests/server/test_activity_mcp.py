@@ -42,7 +42,9 @@ async def test_mcp_activity_list_filters(nc_mcp_client: ClientSession):
 async def test_mcp_activity_incremental_discovery(
     nc_mcp_client: ClientSession, nc_client: NextcloudClient, folder: str
 ):
-    newest = await _list(nc_mcp_client, sort="desc", limit=1)
+    # Not limit=1: Nextcloud drops an activity it cannot render, and another
+    # test may just have caused one, which leaves a page of one empty.
+    newest = await _list(nc_mcp_client, sort="desc")
     cursor = newest["activities"][0]["activity_id"]
 
     path = f"{folder}/note.md"
