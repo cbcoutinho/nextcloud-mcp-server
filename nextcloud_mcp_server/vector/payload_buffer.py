@@ -92,6 +92,9 @@ class PayloadBuffer:
         self._store = store
         self._cap = cap
         self._pending: dict[tuple[str, str], _Pending] = {}
+        # True while flush_on_cancel runs, so a flush cancelled inside it
+        # (its deadline) does not start another flush on cancel.
+        self._cancel_flushing = False
 
     def __len__(self) -> int:
         return len(self._pending)
@@ -211,17 +214,51 @@ class PayloadBuffer:
             await store.update_payloads(updates)
         return len(updates)
 
+    def _restore(self, pending: dict[tuple[str, str], _Pending]) -> None:
+        """Put back updates whose write did not finish.
+
+        Changes buffered while the write ran are newer, so they win: their
+        field changes override, readers are joined, the newer
+        ``modified_at`` is kept.
+        """
+        newer, self._pending = self._pending, pending
+        for key, entry in newer.items():
+            old = self._pending.get(key)
+            if old is None:
+                self._pending[key] = entry
+                continue
+            for reader in entry.readers:
+                if reader not in old.readers:
+                    old.readers.append(reader)
+            old.changes.update(entry.changes)
+            if entry.modified_at is not None and (
+                old.modified_at is None or entry.modified_at > old.modified_at
+            ):
+                old.modified_at = entry.modified_at
+
     async def flush(self) -> int:
         """Write the buffered changes; returns the number of updates written.
 
         Never raises for a store error: it is logged as a warning and the
         documents are left to the next scan.
+
+        When the flush is cancelled while it writes, the updates stay in the
+        buffer and :meth:`flush_on_cancel` tries them again within its
+        deadline (or logs how many were dropped); then the cancellation
+        propagates. Writing the same payload twice is harmless: every value
+        is computed from the re-read at flush.
         """
         if not self._pending:
             return 0
         pending, self._pending = self._pending, {}
         try:
             return await self._write(pending)
+        except anyio.get_cancelled_exc_class():
+            self._restore(pending)
+            if not self._cancel_flushing:
+                # Read at call time, so a shortened deadline applies.
+                await self.flush_on_cancel(CANCEL_FLUSH_DEADLINE_S)
+            raise
         except Exception as e:  # noqa: BLE001 — left to the next scan
             logger.warning(
                 "Payload flush of %d document(s) failed (%s); the next scan "
@@ -253,12 +290,17 @@ class PayloadBuffer:
         reached, the updates are dropped (the next scan writes them again)
         and one warning gives their number.
         """
-        dropped = len(self._pending)
-        if not dropped:
+        if not self._pending:
             return
-        with anyio.move_on_after(deadline, shield=True) as scope:
-            await self.flush()
+        self._cancel_flushing = True
+        try:
+            with anyio.move_on_after(deadline, shield=True) as scope:
+                await self.flush()
+        finally:
+            self._cancel_flushing = False
         if scope.cancelled_caught:
+            # A cancelled write put its updates back; they are dropped now.
+            dropped, self._pending = len(self._pending), {}
             logger.warning(
                 "Payload flush on cancel hit its %.1fs deadline; dropped %d "
                 "update(s), the next scan writes them again",

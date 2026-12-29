@@ -472,3 +472,97 @@ async def test_cancelled_scan_with_a_hanging_store_ends_at_the_deadline(
     assert store.writes  # the flush was attempted
     msgs = [r.getMessage() for r in caplog.records]
     assert any("deadline" in m and "dropped 2 update(s)" in m for m in msgs)
+
+
+class _FirstWriteBlocks(RecordingStore):
+    """The first update_payloads blocks until cancelled; later ones work."""
+
+    def __init__(self, inner, events: list | None = None):
+        super().__init__(inner, events)
+        self.first_write_started = anyio.Event()
+
+    async def update_payloads(self, updates):
+        if not self.first_write_started.is_set():
+            self.writes.append(list(updates))
+            self.events.append("flush")
+            self.first_write_started.set()
+            await anyio.sleep(60)
+        await super().update_payloads(updates)
+
+
+async def _cancel_during_first_write(rec: _FirstWriteBlocks) -> bool:
+    """Run the scan, cancel it while its first bulk write runs; returns
+    whether the cancellation reached the caller."""
+    reached = False
+    with anyio.fail_after(5):
+        async with anyio.create_task_group() as tg:
+
+            async def _run():
+                nonlocal reached
+                try:
+                    await _scan(_Sink(rec.events))
+                except anyio.get_cancelled_exc_class():
+                    reached = True
+                    raise
+
+            tg.start_soon(_run)
+            await rec.first_write_started.wait()
+            tg.cancel_scope.cancel()
+    return reached
+
+
+@pytest.mark.parametrize("final", [False, True], ids=["bulk-write", "final-write"])
+async def test_cancel_during_a_write_keeps_its_updates_for_the_flush_on_cancel(
+    store, mocker, final
+):
+    """A scan cancelled while a flush writes (a bulk flush during the scan, or
+    the final flush at its end): the flush on cancel writes those updates
+    again, and the cancellation still reaches the caller."""
+    rec = _FirstWriteBlocks(store.inner, store.events)
+    set_vector_store_override(rec)  # ty: ignore[invalid-argument-type]
+    await store.inner.upsert_chunks(_indexed("8") + _indexed("9"))
+
+    async def _inner(*_a, **_k):
+        await ss.add_principal("8", "file", NEWBIE, [f"user:{OWNER}"])
+        await ss.add_principal("9", "file", NEWBIE, [f"user:{OWNER}"])
+        if not final:
+            await ss.flush_active_payload_buffer()  # blocks until cancelled
+            await anyio.sleep(60)
+
+    mocker.patch.object(scanner, "_scan_user_documents", _inner)
+
+    assert await _cancel_during_first_write(rec)
+    assert len(rec.writes) == 2  # the cancelled write, then the retry
+    for doc_id in ("8", "9"):
+        real = [
+            p for p in await _payloads(store.inner, doc_id) if not p["is_placeholder"]
+        ]
+        assert real and all(f"user:{NEWBIE}" in p["acl_principals"] for p in real)
+
+
+@pytest.mark.parametrize("final", [False, True], ids=["bulk-write", "final-write"])
+async def test_cancel_during_a_hanging_write_reports_the_dropped_updates(
+    store, mocker, caplog, final
+):
+    """Same, with a store that keeps hanging: the warning gives the number of
+    updates the cancelled write left behind, and the cancellation reaches the
+    caller."""
+    rec = _FirstWriteBlocks(store.inner, store.events)
+    rec.hang_writes = True
+    set_vector_store_override(rec)  # ty: ignore[invalid-argument-type]
+    mocker.patch.object(pb, "CANCEL_FLUSH_DEADLINE_S", 0.2)
+    await store.inner.upsert_chunks(_indexed("8") + _indexed("9"))
+
+    async def _inner(*_a, **_k):
+        await ss.add_principal("8", "file", NEWBIE, [f"user:{OWNER}"])
+        await ss.add_principal("9", "file", NEWBIE, [f"user:{OWNER}"])
+        if not final:
+            await ss.flush_active_payload_buffer()
+            await anyio.sleep(60)
+
+    mocker.patch.object(scanner, "_scan_user_documents", _inner)
+
+    with caplog.at_level(logging.WARNING, logger=pb.__name__):
+        assert await _cancel_during_first_write(rec)
+    msgs = [r.getMessage() for r in caplog.records]
+    assert [m for m in msgs if "deadline" in m and "dropped 2 update(s)" in m]
