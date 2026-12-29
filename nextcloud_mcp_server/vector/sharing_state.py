@@ -29,10 +29,12 @@ from __future__ import annotations
 
 import logging
 import time
+from contextvars import ContextVar, Token
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from nextcloud_mcp_server.vector.folder_ancestors import FileIdResolver
+    from nextcloud_mcp_server.vector.payload_buffer import PayloadBuffer
     from nextcloud_mcp_server.vector.scan_snapshot import IndexSnapshot
 
 from nextcloud_mcp_server.config import get_settings
@@ -79,6 +81,35 @@ async def _first_payload(flt: Filter) -> dict | None:
     store = await get_vector_store()
     page = await store.list_chunks(flt, limit=1)
     return dict(page.chunks[0].payload or {}) if page.chunks else None
+
+
+# The payload buffer of the running user scan (Deck #2697). While one is set,
+# path reconciles, folder ancestors and claims go into it instead of being
+# written one document at a time; the scanner flushes it in batches. Unset
+# (None) everywhere else, so the processor and the tools write at once.
+_ACTIVE_BUFFER: ContextVar[PayloadBuffer | None] = ContextVar(
+    "vector_payload_buffer", default=None
+)
+
+
+def activate_payload_buffer(buffer: PayloadBuffer) -> Token:
+    """Route this task's payload changes into ``buffer`` (see ``_ACTIVE_BUFFER``)."""
+    return _ACTIVE_BUFFER.set(buffer)
+
+
+def deactivate_payload_buffer(token: Token) -> None:
+    _ACTIVE_BUFFER.reset(token)
+
+
+def active_payload_buffer() -> PayloadBuffer | None:
+    return _ACTIVE_BUFFER.get()
+
+
+async def flush_active_payload_buffer() -> None:
+    """Flush the running scan's buffer, if any (before deletes, per page)."""
+    buffer = _ACTIVE_BUFFER.get()
+    if buffer is not None:
+        await buffer.flush()
 
 
 async def _set_payload(changes: dict[str, Any], flt: Filter) -> None:
@@ -307,6 +338,16 @@ async def _refresh_claimed(
     state. A failure is logged and left to the next scan, which retries.
     """
     update = {k: v for k, v in refresh.items() if real.get(k) != v}
+    buffer = _ACTIVE_BUFFER.get()
+    if buffer is not None:
+        await buffer.make_room(doc_id, doc_type)
+        # Readers are computed at flush from a fresh read, never from ``real``.
+        if update:
+            buffer.set_fields(doc_id, doc_type, update)
+        if modified_at is not None:
+            buffer.set_modified_at(doc_id, doc_type, modified_at)
+        buffer.add_reader(doc_id, doc_type, user_principal(user_id))
+        return
     if modified_at is not None:
         update["modified_at"] = modified_at
     # Read-modify-write, as add_principal did before: two readers claiming at
@@ -447,6 +488,11 @@ async def add_principal(
     existing = current_principals or []
     if principal in existing:
         return False
+    buffer = _ACTIVE_BUFFER.get()
+    if buffer is not None:
+        await buffer.make_room(doc_id, doc_type)
+        buffer.add_reader(doc_id, doc_type, principal)
+        return True
     new_principals = sorted(set(existing) | {principal})
     await _set_payload(
         {ACL_PRINCIPALS_KEY: new_principals},
@@ -518,10 +564,13 @@ async def reconcile_document_path(
             doc_id,
         )
         return False
-    await _set_payload(
-        {"file_path": current_path, "title": file_title_from_path(current_path)},
-        _document_filter(doc_id, doc_type, real_only=True),
-    )
+    changes = {"file_path": current_path, "title": file_title_from_path(current_path)}
+    buffer = _ACTIVE_BUFFER.get()
+    if buffer is not None:
+        await buffer.make_room(doc_id, doc_type)
+        buffer.set_fields(doc_id, doc_type, changes)
+        return True
+    await _set_payload(changes, _document_filter(doc_id, doc_type, real_only=True))
     logger.info(
         "Reconciled path for %s_%s after rename/move",
         doc_type,
@@ -542,10 +591,13 @@ async def set_folder_ancestors(
     ``claim_existing_index`` to populate the ADR-033 Phase 3 folder-scope key on
     documents indexed before it shipped.
     """
-    await _set_payload(
-        {payload_keys.FOLDER_ANCESTORS: ancestors},
-        _document_filter(doc_id, doc_type, real_only=True),
-    )
+    changes = {payload_keys.FOLDER_ANCESTORS: ancestors}
+    buffer = _ACTIVE_BUFFER.get()
+    if buffer is not None:
+        await buffer.make_room(doc_id, doc_type)
+        buffer.set_fields(doc_id, doc_type, changes)
+        return
+    await _set_payload(changes, _document_filter(doc_id, doc_type, real_only=True))
 
 
 async def claim_existing_index(

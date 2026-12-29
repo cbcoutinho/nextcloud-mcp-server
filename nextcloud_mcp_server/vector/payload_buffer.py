@@ -193,7 +193,8 @@ class PayloadBuffer:
             readers = _recorded_readers(payload)
             new_readers = [r for r in entry.readers if r not in readers]
             if new_readers:
-                changes[ACL_PRINCIPALS_KEY] = readers + new_readers
+                # Sorted union, as the per-document writes stored it.
+                changes[ACL_PRINCIPALS_KEY] = sorted(set(readers) | set(new_readers))
             if entry.modified_at is not None and entry.modified_at > (
                 payload.get("modified_at") or 0
             ):
@@ -232,6 +233,17 @@ class PayloadBuffer:
 
     async def flush_if_full(self) -> int:
         return await self.flush() if self.full else 0
+
+    async def make_room(self, doc_id: str, doc_type: str) -> int:
+        """Flush when a new document would take the buffer past its cap.
+
+        Called before a change is buffered. A document already in the buffer
+        never triggers it, so the changes of one claim (path, folder
+        ancestors, reader) always end up in the same ``update_payloads`` call.
+        """
+        if (doc_type, str(doc_id)) in self._pending:
+            return 0
+        return await self.flush_if_full()
 
     async def flush_on_cancel(self, deadline: float = CANCEL_FLUSH_DEADLINE_S) -> None:
         """The last flush of a cancelled scan: shielded, with a deadline.

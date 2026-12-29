@@ -147,7 +147,8 @@ async def test_flush_rereads_readers_so_concurrent_changes_count(store):
     await buf.flush()
 
     for p in _real(await _payloads(store, "1")):
-        assert p["acl_principals"] == ["user:erin", "user:dave", "user:bob"]
+        # Sorted union, as the per-document writes stored it.
+        assert p["acl_principals"] == ["user:bob", "user:dave", "user:erin"]
     # One re-read for the batch (no fallback read: chunk 0 was found).
     assert len(store.reads) == 1
 
@@ -237,7 +238,7 @@ async def test_flush_makes_every_chunk_agree_on_the_chunk_zero_list(store):
     await buf.flush()
 
     lists = {tuple(p["acl_principals"]) for p in _real(await _payloads(store, "1"))}
-    assert lists == {("user:alice", "user:x", "user:new")}
+    assert lists == {("user:alice", "user:new", "user:x")}
 
 
 async def test_legacy_document_uses_the_one_point_fallback(store):

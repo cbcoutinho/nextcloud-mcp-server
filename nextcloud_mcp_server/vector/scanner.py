@@ -73,6 +73,7 @@ from nextcloud_mcp_server.models.collectives import (
     page_record_path,
     page_tag_ids,
 )
+from nextcloud_mcp_server.vector import payload_buffer as _payload_buffer
 from nextcloud_mcp_server.vector.collective_content import (
     COLLECTIVE_ID_KEY,
     CollectivePagePolicyUnavailable,
@@ -80,12 +81,16 @@ from nextcloud_mcp_server.vector.collective_content import (
 )
 from nextcloud_mcp_server.vector.document_path_store import DocumentPathStore
 from nextcloud_mcp_server.vector.eviction import evict_document_for_all_readers
+from nextcloud_mcp_server.vector.payload_buffer import PayloadBuffer
 from nextcloud_mcp_server.vector.sharing_state import (
     ACL_PRINCIPALS_KEY,
     VERSION_CLAIMED,
     VERSION_NEEDS_INDEX,
+    activate_payload_buffer,
     claim_existing_index,
     claim_shared_version,
+    deactivate_payload_buffer,
+    flush_active_payload_buffer,
     reconcile_document_path,
     user_principal,
 )
@@ -1050,7 +1055,66 @@ async def _filter_by_file_access(
     return kept
 
 
+class _FlushBeforeDeletes:
+    """A task sink that flushes the scan's payload buffer before a delete.
+
+    Buffered claims and path changes must reach the store before a delete
+    task can release or remove the same documents (Deck #2697), so every
+    ``operation="delete"`` task is preceded by a flush. Index tasks pass
+    straight through.
+    """
+
+    def __init__(self, inner: TaskProducer, buffer: PayloadBuffer):
+        self._inner = inner
+        self._buffer = buffer
+
+    async def send(self, task: DocumentTask, /) -> None:
+        if task.operation == "delete":
+            await self._buffer.flush()
+        await self._inner.send(task)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
 async def scan_user_documents(
+    user_id: str,
+    send_stream: TaskProducer,
+    nc_client: NextcloudClient,
+    initial_sync: bool = False,
+):
+    """Scan a single user's documents; see ``_scan_user_documents``.
+
+    Path reconciles, folder ancestors and claims of the scan are buffered in
+    one :class:`PayloadBuffer` and written in batches (Deck #2697): at the
+    end of each per-type scan or discovered page, at the buffer's cap, before
+    any delete, and at the end of the scan. The last flush also runs when
+    the scan raises; when it is cancelled, it runs shielded with the deadline
+    ``payload_buffer.CANCEL_FLUSH_DEADLINE_S``. The exception or
+    cancellation then propagates.
+    """
+    buffer = PayloadBuffer()
+    token = activate_payload_buffer(buffer)
+    try:
+        await _scan_user_documents(
+            user_id,
+            cast(TaskProducer, _FlushBeforeDeletes(send_stream, buffer)),
+            nc_client,
+            initial_sync,
+        )
+    except anyio.get_cancelled_exc_class():
+        await buffer.flush_on_cancel(_payload_buffer.CANCEL_FLUSH_DEADLINE_S)
+        raise
+    except BaseException:
+        await buffer.flush()
+        raise
+    else:
+        await buffer.flush()
+    finally:
+        deactivate_payload_buffer(token)
+
+
+async def _scan_user_documents(
     user_id: str,
     send_stream: TaskProducer,
     nc_client: NextcloudClient,
@@ -1146,6 +1210,7 @@ async def scan_user_documents(
         # they'd linger if Astrolabe's eager purge failed. Enqueue deletes for
         # any indexed points of a now-disallowed type. Gated on a concrete
         # allow-set, so a fail-open None never triggers deletion.
+        await flush_active_payload_buffer()
         queued += await _enqueue_deletes_for_disabled_types(
             user_id, send_stream, allowed, scan_id
         )
@@ -1173,6 +1238,7 @@ async def scan_user_documents(
                     logger.warning("Failed to scan notes: %s", e)
             except Exception as e:
                 logger.warning("Failed to scan notes: %s", e)
+            await flush_active_payload_buffer()
         else:
             await _log_scan_skip(
                 app_id="notes",
@@ -1584,6 +1650,9 @@ async def scan_user_documents(
 
             logger.info("[SCAN-%s] Found %s tagged files", scan_id, file_count)
             record_vector_sync_scan(file_count)
+            # End of the discovered files: write their buffered claims and
+            # path changes before the deletion phase below.
+            await flush_active_payload_buffer()
 
             # Check for deleted files (not initial sync). Fail-safe: an empty
             # tag-discovery read (a flaky Nextcloud systemtag REPORT returning an
@@ -1648,6 +1717,7 @@ async def scan_user_documents(
 
         except Exception as e:
             logger.warning("Failed to scan tagged files: %s", e)
+        await flush_active_payload_buffer()
 
         queued += file_queued
 
@@ -1665,6 +1735,7 @@ async def scan_user_documents(
                 queued += news_queued
             except Exception as e:
                 logger.warning("Failed to scan news items: %s", e)
+            await flush_active_payload_buffer()
         else:
             await _log_scan_skip(
                 app_id="news",
@@ -1690,6 +1761,7 @@ async def scan_user_documents(
                 queued += deck_queued
             except Exception as e:
                 logger.warning("Failed to scan deck cards: %s", e)
+            await flush_active_payload_buffer()
         else:
             await _log_scan_skip(
                 app_id="deck",
@@ -1719,6 +1791,7 @@ async def scan_user_documents(
                     e,
                     exc_info=True,
                 )
+            await flush_active_payload_buffer()
         else:
             await _log_scan_skip(
                 app_id="collectives",
@@ -1744,6 +1817,7 @@ async def scan_user_documents(
                 queued += mail_queued
             except Exception as e:
                 logger.warning("Failed to scan mail messages: %s", e)
+            await flush_active_payload_buffer()
         else:
             await _log_scan_skip(
                 app_id="mail",
@@ -2215,6 +2289,7 @@ async def scan_collective_pages(
                     # fails, the deletion reconcile is the backstop.
                     denied += 1
                     if initial_sync or doc_id in indexed_page_ids:
+                        await flush_active_payload_buffer()
                         try:
                             await evict_document_for_all_readers(
                                 doc_id, "collective_page"
