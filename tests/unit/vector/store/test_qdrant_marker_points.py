@@ -104,3 +104,54 @@ def test_markers_are_dropped_by_point_id_not_payload():
     ]
     assert set(MARKER_POINT_IDS) == _MARKERS
     assert "is_sentinel" not in qdrant_filter.model_dump_json()
+
+
+async def test_metadata_marker_matches_upsert_sentinel_with_dimension_in_metadata():
+    """A store built without a dimension takes it from ``metadata["dimension"]``.
+
+    The marker it writes is the one ``upsert_sentinel`` writes: same id, same
+    vectors and the same payload, with no ``dimension`` key stored.
+    """
+    from nextcloud_mcp_server.vector.collection_metadata import upsert_sentinel
+
+    config = {"strategy": "invented", "size": 512}
+    points = {}
+    for name in ("via_store", "via_sentinel"):
+        client = AsyncQdrantClient(location=":memory:")
+        try:
+            await QdrantVectorStore(client, name, dense_dimension=DIM).ensure_ready()
+            if name == "via_store":
+                await QdrantVectorStore(client, name).set_collection_metadata(
+                    {
+                        "embedding_identity": "model-x",
+                        "chunking_config": config,
+                        "dimension": DIM,
+                    }
+                )
+            else:
+                await upsert_sentinel(
+                    client,
+                    name,
+                    embedding_identity="model-x",
+                    chunking_config=config,
+                    dimension=DIM,
+                )
+            (points[name],) = await client.retrieve(
+                name, ids=[SENTINEL_POINT_ID], with_payload=True, with_vectors=True
+            )
+        finally:
+            await client.close()
+    assert points["via_store"].payload == points["via_sentinel"].payload
+    assert "dimension" not in points["via_store"].payload
+    assert points["via_store"].vector == points["via_sentinel"].vector
+
+
+async def test_metadata_marker_without_a_dimension_is_refused():
+    client = AsyncQdrantClient(location=":memory:")
+    try:
+        with pytest.raises(ValueError, match="dense dimension"):
+            await QdrantVectorStore(client, "nodim").set_collection_metadata(
+                {"embedding_identity": "model-x"}
+            )
+    finally:
+        await client.close()
