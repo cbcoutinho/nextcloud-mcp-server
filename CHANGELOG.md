@@ -5,6 +5,16 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.292.0 (2026-12-29)
+
+### Feat
+
+- **lance**: batch store writes through one caller-driven writer
+
+### Fix
+
+- **lance**: never strand a batch on a BaseException or a cancelled write
+
 ## v0.291.0 (2026-12-29)
 
 ### Feat
