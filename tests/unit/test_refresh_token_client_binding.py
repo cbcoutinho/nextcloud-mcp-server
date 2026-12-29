@@ -21,6 +21,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import quote
 
+import anyio
 import pytest
 from cryptography.fernet import Fernet
 
@@ -437,6 +438,48 @@ async def test_concurrent_claim_of_an_unbound_token_has_one_winner(storage, idp)
     assert response.status_code == 400
     assert b"invalid_grant" in response.body
     assert await _client_of(storage, "legacy-rt") == _OTHER_CLIENT
+
+
+@pytest.mark.parametrize(
+    ("clients", "winners"),
+    [((_CLIENT, _OTHER_CLIENT), 1), ((_CLIENT, _CLIENT), 2)],
+    ids=["two-clients", "one-client-twice"],
+)
+async def test_simultaneous_claims_belong_to_one_client(
+    storage, mocker, clients, winners
+):
+    """Both requests find the token unrecorded before either one records it."""
+    insert = RefreshTokenStorage._insert_refresh_grant
+    arrived = 0
+    both_arrived = anyio.Event()
+
+    async def insert_together(*args, **kwargs):
+        nonlocal arrived
+        arrived += 1
+        if arrived == 2:
+            both_arrived.set()
+        await both_arrived.wait()
+        return await insert(*args, **kwargs)
+
+    mocker.patch.object(
+        RefreshTokenStorage, "_insert_refresh_grant", staticmethod(insert_together)
+    )
+    claimed_by: list[str] = []
+
+    async def claim(client_id: str) -> None:
+        if await storage.rotate_refresh_token_client(
+            "h1", "h1", 3600, client_id=client_id
+        ):
+            claimed_by.append(client_id)
+
+    with anyio.fail_after(30):
+        async with anyio.create_task_group() as tg:
+            for client_id in clients:
+                tg.start_soon(claim, client_id)
+
+    assert len(claimed_by) == winners
+    owner = await storage.get_refresh_token_client("h1")
+    assert set(claimed_by) == {owner.client_id}
 
 
 async def test_expired_token_is_refused_before_the_idp(storage, idp):

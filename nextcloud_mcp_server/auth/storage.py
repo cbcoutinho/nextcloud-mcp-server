@@ -1769,7 +1769,12 @@ class RefreshTokenStorage:
 
         async with self._db() as db:
             await self._insert_refresh_grant(
-                db, token_hash, client_id, client_secret_hash, ttl_seconds
+                db,
+                token_hash,
+                client_id,
+                client_secret_hash,
+                ttl_seconds,
+                replace=True,
             )
             await db.commit()
 
@@ -1850,28 +1855,32 @@ class RefreshTokenStorage:
         now = int(time.time())
         expires_at = now + ttl_seconds
 
+        owner_sql = """
+            SELECT t.grant_id, g.client_id, g.client_secret_hash
+            FROM refresh_grant_tokens t
+            JOIN refresh_grants g ON g.grant_id = t.grant_id
+            WHERE t.token_hash = ?
+        """
+
         async with self._db() as db:
-            async with db.execute(
-                """
-                SELECT t.grant_id, g.client_id, g.client_secret_hash
-                FROM refresh_grant_tokens t
-                JOIN refresh_grants g ON g.grant_id = t.grant_id
-                WHERE t.token_hash = ?
-                """,
-                (token_hash,),
-            ) as cursor:
-                row = await cursor.fetchone()
-            if row:
-                if (row["client_id"], row["client_secret_hash"]) != (
+            row = await (await db.execute(owner_sql, (token_hash,))).fetchone()
+            if row is None:
+                await self._insert_refresh_grant(
+                    db,
+                    token_hash,
                     client_id,
                     client_secret_hash,
-                ):
-                    return False
-                grant_id = row["grant_id"]
-            else:
-                grant_id = await self._insert_refresh_grant(
-                    db, token_hash, client_id, client_secret_hash, ttl_seconds
+                    ttl_seconds,
+                    replace=False,
                 )
+                # Another request may have claimed it since the first SELECT.
+                row = await (await db.execute(owner_sql, (token_hash,))).fetchone()
+            if row is None or (row["client_id"], row["client_secret_hash"]) != (
+                client_id,
+                client_secret_hash,
+            ):
+                return False
+            grant_id = row["grant_id"]
 
             # One conditional UPDATE decides which of two concurrent refreshes
             # with the same token wins; the other matches no row.
@@ -1933,8 +1942,13 @@ class RefreshTokenStorage:
         client_id: str,
         client_secret_hash: str | None,
         ttl_seconds: int,
-    ) -> str:
+        *,
+        replace: bool,
+    ) -> None:
         """Insert a grant and its first token, and sweep old ones.
+
+        If the token is already recorded, ``replace`` moves it to the new grant.
+        Otherwise it stays where it is, and the new grant is left unused.
 
         Swept here because the AS proxy also runs outside login_flow mode,
         where the hourly cleanup loop does not. Rows outlive their expiry by
@@ -1963,6 +1977,7 @@ class RefreshTokenStorage:
         )
         # An IdP may answer a new authorization with a refresh token it issued
         # before. The user has just approved this one, so it replaces the old.
+        # A claim must not: it would take the token from who claimed it first.
         await db.execute(
             """
             INSERT INTO refresh_grant_tokens
@@ -1973,10 +1988,10 @@ class RefreshTokenStorage:
                 created_at = EXCLUDED.created_at,
                 expires_at = EXCLUDED.expires_at,
                 consumed_at = NULL
+            WHERE ? = 1
             """,
-            (token_hash, grant_id, now, expires_at),
+            (token_hash, grant_id, now, expires_at, int(replace)),
         )
-        return grant_id
 
     # ============================================================================
     # App Password Storage (multi-user BasicAuth mode)
