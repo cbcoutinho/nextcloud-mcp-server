@@ -63,9 +63,15 @@ call per sync batch or per set of share-state changes, not one per document.
 is what Qdrant's `must_not` does today, and text chunks rely on it: they carry
 no `vector_kind`, and every text read excludes images with
 `Not(Eq("vector_kind", "image"))`. In SQL, `field != value` drops null rows,
-so a SQL store (Lance) must generate the null-safe form
-`field IS NULL OR field != value`. The conformance suite asserts that text
-rows without `vector_kind` stay in the result.
+so a SQL store (Lance) must generate a null-safe form. Lance writes
+`NOT COALESCE(<inner>, FALSE)`: an inner result that is unknown because a
+field is null counts as "no match", so the negation keeps the row. This is
+right for any inner filter, nested `And`, `Or` and `Not` included; a guard
+such as `field IS NULL OR ...` for every field below the `Not` is not, as it
+keeps a row that matches through another field. The conformance suite asserts
+that text rows without `vector_kind` stay in the result, checks negations of
+several conditions and double negations on rows that lack some fields, and
+compares generated filter trees on Qdrant and Lance.
 
 ### 3. Thresholds and grouping
 
@@ -79,13 +85,19 @@ dense search, the fused score for hybrid search. The image cosine floor
 
 Each store declares `Capabilities`:
 
-| Capability | Qdrant | Lance (Part 2, planned) |
+| Capability | Qdrant | Lance (local folder) |
 | --- | --- | --- |
 | `keyword_ranking` | `sparse_bm25` | `full_text` |
 | `fusions` | `{rrf, dbsf}` | `{rrf}` |
-| `image_vectors` | yes | yes (not yet tested) |
+| `image_vectors` | yes | yes (stored, a move keeps them) |
+| `image_search` | yes | no |
 | `grouping` | `native` | `client` |
 | `read_after_write` | `immediate` | `after_refresh` |
+
+`image_search` says whether the store searches image vectors, separate from
+storing them. The hybrid image ranking and the image search readiness in the
+status endpoint require it (`factory.image_search_ready()`), so a default
+hybrid search on Lance stays text-only and never raises.
 
 An operation a store does not support raises `UnsupportedByStore`, whose
 message names the operation and the store. Search surfaces turn it into a
@@ -104,9 +116,112 @@ configuration does not change.
 
 ### 6. Settings
 
-`VECTOR_BACKEND` selects the store: `qdrant` (default). Any other value fails
-at startup with a message naming the setting, until Part 2 adds `lance`.
-Every `QDRANT_*` setting keeps working unchanged.
+`VECTOR_BACKEND` selects the store: `qdrant` (default) or `lance`. Any other
+value fails at startup with a message naming the setting. Every `QDRANT_*`
+setting keeps working unchanged. The `LANCE_*` settings are listed in
+`docs/configuration.md`; they give a warning when set with `qdrant`.
+
+### 8. Part 2: Lance on a local folder
+
+`vector/store/lance/` implements the protocol on [Lance](https://lancedb.github.io/lance/)
+(`pylance>=15.0.0,<16`, the `lance` extra, imported only by the factory when
+`VECTOR_BACKEND=lance`). This part covers a local folder only:
+`LANCE_TABLE_URI` is a local path or a `file://` URI, and any other scheme
+fails at startup because object storage is not available yet.
+
+**Table and schema.** One table per collection at
+`<LANCE_TABLE_URI>/<collection>.lance`. Columns:
+
+- `id`: the chunk id, encoded so that ints and strings round-trip with their
+  type and sort as on Qdrant (ints numerically, before strings);
+- `dense`: nullable fixed-size vector; `sparse_indices` / `sparse_values`,
+  kept so that a move keeps them; `image`: nullable fixed-size vector, created
+  when the image model is confirmed (ADR-042) or added with `add_columns` to
+  an older table;
+- one typed column per filtered field (`TYPED_FIELDS` in
+  `vector/store/lance/store.py`): `doc_id`, `user_id`, `owner_id`, `doc_type`,
+  `vector_kind`, `image_skipped_reason`, `image_only`, `image_pending`,
+  `is_placeholder`, `dead_letter`, `chunk_index`, `chunk_start_offset`,
+  `chunk_end_offset`, `modified_at`, `etag`, `index_mode`, `acl_principals`,
+  `folder_ancestors`, `excerpt`, `file_path`, plus the payload backfill's
+  `IsEmpty(key)` keys `processor_version`, `pipeline_tier` and
+  `embedding_identity`. Scalar fields hold the JSON text of their value (so a
+  type round-trips), list fields a list of JSON texts, `excerpt` and
+  `file_path` plain text. A filter on any other field raises
+  `UnsupportedByStore` naming it;
+- `keyword` (below) and `payload`: every other key as canonical JSON.
+
+The collection metadata lives in the table's schema metadata, not in a marker
+row, so no marker can appear in a read, a count, a search or `stats().chunks`.
+
+**Commit method.** The creation commit writes
+`nextcloud_mcp.commit_method=conditional` in the Arrow schema metadata. A
+local folder commits with Lance's conditional put (`PutMode::Create`), so the
+method is always `conditional` here. Before its first write the store reads
+the key; when it is missing or holds another value, every write (upserts,
+payload updates, the three deletes, the metadata write) is refused with a
+message naming both values. Reads and searches still answer. The key and value
+are one constant (`COMMIT_METHOD`) for the object-storage part to reuse.
+
+**Commits per call.** Every store call commits at once, with no batching
+across calls: `upsert_chunks` is one `merge_insert` on `id` (one version), each
+delete one `delete(predicate)` (idempotent; it writes a deletion vector, which
+a later compaction removes). `update_payloads` commits once per distinct set
+of changed fields among its id-selected updates (one matched-only
+`merge_insert` whose source holds `id` and those columns, so no other column
+is nulled and a concurrent rewrite of text or vectors is kept), plus once per
+filter-selected update (`update(values, where=filter)`, values written as SQL
+literals; lists as `make_array` of JSON texts, quotes doubled). Neither
+inserts a row. Order rule: one call gives the same rows as applying its
+updates one by one, so a later update of a row always wins. An id-selected
+update joins the latest earlier group of its field set only when no step
+after that group could touch the same rows (a filter-selected update, or
+another group holding one of its ids); otherwise it starts a new group.
+Steps run in the order they were created. A changed key outside the typed
+columns is merged into the row's `payload` JSON by a read and a matched-only
+write under the store's write lock, so no write of the same process is lost
+in between. Only writes (`ensure_ready`, upserts, deletes, payload updates and
+the metadata write) take that lock, one at a time per store; reads and
+searches open the latest table version on their own and neither wait for a
+write nor block one. Nothing in this part overwrites or
+removes data files.
+
+**Keyword column.** Lance has no sparse index, so the keyword column holds
+each term id of the chunk's BM25 sparse vector as a whitespace token,
+repeated by its count in the chunk, under a full-text index with the
+`whitespace` tokenizer and no stemming, stop words or lower-casing. Stemming
+and stop words stay ours (`BM25_LANGUAGES`). Repeating by count ranks like
+Qdrant; storing each term once ranked a few points lower. The counts are
+recovered from the sparse vector with the encoder's `k`, `b` and `avg_len`
+(read from the BM25 provider; `ensure_ready` fails when they cannot be read,
+never falling back to defaults). When two words hash to one term id FastEmbed
+keeps one weight, so the recovered counts are slightly off: each is rounded
+to the nearest whole number with a minimum of 1, and the write never fails.
+Query tokens are built the same way, so a repeated query word counts more.
+
+**Search method.** Before a dense ranking the store counts the rows the
+filter allows. At or below `LANCE_EXACT_SCAN_MAX_ROWS` (default 1000,
+provisional until measured on object storage) it scans exactly; above it, it
+uses the vector index with `prefilter=True` and
+`minimum_nprobes=LANCE_NPROBES` (default 200), or scans when there is no
+index, because an approximate index can miss rows under a narrow prefilter.
+The vector index is built by `LanceVectorStore.build_vector_index` from the
+`LANCE_VECTOR_INDEX_*` settings (default `IVF_PQ`).
+
+**Exact search, hybrid, grouping.** `excerpt` has a positional full-text index
+without stemming or stop-word removal and is matched with `PhraseQuery`;
+`file_path` requires every word. RRF is computed in our code with the same
+`k`; DBSF raises `UnsupportedByStore`. Grouping by `doc_id` over-fetches in our
+code. Images are stored but not searched: a hybrid search with an image
+vector raises `UnsupportedByStore("search_hybrid(image)", "lance")`.
+
+**Known scale limits.** `list_chunks` (and so every page of `search_exact`)
+reads all rows the filter and cursor allow, sorts them by id in our code and
+keeps one page, so a page costs memory in proportion to the matching rows. A
+`Phrase` or `TextMatch` filter runs its full-text query first and becomes an
+`id IN (...)` list of every hit. Both are fine on the local folders this part
+targets; pushing the order and limit into the scan is left to the object
+storage work.
 
 ### 7. Part 1b: the search path on the protocol
 
@@ -167,14 +282,14 @@ How each Qdrant call or filter the server uses maps onto Lance, and why.
 | dense `query_points` | `nearest` with `prefilter=True` | Fits; narrow access filters use an exact scan (`use_index=False`) below a threshold measured by #2690, because an approximate index can miss rows under a narrow prefilter without saying so. |
 | `score_threshold` (dense, fused, image floor) | distance filter on the result | Fits; applied in the store, the fused one after our own fusion. |
 | `query_points_groups` by `doc_id` | no grouping | Slower fallback: over-fetch and group in our code (`grouping=client`). |
-| BM25 sparse vectors, several languages (`BM25_LANGUAGES`) | no sparse index; one language per full-text index | `keyword_ranking=full_text`; the sparse vector is still stored so a move keeps it. The ranking choice waits for #2690. |
+| BM25 sparse vectors, several languages (`BM25_LANGUAGES`) | no sparse index; one language per full-text index | `keyword_ranking=full_text` on a keyword column of term-id tokens repeated by their recovered counts (§8); the sparse vector is still stored so a move keeps it. |
 | prefetch with RRF | not built in | Slower fallback: RRF in our code with the same `k`, so rankings match. |
 | DBSF | not built in | `UnsupportedByStore` on Lance: DBSF normalises score distributions in a store-specific way, so a client-side copy would only pretend to be the same. RRF is the default. |
 | `must_not` (negation) | `!=` drops null rows | Fits with the null-safe form (§2). |
 | `MatchPhrase` on `excerpt` | `PhraseQuery` on an index with `with_position=True`, `stem=False`, `remove_stop_words=False` | Fits; whole-word matching as today ("art" does not match "party"), and it finds rows added after the index was built. |
 | `MatchText` on `file_path` | full-text match with every word required | Fits; the same rule as Qdrant's word match. |
 | `MatchAny`, `Range`, equals, `IsEmpty` | SQL predicates (`IN`, array-has-any, comparisons, `IS NULL` or empty list) | Fits; plain predicates. |
-| image vector (ADR-042), added lazily | nullable column at table creation, or `add_columns` | Fits (`image_vectors`); not yet tested on Lance. |
+| image vector (ADR-042), added lazily | nullable column at table creation, or `add_columns` | Fits (`image_vectors`): stored and read back; not searched on Lance (`image_search=False`). |
 | payload indexes | scalar BTREE / BITMAP / LABEL_LIST, FTS index | Fits; each Qdrant payload index has a Lance counterpart. |
 | reads that must see the latest write (`wait=True`) | a reader sees a new version only after it refreshes | `read_after_write=after_refresh`; the Lance store resolves the latest version before each search, so deletions and permission changes apply to the next search. |
 | collection info for metrics | different stats | `stats` is store-specific; Qdrant-only metrics are left out on Lance. |

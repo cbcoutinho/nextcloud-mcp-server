@@ -256,8 +256,16 @@ _DEFAULTS: dict[str, Any] = {
     "vector_sync_empty_discovery_delete_threshold": 3,
     # Verify-on-read concurrency cap (ADR-019)
     "verification_concurrency": 20,
-    # Vector store backend (ADR-047); Part 2 adds "lance"
+    # Vector store backend (ADR-047): "qdrant" or "lance"
     "vector_backend": "qdrant",
+    # Lance store on a local folder (VECTOR_BACKEND=lance)
+    "lance_table_uri": None,
+    "lance_exact_scan_max_rows": 1000,
+    "lance_nprobes": 200,
+    "lance_vector_index_type": "IVF_PQ",
+    "lance_vector_index_partitions": 1024,
+    "lance_vector_index_num_bits": 8,
+    "lance_vector_index_sample_rate": 64,
     # Qdrant
     "qdrant_url": None,
     "qdrant_location": None,
@@ -1450,6 +1458,65 @@ class Settings:
     # narrow that; set it empty to index no files at all.
     vector_sync_indexable_mime_types: str | None = None
 
+    def _validate_lance_settings(self) -> None:
+        """Startup checks of the LANCE_* settings (ADR-047, local folder)."""
+        lance_fields = {
+            "LANCE_EXACT_SCAN_MAX_ROWS": (self.lance_exact_scan_max_rows, 1000),
+            "LANCE_NPROBES": (self.lance_nprobes, 200),
+            "LANCE_VECTOR_INDEX_PARTITIONS": (self.lance_vector_index_partitions, 1024),
+            "LANCE_VECTOR_INDEX_NUM_BITS": (self.lance_vector_index_num_bits, 8),
+            "LANCE_VECTOR_INDEX_SAMPLE_RATE": (
+                self.lance_vector_index_sample_rate,
+                64,
+            ),
+        }
+        if self.vector_backend != "lance":
+            changed = [
+                name
+                for name, (value, default) in lance_fields.items()
+                if value != default
+            ]
+            if self.lance_table_uri:
+                changed.insert(0, "LANCE_TABLE_URI")
+            if self.lance_vector_index_type != "IVF_PQ":
+                changed.append("LANCE_VECTOR_INDEX_TYPE")
+            if changed:
+                logger.warning(
+                    "%s set while VECTOR_BACKEND=%s; the LANCE_* settings apply "
+                    "only to VECTOR_BACKEND=lance and are ignored",
+                    ", ".join(changed),
+                    self.vector_backend,
+                )
+            return
+        uri = (self.lance_table_uri or "").strip()
+        if not uri:
+            raise ValueError(
+                "LANCE_TABLE_URI is required with VECTOR_BACKEND=lance: "
+                "give a local folder path or a file:// URI"
+            )
+        scheme, sep, _rest = uri.partition("://")
+        if sep and scheme.lower() != "file":
+            raise ValueError(
+                f"LANCE_TABLE_URI must be a local folder; got a {scheme}:// URI. "
+                "Object storage is not available yet for the Lance store"
+            )
+        index_types = (
+            "IVF_FLAT",
+            "IVF_PQ",
+            "IVF_SQ",
+            "IVF_RQ",
+            "IVF_HNSW_PQ",
+            "IVF_HNSW_SQ",
+        )
+        if self.lance_vector_index_type not in index_types:
+            raise ValueError(
+                "LANCE_VECTOR_INDEX_TYPE must be one of: "
+                f"{', '.join(index_types)}; got {self.lance_vector_index_type!r}"
+            )
+        for name, (value, _default) in lance_fields.items():
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(f"{name} must be a positive integer; got {value!r}")
+
     @property
     def indexable_mime_types(self) -> tuple[str, ...]:
         """The MIME types discovery enqueues, sorted, blanks dropped."""
@@ -1498,6 +1565,17 @@ class Settings:
 
     # Vector store backend (ADR-047): which store holds the search index.
     vector_backend: str = "qdrant"
+
+    # Lance store (VECTOR_BACKEND=lance, ADR-047). Local folder only: object
+    # storage is not available yet. LANCE_EXACT_SCAN_MAX_ROWS=1000 is
+    # provisional until it is measured on object storage.
+    lance_table_uri: str | None = None
+    lance_exact_scan_max_rows: int = 1000
+    lance_nprobes: int = 200
+    lance_vector_index_type: str = "IVF_PQ"
+    lance_vector_index_partitions: int = 1024
+    lance_vector_index_num_bits: int = 8
+    lance_vector_index_sample_rate: int = 64
 
     # Qdrant settings (mutually exclusive modes)
     qdrant_url: str | None = None  # Network mode: http://qdrant:6333
@@ -1938,10 +2016,12 @@ class Settings:
         # VECTOR_BACKEND (ADR-047). Keep the list in step with
         # vector.store.VECTOR_BACKENDS, which is not imported here so the
         # config module stays free of the vector package.
-        if self.vector_backend not in ("qdrant",):
+        if self.vector_backend not in ("qdrant", "lance"):
             raise ValueError(
-                f"VECTOR_BACKEND must be one of: qdrant; got {self.vector_backend!r}"
+                "VECTOR_BACKEND must be one of: qdrant, lance; "
+                f"got {self.vector_backend!r}"
             )
+        self._validate_lance_settings()
 
         # Ensure mutual exclusivity
         if self.qdrant_url and self.qdrant_location:

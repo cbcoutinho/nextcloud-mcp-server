@@ -24,7 +24,7 @@ from nextcloud_mcp_server.search.algorithms import (
 )
 from nextcloud_mcp_server.vector.store.factory import (
     get_vector_store,
-    image_vector_ready,
+    image_search_ready,
 )
 from nextcloud_mcp_server.vector.store.protocol import VectorStore
 from nextcloud_mcp_server.vector.store.types import (
@@ -192,7 +192,7 @@ class BM25HybridSearchAlgorithm(SearchAlgorithm):
         Hybrid only, and RRF only: the prefetch's score floor truncates its
         list before fusion, which skews DBSF's per-prefetch normalisation.
         """
-        if not (self.dense and image_vector_ready()):
+        if not (self.dense and image_search_ready()):
             return False
         if self.fusion is not Fusion.RRF:
             logger.debug("image prefetch skipped: fusion=%s", self.fusion_name)

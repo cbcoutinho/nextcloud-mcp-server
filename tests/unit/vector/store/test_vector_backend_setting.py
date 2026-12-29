@@ -1,4 +1,5 @@
-"""``VECTOR_BACKEND`` (ADR-047): default ``qdrant``, anything else fails."""
+"""``VECTOR_BACKEND`` (ADR-047): default ``qdrant``, ``lance`` accepted with
+its settings, anything else fails."""
 
 import pytest
 
@@ -20,7 +21,7 @@ def test_env_var_is_read(monkeypatch):
     assert get_settings().vector_backend == "qdrant"
 
 
-@pytest.mark.parametrize("value", ["lance", "QDRANT", ""])
+@pytest.mark.parametrize("value", ["LANCE", "QDRANT", ""])
 def test_other_values_fail_naming_the_setting(value):
     with pytest.raises(ValueError, match="VECTOR_BACKEND"):
         Settings(vector_backend=value)
@@ -33,6 +34,7 @@ def test_unknown_env_value_fails_at_startup(monkeypatch):
         get_settings()
 
 
-def test_config_and_store_package_agree():
+def test_config_and_store_package_agree(tmp_path):
     for backend in VECTOR_BACKENDS:
-        assert Settings(vector_backend=backend).vector_backend == backend
+        settings = Settings(vector_backend=backend, lance_table_uri=str(tmp_path))
+        assert settings.vector_backend == backend

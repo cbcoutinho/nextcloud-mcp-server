@@ -586,10 +586,51 @@ workers) must use the same value.
 
 ### Vector store backend — `VECTOR_BACKEND`
 
-`VECTOR_BACKEND` selects the store that holds the search index. The only value
-today is `qdrant` (the default); any other value stops startup with an error
-naming the setting. The store protocol behind it is described in
+`VECTOR_BACKEND` selects the store that holds the search index: `qdrant` (the
+default) or `lance`. Any other value stops startup with an error naming the
+setting. The store protocol behind it is described in
 [ADR-047](ADR-047-vector-store-protocol.md).
+
+#### Lance on a local folder — `VECTOR_BACKEND=lance`
+
+Lance keeps the index in a folder on the server's local disk. It needs the
+`lance` extra (`pip install "nextcloud-mcp-server[lance]"`); without it,
+startup fails with a message naming the extra. **Object storage (S3 and
+similar) is not available yet**: `LANCE_TABLE_URI` must be a local path, and
+any other URI scheme stops startup. Lance stores image vectors but does not
+search them, and does not offer DBSF fusion (such a search answers 422
+`unsupported_by_store`).
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `LANCE_TABLE_URI` | — (required) | Local folder for the tables, as a path or a `file://` URI. Each collection is `<folder>/<collection>.lance`. |
+| `LANCE_EXACT_SCAN_MAX_ROWS` | `1000` | When a search's filter allows at most this many rows, the store scans them exactly instead of using the vector index. Provisional: 1000 is to be measured on object storage. |
+| `LANCE_NPROBES` | `200` | Minimum index partitions probed when the vector index is used. |
+| `LANCE_VECTOR_INDEX_TYPE` | `IVF_PQ` | One of `IVF_FLAT`, `IVF_PQ`, `IVF_SQ`, `IVF_RQ`, `IVF_HNSW_PQ`, `IVF_HNSW_SQ`. |
+| `LANCE_VECTOR_INDEX_PARTITIONS` | `1024` | IVF partitions of the vector index. |
+| `LANCE_VECTOR_INDEX_NUM_BITS` | `8` | Bits per code, for the PQ and RQ types. |
+| `LANCE_VECTOR_INDEX_SAMPLE_RATE` | `64` | Training sample rate of the vector index. |
+
+The numeric settings must be positive integers. `LANCE_*` settings set while
+`VECTOR_BACKEND=qdrant` are ignored with a warning.
+
+Qdrant (the default; no `LANCE_*` setting):
+
+```bash
+VECTOR_BACKEND=qdrant
+QDRANT_URL=http://qdrant:6333
+```
+
+Lance on a local folder:
+
+```bash
+VECTOR_BACKEND=lance
+LANCE_TABLE_URI=/app/data/lance
+# Optional, shown with their defaults:
+LANCE_EXACT_SCAN_MAX_ROWS=1000
+LANCE_NPROBES=200
+LANCE_VECTOR_INDEX_TYPE=IVF_PQ
+```
 
 ### Qdrant Vector Database Modes
 

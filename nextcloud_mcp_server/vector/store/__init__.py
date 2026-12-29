@@ -36,8 +36,8 @@ from nextcloud_mcp_server.vector.store.types import (
     any_of,
 )
 
-VECTOR_BACKENDS = ("qdrant",)
-"""Values ``VECTOR_BACKEND`` accepts. Part 2 adds ``lance``."""
+VECTOR_BACKENDS = ("qdrant", "lance")
+"""Values ``VECTOR_BACKEND`` accepts."""
 
 __all__ = [
     "VECTOR_BACKENDS",
