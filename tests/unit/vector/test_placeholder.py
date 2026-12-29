@@ -29,26 +29,34 @@ import pytest
 
 from nextcloud_mcp_server.vector import placeholder as placeholder_module
 from nextcloud_mcp_server.vector.placeholder import sweep_orphan_placeholders
+from nextcloud_mcp_server.vector.store import (
+    ChunkPage,
+    ChunkRecord,
+    Eq,
+    PayloadUpdate,
+    all_of,
+)
+from nextcloud_mcp_server.vector.store import factory as store_factory
 
 
 def _scrolled_point(point_id, instance_id=...):
-    """Stand-in for a qdrant_client Record. Sweep reads only
+    """A placeholder record as ``list_chunks`` returns it. Sweep reads only
     ``id`` and ``payload``; passing ``instance_id=...`` (Ellipsis)
     omits the field entirely (the back-compat case)."""
     payload: dict = {"is_placeholder": True}
     if instance_id is not ...:
         payload["instance_id"] = instance_id
-    return SimpleNamespace(id=point_id, payload=payload)
+    return ChunkRecord(id=point_id, payload=payload)
 
 
 def _make_client(scroll_pages):
-    """Build an AsyncMock qdrant client whose ``scroll`` returns the
-    given ``(points, next_offset)`` pages in order, then mimics the
-    real client's exhausted-cursor return of ``([], None)``."""
-    client = AsyncMock()
-    pages = list(scroll_pages) + [([], None)]
-    client.scroll.side_effect = pages
-    return client
+    """Build an AsyncMock store whose ``list_chunks`` returns the
+    given ``(points, next_cursor)`` pages in order, then an empty
+    last page."""
+    store = AsyncMock()
+    pages = [ChunkPage(list(points), cursor) for points, cursor in scroll_pages]
+    store.list_chunks.side_effect = pages + [ChunkPage([], None)]
+    return store
 
 
 @pytest.mark.unit
@@ -60,13 +68,13 @@ async def test_sweeps_orphan_with_different_instance_id(monkeypatch):
         ]
     )
 
-    swept, kept = await sweep_orphan_placeholders(client, "nextcloud_content")
+    swept, kept = await sweep_orphan_placeholders(client)
 
     assert (swept, kept) == (1, 0)
-    client.delete.assert_awaited_once()
+    client.delete_chunks.assert_awaited_once()
     # Selector is the orphan's point id — own-Pod placeholders never
     # reach the delete call.
-    assert client.delete.await_args.kwargs["points_selector"] == ["p1"]
+    assert client.delete_chunks.await_args.args[0] == ["p1"]
 
 
 @pytest.mark.unit
@@ -81,10 +89,10 @@ async def test_sweeps_placeholder_with_absent_instance_id(monkeypatch):
         ]
     )
 
-    swept, kept = await sweep_orphan_placeholders(client, "nextcloud_content")
+    swept, kept = await sweep_orphan_placeholders(client)
 
     assert (swept, kept) == (1, 0)
-    assert client.delete.await_args.kwargs["points_selector"] == ["legacy"]
+    assert client.delete_chunks.await_args.args[0] == ["legacy"]
 
 
 @pytest.mark.unit
@@ -105,10 +113,10 @@ async def test_keeps_own_pod_placeholders(monkeypatch):
         ]
     )
 
-    swept, kept = await sweep_orphan_placeholders(client, "nextcloud_content")
+    swept, kept = await sweep_orphan_placeholders(client)
 
     assert (swept, kept) == (0, 2)
-    client.delete.assert_not_awaited()
+    client.delete_chunks.assert_not_awaited()
 
 
 @pytest.mark.unit
@@ -119,16 +127,16 @@ async def test_keeps_dead_letter_markers(monkeypatch):
     carve-out the sweep would delete them on every Pod restart and the
     dead-lettered document would loop again. They MUST be kept."""
     monkeypatch.setattr(placeholder_module, "_INSTANCE_ID", "pod-new")
-    marker = SimpleNamespace(
+    marker = ChunkRecord(
         id="dl-1",
         payload={"is_placeholder": True, "dead_letter": True, "instance_id": "pod-old"},
     )
     client = _make_client([([marker], None)])
 
-    swept, kept = await sweep_orphan_placeholders(client, "nextcloud_content")
+    swept, kept = await sweep_orphan_placeholders(client)
 
     assert (swept, kept) == (0, 1)
-    client.delete.assert_not_awaited()
+    client.delete_chunks.assert_not_awaited()
 
 
 @pytest.mark.unit
@@ -146,7 +154,7 @@ async def test_keeps_soft_dead_letter_markers(monkeypatch):
     ``dead_letter is True`` reads more intuitively than ``is not None``.
     """
     monkeypatch.setattr(placeholder_module, "_INSTANCE_ID", "pod-new")
-    marker = SimpleNamespace(
+    marker = ChunkRecord(
         id="dl-soft-1",
         payload={
             "is_placeholder": True,
@@ -157,10 +165,10 @@ async def test_keeps_soft_dead_letter_markers(monkeypatch):
     )
     client = _make_client([([marker], None)])
 
-    swept, kept = await sweep_orphan_placeholders(client, "nextcloud_content")
+    swept, kept = await sweep_orphan_placeholders(client)
 
     assert (swept, kept) == (0, 1)
-    client.delete.assert_not_awaited()
+    client.delete_chunks.assert_not_awaited()
 
 
 @pytest.mark.unit
@@ -171,10 +179,10 @@ async def test_noop_when_no_placeholders_exist(monkeypatch):
     monkeypatch.setattr(placeholder_module, "_INSTANCE_ID", "pod-fresh")
     client = _make_client([([], None)])
 
-    swept, kept = await sweep_orphan_placeholders(client, "nextcloud_content")
+    swept, kept = await sweep_orphan_placeholders(client)
 
     assert (swept, kept) == (0, 0)
-    client.delete.assert_not_awaited()
+    client.delete_chunks.assert_not_awaited()
 
 
 @pytest.mark.unit
@@ -199,16 +207,12 @@ async def test_walks_multiple_scroll_pages(monkeypatch):
         ]
     )
 
-    swept, kept = await sweep_orphan_placeholders(
-        client, "nextcloud_content", batch_size=2
-    )
+    swept, kept = await sweep_orphan_placeholders(client, batch_size=2)
 
     assert (swept, kept) == (2, 1)
     # One delete per page (each page had at least one orphan).
-    assert client.delete.await_count == 2
-    delete_selectors = [
-        call.kwargs["points_selector"] for call in client.delete.await_args_list
-    ]
+    assert client.delete_chunks.await_count == 2
+    delete_selectors = [call.args[0] for call in client.delete_chunks.await_args_list]
     assert delete_selectors == [["orphan-1"], ["orphan-2"]]
 
 
@@ -220,17 +224,10 @@ async def test_write_placeholder_payload_includes_instance_id(monkeypatch):
     as belonging to a different process."""
     monkeypatch.setattr(placeholder_module, "_INSTANCE_ID", "pod-pinned")
 
-    fake_qdrant = AsyncMock()
-    fake_settings = SimpleNamespace(
-        get_collection_name=lambda: "nextcloud_content",
-    )
+    fake_store = AsyncMock()
     fake_embedding = SimpleNamespace(get_dimension=lambda: 4)
 
-    async def fake_get_qdrant_client():
-        return fake_qdrant
-
-    monkeypatch.setattr(placeholder_module, "get_qdrant_client", fake_get_qdrant_client)
-    monkeypatch.setattr(placeholder_module, "get_settings", lambda: fake_settings)
+    monkeypatch.setattr(store_factory, "_override", fake_store)
     monkeypatch.setattr(placeholder_module, "get_provider", lambda: fake_embedding)
 
     await placeholder_module.write_placeholder_point(
@@ -241,15 +238,17 @@ async def test_write_placeholder_payload_includes_instance_id(monkeypatch):
         etag="abc",
     )
 
-    fake_qdrant.upsert.assert_awaited_once()
-    upserted_point = fake_qdrant.upsert.await_args.kwargs["points"][0]
+    fake_store.upsert_chunks.assert_awaited_once()
+    [upserted_point] = fake_store.upsert_chunks.await_args.args[0]
     assert upserted_point.payload["instance_id"] == "pod-pinned"
     # Sanity: the other contract-pinning fields are still emitted.
     assert upserted_point.payload["is_placeholder"] is True
     assert upserted_point.payload["status"] == "pending"
     # Dense slot is always sized from the embedding provider (dim=4 here) — the
     # keyword/simple-dimension branch is gone (per-document index mode).
-    assert len(upserted_point.vector["dense"]) == 4
+    assert upserted_point.dense == (0.0,) * 4
+    assert upserted_point.sparse is not None
+    assert upserted_point.sparse.indices == ()
 
 
 # --- query_document_metadata: placeholder vs real must not be a coin flip ---
@@ -273,29 +272,17 @@ def _payload(*, is_placeholder: bool, modified_at: int) -> dict:
 def _patch_lookup(monkeypatch, *, real: dict | None, placeholder: dict | None):
     """Serve each scroll from its ``is_placeholder`` filter value, so the test
     pins the resolution logic rather than any incidental call order."""
-    fake_qdrant = AsyncMock()
+    fake_store = AsyncMock()
 
-    async def scroll(**kwargs):
-        wanted = next(
-            c.match.value
-            for c in kwargs["scroll_filter"].must
-            if c.key == "is_placeholder"
-        )
+    async def list_chunks(filter, cursor=None, limit=100, **kwargs):
+        wanted = next(c.value for c in filter.children if c.field == "is_placeholder")
+        assert limit == 1
         found = placeholder if wanted else real
-        return ([SimpleNamespace(id="p", payload=found)] if found else [], None)
+        return ChunkPage([ChunkRecord(id="p", payload=found)] if found else [], None)
 
-    fake_qdrant.scroll.side_effect = scroll
-
-    async def fake_get_qdrant_client():
-        return fake_qdrant
-
-    monkeypatch.setattr(placeholder_module, "get_qdrant_client", fake_get_qdrant_client)
-    monkeypatch.setattr(
-        placeholder_module,
-        "get_settings",
-        lambda: SimpleNamespace(get_collection_name=lambda: "c"),
-    )
-    return fake_qdrant
+    fake_store.list_chunks.side_effect = list_chunks
+    monkeypatch.setattr(store_factory, "_override", fake_store)
+    return fake_store
 
 
 @pytest.mark.unit
@@ -379,21 +366,71 @@ async def test_lookup_failure_still_fails_open(monkeypatch):
     Exception (3.11+), so the fail-open handler catches it — but silently, which
     is exactly the kind of thing that stops being true after a refactor.
     """
-    fake_qdrant = AsyncMock()
-    fake_qdrant.scroll.side_effect = RuntimeError("qdrant down")
-
-    async def fake_get_qdrant_client():
-        return fake_qdrant
-
-    monkeypatch.setattr(placeholder_module, "get_qdrant_client", fake_get_qdrant_client)
-    monkeypatch.setattr(
-        placeholder_module,
-        "get_settings",
-        lambda: SimpleNamespace(get_collection_name=lambda: "c"),
-    )
+    fake_store = AsyncMock()
+    fake_store.list_chunks.side_effect = RuntimeError("qdrant down")
+    monkeypatch.setattr(store_factory, "_override", fake_store)
 
     got = await placeholder_module.query_document_metadata(
         doc_id="d-1", doc_type="file", user_id="alice"
     )
 
     assert got is None
+
+
+# --- AC-25: the placeholder deletes and the status write keep their selection ---
+
+
+def _this_users_placeholders():
+    return all_of(
+        Eq("user_id", "alice"),
+        Eq("doc_id", "d-1"),
+        Eq("doc_type", "file"),
+        Eq("is_placeholder", True),
+    )
+
+
+@pytest.mark.unit
+async def test_sweep_selects_placeholders_only(monkeypatch):
+    """The sweep reads ``is_placeholder == True`` and deletes by point id."""
+    monkeypatch.setattr(placeholder_module, "_INSTANCE_ID", "pod-new")
+    store = _make_client([([_scrolled_point("p1", instance_id="pod-old")], None)])
+
+    await sweep_orphan_placeholders(store)
+
+    assert store.list_chunks.await_args_list[0].args[0] == Eq("is_placeholder", True)
+    store.delete_chunks.assert_awaited_once_with(["p1"])
+
+
+@pytest.mark.unit
+async def test_delete_placeholder_selects_this_users_placeholders(monkeypatch):
+    """Same field conditions as the old Qdrant delete: user, doc, type and
+    ``is_placeholder == True``, so real chunks are never selected."""
+    store = AsyncMock()
+    monkeypatch.setattr(store_factory, "_override", store)
+
+    await placeholder_module.delete_placeholder_point("d-1", "file", "alice")
+
+    store.delete_where.assert_awaited_once_with(_this_users_placeholders())
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("status", "changes"),
+    [
+        ("processing", {"status": "processing"}),
+        ("failed", {"status": "failed", "image_pending": False}),
+    ],
+)
+async def test_status_update_is_one_call_on_this_users_placeholders(
+    monkeypatch, status, changes
+):
+    """One document per processor task: one ``update_payloads`` call with one
+    update, limited to this user's placeholder points of the document."""
+    store = AsyncMock()
+    monkeypatch.setattr(store_factory, "_override", store)
+
+    await placeholder_module.update_placeholder_status("d-1", "file", "alice", status)
+
+    store.update_payloads.assert_awaited_once_with(
+        [PayloadUpdate(changes, filter=_this_users_placeholders())]
+    )

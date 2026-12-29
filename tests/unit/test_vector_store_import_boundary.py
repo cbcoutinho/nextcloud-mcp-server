@@ -35,7 +35,6 @@ NOT_YET_MIGRATED = frozenset(
         "vector/collection_metadata.py",
         "vector/image_ingest.py",
         "vector/metrics_publisher.py",
-        "vector/placeholder.py",
         "vector/processor.py",
         "vector/qdrant_client.py",
         "vector/scan_snapshot.py",
@@ -96,8 +95,8 @@ def store_import_violations(
 ) -> list[str]:
     """Modules outside vector/store/ importing the Qdrant store directly.
 
-    Not-yet-migrated modules are Qdrant-bound anyway (``vector/placeholder.py``
-    derives its Qdrant filters with ``to_qdrant_filter``); once one leaves
+    Not-yet-migrated modules are Qdrant-bound anyway (``vector/metrics_publisher.py``
+    derives its Qdrant filters with ``to_qdrant_condition``); once one leaves
     ``NOT_YET_MIGRATED``, this check holds for it too."""
     return [
         f"{module} imports the Qdrant store; get the store from "

@@ -73,12 +73,8 @@ async def _check(points, monkeypatch):
             ],
         )
 
-    async def get_client():
-        return client
-
     fake_settings = SimpleNamespace(get_collection_name=lambda: COLLECTION)
-    monkeypatch.setattr(placeholder, "get_qdrant_client", get_client)
-    for module in (dead_letter, placeholder, sharing_state):
+    for module in (dead_letter, sharing_state):
         monkeypatch.setattr(module, "get_settings", lambda: fake_settings)
     monkeypatch.setattr(
         store_factory, "_override", QdrantVectorStore(client, COLLECTION)

@@ -247,9 +247,8 @@ async def env(monkeypatch) -> _Env:
     )
     settings = _Settings()
     get_client = AsyncMock(return_value=client)
-    for mod in (scanner_mod, placeholder_mod):
-        monkeypatch.setattr(mod, "get_qdrant_client", get_client)
-    for mod in (ss, scanner_mod, placeholder_mod):
+    monkeypatch.setattr(scanner_mod, "get_qdrant_client", get_client)
+    for mod in (ss, scanner_mod):
         monkeypatch.setattr(mod, "get_settings", lambda: settings)
     monkeypatch.setattr(
         store_factory, "_override", QdrantVectorStore(client, _COLLECTION)

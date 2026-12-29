@@ -18,7 +18,7 @@ from qdrant_client import AsyncQdrantClient, models
 
 from nextcloud_mcp_server.search.access_filter import build_base_filter_conditions
 from nextcloud_mcp_server.vector import payload_keys
-from nextcloud_mcp_server.vector.placeholder import exclude_image_points
+from nextcloud_mcp_server.vector.metrics_publisher import exclude_image_points
 
 pytestmark = pytest.mark.unit
 
