@@ -36,6 +36,7 @@ import anyio
 import anyio.to_thread
 import lance
 import pyarrow as pa
+from lance.commit import CommitConflictError
 from lance.query import (
     BooleanQuery,
     FullTextOperator,
@@ -167,6 +168,19 @@ def check_primary_key(ds: lance.LanceDataset, collection: str) -> None:
 
 class DimensionMismatch(ValueError):
     """A vector column's width differs from the configured model's."""
+
+
+def is_commit_conflict(exc: BaseException) -> bool:
+    """Whether ``exc`` is a Lance commit conflict that a new read may get
+    past: pylance 15 raises an ``OSError`` ("Too many concurrent writers")
+    once a call's conflict retries are spent, and a commit handler raises
+    ``CommitConflictError``."""
+    if isinstance(exc, CommitConflictError):
+        return exc.retryable
+    if not isinstance(exc, OSError):
+        return False
+    text = str(exc)
+    return "Too many concurrent writers" in text or "commit conflict" in text.lower()
 
 
 def is_dataset_not_found(exc: BaseException) -> bool:
@@ -363,6 +377,7 @@ class LanceVectorStore:
         commit_mode: str = "auto",
         probe: Callable[[], object] | None = None,
         write_batch_max_rows: int = 1000,
+        write_conflict_rounds: int = 5,
     ) -> None:
         # Each upsert call is at least one commit, which takes seconds on
         # object storage: the processor sends calls of this many rows.
@@ -401,6 +416,8 @@ class LanceVectorStore:
         self.vector_index_sample_rate = vector_index_sample_rate
         self._write_checked = False
         self.write_batch_max_rows = write_batch_max_rows
+        # Commits one read-derived update may make (ADR-047 §8).
+        self.write_conflict_rounds = write_conflict_rounds
         # The batching writer (ADR-047 §8): one batch commits at a time.
         self._writer = batching.Writer(
             self._commit_batch, lambda: self.write_batch_max_rows
@@ -452,17 +469,18 @@ class LanceVectorStore:
         start = time.perf_counter()
         try:
             fn(*args)
-        except BaseException:
+        except BaseException as exc:
+            result = "conflict" if is_commit_conflict(exc) else "failed"
             metrics.vector_store_commits_total.labels(
-                store=self.name, result="failed"
+                store=self.name, result=result
             ).inc()
             raise
         finally:
             metrics.vector_store_commit_duration_seconds.labels(
                 store=self.name
             ).observe(time.perf_counter() - start)
-        # Lance retries a commit conflict inside the call and does not
-        # report it, so a commit that returned counts as ``success``.
+        # A call that keeps Lance's own retries does not report the
+        # conflicts it retried, so a commit that returned is ``success``.
         metrics.vector_store_commits_total.labels(
             store=self.name, result="success"
         ).inc()
@@ -1037,11 +1055,34 @@ class LanceVectorStore:
             for row_id in ids:
                 target[row_id] = dict(update.changes)
         for step, who in zip(steps, owners, strict=True):
-            ds = self._ds()
-            if step[0] == "filter":
-                commit(batching.UPDATE, len(who), self._update_where, ds, step[1])
-            else:
-                commit(batching.UPDATE, len(who), self._update_ids, ds, *step[1:])
+            fn = self._update_where if step[0] == "filter" else self._update_ids
+            self._read_derived(commit, len(who), fn, *step[1:])
+
+    def _read_derived(
+        self, commit: Callable[..., None], operations: int, fn, *args
+    ) -> None:
+        """Run one update step, whose write may hold values read before.
+
+        Such a write runs with ``conflict_retries(0)``: Lance would replay
+        the values it holds on the newer version and overwrite a concurrent
+        commit. After a commit conflict the step opens the latest version,
+        reads and computes again (filters included) and commits anew, at
+        most ``write_conflict_rounds`` commits in all; then the conflict is
+        raised to its callers and nothing of the step is applied later."""
+        rounds = max(1, self.write_conflict_rounds)
+        for attempt in range(1, rounds + 1):
+            try:
+                commit(batching.UPDATE, operations, fn, self._ds(), *args)
+                return
+            except BaseException as exc:
+                if attempt == rounds or not is_commit_conflict(exc):
+                    raise
+                logger.info(
+                    "Lance commit conflict on a payload update; reading "
+                    "again (commit %d of %d)",
+                    attempt + 1,
+                    rounds,
+                )
 
     def _split(self, changes: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
         typed = {k: v for k, v in changes.items() if k in TYPED_FIELDS}
@@ -1102,7 +1143,11 @@ class LanceVectorStore:
                 return
         table = pa.Table.from_pydict(source, schema=pa.schema(schema_fields))
         # Matched rows only: an id deleted meanwhile is not created again.
-        ds.merge_insert("id").when_matched_update_all().execute(table)
+        builder = ds.merge_insert("id").when_matched_update_all()
+        if loose_keys:
+            # ``payload`` comes from a read: never replayed (_read_derived).
+            builder = builder.conflict_retries(0)
+        builder.execute(table)
 
     def _update_where(self, ds: lance.LanceDataset, update: PayloadUpdate) -> None:
         typed, loose = self._split(update.changes)
@@ -1121,7 +1166,13 @@ class LanceVectorStore:
                 source[key] = [_typed_value(key, value)] * len(merged)
                 fields.append(ds.schema.field(key))
             table = pa.Table.from_pydict(source, schema=pa.schema(fields))
-            ds.merge_insert("id").when_matched_update_all().execute(table)
+            # Rows and ``payload`` come from a read: never replayed.
+            (
+                ds.merge_insert("id")
+                .when_matched_update_all()
+                .conflict_retries(0)
+                .execute(table)
+            )
             return
         ds.update({k: _literal(k, v) for k, v in typed.items()}, where=where)
 

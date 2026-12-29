@@ -253,6 +253,25 @@ its place: a caller that drives the queue hands it over only to a caller
 still waiting for a queued operation, and otherwise commits until the queue
 is empty.
 
+**Commit conflicts.** The writer's lock serialises the writes of one process
+only; other processes commit to the same table. pylance's
+`conflict_retries(n)` keeps a call's source rows and replays them on the
+latest version after a retryable conflict, so a value computed from an
+earlier read would overwrite another process's newer one. Every Lance call
+that writes values computed from an earlier read therefore runs with
+`conflict_retries(0)`: the `payload` JSON merge of an id-selected update and
+the matched-only `merge_insert` of a filter-selected update that sets a JSON
+key (its rows and their `payload` come from a read). After a conflict the
+store opens the latest version, reads the rows again, computes the values
+and the filter's SQL again (including the id lists of `TextMatch` and
+`Phrase`) and commits anew. One update step makes at most
+`LANCE_WRITE_CONFLICT_ROUNDS` commits (default 5); the last conflict is then
+raised to the step's callers as a failed commit (the acknowledgement rule
+above), and no later commit applies it. Calls that write no read-derived
+values keep Lance's own retries: upserts on the primary key, deletes, an
+id-selected update of typed columns only, and a filter-selected update of
+typed columns only, which stays one `update(where=...)`.
+
 **Latency bound.** With the defaults, an operation waits at most for the
 commit in flight plus its own batch's commits. A document of N chunks needs
 ceil(N / 1000) upsert commits plus its placeholder delete; at 3 s per commit
@@ -418,8 +437,11 @@ preload is `done`, `failed` or `timed_out`; Qdrant readiness is unchanged.
 
 **Metrics** (`observability/metrics.py`, no tenant, user, collection or
 document labels): `mcp_vector_store_commits_total{store, result}` per Lance
-commit, not per store call (`success` or `failed`; `conflict` is reserved, because pylance 15.0.0
-retries a commit conflict inside the call and does not report it),
+commit attempt, not per store call: `success`, `failed`, or `conflict`
+for an attempt of a read-derived write (§8 "Commit conflicts") that failed
+with a commit conflict, once per attempt, retried rounds included. Calls
+that keep Lance's own retries report no conflict: pylance 15.0.0 retries
+those inside the call, so such a commit that returns counts as `success`;
 `mcp_vector_store_commit_duration_seconds{store}` per Lance commit,
 `mcp_vector_store_commit_operations{store}` (the number of store operations
 in each Lance commit; buckets from 1 to 2000), and

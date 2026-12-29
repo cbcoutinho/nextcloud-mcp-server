@@ -279,6 +279,7 @@ _DEFAULTS: dict[str, Any] = {
     "lance_preload_timeout_seconds": 120,
     "lance_search_candidates": 100,
     "lance_write_batch_max_rows": 1000,
+    "lance_write_conflict_rounds": 5,
     # Qdrant
     "qdrant_url": None,
     "qdrant_location": None,
@@ -1483,6 +1484,7 @@ class Settings:
                 64,
             ),
             "LANCE_WRITE_BATCH_MAX_ROWS": (self.lance_write_batch_max_rows, 1000),
+            "LANCE_WRITE_CONFLICT_ROUNDS": (self.lance_write_conflict_rounds, 5),
         }
         if self.vector_backend != "lance":
             changed = [
@@ -1635,6 +1637,8 @@ class Settings:
     lance_search_candidates: int = 100
     # Rows one upsert call holds on Lance (Capabilities.upsert_batch_rows).
     lance_write_batch_max_rows: int = 1000
+    # Commits one read-derived payload update may make after conflicts.
+    lance_write_conflict_rounds: int = 5
 
     # Qdrant settings (mutually exclusive modes)
     qdrant_url: str | None = None  # Network mode: http://qdrant:6333

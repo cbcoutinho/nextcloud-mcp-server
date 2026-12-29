@@ -184,6 +184,7 @@ def test_unknown_index_type_fails_naming_the_setting(tmp_path):
         ("lance_vector_index_num_bits", "LANCE_VECTOR_INDEX_NUM_BITS"),
         ("lance_vector_index_sample_rate", "LANCE_VECTOR_INDEX_SAMPLE_RATE"),
         ("lance_write_batch_max_rows", "LANCE_WRITE_BATCH_MAX_ROWS"),
+        ("lance_write_conflict_rounds", "LANCE_WRITE_CONFLICT_ROUNDS"),
     ],
 )
 @pytest.mark.parametrize("value", [0, -3, "many"])
@@ -237,3 +238,7 @@ async def test_lance_without_the_extra_fails_naming_it(monkeypatch, tmp_path):
     finally:
         monkeypatch.delenv("VECTOR_BACKEND")
         _reload_config()
+
+
+def test_write_conflict_rounds_default_to_five(tmp_path):
+    assert _lance(lance_table_uri=str(tmp_path)).lance_write_conflict_rounds == 5

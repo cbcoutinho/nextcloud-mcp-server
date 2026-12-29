@@ -610,6 +610,7 @@ search answers 422 `unsupported_by_store`).
 | `LANCE_NPROBES` | `200` | Minimum index partitions probed when the vector index is used. |
 | `LANCE_SEARCH_CANDIDATES` | `100` | Candidates the vector index hands to the exact re-rank of an indexed dense search: Lance's `refine_factor` is `max(1, ceil(candidates / limit))`, so results always carry full-vector distances. `0` turns the re-rank off (approximate distances of the compressed index, lower recall). |
 | `LANCE_WRITE_BATCH_MAX_ROWS` | `1000` | Chunks per `upsert_chunks` call when the processor writes a document. Each call is at least one commit, so a document of N chunks takes ceil(N / 1000) upsert commits. It also caps the rows of a batch the store's writer shares among calls that wait for a running commit. Must be a positive integer. |
+| `LANCE_WRITE_CONFLICT_ROUNDS` | `5` | Commits one payload update step may make on Lance when other processes write the same table at the same time. A payload update whose values come from a read (a JSON payload key, or rows chosen by a filter) never replays its old values after a commit conflict: it reads again and commits anew, up to this many commits, and then fails its callers. Must be a positive integer. Ignored by Qdrant. |
 | `LANCE_VECTOR_INDEX_TYPE` | `IVF_PQ` | One of `IVF_FLAT`, `IVF_PQ`, `IVF_SQ`, `IVF_RQ`, `IVF_HNSW_PQ`, `IVF_HNSW_SQ`. |
 | `LANCE_VECTOR_INDEX_PARTITIONS` | `1024` | IVF partitions of the vector index. |
 | `LANCE_VECTOR_INDEX_NUM_BITS` | `8` | Bits per code, for the PQ and RQ types. |
