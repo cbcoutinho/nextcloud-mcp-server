@@ -687,7 +687,7 @@ services:
   # fulltextsearch_elasticsearch bundles clients for both Elasticsearch 8 and 9,
   # so either major works. No data volume: tests index what they create. Adapted from the compose lane in PR #2152.
   elasticsearch:
-    image: docker.io/library/elasticsearch:9.6.0@sha256:48b1ab981c4d6b5589eece05dcb26269fd4957105adcfadfca07a2c54b3f5b68
+    image: docker.io/library/elasticsearch:9.6.0@sha256:3ed9b972c2697a9de184b7f554428f568269b4fbc5c1b6cbafb3449b0f60abe8
     environment:
       - discovery.type=single-node
       - xpack.security.enabled=false
