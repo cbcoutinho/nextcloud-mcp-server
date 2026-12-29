@@ -139,7 +139,8 @@ def _folder_error_response(e: FolderNotFoundError | FolderLookupError) -> JSONRe
 def _provisioning_required_response(e: NotProvisionedError) -> JSONResponse:
     """428 for a search by a user with no stored app password.
 
-    Astrolabe turns the 428 into its "complete authorization" prompt.
+    Astrolabe up to 0.70.0 has no handling for a 428 from search and reports it
+    as a failed search (HTTP 500).
     """
     return JSONResponse(
         {"error": "Provisioning required", "message": str(e)}, status_code=428
