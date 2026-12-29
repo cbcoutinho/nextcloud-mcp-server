@@ -115,6 +115,7 @@ from nextcloud_mcp_server.vector.store.factory import (
 )
 from nextcloud_mcp_server.vector.store.protocol import VectorStore
 from nextcloud_mcp_server.vector.store.types import (
+    DEFAULT_UPSERT_BATCH_ROWS,
     ChunkRecord,
     Eq,
     Range,
@@ -869,6 +870,18 @@ async def record_indexing_usage(
         # (record_usage_events swallows its own write failures). Metering is on,
         # so warn rather than hide the "enabled but no billing data" case.
         logger.warning("usage metering hook (indexing embeddings) skipped")
+
+
+def upsert_batch_rows(store: object) -> int:
+    """Chunks per ``upsert_chunks`` call the store asks for (ADR-047 §4).
+
+    A store object without ``capabilities`` (a test double) gets the
+    protocol default, as does a value that is not a positive integer.
+    """
+    rows = getattr(getattr(store, "capabilities", None), "upsert_batch_rows", None)
+    if isinstance(rows, int) and not isinstance(rows, bool) and rows > 0:
+        return rows
+    return DEFAULT_UPSERT_BATCH_ROWS
 
 
 async def processor_task(
@@ -2921,10 +2934,9 @@ async def _index_document_inner(
             e,
         )
 
-    # Upsert to Qdrant in batches. Now that we no longer embed PNG payloads,
-    # per-point payloads are small (chunk text + small metadata), so we can
-    # safely use a larger batch size.
-    BATCH_SIZE = 100
+    # Upsert in calls of the size the store asks for (ADR-047 §4): each call
+    # is at least one commit, so a store with slow commits asks for more rows.
+    BATCH_SIZE = upsert_batch_rows(store)
     with trace_operation(
         "vector_sync.qdrant_upsert",
         attributes={

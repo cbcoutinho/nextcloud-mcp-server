@@ -183,6 +183,7 @@ def test_unknown_index_type_fails_naming_the_setting(tmp_path):
         ("lance_vector_index_partitions", "LANCE_VECTOR_INDEX_PARTITIONS"),
         ("lance_vector_index_num_bits", "LANCE_VECTOR_INDEX_NUM_BITS"),
         ("lance_vector_index_sample_rate", "LANCE_VECTOR_INDEX_SAMPLE_RATE"),
+        ("lance_write_batch_max_rows", "LANCE_WRITE_BATCH_MAX_ROWS"),
     ],
 )
 @pytest.mark.parametrize("value", [0, -3, "many"])

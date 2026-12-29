@@ -278,6 +278,7 @@ _DEFAULTS: dict[str, Any] = {
     "lance_metadata_cache_size_bytes": 64 * 1024 * 1024,
     "lance_preload_timeout_seconds": 120,
     "lance_search_candidates": 100,
+    "lance_write_batch_max_rows": 1000,
     # Qdrant
     "qdrant_url": None,
     "qdrant_location": None,
@@ -1481,6 +1482,7 @@ class Settings:
                 self.lance_vector_index_sample_rate,
                 64,
             ),
+            "LANCE_WRITE_BATCH_MAX_ROWS": (self.lance_write_batch_max_rows, 1000),
         }
         if self.vector_backend != "lance":
             changed = [
@@ -1631,6 +1633,8 @@ class Settings:
     lance_preload_timeout_seconds: int = 120
     # Candidates the dense search re-ranks with full vectors; 0 = off.
     lance_search_candidates: int = 100
+    # Rows one upsert call holds on Lance (Capabilities.upsert_batch_rows).
+    lance_write_batch_max_rows: int = 1000
 
     # Qdrant settings (mutually exclusive modes)
     qdrant_url: str | None = None  # Network mode: http://qdrant:6333

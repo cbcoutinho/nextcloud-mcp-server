@@ -154,6 +154,10 @@ class ReadAfterWrite(enum.StrEnum):
     AFTER_REFRESH = "after_refresh"
 
 
+DEFAULT_UPSERT_BATCH_ROWS = 100
+"""Chunks per ``upsert_chunks`` call unless the store asks for another size."""
+
+
 @dataclass(frozen=True)
 class Capabilities:
     keyword_ranking: KeywordRanking
@@ -163,6 +167,9 @@ class Capabilities:
     read_after_write: ReadAfterWrite
     # The store can search image vectors (it may store them without that).
     image_search: bool = True
+    # How many chunks one ``upsert_chunks`` call should hold (ADR-047 §4).
+    # The processor splits a document's chunks into calls of this size.
+    upsert_batch_rows: int = DEFAULT_UPSERT_BATCH_ROWS
 
 
 class UnsupportedByStore(Exception):
