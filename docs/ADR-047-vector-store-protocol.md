@@ -202,6 +202,14 @@ without stemming or stop-word removal and is matched with `PhraseQuery`;
 code. Images are stored but not searched: a hybrid search with an image
 vector raises `UnsupportedByStore("search_hybrid(image)", "lance")`.
 
+**Known scale limits.** `list_chunks` (and so every page of `search_exact`)
+reads all rows the filter and cursor allow, sorts them by id in our code and
+keeps one page, so a page costs memory in proportion to the matching rows. A
+`Phrase` or `TextMatch` filter runs its full-text query first and becomes an
+`id IN (...)` list of every hit. Both are fine on the local folders this part
+targets; pushing the order and limit into the scan is left to the object
+storage work.
+
 ### 7. Part 1b: the search path on the protocol
 
 - **Neutral factory.** Callers get their store from
