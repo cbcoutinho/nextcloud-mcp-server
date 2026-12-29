@@ -6,6 +6,8 @@ import uuid
 import pytest
 from httpx2 import HTTPStatusError
 from mcp import ClientSession
+from mcp.shared.exceptions import MCPError
+from mcp.types import INVALID_PARAMS
 from nextcloud_client import NextcloudClient
 
 logger = logging.getLogger(__name__)
@@ -145,16 +147,15 @@ async def test_deck_board_operations_error_handling_mcp(nc_mcp_client: ClientSes
 
     # Test read non-existent board via MCP resource
     logger.info("Testing read non-existent board via MCP resource: %s", non_existent_id)
-    try:
-        read_result = await nc_mcp_client.read_resource(
-            f"nc://Deck/boards/{non_existent_id}"
-        )
-        # If no error is thrown, check if the result indicates an error
-        assert len(read_result.contents) == 0, (
-            "Expected empty content for non-existent board"
-        )
-    except Exception as e:
-        logger.info("Read non-existent board correctly failed via MCP resource: %s", e)
+    # Deck answers 403 for a board that does not exist; the resource maps
+    # both 403 and 404 to Invalid Params (-32602).
+    with pytest.raises(MCPError) as exc_info:
+        await nc_mcp_client.read_resource(f"nc://Deck/boards/{non_existent_id}")
+    assert exc_info.value.code == INVALID_PARAMS, exc_info.value
+    assert (
+        exc_info.value.message
+        == f"Deck board {non_existent_id} not found or not accessible"
+    )
 
 
 async def test_deck_board_creation_validation_mcp(nc_mcp_client: ClientSession):

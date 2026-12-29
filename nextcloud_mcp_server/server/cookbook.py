@@ -3,6 +3,7 @@ from typing import Any, Callable, NoReturn
 
 from httpx2 import HTTPStatusError, RequestError
 from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ResourceError, ResourceNotFoundError
 from mcp.shared.exceptions import MCPError
 from mcp.types import ToolAnnotations
 
@@ -540,14 +541,13 @@ def configure_cookbook_tools(mcp: MCPServer):
             return Recipe(**recipe_data)
         except HTTPStatusError as e:
             if e.response.status_code == 404:
-                raise MCPError(code=-1, message=f"Recipe {recipe_id} not found")
+                raise ResourceNotFoundError(f"Recipe {recipe_id} not found") from None
             elif e.response.status_code == 403:
-                raise MCPError(code=-1, message=f"Access denied to recipe {recipe_id}")
+                raise ResourceError(f"Access denied to recipe {recipe_id}") from None
             else:
-                raise MCPError(
-                    code=-1,
-                    message=f"Failed to retrieve recipe {recipe_id}: {e.response.reason_phrase}",
-                )
+                raise ResourceError(
+                    f"Failed to retrieve recipe {recipe_id}: {e.response.reason_phrase}"
+                ) from None
 
     mcp.tool(
         title="Import Recipe from URL",

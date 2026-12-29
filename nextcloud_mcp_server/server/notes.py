@@ -6,6 +6,7 @@ from typing import Annotated, Literal
 
 from httpx2 import HTTPStatusError, RequestError
 from mcp.server.mcpserver import Context, MCPServer
+from mcp.server.mcpserver.exceptions import ResourceError, ResourceNotFoundError
 from mcp.shared.exceptions import MCPError
 from mcp.types import ToolAnnotations
 from nextcloud_client import NextcloudClient
@@ -424,35 +425,29 @@ async def _fetch_attachment(
 ) -> tuple[bytes, str]:
     """Download an attachment, capped at :data:`RAW_CONTENT_MAX_BYTES`.
 
-    Shared by the tool and the resource so both report a missing attachment and
-    denied access the same way. :class:`OversizeDownload` propagates: the two
-    callers answer it differently.
+    Shared by the tool and the resource. Its failures propagate as they are
+    (``RequestError``, ``HTTPStatusError``, :class:`OversizeDownload`): a tool
+    and a resource report them with different error types, so each caller maps
+    them itself, with the text from :func:`_attachment_failure_message`.
     """
-    try:
-        return await client.webdav.get_note_attachment(
-            note_id=note_id, filename=filename, max_bytes=RAW_CONTENT_MAX_BYTES
+    return await client.webdav.get_note_attachment(
+        note_id=note_id, filename=filename, max_bytes=RAW_CONTENT_MAX_BYTES
+    )
+
+
+def _attachment_failure_message(
+    e: RequestError | HTTPStatusError, note_id: int, filename: str
+) -> str:
+    """The one wording the tool and the resource use for a failed download."""
+    if isinstance(e, RequestError):
+        return (
+            f"Network error getting attachment {filename} for note {note_id}: {str(e)}"
         )
-    except RequestError as e:
-        raise MCPError(
-            code=-1,
-            message=f"Network error getting attachment {filename} for note {note_id}: {str(e)}",
-        )
-    except HTTPStatusError as e:
-        if e.response.status_code == 404:
-            raise MCPError(
-                code=-1,
-                message=f"Attachment {filename} not found for note {note_id}",
-            )
-        elif e.response.status_code == 403:
-            raise MCPError(
-                code=-1,
-                message=f"Access denied to attachment {filename} for note {note_id}",
-            )
-        else:
-            raise MCPError(
-                code=-1,
-                message=f"Failed to retrieve attachment: {e.response.reason_phrase}",
-            )
+    if e.response.status_code == 404:
+        return f"Attachment {filename} not found for note {note_id}"
+    if e.response.status_code == 403:
+        return f"Access denied to attachment {filename} for note {note_id}"
+    return f"Failed to retrieve attachment: {e.response.reason_phrase}"
 
 
 def _too_large_message(filename: str) -> str:
@@ -497,6 +492,11 @@ async def nc_notes_get_attachment(
     try:
         content, mime_type = await _fetch_attachment(
             client, note_id, attachment_filename
+        )
+    except (RequestError, HTTPStatusError) as e:
+        raise MCPError(
+            code=-1,
+            message=_attachment_failure_message(e, note_id, attachment_filename),
         )
     except OversizeDownload:
         return NoteAttachmentResponse(
@@ -578,7 +578,12 @@ def configure_notes_tools(mcp: MCPServer):
         try:
             content, _ = await _fetch_attachment(client, note_id, attachment_filename)
         except OversizeDownload:
-            raise MCPError(code=-1, message=_too_large_message(attachment_filename))
+            raise ResourceError(_too_large_message(attachment_filename)) from None
+        except (RequestError, HTTPStatusError) as e:
+            message = _attachment_failure_message(e, note_id, attachment_filename)
+            if isinstance(e, HTTPStatusError) and e.response.status_code == 404:
+                raise ResourceNotFoundError(message) from None
+            raise ResourceError(message) from None
         return content
 
     @mcp.resource("nc://Notes/{note_id}")
@@ -592,20 +597,18 @@ def configure_notes_tools(mcp: MCPServer):
             note_data = await client.notes.get_note(note_id)
             return Note(**note_data)
         except RequestError as e:
-            raise MCPError(
-                code=-1,
-                message=f"Network error retrieving note {note_id}: {str(e)}",
-            )
+            raise ResourceError(
+                f"Network error retrieving note {note_id}: {str(e)}"
+            ) from None
         except HTTPStatusError as e:
             if e.response.status_code == 404:
-                raise MCPError(code=-1, message=f"Note {note_id} not found")
+                raise ResourceNotFoundError(f"Note {note_id} not found") from None
             elif e.response.status_code == 403:
-                raise MCPError(code=-1, message=f"Access denied to note {note_id}")
+                raise ResourceError(f"Access denied to note {note_id}") from None
             else:
-                raise MCPError(
-                    code=-1,
-                    message=f"Failed to retrieve note {note_id}: {e.response.reason_phrase}",
-                )
+                raise ResourceError(
+                    f"Failed to retrieve note {note_id}: {e.response.reason_phrase}"
+                ) from None
 
     mcp.tool(
         title="Create Note",

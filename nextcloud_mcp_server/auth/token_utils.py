@@ -16,6 +16,7 @@ from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.auth.provider import AccessToken
 from mcp.server.mcpserver import Context
 from mcp.shared.exceptions import MCPError
+from mcp.types import INTERNAL_ERROR
 
 from ..http import nextcloud_httpx_client
 
@@ -284,8 +285,10 @@ async def extract_user_id_from_token(_ctx: Context) -> str:
             "Access token has no resource (sub) claim — verifier should have rejected it"
         )
         raise MCPError(
-            # JSON-RPC 2.0 reserves -32000..-32099 for application errors.
-            code=-32001,
+            # Not -32001: MCP 2026-07-28 makes -32000..-32019 a legacy range
+            # that new implementations should not use, and -32001 is the SDK's
+            # REQUEST_TIMEOUT. A token without a subject is an internal error.
+            code=INTERNAL_ERROR,
             message="Cannot determine user identity from access token",
         )
 

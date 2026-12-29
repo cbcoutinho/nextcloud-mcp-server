@@ -1,10 +1,15 @@
 import logging
+from collections.abc import Generator
+from contextlib import contextmanager
 from typing import Final, Literal, cast
 
 import anyio
 from httpx2 import HTTPStatusError, RequestError
 from mcp.server.mcpserver import Context, MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import (
+    ResourceNotFoundError,
+    ToolError,
+)
 from mcp.shared.exceptions import MCPError
 from mcp.types import ToolAnnotations
 from nextcloud_client import NextcloudClient
@@ -2250,6 +2255,27 @@ async def deck_delete_attachment(
     )
 
 
+def _deck_not_found(kind: str, object_id: int) -> ResourceNotFoundError:
+    # Deck answers 403, not 404, for a board that does not exist, so that it
+    # does not reveal whether it exists. One message for both refusals.
+    return ResourceNotFoundError(f"Deck {kind} {object_id} not found or not accessible")
+
+
+@contextmanager
+def _deck_lookup(kind: str, object_id: int) -> Generator[None]:
+    """Map a 403 or 404 from Deck to ResourceNotFoundError (-32602).
+
+    Network errors and every other status propagate, so the SDK reports them
+    as its generic internal error (-32603).
+    """
+    try:
+        yield
+    except HTTPStatusError as e:
+        if e.response.status_code in (403, 404):
+            raise _deck_not_found(kind, object_id) from None
+        raise
+
+
 def configure_deck_tools(mcp: MCPServer):
     """Configure Nextcloud Deck tools and resources for the MCP server."""
 
@@ -2275,7 +2301,8 @@ def configure_deck_tools(mcp: MCPServer):
         """
         ctx = current_context(mcp)
         client = await get_client(ctx)
-        board = await client.deck.get_board(board_id)
+        with _deck_lookup("board", board_id):
+            board = await client.deck.get_board(board_id)
         return board.model_dump()
 
     @mcp.resource("nc://Deck/boards/{board_id}/stacks")
@@ -2287,7 +2314,8 @@ def configure_deck_tools(mcp: MCPServer):
         """
         ctx = current_context(mcp)
         client = await get_client(ctx)
-        stacks = await client.deck.get_stacks(board_id)
+        with _deck_lookup("board", board_id):
+            stacks = await client.deck.get_stacks(board_id)
         return [stack.model_dump() for stack in stacks]
 
     @mcp.resource("nc://Deck/boards/{board_id}/stacks/{stack_id}")
@@ -2299,7 +2327,8 @@ def configure_deck_tools(mcp: MCPServer):
         """
         ctx = current_context(mcp)
         client = await get_client(ctx)
-        stack = await client.deck.get_stack(board_id, stack_id)
+        with _deck_lookup("stack", stack_id):
+            stack = await client.deck.get_stack(board_id, stack_id)
         return stack.model_dump()
 
     @mcp.resource("nc://Deck/boards/{board_id}/stacks/{stack_id}/cards")
@@ -2311,7 +2340,8 @@ def configure_deck_tools(mcp: MCPServer):
         """
         ctx = current_context(mcp)
         client = await get_client(ctx)
-        stack = await client.deck.get_stack(board_id, stack_id)
+        with _deck_lookup("stack", stack_id):
+            stack = await client.deck.get_stack(board_id, stack_id)
         if stack.cards:
             return [card.model_dump() for card in stack.cards]
         return []
@@ -2325,7 +2355,8 @@ def configure_deck_tools(mcp: MCPServer):
         """
         ctx = current_context(mcp)
         client = await get_client(ctx)
-        card = await client.deck.get_card(board_id, stack_id, card_id)
+        with _deck_lookup("card", card_id):
+            card = await client.deck.get_card(board_id, stack_id, card_id)
         return card.model_dump()
 
     @mcp.resource("nc://Deck/boards/{board_id}/labels")
@@ -2337,7 +2368,8 @@ def configure_deck_tools(mcp: MCPServer):
         """
         ctx = current_context(mcp)
         client = await get_client(ctx)
-        board = await client.deck.get_board(board_id)
+        with _deck_lookup("board", board_id):
+            board = await client.deck.get_board(board_id)
         return [label.model_dump() for label in (board.labels or [])]
 
     @mcp.resource("nc://Deck/boards/{board_id}/labels/{label_id}")
@@ -2349,7 +2381,8 @@ def configure_deck_tools(mcp: MCPServer):
         """
         ctx = current_context(mcp)
         client = await get_client(ctx)
-        label = await client.deck.get_label(board_id, label_id)
+        with _deck_lookup("label", label_id):
+            label = await client.deck.get_label(board_id, label_id)
         return label.model_dump()
 
     # Read Tools (converted from resources)
