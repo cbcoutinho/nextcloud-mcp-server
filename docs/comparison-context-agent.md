@@ -492,13 +492,17 @@ try:
 except HTTPStatusError as e:
     if e.response.status_code == 403:
         raise McpError(
-            ErrorData(code=-1, message="Access denied: insufficient permissions")
+            ErrorData(
+                code=INTERNAL_ERROR, message="Access denied: insufficient permissions"
+            )
         )
     elif e.response.status_code == 413:
-        raise McpError(ErrorData(code=-1, message="Note content too large"))
+        raise McpError(ErrorData(code=INVALID_PARAMS, message="Note content too large"))
     elif e.response.status_code == 409:
         raise McpError(
-            ErrorData(code=-1, message="Note with this title already exists")
+            ErrorData(
+                code=INVALID_PARAMS, message="Note with this title already exists"
+            )
         )
 ```
 

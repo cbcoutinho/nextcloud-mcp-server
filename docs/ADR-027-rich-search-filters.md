@@ -178,7 +178,7 @@ express:
   every surface accepts identical formats.
 - **The cross-field invariant `modified_after <= modified_before`** can't be a per-field
   constraint, so it is an explicit guard (on the *parsed* int values) that raises
-  `McpError(ErrorData(code=-1, ...))` in the tool — the established input-error idiom (mirrors the
+  `MCPError(code=INVALID_PARAMS, ...)` in the tool — the established input-error idiom (mirrors the
   `VECTOR_SYNC_ENABLED` guard) — and a 400 on the HTTP endpoints.
 
 ### 2. Phase the rollout by payload readiness

@@ -81,6 +81,23 @@ Use the authenticated **SonarQube CLI** (`sonar`, on `PATH` via
 ### Error Handling
 - **Use custom decorators**: `@retry_on_429` for rate limiting (see base_client.py)
 - **Standard exceptions**: `HTTPStatusError` from httpx2 (not `httpx` — see the note below), `MCPError` for MCP-specific errors
+- **MCP error codes: name a standard constant from `mcp.types`, never `-1` or a
+  bare number.** This applies to every tool, resource and decorator:
+  - `INVALID_PARAMS` (-32602): the caller can fix it by changing the arguments
+    (bad input, target not found, conflict, stale etag, content too large).
+  - `INTERNAL_ERROR` (-32603): everything else (access denied, network error,
+    other upstream status, missing setup).
+  - One `raise` that covers several HTTP statuses uses
+    `error_code_for_status(status)` from `nextcloud_mcp_server/errors.py`.
+  - In a **tool**, raise `MCPError(code=..., message=...)` or the SDK's
+    `ToolError`. Both reach the model as an `is_error` result holding only the
+    message: tool results have no code field in the MCP spec, so put what the
+    model needs in the message.
+  - In a **resource**, raise the SDK's `ResourceNotFoundError` (sent as -32602)
+    or `ResourceError` (sent as -32603). Here the client does see the code.
+
+  `tests/unit/test_mcp_error_codes.py` scans the server and plugin sources, so a
+  new tool is checked without adding a test for it.
 - **Logging patterns**:
   - `logger.debug()` for expected 404s and normal operations
   - `logger.warning()` for retries and non-critical issues

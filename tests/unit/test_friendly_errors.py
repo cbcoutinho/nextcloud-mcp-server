@@ -5,6 +5,7 @@ import pytest
 from httpx2 import HTTPStatusError
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import MCPError
+from mcp.types import INVALID_PARAMS
 from nextcloud_client.collectives import OCSError
 
 from nextcloud_mcp_server.errors import NextcloudMCPServer, friendly_tool_error
@@ -190,7 +191,7 @@ def test_request_error_reports_unreachable_server():
 @pytest.mark.parametrize(
     "exc",
     [
-        MCPError(code=-1, message="Note 5 not found"),
+        MCPError(code=INVALID_PARAMS, message="Note 5 not found"),
         ValueError("bad argument"),
         None,
     ],
@@ -227,7 +228,7 @@ async def test_boundary_rewrites_http_errors_but_not_tailored_ones():
 
     @mcp.tool()
     async def tailored_tool() -> str:
-        raise MCPError(code=-1, message="Note 5 not found")
+        raise MCPError(code=INVALID_PARAMS, message="Note 5 not found")
 
     with pytest.raises(ToolError) as leaky:
         await mcp.call_tool("leaky_tool", {})

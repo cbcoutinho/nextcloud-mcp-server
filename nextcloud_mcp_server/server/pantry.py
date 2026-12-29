@@ -16,12 +16,13 @@ from typing import Any
 from httpx2 import HTTPStatusError, RequestError
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.shared.exceptions import MCPError
-from mcp.types import ToolAnnotations
+from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, ToolAnnotations
 from nextcloud_client import NextcloudClient
 
 from nextcloud_mcp_server.auth import require_scopes
 from nextcloud_mcp_server.capabilities import require_capability
 from nextcloud_mcp_server.context import get_client
+from nextcloud_mcp_server.errors import error_code_for_status
 from nextcloud_mcp_server.models.pantry import (
     AddPantryItemsResponse,
     ListPantryCategoriesResponse,
@@ -48,7 +49,7 @@ def _pantry_errors(action: str) -> Generator[None]:
     try:
         yield
     except RequestError as e:
-        raise MCPError(code=-1, message=f"Network error {action}: {e}")
+        raise MCPError(code=INTERNAL_ERROR, message=f"Network error {action}: {e}")
     except HTTPStatusError as e:
         status = e.response.status_code
         if status == 404:
@@ -57,7 +58,9 @@ def _pantry_errors(action: str) -> Generator[None]:
             detail = "you do not have permission for this in that house"
         else:
             detail = f"server error ({status})"
-        raise MCPError(code=-1, message=f"Failed {action}: {detail}")
+        raise MCPError(
+            code=error_code_for_status(status), message=f"Failed {action}: {detail}"
+        )
 
 
 def pick(kind: str, query: str, options: list[dict[str, Any]]) -> dict[str, Any]:
@@ -79,8 +82,12 @@ def pick(kind: str, query: str, options: list[dict[str, Any]]) -> dict[str, Any]
     candidates = matches or options
     listed = ", ".join(f"'{o['name']}' (id {o['id']})" for o in candidates)
     if not matches:
-        raise MCPError(code=-1, message=f"No {kind} matches '{query}'. Have: {listed}")
-    raise MCPError(code=-1, message=f"'{query}' matches several {kind}s: {listed}")
+        raise MCPError(
+            code=INVALID_PARAMS, message=f"No {kind} matches '{query}'. Have: {listed}"
+        )
+    raise MCPError(
+        code=INVALID_PARAMS, message=f"'{query}' matches several {kind}s: {listed}"
+    )
 
 
 async def _house_id(client: NextcloudClient, house: str | None) -> int:
@@ -91,9 +98,11 @@ async def _house_id(client: NextcloudClient, house: str | None) -> int:
     if len(houses) == 1:
         return houses[0]["id"]
     if not houses:
-        raise MCPError(code=-1, message="You are not a member of any Pantry house")
+        raise MCPError(
+            code=INTERNAL_ERROR, message="You are not a member of any Pantry house"
+        )
     listed = ", ".join(f"'{h['name']}' (id {h['id']})" for h in houses)
-    raise MCPError(code=-1, message=f"Say which house: {listed}")
+    raise MCPError(code=INVALID_PARAMS, message=f"Say which house: {listed}")
 
 
 async def _house_and_list(
@@ -361,7 +370,7 @@ def configure_pantry_tools(mcp: MCPServer):
                 house.
         """
         if not items:
-            raise MCPError(code=-1, message="No items given to add")
+            raise MCPError(code=INVALID_PARAMS, message="No items given to add")
 
         client = await get_client(ctx)
         house_id, list_id = await _house_and_list(client, house, checklist)
@@ -415,7 +424,7 @@ def configure_pantry_tools(mcp: MCPServer):
                 await _category_id(client, house_id, category, []) if category else 0
             )
         if not fields:
-            raise MCPError(code=-1, message="No fields given to update")
+            raise MCPError(code=INVALID_PARAMS, message="No fields given to update")
 
         with _pantry_errors(f"updating item {item_id} on checklist {list_id}"):
             data = await client.pantry.update_item(house_id, list_id, item_id, fields)
@@ -447,7 +456,7 @@ def configure_pantry_tools(mcp: MCPServer):
                 house.
         """
         if not item_ids:
-            raise MCPError(code=-1, message="No items given")
+            raise MCPError(code=INVALID_PARAMS, message="No items given")
 
         client = await get_client(ctx)
         house_id, list_id = await _house_and_list(client, house, checklist)
@@ -498,7 +507,7 @@ def configure_pantry_tools(mcp: MCPServer):
                 house.
         """
         if not item_ids:
-            raise MCPError(code=-1, message="No items given")
+            raise MCPError(code=INVALID_PARAMS, message="No items given")
 
         client = await get_client(ctx)
         house_id = await _house_id(client, house)
@@ -546,18 +555,24 @@ def configure_pantry_tools(mcp: MCPServer):
             recipe = await client.cookbook.get_recipe(recipe_id)
         except HTTPStatusError as e:
             if e.response.status_code == 404:
-                raise MCPError(code=-1, message=f"Recipe {recipe_id} not found")
+                raise MCPError(
+                    code=INVALID_PARAMS, message=f"Recipe {recipe_id} not found"
+                )
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Failed reading recipe {recipe_id}: "
                 f"server error ({e.response.status_code})",
             )
         except RequestError as e:
-            raise MCPError(code=-1, message=f"Network error reading recipe: {e}")
+            raise MCPError(
+                code=INTERNAL_ERROR, message=f"Network error reading recipe: {e}"
+            )
 
         lines = [t for t in recipe.get("recipeIngredient") or [] if t.strip()]
         if not lines:
-            raise MCPError(code=-1, message=f"Recipe {recipe_id} has no ingredients")
+            raise MCPError(
+                code=INVALID_PARAMS, message=f"Recipe {recipe_id} has no ingredients"
+            )
         factor = servings / _servings(recipe.get("recipeYield")) if servings else 1
         note = f"From: {recipe.get('name', f'recipe {recipe_id}')}"
         items = [ingredient_to_item(t, factor, note) for t in lines]

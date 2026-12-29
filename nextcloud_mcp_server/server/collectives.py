@@ -7,7 +7,7 @@ from httpx2 import HTTPStatusError
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.shared.exceptions import MCPError
-from mcp.types import ToolAnnotations
+from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, ToolAnnotations
 from nextcloud_client.collectives import OCSError
 from nextcloud_client.log_safety import describe_file
 from nextcloud_client.webdav import normalize_etag
@@ -64,7 +64,7 @@ def _raise_collectives_error(e: OCSError | HTTPStatusError) -> NoReturn:
     with httpx2's internal-URL text.
     """
     if isinstance(e, OCSError):
-        raise MCPError(code=-32603, message=e.message) from e
+        raise MCPError(code=INTERNAL_ERROR, message=e.message) from e
     raise e
 
 
@@ -536,7 +536,7 @@ def configure_collectives_tools(mcp: MCPServer):
         try:
             raw = await client.collectives.update_collective(collective_id, emoji)
         except ValueError as e:
-            raise MCPError(code=-32603, message=str(e)) from e
+            raise MCPError(code=INVALID_PARAMS, message=str(e)) from e
         except (OCSError, HTTPStatusError) as e:
             _raise_collectives_error(e)
         collective = Collective(**raw)

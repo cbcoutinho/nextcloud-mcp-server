@@ -8,7 +8,7 @@ from httpx2 import HTTPStatusError, RequestError
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ResourceError, ResourceNotFoundError
 from mcp.shared.exceptions import MCPError
-from mcp.types import ToolAnnotations
+from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, ToolAnnotations
 from nextcloud_client import NextcloudClient
 from nextcloud_client.log_safety import sanitize_url_path
 from nextcloud_client.unified_search import UnifiedSearchError
@@ -17,6 +17,7 @@ from pydantic import Field
 
 from nextcloud_mcp_server.auth import require_scopes
 from nextcloud_mcp_server.context import get_client
+from nextcloud_mcp_server.errors import error_code_for_status
 from nextcloud_mcp_server.links import with_links
 from nextcloud_mcp_server.models.notes import (
     AppendContentResponse,
@@ -132,23 +133,25 @@ async def nc_notes_create_note(
             id=note.id, title=note.title, category=note.category, etag=note.etag
         )
     except RequestError as e:
-        raise MCPError(code=-1, message=f"Network error creating note: {str(e)}")
+        raise MCPError(
+            code=INTERNAL_ERROR, message=f"Network error creating note: {str(e)}"
+        )
     except HTTPStatusError as e:
         if e.response.status_code == 403:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message="Access denied: insufficient permissions to create notes",
             )
         elif e.response.status_code == 413:
-            raise MCPError(code=-1, message="Note content too large")
+            raise MCPError(code=INVALID_PARAMS, message="Note content too large")
         elif e.response.status_code == 409:
             raise MCPError(
-                code=-1,
+                code=INVALID_PARAMS,
                 message=f"A note with title '{title}' already exists in this category",
             )
         else:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Failed to create note: server error ({e.response.status_code})",
             )
 
@@ -186,26 +189,29 @@ async def nc_notes_update_note(
         )
     except RequestError as e:
         raise MCPError(
-            code=-1, message=f"Network error updating note {note_id}: {str(e)}"
+            code=INTERNAL_ERROR,
+            message=f"Network error updating note {note_id}: {str(e)}",
         )
     except HTTPStatusError as e:
         if e.response.status_code == 404:
-            raise MCPError(code=-1, message=f"Note {note_id} not found")
+            raise MCPError(code=INVALID_PARAMS, message=f"Note {note_id} not found")
         elif e.response.status_code == 412:
             raise MCPError(
-                code=-1,
+                code=INVALID_PARAMS,
                 message=f"Note {note_id} has been modified by someone else. Please refresh and try again.",
             )
         elif e.response.status_code == 403:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Access denied: insufficient permissions to update note {note_id}",
             )
         elif e.response.status_code == 413:
-            raise MCPError(code=-1, message="Updated note content is too large")
+            raise MCPError(
+                code=INVALID_PARAMS, message="Updated note content is too large"
+            )
         else:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Failed to update note {note_id}: server error ({e.response.status_code})",
             )
 
@@ -229,25 +235,25 @@ async def nc_notes_append_content(
         )
     except RequestError as e:
         raise MCPError(
-            code=-1,
+            code=INTERNAL_ERROR,
             message=f"Network error appending to note {note_id}: {str(e)}",
         )
     except HTTPStatusError as e:
         if e.response.status_code == 404:
-            raise MCPError(code=-1, message=f"Note {note_id} not found")
+            raise MCPError(code=INVALID_PARAMS, message=f"Note {note_id} not found")
         elif e.response.status_code == 403:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Access denied: insufficient permissions to modify note {note_id}",
             )
         elif e.response.status_code == 413:
             raise MCPError(
-                code=-1,
+                code=INVALID_PARAMS,
                 message="Content to append would make the note too large",
             )
         else:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Failed to append content to note {note_id}: server error ({e.response.status_code})",
             )
 
@@ -278,7 +284,7 @@ async def nc_notes_search_notes(
     term = query.strip()
     if not term:
         raise MCPError(
-            code=-1,
+            code=INVALID_PARAMS,
             message=(
                 "The search query must contain at least one non-whitespace "
                 "character. Use nc_notes_list_notes to list every note."
@@ -288,18 +294,22 @@ async def nc_notes_search_notes(
     try:
         payload = await client.unified_search.search("notes", term)
     except UnifiedSearchError as e:
-        raise MCPError(code=-1, message=f"Search notes rejected: {e.message}")
+        raise MCPError(
+            code=INVALID_PARAMS, message=f"Search notes rejected: {e.message}"
+        )
     except RequestError as e:
-        raise MCPError(code=-1, message=f"Network error searching notes: {str(e)}")
+        raise MCPError(
+            code=INTERNAL_ERROR, message=f"Network error searching notes: {str(e)}"
+        )
     except HTTPStatusError as e:
         if e.response.status_code == 403:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message="Access denied: insufficient permissions to search notes",
             )
         elif e.response.status_code == 404:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=(
                     "The Notes search provider is not available on this server "
                     "(the Notes app is disabled or too old)"
@@ -307,7 +317,7 @@ async def nc_notes_search_notes(
             )
         else:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Search failed: server error ({e.response.status_code})",
             )
 
@@ -370,15 +380,15 @@ async def nc_notes_list_notes(
                 )
         return ListNotesResponse(total_found=total, category=category, results=results)
     except RequestError as e:
-        raise MCPError(code=-1, message=f"Network error listing notes: {e}")
+        raise MCPError(code=INTERNAL_ERROR, message=f"Network error listing notes: {e}")
     except HTTPStatusError as e:
         if e.response.status_code == 403:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message="Access denied: insufficient permissions to list notes",
             )
         raise MCPError(
-            code=-1,
+            code=INTERNAL_ERROR,
             message=f"Listing notes failed: server error ({e.response.status_code})",
         )
 
@@ -399,19 +409,22 @@ async def nc_notes_get_note(note_id: int, ctx: Context) -> Note:
         return Note(**note_data)
     except RequestError as e:
         raise MCPError(
-            code=-1, message=f"Network error getting note {note_id}: {str(e)}"
+            code=INTERNAL_ERROR,
+            message=f"Network error getting note {note_id}: {str(e)}",
         )
     except HTTPStatusError as e:
         if e.response.status_code == 404:
             shared = await _try_read_shared_note(client, note_id)
             if shared is not None:
                 return shared
-            raise MCPError(code=-1, message=f"Note {note_id} not found")
+            raise MCPError(code=INVALID_PARAMS, message=f"Note {note_id} not found")
         elif e.response.status_code == 403:
-            raise MCPError(code=-1, message=f"Access denied to note {note_id}")
+            raise MCPError(
+                code=INTERNAL_ERROR, message=f"Access denied to note {note_id}"
+            )
         else:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Failed to retrieve note {note_id}: {e.response.reason_phrase}",
             )
 
@@ -495,7 +508,9 @@ async def nc_notes_get_attachment(
         )
     except (RequestError, HTTPStatusError) as e:
         raise MCPError(
-            code=-1,
+            code=error_code_for_status(e.response.status_code)
+            if isinstance(e, HTTPStatusError)
+            else INTERNAL_ERROR,
             message=_attachment_failure_message(e, note_id, attachment_filename),
         )
     except OversizeDownload:
@@ -532,19 +547,20 @@ async def nc_notes_delete_note(note_id: int, ctx: Context) -> DeleteNoteResponse
         )
     except RequestError as e:
         raise MCPError(
-            code=-1, message=f"Network error deleting note {note_id}: {str(e)}"
+            code=INTERNAL_ERROR,
+            message=f"Network error deleting note {note_id}: {str(e)}",
         )
     except HTTPStatusError as e:
         if e.response.status_code == 404:
-            raise MCPError(code=-1, message=f"Note {note_id} not found")
+            raise MCPError(code=INVALID_PARAMS, message=f"Note {note_id} not found")
         elif e.response.status_code == 403:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Access denied: insufficient permissions to delete note {note_id}",
             )
         else:
             raise MCPError(
-                code=-1,
+                code=INTERNAL_ERROR,
                 message=f"Failed to delete note {note_id}: server error ({e.response.status_code})",
             )
 

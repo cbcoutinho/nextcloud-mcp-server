@@ -23,7 +23,12 @@ from mcp.server.context import CallNext, ServerRequestContext
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
 from mcp.shared.exceptions import MCPError
-from mcp.types import CallToolResult, InputRequiredResult
+from mcp.types import (
+    INTERNAL_ERROR,
+    INVALID_PARAMS,
+    CallToolResult,
+    InputRequiredResult,
+)
 from mcp.types import Tool as MCPTool
 
 from nextcloud_mcp_server.capabilities import (
@@ -34,6 +39,15 @@ from nextcloud_mcp_server.request_context import (
     reset_request_context,
     set_request_context,
 )
+
+#: Upstream statuses the caller can fix by changing the arguments.
+_CALLER_FIXABLE_STATUSES = frozenset({400, 404, 409, 412, 413, 415, 422})
+
+
+def error_code_for_status(status: int) -> int:
+    """The JSON-RPC code for an ``MCPError`` raised over an upstream HTTP failure."""
+    return INVALID_PARAMS if status in _CALLER_FIXABLE_STATUSES else INTERNAL_ERROR
+
 
 #: ``summary``/``hint`` per status. 429 is rare -- ``retry_on_429`` in
 #: ``client/base.py`` absorbs it -- but ``_stream_request`` re-raises it once
