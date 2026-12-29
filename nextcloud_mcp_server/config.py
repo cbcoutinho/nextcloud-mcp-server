@@ -16,6 +16,7 @@ from typing import Any
 from dynaconf import Dynaconf, Validator
 
 from nextcloud_mcp_server.utils.parsing import parse_bool, split_csv
+from nextcloud_mcp_server.vector import lance_options
 
 logger = logging.getLogger(__name__)
 
@@ -266,6 +267,17 @@ _DEFAULTS: dict[str, Any] = {
     "lance_vector_index_partitions": 1024,
     "lance_vector_index_num_bits": 8,
     "lance_vector_index_sample_rate": 64,
+    "lance_endpoint": None,
+    "lance_region": None,
+    "lance_access_key_id": None,
+    "lance_secret_access_key": None,
+    "lance_path_style": False,
+    "lance_s3_unsigned_payload": False,
+    "lance_commit": "auto",
+    "lance_index_cache_size_bytes": 256 * 1024 * 1024,
+    "lance_metadata_cache_size_bytes": 64 * 1024 * 1024,
+    "lance_preload_timeout_seconds": 120,
+    "lance_search_candidates": 0,
     # Qdrant
     "qdrant_url": None,
     "qdrant_location": None,
@@ -1480,6 +1492,18 @@ class Settings:
                 changed.insert(0, "LANCE_TABLE_URI")
             if self.lance_vector_index_type != "IVF_PQ":
                 changed.append("LANCE_VECTOR_INDEX_TYPE")
+            for name, value in (
+                ("LANCE_ENDPOINT", self.lance_endpoint),
+                ("LANCE_REGION", self.lance_region),
+                ("LANCE_ACCESS_KEY_ID", self.lance_access_key_id),
+                ("LANCE_SECRET_ACCESS_KEY", self.lance_secret_access_key),
+                ("LANCE_PATH_STYLE", self.lance_path_style),
+                ("LANCE_S3_UNSIGNED_PAYLOAD", self.lance_s3_unsigned_payload),
+            ):
+                if value:
+                    changed.append(name)
+            if self.lance_commit != "auto":
+                changed.append("LANCE_COMMIT")
             if changed:
                 logger.warning(
                     "%s set while VECTOR_BACKEND=%s; the LANCE_* settings apply "
@@ -1492,30 +1516,47 @@ class Settings:
         if not uri:
             raise ValueError(
                 "LANCE_TABLE_URI is required with VECTOR_BACKEND=lance: "
-                "give a local folder path or a file:// URI"
+                "give a local folder path, a file:// URI or an s3:// URI"
             )
-        scheme, sep, _rest = uri.partition("://")
-        if sep and scheme.lower() != "file":
-            raise ValueError(
-                f"LANCE_TABLE_URI must be a local folder; got a {scheme}:// URI. "
-                "Object storage is not available yet for the Lance store"
-            )
-        index_types = (
-            "IVF_FLAT",
-            "IVF_PQ",
-            "IVF_SQ",
-            "IVF_RQ",
-            "IVF_HNSW_PQ",
-            "IVF_HNSW_SQ",
-        )
-        if self.lance_vector_index_type not in index_types:
+        lance_options.check_table_uri(uri)
+        lance_options.check_commit_mode(self.lance_commit)
+        if lance_options.is_s3(uri):
+            lance_options.check_credentials(self.lance_s3_settings())
+        if self.lance_vector_index_type not in lance_options.VECTOR_INDEX_TYPES:
             raise ValueError(
                 "LANCE_VECTOR_INDEX_TYPE must be one of: "
-                f"{', '.join(index_types)}; got {self.lance_vector_index_type!r}"
+                f"{', '.join(lance_options.VECTOR_INDEX_TYPES)}; "
+                f"got {self.lance_vector_index_type!r}"
             )
         for name, (value, _default) in lance_fields.items():
-            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-                raise ValueError(f"{name} must be a positive integer; got {value!r}")
+            lance_options.check_positive(name, value)
+        for name, value in (
+            ("LANCE_INDEX_CACHE_SIZE_BYTES", self.lance_index_cache_size_bytes),
+            ("LANCE_METADATA_CACHE_SIZE_BYTES", self.lance_metadata_cache_size_bytes),
+            ("LANCE_PRELOAD_TIMEOUT_SECONDS", self.lance_preload_timeout_seconds),
+        ):
+            lance_options.check_positive(name, value)
+        candidates = self.lance_search_candidates
+        if (
+            isinstance(candidates, bool)
+            or not isinstance(candidates, int)
+            or candidates < 0
+        ):
+            raise ValueError(
+                "LANCE_SEARCH_CANDIDATES must be 0 or a positive integer; "
+                f"got {candidates!r}"
+            )
+
+    def lance_s3_settings(self) -> lance_options.S3Settings:
+        """The S3 settings of an s3:// LANCE_TABLE_URI (store and probe)."""
+        return lance_options.S3Settings(
+            endpoint=self.lance_endpoint or None,
+            region=self.lance_region or None,
+            access_key_id=self.lance_access_key_id or None,
+            secret_access_key=self.lance_secret_access_key or None,
+            path_style=bool(self.lance_path_style),
+            unsigned_payload=bool(self.lance_s3_unsigned_payload),
+        )
 
     @property
     def indexable_mime_types(self) -> tuple[str, ...]:
@@ -1576,6 +1617,20 @@ class Settings:
     lance_vector_index_partitions: int = 1024
     lance_vector_index_num_bits: int = 8
     lance_vector_index_sample_rate: int = 64
+    # S3-compatible storage with conditional writes (an s3:// LANCE_TABLE_URI).
+    lance_endpoint: str | None = None
+    lance_region: str | None = None
+    lance_access_key_id: str | None = None
+    lance_secret_access_key: str | None = None
+    lance_path_style: bool = False
+    lance_s3_unsigned_payload: bool = False
+    lance_commit: str = "auto"
+    # Shared lance.Session caches and the index preload at start.
+    lance_index_cache_size_bytes: int = 256 * 1024 * 1024
+    lance_metadata_cache_size_bytes: int = 64 * 1024 * 1024
+    lance_preload_timeout_seconds: int = 120
+    # Candidates the dense search compares with full vectors; 0 = the limit.
+    lance_search_candidates: int = 0
 
     # Qdrant settings (mutually exclusive modes)
     qdrant_url: str | None = None  # Network mode: http://qdrant:6333

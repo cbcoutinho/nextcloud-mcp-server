@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import math
+import re
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
@@ -34,6 +35,7 @@ import lance
 import pyarrow as pa
 from lance.query import FullTextOperator, MatchQuery, PhraseQuery
 
+from nextcloud_mcp_server.vector import lance_options
 from nextcloud_mcp_server.vector.store.lance.keyword import (
     Bm25Params,
     keyword_tokens,
@@ -105,14 +107,12 @@ TEXT_FIELDS: tuple[str, ...] = ("excerpt", "file_path")
 TYPED_FIELDS: tuple[str, ...] = SCALAR_FIELDS + LIST_FIELDS + TEXT_FIELDS
 """Every payload field a filter may name on Lance (Q-4 A)."""
 
-VECTOR_INDEX_TYPES = (
-    "IVF_FLAT",
-    "IVF_PQ",
-    "IVF_SQ",
-    "IVF_RQ",
-    "IVF_HNSW_PQ",
-    "IVF_HNSW_SQ",
-)
+VECTOR_INDEX_TYPES = lance_options.VECTOR_INDEX_TYPES
+
+# pylance 15.0.0 raises DatasetNotFound (an object-store NotFound on the
+# manifest) as a ValueError with this message; every other open error
+# (permission, login, network, corrupt manifest) has another class or text.
+_NOT_FOUND = re.compile(r"^Dataset at path .* was not found")
 
 LANCE_CAPABILITIES = Capabilities(
     keyword_ranking=KeywordRanking.FULL_TEXT,
@@ -128,6 +128,15 @@ _RESERVED = {"id", "dense", "sparse_indices", "sparse_values", "image", "keyword
 
 class CommitMethodMismatch(RuntimeError):
     """The table does not record the commit method this store writes with."""
+
+
+class DimensionMismatch(ValueError):
+    """A vector column's width differs from the configured model's."""
+
+
+def is_dataset_not_found(exc: BaseException) -> bool:
+    """True only for Lance's "dataset not found" (ADR-047, missing table)."""
+    return isinstance(exc, ValueError) and bool(_NOT_FOUND.match(str(exc)))
 
 
 # --- ids ----------------------------------------------------------------------
@@ -224,6 +233,32 @@ def _untyped_value(field: str, value: Any) -> Any:
     return json.loads(value)
 
 
+_FTS_TEXT = {
+    "base_tokenizer": "simple",
+    "stem": False,
+    "remove_stop_words": False,
+    "lower_case": True,
+}
+_SCALAR_INDEXES: tuple[tuple[str, str, dict[str, Any]], ...] = (
+    *((f, "BTREE", {}) for f in SCALAR_FIELDS),
+    *((f, "LABEL_LIST", {}) for f in LIST_FIELDS),
+    ("id", "BTREE", {}),
+    ("excerpt", "INVERTED", {**_FTS_TEXT, "with_position": True}),
+    ("file_path", "INVERTED", {**_FTS_TEXT, "with_position": False}),
+    (
+        "keyword",
+        "INVERTED",
+        {
+            "base_tokenizer": "whitespace",
+            "with_position": False,
+            "stem": False,
+            "remove_stop_words": False,
+            "lower_case": False,
+        },
+    ),
+)
+
+
 class LanceVectorStore:
     """``VectorStore`` over one Lance table in a local folder."""
 
@@ -244,9 +279,26 @@ class LanceVectorStore:
         vector_index_partitions: int = 1024,
         vector_index_num_bits: int = 8,
         vector_index_sample_rate: int = 64,
+        storage_options: dict[str, str] | None = None,
+        index_cache_size_bytes: int = lance_options.DEFAULT_INDEX_CACHE_SIZE_BYTES,
+        metadata_cache_size_bytes: int = (
+            lance_options.DEFAULT_METADATA_CACHE_SIZE_BYTES
+        ),
+        search_candidates: int = lance_options.DEFAULT_SEARCH_CANDIDATES,
     ) -> None:
-        base = table_uri.removeprefix("file://")
-        self.uri = str(Path(base) / f"{collection}.lance")
+        if lance_options.is_s3(table_uri):
+            self.uri = f"{table_uri.strip().rstrip('/')}/{collection}.lance"
+        else:
+            base = table_uri.removeprefix("file://")
+            self.uri = str(Path(base) / f"{collection}.lance")
+        self.storage_options = dict(storage_options or {})
+        self.search_candidates = search_candidates
+        # One session for the store's lifetime: index and metadata caches
+        # survive between opens, bounded by the LANCE_*_CACHE_SIZE_BYTES.
+        self.session = lance.Session(
+            index_cache_size_bytes=index_cache_size_bytes,
+            metadata_cache_size_bytes=metadata_cache_size_bytes,
+        )
         self.collection = collection
         self.bm25_params = bm25_params
         self.dense_dimension = dense_dimension
@@ -259,7 +311,6 @@ class LanceVectorStore:
         self.vector_index_sample_rate = vector_index_sample_rate
         self._lock = anyio.Lock()
         self._write_checked = False
-        self.last_vector_query: dict[str, Any] | None = None
 
     # --- helpers ---------------------------------------------------------
 
@@ -272,8 +323,13 @@ class LanceVectorStore:
         return self.bm25_params
 
     def _ds(self) -> lance.LanceDataset:
-        # Opened per call: every read and search sees the latest version.
-        return lance.dataset(self.uri)
+        # Opened per call through the shared session: every read and search
+        # sees the latest version, while the session's caches are reused.
+        return lance.dataset(
+            self.uri,
+            session=self.session,
+            storage_options=self.storage_options or None,
+        )
 
     async def _run(self, fn, *args):
         """A read or search: no lock. Each call opens the latest table
@@ -458,12 +514,38 @@ class LanceVectorStore:
         self._params()
         await self._run_write(self._ensure_ready)
 
+    def _open_existing(self) -> lance.LanceDataset | None:
+        """The table, or None only when Lance reports it as not found.
+
+        Any other error opening it (permission, login, network, a corrupt
+        manifest) propagates instead of being taken for "missing".
+        """
+        try:
+            return self._ds()
+        except ValueError as exc:
+            if is_dataset_not_found(exc):
+                return None
+            raise
+
+    def _check_widths(self, ds: lance.LanceDataset) -> None:
+        for column, expected in (
+            ("dense", self.dense_dimension),
+            ("image", self.image_dimension),
+        ):
+            if expected is None or column not in ds.schema.names:
+                continue
+            width = ds.schema.field(column).type.list_size
+            if width != expected:
+                raise DimensionMismatch(
+                    f"Lance table {self.collection!r} has a {column!r} width of "
+                    f"{width}, but the configured model gives {expected}"
+                )
+
     def _ensure_ready(self) -> None:
-        # A local folder: the table is missing exactly when its directory
-        # is. Any error opening an existing table (a corrupt one included)
-        # propagates instead of being taken for "missing" and overwritten.
-        ds = self._ds() if Path(self.uri).exists() else None
+        ds = self._open_existing()
         if ds is not None:
+            self._check_widths(ds)
+            self._ensure_indexes(ds)
             if self.image_dimension is not None and "image" not in ds.schema.names:
                 self._check_writable(ds)
                 ds.add_columns(
@@ -485,39 +567,46 @@ class LanceVectorStore:
             )
         schema = _schema(self.dense_dimension, self.image_dimension)
         # The commit method is in the schema metadata of the creation commit.
-        ds = lance.write_dataset(schema.empty_table(), self.uri, schema=schema)
-        for field in SCALAR_FIELDS:
-            ds.create_scalar_index(field, "BTREE")
-        for field in LIST_FIELDS:
-            ds.create_scalar_index(field, "LABEL_LIST")
-        ds.create_scalar_index("id", "BTREE")
-        ds.create_scalar_index(
-            "excerpt",
-            "INVERTED",
-            base_tokenizer="simple",
-            with_position=True,
-            stem=False,
-            remove_stop_words=False,
-            lower_case=True,
-        )
-        ds.create_scalar_index(
-            "file_path",
-            "INVERTED",
-            base_tokenizer="simple",
-            with_position=False,
-            stem=False,
-            remove_stop_words=False,
-            lower_case=True,
-        )
-        ds.create_scalar_index(
-            "keyword",
-            "INVERTED",
-            base_tokenizer="whitespace",
-            with_position=False,
-            stem=False,
-            remove_stop_words=False,
-            lower_case=False,
-        )
+        # mode="create" never overwrites: when another server created the
+        # table first, its version 1 wins and this one opens it instead.
+        try:
+            ds = lance.write_dataset(
+                schema.empty_table(),
+                self.uri,
+                schema=schema,
+                mode="create",
+                session=self.session,
+                storage_options=self.storage_options or None,
+            )
+        except OSError:
+            existing = self._open_existing()
+            if existing is None:
+                raise
+            self._check_writable(existing)
+            ds = existing
+        self._check_widths(ds)
+        self._ensure_indexes(ds)
+
+    def _ensure_indexes(self, ds: lance.LanceDataset) -> None:
+        """Create the scalar and full-text indexes the table lacks.
+
+        Runs under the write lock (``ensure_ready``). The vector index is a
+        separate build (``build_vector_index``) and is never created here.
+        """
+        have = {
+            name
+            for idx in ds.describe_indices()
+            if len(idx.field_names) == 1
+            for name in idx.field_names
+        }
+        missing = [
+            (f, kind, opts) for f, kind, opts in _SCALAR_INDEXES if f not in have
+        ]
+        if not missing:
+            return
+        self._check_writable(ds)
+        for field, kind, opts in missing:
+            ds.create_scalar_index(field, kind, **opts)
 
     def build_vector_index(self) -> None:
         """Build the dense vector index from the LANCE_VECTOR_INDEX_* settings."""
@@ -747,11 +836,15 @@ class LanceVectorStore:
             parts.append(self._sql(filter, ds))
         if cursor is not None:
             parts.append(f"id >= {_quote(encode_id(cursor))}")
-        table = ds.to_table(
+        # Lance sorts by id and stops after limit + 1 rows (one to tell
+        # whether a next page exists), instead of every match in Python.
+        table = ds.scanner(
             columns=self._read_columns(ds, with_vectors=with_vectors, fields=fields),
             filter=" AND ".join(parts) or None,
-        )
-        rows = sorted(table.to_pylist(), key=lambda r: r["id"])
+            order_by=["id"],
+            limit=limit + 1,
+        ).to_table()
+        rows = table.to_pylist()
         page, rest = rows[:limit], rows[limit:]
         return ChunkPage(
             chunks=[
@@ -794,7 +887,11 @@ class LanceVectorStore:
         else:
             nearest["use_index"] = True
             nearest["minimum_nprobes"] = self.nprobes
-        self.last_vector_query = dict(nearest, allowed_rows=allowed)
+            if self.search_candidates > nearest["k"]:
+                # Full vectors re-rank this many index candidates.
+                nearest["refine_factor"] = math.ceil(
+                    self.search_candidates / nearest["k"]
+                )
         table = ds.to_table(
             columns=["id", "_distance"],
             nearest=nearest,
