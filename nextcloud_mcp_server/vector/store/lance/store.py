@@ -170,6 +170,11 @@ class DimensionMismatch(ValueError):
     """A vector column's width differs from the configured model's."""
 
 
+class WriteRaceError(RuntimeError):
+    """A filter-selected payload update gave up: other commits kept landing
+    between its read and its commit (``LANCE_WRITE_CONFLICT_ROUNDS``)."""
+
+
 def is_commit_conflict(exc: BaseException) -> bool:
     """Whether ``exc`` is a Lance commit conflict that a new read may get
     past: pylance 15 raises an ``OSError`` ("Too many concurrent writers")
@@ -460,15 +465,15 @@ class LanceVectorStore:
     def _before_commit(self, kind: str, operations: int) -> None:
         """Called in the commit thread before each Lance commit (tests)."""
 
-    def _commit(self, kind: str, operations: int, fn, *args) -> None:
-        """One Lance commit, with its metrics."""
+    def _commit(self, kind: str, operations: int, fn, *args) -> Any:
+        """One Lance commit, with its metrics; returns what ``fn`` returns."""
         self._before_commit(kind, operations)
         metrics.vector_store_commit_operations.labels(store=self.name).observe(
             operations
         )
         start = time.perf_counter()
         try:
-            fn(*args)
+            returned = fn(*args)
         except BaseException as exc:
             result = "conflict" if is_commit_conflict(exc) else "failed"
             metrics.vector_store_commits_total.labels(
@@ -484,6 +489,7 @@ class LanceVectorStore:
         metrics.vector_store_commits_total.labels(
             store=self.name, result="success"
         ).inc()
+        return returned
 
     def _commit_batch(self, batch: list[batching.Op]) -> None:
         """Commit one batch, group by group (``writer.plan``). A failed
@@ -1015,7 +1021,7 @@ class LanceVectorStore:
     def _update_payloads(
         self,
         updates: list[tuple[Any, PayloadUpdate]],
-        commit: Callable[..., None],
+        commit: Callable[..., Any],
     ) -> None:
         """Id-selected updates are grouped by their set of changed fields
         (one ``merge_insert`` each, matched rows only); filter-selected ones
@@ -1063,7 +1069,7 @@ class LanceVectorStore:
             self._read_derived(commit, len(who), fn, *step[1:])
 
     def _read_derived(
-        self, commit: Callable[..., None], operations: int, fn, *args
+        self, commit: Callable[..., Any], operations: int, fn, *args
     ) -> None:
         """Run one update step, whose write may hold values read before.
 
@@ -1072,12 +1078,18 @@ class LanceVectorStore:
         commit. After a commit conflict the step opens the latest version,
         reads and computes again (filters included) and commits anew, at
         most ``write_conflict_rounds`` commits in all; then the conflict is
-        raised to its callers and nothing of the step is applied later."""
+        raised to its callers and nothing of the step is applied later.
+
+        Race check: a filter group returns True when another commit landed
+        between its read and its commit (``_update_filters``); a row that
+        commit added may match. The group then runs again on the latest
+        version, writing only the rows that do not hold its values yet,
+        until a commit lands on its read version or no row is left. Race
+        rounds and conflict rounds count against the one limit."""
         rounds = max(1, self.write_conflict_rounds)
         for attempt in range(1, rounds + 1):
             try:
-                commit(batching.UPDATE, operations, fn, self._ds(), *args)
-                return
+                raced = commit(batching.UPDATE, operations, fn, self._ds(), *args)
             except BaseException as exc:
                 if attempt == rounds or not is_commit_conflict(exc):
                     raise
@@ -1086,6 +1098,15 @@ class LanceVectorStore:
                     "again (commit %d of %d)",
                     attempt + 1,
                     rounds,
+                )
+                continue
+            if not raced:
+                return
+            if attempt == rounds:
+                raise WriteRaceError(
+                    "Other commits kept landing on a filter-selected payload "
+                    f"update; gave up after {rounds} commits "
+                    "(LANCE_WRITE_CONFLICT_ROUNDS)"
                 )
 
     def _split(self, changes: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -1155,16 +1176,19 @@ class LanceVectorStore:
 
     def _update_filters(
         self, ds: lance.LanceDataset, updates: list[PayloadUpdate]
-    ) -> None:
+    ) -> bool:
         """One group of filter-selected updates (``_joins``): one scan of
         the rows any filter matches, the updates applied in order per row in
         memory, and one matched-only ``merge_insert``. No filter of the group
         reads a field the group changes, so each filter's matches at the read
-        version are its matches when its turn comes."""
+        version are its matches when its turn comes. Only rows whose values
+        change are written. Returns whether another commit landed between
+        the read and the commit (the race check of ``_read_derived``)."""
         if len(updates) == 1 and not self._split(updates[0].changes)[1]:
             # A single typed-only update stays one update(where=...).
             self._update_where(ds, updates[0])
-            return
+            return False
+        read_version = ds.version
         matches: list[set[str]] = []
         for update in updates:
             assert update.filter is not None
@@ -1173,15 +1197,17 @@ class LanceVectorStore:
             matches.append(set(table.column("id").to_pylist()))
         selected = set().union(*matches)
         if not selected:
-            return
+            return False
         changed = {k for u in updates for k in u.changes}
         typed_keys = sorted(k for k in changed if k in TYPED_FIELDS)
         loose = any(k not in TYPED_FIELDS for k in changed)
         columns = ["id", *typed_keys] + (["payload"] if loose else [])
         where = "id IN (" + ", ".join(_quote(i) for i in sorted(selected)) + ")"
-        rows = ds.to_table(columns=columns, filter=where).to_pylist()
-        for row in rows:
+        rows = []
+        for row in ds.to_table(columns=columns, filter=where).to_pylist():
+            before = dict(row)
             payload = json.loads(row["payload"] or "{}") if loose else {}
+            stored = dict(payload)
             for update, matched in zip(updates, matches, strict=True):
                 if row["id"] not in matched:
                     continue
@@ -1190,10 +1216,13 @@ class LanceVectorStore:
                         row[key] = _typed_value(key, value)
                     else:
                         payload[key] = value
+            if payload == stored and all(row[k] == before[k] for k in typed_keys):
+                continue  # already holds the group's values
             if loose:
                 row["payload"] = _json(payload)
+            rows.append(row)
         if not rows:
-            return
+            return False
         schema = pa.schema([ds.schema.field(c) for c in columns])
         table = pa.Table.from_pylist(rows, schema=schema)
         # Rows and values come from a read: never replayed (_read_derived).
@@ -1203,6 +1232,9 @@ class LanceVectorStore:
             .conflict_retries(0)
             .execute(table)
         )
+        # The handle now holds the new version: read + 1 unless another
+        # commit landed in between (Lance rebased onto it).
+        return ds.version != read_version + 1
 
     def _update_where(self, ds: lance.LanceDataset, update: PayloadUpdate) -> None:
         typed, loose = self._split(update.changes)

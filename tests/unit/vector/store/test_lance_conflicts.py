@@ -26,6 +26,7 @@ from nextcloud_mcp_server.vector.store import (
 from nextcloud_mcp_server.vector.store.lance import Bm25Params, LanceVectorStore
 from nextcloud_mcp_server.vector.store.lance.store import (
     CommitConflictError,
+    WriteRaceError,
     _joins,
     encode_id,
     filter_fields,
@@ -237,3 +238,65 @@ async def test_a_filter_on_a_changed_field_is_applied_in_its_own_pass(store):
     payload = await _payload(store, 1)
     assert payload["doc_type"] == "a" and payload["seen"] == 2
     assert payload["other_1"] == 1
+
+
+# --- the race check ---------------------------------------------------------
+
+
+class Inserter:
+    """Before each of the store's first ``rounds`` update commits, a second
+    store instance on the same table inserts a new chunk of ``doc-a``."""
+
+    def __init__(self, store: LanceVectorStore, second, rounds: int):
+        self.second = second
+        self.left = rounds
+        self.added: list[int] = []
+        store._before_commit = self  # type: ignore[method-assign]
+
+    def __call__(self, kind: str, operations: int) -> None:
+        if kind != "update" or self.left == 0:
+            return
+        self.left -= 1
+        new = 10 + len(self.added)
+        self.added.append(new)
+        self.second._upsert([_chunk(new, "doc-a")])
+
+
+@pytest.fixture
+async def second(store, tmp_path):
+    s = LanceVectorStore(
+        str(tmp_path),
+        "chunks",
+        dense_dimension=DIM,
+        image_dimension=DIM,
+        bm25_params=PARAMS,
+    )
+    await s.ensure_ready()
+    return s
+
+
+async def test_a_chunk_written_during_the_group_gets_the_update(store, second):
+    # One write between the read and the commit, one more in the repeat.
+    inserter = Inserter(store, second, rounds=2)
+    await store.update_payloads(
+        [
+            PayloadUpdate(changes={"mine": "x"}, filter=Eq("doc_id", "doc-a")),
+            PayloadUpdate(changes={"seen": 1}, filter=Eq("doc_id", "doc-b")),
+        ]
+    )
+    assert inserter.added == [10, 11]
+    for i in (1, 2, 10, 11):
+        assert (await _payload(store, i))["mine"] == "x"
+
+
+async def test_the_race_check_gives_up_after_the_limit(store, second):
+    store.write_conflict_rounds = 3
+    inserter = Inserter(store, second, rounds=100)
+    update = PayloadUpdate(changes={"mine": "x"}, filter=Eq("doc_id", "doc-a"))
+    with pytest.raises(WriteRaceError, match="LANCE_WRITE_CONFLICT_ROUNDS"):
+        await store.update_payloads([update, update])
+    assert len(inserter.added) == 3
+    # A later commit does not apply the group to the rows it left.
+    inserter.left = 0
+    await store.update_payloads([PayloadUpdate(changes={"later": 1}, ids=(1,))])
+    assert "mine" not in await _payload(store, inserter.added[-1])

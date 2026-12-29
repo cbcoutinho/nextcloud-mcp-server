@@ -258,6 +258,18 @@ it `blue`, so the two updates go in different groups. A single typed-only
 update stays one `update(where=...)`. An id-selected update never joins a
 group across a filter group.
 
+**Race check.** A concurrent commit that does not conflict (for example a
+new chunk of a matching document) is rebased by Lance, and the group would
+miss its rows. After a group's commit the dataset handle holds the new
+version; when that is not the read version + 1, another commit landed in
+between. The group then runs again on the latest version: it computes its
+filters again and writes only the rows that do not hold its values yet
+(typed columns and JSON keys equal), with `conflict_retries(0)`. It repeats
+until a commit lands directly on its read version or no row is left. The
+group boundaries make a repeated round give the same rows as one pass.
+Conflict rounds and race rounds of one group count against the one limit
+`LANCE_WRITE_CONFLICT_ROUNDS`; past it the group's callers get an error.
+
 **Acknowledgement.** A caller returns only after every commit that holds its
 operation has succeeded. A failed commit raises its error to every caller of
 that commit and of every later group of the batch; those operations are
