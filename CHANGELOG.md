@@ -5,6 +5,22 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.289.0 (2026-12-29)
+
+### Feat
+
+- **vector**: run a full-text node under the top-level And as one Lance query
+- **observability**: store-neutral vector store commit and search metrics
+- **vector**: preload Lance indexes at start with a time limit
+- **vector**: conditional-write probe for s3:// Lance tables, MinIO test service
+- **vector**: S3 settings, missing-table rule, shared Lance session, bounded list
+
+### Fix
+
+- **vector**: do not preload the Lance indexes in the ingest worker
+- **vector**: open the Lance store at startup, gate readiness on its preload
+- **vector**: keep Lance settings helpers outside the vector package
+
 ## v0.288.0 (2026-12-29)
 
 ### Feat
