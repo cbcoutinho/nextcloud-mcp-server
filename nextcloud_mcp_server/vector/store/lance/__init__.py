@@ -10,8 +10,8 @@ import logging
 
 import anyio
 
+from nextcloud_mcp_server import lance_settings as lance_options
 from nextcloud_mcp_server.config import get_settings
-from nextcloud_mcp_server.vector import lance_options
 from nextcloud_mcp_server.vector.store.lance import probe
 from nextcloud_mcp_server.vector.store.lance.keyword import (
     Bm25Params,

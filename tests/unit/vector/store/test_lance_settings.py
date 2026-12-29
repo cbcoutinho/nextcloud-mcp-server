@@ -7,8 +7,8 @@ import sys
 
 import pytest
 
+from nextcloud_mcp_server import lance_settings as lance_options
 from nextcloud_mcp_server.config import Settings
-from nextcloud_mcp_server.vector import lance_options
 
 pytestmark = pytest.mark.unit
 

@@ -14,7 +14,7 @@ import uuid
 import lance
 import pytest
 
-from nextcloud_mcp_server.vector.lance_options import S3Settings, storage_options
+from nextcloud_mcp_server.lance_settings import S3Settings, storage_options
 from nextcloud_mcp_server.vector.store import ChunkRecord, SearchRequest, SparseVector
 from nextcloud_mcp_server.vector.store.lance import probe as probe_mod
 from nextcloud_mcp_server.vector.store.lance.keyword import Bm25Params

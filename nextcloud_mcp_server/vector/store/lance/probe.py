@@ -13,7 +13,7 @@ import logging
 import uuid
 from typing import Any, Protocol
 
-from nextcloud_mcp_server.vector.lance_options import S3Settings
+from nextcloud_mcp_server.lance_settings import S3Settings
 
 logger = logging.getLogger(__name__)
 

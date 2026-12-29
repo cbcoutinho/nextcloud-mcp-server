@@ -37,8 +37,8 @@ import lance
 import pyarrow as pa
 from lance.query import FullTextOperator, MatchQuery, PhraseQuery
 
+from nextcloud_mcp_server import lance_settings as lance_options
 from nextcloud_mcp_server.observability import metrics
-from nextcloud_mcp_server.vector import lance_options
 from nextcloud_mcp_server.vector.store.lance.keyword import (
     Bm25Params,
     keyword_tokens,

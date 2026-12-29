@@ -1,7 +1,8 @@
 """Lance settings shared by ``config`` and the Lance store (ADR-047).
 
 This module imports neither ``lance`` nor ``boto3``: ``config`` validates the
-``LANCE_*`` settings with it whatever backend is configured.
+``LANCE_*`` settings with it whatever backend is configured. It lives outside
+``nextcloud_mcp_server.vector`` so that the core install never loads that package.
 """
 
 from __future__ import annotations

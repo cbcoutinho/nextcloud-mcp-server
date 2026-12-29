@@ -3,6 +3,7 @@ existing-table checks, shared session and bounded reads."""
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from typing import Any
 
@@ -11,7 +12,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from nextcloud_mcp_server.vector.lance_options import (
+from nextcloud_mcp_server.lance_settings import (
     DEFAULT_INDEX_CACHE_SIZE_BYTES,
     DEFAULT_METADATA_CACHE_SIZE_BYTES,
 )
@@ -421,6 +422,25 @@ async def test_preload_warms_the_full_text_indexes(tmp_path, monkeypatch):
     }
     warmed_fields = {fields[name]: pos for name, pos in warmed}
     assert warmed_fields == {"excerpt": True, "keyword": False, "file_path": False}
+
+
+async def test_preload_warms_the_vector_index_when_one_exists(tmp_path, monkeypatch):
+    store = _store(tmp_path, vector_index_type="IVF_FLAT", vector_index_partitions=2)
+    await store.ensure_ready()
+    await store.upsert_chunks([_chunk(i) for i in range(64)])
+    await asyncio.to_thread(store.build_vector_index)
+    warmed: list[str] = []
+
+    def spy(self, name, **_kwargs):
+        warmed.append(name)
+
+    monkeypatch.setattr(lance.LanceDataset, "prewarm_index", spy)
+    await store.preload(30)
+    assert store.preload_state == "done"
+    fields = {
+        i.name: i.field_names[0] for i in lance.dataset(store.uri).describe_indices()
+    }
+    assert "dense" in {fields[name] for name in warmed}
 
 
 async def test_preload_error_leaves_the_store_ready(tmp_path, monkeypatch):

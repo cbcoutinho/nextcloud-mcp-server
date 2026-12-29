@@ -15,8 +15,8 @@ from typing import Any
 
 from dynaconf import Dynaconf, Validator
 
+from nextcloud_mcp_server import lance_settings as lance_options
 from nextcloud_mcp_server.utils.parsing import parse_bool, split_csv
-from nextcloud_mcp_server.vector import lance_options
 
 logger = logging.getLogger(__name__)
 

@@ -233,7 +233,7 @@ list stays only for full-text nodes nested deeper (under `Or` or `Not`).
 **Settings.** `LANCE_TABLE_URI` accepts `s3://bucket/prefix`. `LANCE_ENDPOINT`,
 `LANCE_REGION`, `LANCE_ACCESS_KEY_ID` / `LANCE_SECRET_ACCESS_KEY` (both or
 neither), `LANCE_PATH_STYLE` and `LANCE_S3_UNSIGNED_PAYLOAD` reach Lance
-through one function, `vector/lance_options.storage_options`, and the probe's
+through one function, `lance_settings.storage_options`, and the probe's
 boto3 client is built from the same settings. Without `LANCE_*` keys, login is
 left to the AWS default credential chain (web identity, renewed by Lance).
 That chain reads `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY` first, so those
