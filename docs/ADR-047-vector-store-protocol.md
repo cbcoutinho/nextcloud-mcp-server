@@ -270,6 +270,16 @@ group boundaries make a repeated round give the same rows as one pass.
 Conflict rounds and race rounds of one group count against the one limit
 `LANCE_WRITE_CONFLICT_ROUNDS`; past it the group's callers get an error.
 
+**Tests with several writers.** `tests/unit/vector/store/test_lance_multiprocess.py`
+starts writer processes of a `multiprocessing` spawn context, each with its
+own store on one table, on a local folder and on moto's S3 server run in the
+test process. moto 5.2.x checks `If-None-Match: *` and then writes with no
+lock in between, so two interleaved requests could both create the same
+manifest; the test wraps moto's WSGI app in a lock that handles one request
+at a time and checks that no two requests overlapped. One scenario writes
+each process's own documents and its own JSON key on shared chunks; the
+other inserts the same new ids from every process at once.
+
 **Acknowledgement.** A caller returns only after every commit that holds its
 operation has succeeded. A failed commit raises its error to every caller of
 that commit and of every later group of the batch; those operations are
