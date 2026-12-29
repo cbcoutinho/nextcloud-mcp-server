@@ -504,3 +504,49 @@ async def test_image_column_added_to_an_older_table(tmp_path):
     await _store(tmp_path).ensure_ready()
     field = lance.dataset(old.uri).schema.field("image")
     assert field.nullable and field.type == pa.list_(pa.float32(), DIM)
+
+
+async def test_concurrent_first_calls_build_one_store(monkeypatch):
+    import anyio
+
+    import nextcloud_mcp_server.vector.store.lance as lance_pkg
+
+    built: list[object] = []
+
+    async def create():
+        await anyio.sleep(0.01)  # both callers are waiting here at once
+        store = object()
+        built.append(store)
+        lance_pkg._store = store  # ty: ignore[invalid-assignment]
+        return store
+
+    monkeypatch.setattr(lance_pkg, "_store", None)
+    monkeypatch.setattr(lance_pkg, "_create_store", create)
+    got: list[object] = []
+
+    async def call():
+        got.append(await lance_pkg.get_lance_store())
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(call)
+        tg.start_soon(call)
+    assert len(built) == 1
+    assert got == [built[0], built[0]]
+
+
+async def test_unreadable_table_is_not_taken_for_missing(tmp_path):
+    table = tmp_path / "chunks.lance"
+    table.mkdir()
+    junk = table / "_versions"
+    junk.write_text("not a manifest")
+    with pytest.raises(Exception):  # noqa: B017 -- any open error, never a new table
+        await _store(tmp_path).ensure_ready()
+    assert junk.read_text() == "not a manifest"
+
+
+@pytest.mark.parametrize("bad", [float("inf"), float("nan")])
+def test_range_bound_must_be_finite(bad):
+    from nextcloud_mcp_server.vector.store.lance.store import _bound
+
+    with pytest.raises(ValueError, match="finite"):
+        _bound("chunk_index", bad)

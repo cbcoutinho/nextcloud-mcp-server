@@ -20,14 +20,16 @@ a marker row, so no marker ever appears in a read, a count or a search.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
+import math
 from collections.abc import Sequence
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import anyio
+import anyio.to_thread
 import lance
 import pyarrow as pa
 from lance.query import FullTextOperator, MatchQuery, PhraseQuery
@@ -177,7 +179,10 @@ def _bound(field: str, value: float | datetime) -> tuple[str, str]:
     """The two sides of a range comparison: datetimes compare as ISO text."""
     if isinstance(value, datetime):
         return _column(field), _quote(_json(value.isoformat()))
-    return f"TRY_CAST({_column(field)} AS DOUBLE)", repr(float(value))
+    number = float(value)
+    if not math.isfinite(number):
+        raise ValueError(f"range bound on {field!r} must be finite, got {number!r}")
+    return f"TRY_CAST({_column(field)} AS DOUBLE)", repr(number)
 
 
 # --- arrow --------------------------------------------------------------------
@@ -252,7 +257,7 @@ class LanceVectorStore:
         self.vector_index_partitions = vector_index_partitions
         self.vector_index_num_bits = vector_index_num_bits
         self.vector_index_sample_rate = vector_index_sample_rate
-        self._lock = asyncio.Lock()
+        self._lock = anyio.Lock()
         self._write_checked = False
         self.last_vector_query: dict[str, Any] | None = None
 
@@ -272,7 +277,7 @@ class LanceVectorStore:
 
     async def _run(self, fn, *args):
         async with self._lock:
-            return await asyncio.to_thread(fn, *args)
+            return await anyio.to_thread.run_sync(fn, *args)
 
     def _check_writable(self, ds: lance.LanceDataset) -> None:
         if self._write_checked:
@@ -451,10 +456,10 @@ class LanceVectorStore:
         await self._run(self._ensure_ready)
 
     def _ensure_ready(self) -> None:
-        try:
-            ds = self._ds()
-        except (FileNotFoundError, ValueError):
-            ds = None
+        # A local folder: the table is missing exactly when its directory
+        # is. Any error opening an existing table (a corrupt one included)
+        # propagates instead of being taken for "missing" and overwritten.
+        ds = self._ds() if Path(self.uri).exists() else None
         if ds is not None:
             if self.image_dimension is not None and "image" not in ds.schema.names:
                 self._check_writable(ds)

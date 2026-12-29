@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import logging
 
+import anyio
+
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.vector.store.lance.keyword import (
     Bm25Params,
@@ -30,6 +32,7 @@ logger = logging.getLogger(__name__)
 
 _store: LanceVectorStore | None = None
 _image_vector_ready = False
+_store_lock = anyio.Lock()
 
 
 async def _image_width() -> int | None:
@@ -49,9 +52,18 @@ async def _image_width() -> int | None:
 
 async def get_lance_store() -> LanceVectorStore:
     """The store over the configured collection, created on first use."""
-    global _store, _image_vector_ready
     if _store is not None:
         return _store
+    # Concurrent first calls build one store: each store has its own write
+    # lock, so two stores in one process would not serialise their writes.
+    async with _store_lock:
+        if _store is not None:
+            return _store
+        return await _create_store()
+
+
+async def _create_store() -> LanceVectorStore:
+    global _store, _image_vector_ready
     from nextcloud_mcp_server.providers import get_provider  # noqa: PLC0415
     from nextcloud_mcp_server.providers.bm25 import get_bm25_service  # noqa: PLC0415
 
