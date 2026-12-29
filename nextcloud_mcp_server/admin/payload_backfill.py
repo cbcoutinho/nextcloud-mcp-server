@@ -68,17 +68,26 @@ async def handle_payload_backfill(request: Request) -> JSONResponse:
     }
     # One batched store call: one update per key, each limited to the chunks
     # missing that key (don't clobber existing values).
+    #
+    # The batch is reported as a whole, not per key: when the call raises, the
+    # store may already have applied some of the updates (for example a
+    # client timeout while the server still runs the batch), so no key can be
+    # reported as untouched. Every key is marked ``unconfirmed``
+    # instead. Re-running the backfill is safe: each update only writes where
+    # its key is still empty, so keys that were written are left alone.
     updates = [
         PayloadUpdate({key: value}, filter=IsEmpty(key))
         for key, value in defaults.items()
     ]
     applied: dict[str, str] = {}
+    batch_error: str | None = None
     try:
         await store.update_payloads(updates)
         applied = dict.fromkeys(defaults, "set-where-missing")
     except Exception as e:
         logger.warning("payload backfill failed: %s", e)
-        applied = dict.fromkeys(defaults, f"error: {e}")
+        batch_error = str(e)
+        applied = dict.fromkeys(defaults, "unconfirmed")
 
     # Upsert the collection-metadata sentinel so query-path metadata reads work
     # for this collection even without a control plane.
@@ -101,6 +110,9 @@ async def handle_payload_backfill(request: Request) -> JSONResponse:
             "status": "ok",
             "collection": collection,
             "keys_applied": applied,
+            # All-or-nothing report for the one batched call: ``None`` when it
+            # succeeded, else the error. Keys may be partly written; re-run.
+            "keys_error": batch_error,
             "sentinel_upserted": sentinel_ok,
         }
     )

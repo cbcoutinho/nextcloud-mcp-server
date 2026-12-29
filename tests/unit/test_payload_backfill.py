@@ -68,3 +68,40 @@ async def test_backfill_happy_path_sets_keys_and_sentinel(mocker):
     store.set_collection_metadata.assert_awaited_once()
     assert store.set_collection_metadata.await_args.args[0]["dimension"] == 4
     assert body["sentinel_upserted"] is True
+    assert body["keys_error"] is None
+
+
+async def test_backfill_failed_batch_is_reported_as_a_whole(mocker):
+    """A failing batched call marks every key unconfirmed, not "not written".
+
+    The store may have applied part of the batch before it raised, so the
+    report names the error once for the whole batch and the sentinel step
+    still runs.
+    """
+    from nextcloud_mcp_server.admin import payload_backfill as mod
+
+    mocker.patch.object(mod, "require_admin_scope", return_value="admin")
+    mocker.patch.object(
+        mod, "get_settings", return_value=Settings(vector_sync_enabled=True)
+    )
+    store = mocker.AsyncMock()
+    store.update_payloads.side_effect = TimeoutError("store timed out")
+    mocker.patch.object(mod, "get_vector_store", return_value=store)
+    embed = mocker.MagicMock()
+    embed.get_dimension.return_value = 4
+    mocker.patch.object(mod, "get_provider", return_value=embed)
+
+    resp = await mod.handle_payload_backfill(_request(mocker))
+    assert resp.status_code == 200
+    body = json.loads(resp.body)
+    store.update_payloads.assert_awaited_once()
+    assert body["keys_applied"] == dict.fromkeys(
+        [
+            payload_keys.PROCESSOR_VERSION,
+            payload_keys.PIPELINE_TIER,
+            payload_keys.EMBEDDING_IDENTITY,
+        ],
+        "unconfirmed",
+    )
+    assert body["keys_error"] == "store timed out"
+    assert body["sentinel_upserted"] is True
