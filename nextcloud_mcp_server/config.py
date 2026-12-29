@@ -4,6 +4,7 @@ import difflib
 import functools
 import logging
 import logging.config
+import math
 import os
 import re
 import socket
@@ -198,6 +199,10 @@ _DEFAULTS: dict[str, Any] = {
     "webhook_internal_url": None,
     # Vector sync
     "vector_sync_scan_interval": 300,
+    # The scanner writes placeholders in groups: at this many documents, or
+    # once the oldest has waited this many seconds (ADR-047 §8).
+    "vector_scan_placeholder_group_size": 100,
+    "vector_scan_placeholder_max_wait_seconds": 5,
     "vector_sync_processor_workers": 3,
     # Consecutive failed index attempts (embed / Qdrant / transport — NOT a
     # parse failure, which is terminal on the first try) before a document is
@@ -1255,6 +1260,24 @@ def get_document_processor_config() -> dict[str, Any]:
     return config
 
 
+def _positive_number(name: str, value: object, *, integer: bool = False) -> float:
+    """Return ``value`` as a positive number, or raise ``ValueError`` naming it."""
+    kind = "a positive integer" if integer else "a positive number"
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be {kind}; got {value!r}")
+    try:
+        number = float(str(value).strip())
+    except ValueError:
+        raise ValueError(f"{name} must be {kind}; got {value!r}") from None
+    if (
+        not math.isfinite(number)
+        or number <= 0
+        or (integer and not number.is_integer())
+    ):
+        raise ValueError(f"{name} must be {kind}; got {value!r}")
+    return number
+
+
 @dataclass
 class Settings:
     """Application settings from environment variables."""
@@ -1404,6 +1427,10 @@ class Settings:
     # Vector sync settings (ADR-007)
     vector_sync_enabled: bool = False
     vector_sync_scan_interval: int = 300  # seconds (5 minutes)
+    # Placeholder groups of the scanner (ADR-047 §8): written at this many
+    # documents, or when the oldest has waited this many seconds.
+    vector_scan_placeholder_group_size: int = 100
+    vector_scan_placeholder_max_wait_seconds: float = 5.0
     vector_sync_processor_workers: int = 3
     # Consecutive failed index attempts before a document is dead-lettered
     # (GH #1345). A parse failure is terminal on its first attempt; an
@@ -2009,6 +2036,18 @@ class Settings:
 
     def __post_init__(self):
         """Validate configuration and set defaults."""
+
+        self.vector_scan_placeholder_group_size = int(
+            _positive_number(
+                "VECTOR_SCAN_PLACEHOLDER_GROUP_SIZE",
+                self.vector_scan_placeholder_group_size,
+                integer=True,
+            )
+        )
+        self.vector_scan_placeholder_max_wait_seconds = _positive_number(
+            "VECTOR_SCAN_PLACEHOLDER_MAX_WAIT_SECONDS",
+            self.vector_scan_placeholder_max_wait_seconds,
+        )
 
         # Validate SSL/TLS configuration
         if not self.nextcloud_verify_ssl:

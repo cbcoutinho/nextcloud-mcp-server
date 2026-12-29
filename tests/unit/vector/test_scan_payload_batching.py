@@ -193,7 +193,7 @@ def _patch_scan(mocker, files: list[dict], *, to_delete: tuple[str, ...] = ()):
         scanner.DocumentPathStore, "shared", AsyncMock(return_value=paths)
     )
     mocker.patch.object(scanner, "is_dead_lettered", AsyncMock(return_value=False))
-    mocker.patch.object(scanner, "write_placeholder_point", AsyncMock())
+    mocker.patch.object(scanner, "write_placeholder_points", AsyncMock())
     mocker.patch.object(
         folder_ancestors,
         "resolve_folder_ancestors",

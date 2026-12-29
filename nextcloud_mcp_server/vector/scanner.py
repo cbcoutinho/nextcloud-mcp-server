@@ -3,13 +3,16 @@
 Periodically scans enabled users' content and queues changed documents for processing.
 """
 
+import functools
+import inspect
 import logging
 import secrets
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from email.utils import parsedate_to_datetime
-from typing import TYPE_CHECKING, Any, cast
+from types import TracebackType
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 import anyio
 from anyio.abc import TaskStatus
@@ -19,6 +22,7 @@ from nextcloud_client.log_safety import describe_file
 from nextcloud_client.models.deck import DeckCard
 from nextcloud_client.news import NewsItemType
 
+from nextcloud_mcp_server import config as _config
 from nextcloud_mcp_server.capabilities import (
     allowed_doc_types,
     is_doc_type_allowed,
@@ -44,8 +48,9 @@ from nextcloud_mcp_server.vector.mail_content import (
     mail_index_filter,
 )
 from nextcloud_mcp_server.vector.placeholder import (
+    Placeholder,
     query_document_metadata,
-    write_placeholder_point,
+    write_placeholder_points,
 )
 from nextcloud_mcp_server.vector.queue.ports import TaskProducer
 from nextcloud_mcp_server.vector.scan_snapshot import (
@@ -1077,6 +1082,144 @@ class _FlushBeforeDeletes:
         return getattr(self._inner, name)
 
 
+class PlaceholderGroup:
+    """Write one document-type scan's placeholders in groups (ADR-047 §8).
+
+    ``add`` collects a document's placeholder and its index task. The group is
+    written with one ``write_placeholder_points`` call, and its tasks are then
+    sent in their original order, at the first of: the group holds
+    ``VECTOR_SCAN_PLACEHOLDER_GROUP_SIZE`` documents; its oldest document has
+    waited ``VECTOR_SCAN_PLACEHOLDER_MAX_WAIT_SECONDS`` (a timer task, so this
+    also holds while the scan waits for Nextcloud); another task is sent
+    through ``send``; the scan leaves the ``async with`` block normally.
+    Groups are written one at a time under a lock. A failed write queues none
+    of its tasks and raises out of the scan. A scan that raises or is cancelled
+    drops its unwritten group; the next scan finds those documents again.
+    """
+
+    def __init__(
+        self,
+        inner: TaskProducer,
+        *,
+        size: int | None = None,
+        max_wait: float | None = None,
+    ):
+        # The config module's own reader: tests stub ``scanner.get_settings``
+        # with partial settings objects.
+        settings = _config.get_settings()
+        self._inner = inner
+        self._size = size or settings.vector_scan_placeholder_group_size
+        self._max_wait = max_wait or settings.vector_scan_placeholder_max_wait_seconds
+        self._entries: list[tuple[Placeholder, DocumentTask]] = []
+        self._oldest: float | None = None
+        self._lock = anyio.Lock()
+        self._wake = anyio.Event()
+        self._error: Exception | None = None
+        self._tg: anyio.abc.TaskGroup | None = None
+
+    async def __aenter__(self) -> "PlaceholderGroup":
+        self._tg = anyio.create_task_group()
+        await self._tg.__aenter__()
+        self._tg.start_soon(self._timer)
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        tg = self._tg
+        assert tg is not None
+        try:
+            if exc_type is None and self._error is None:
+                await self.flush()
+        except Exception as e:
+            self._error = e
+        finally:
+            self._entries.clear()
+            tg.cancel_scope.cancel()
+            await tg.__aexit__(None, None, None)
+        if self._error is not None:
+            raise self._error
+
+    async def add(self, placeholder: Placeholder, task: DocumentTask) -> None:
+        """Queue ``task`` once ``placeholder`` is written with its group."""
+        if not self._entries:
+            self._oldest = anyio.current_time()
+            self._wake.set()
+        self._entries.append((placeholder, task))
+        if len(self._entries) >= self._size:
+            await self.flush()
+
+    async def send(self, task: DocumentTask, /) -> None:
+        """Send another task (a delete) after writing the pending group."""
+        await self.flush()
+        await self._inner.send(task)
+
+    async def flush(self) -> None:
+        """Write the pending group, then send its tasks in order."""
+        async with self._lock:
+            if not self._entries:
+                return
+            entries, self._entries = self._entries, []
+            self._oldest = None
+            await write_placeholder_points([p for p, _ in entries])
+            for _, task in entries:
+                await self._inner.send(task)
+
+    async def _timer(self) -> None:
+        while True:
+            await self._wake.wait()
+            self._wake = anyio.Event()
+            while self._oldest is not None:
+                delay = self._oldest + self._max_wait - anyio.current_time()
+                if delay > 0:
+                    await anyio.sleep(delay)
+                    continue
+                try:
+                    await self.flush()
+                except Exception as e:
+                    # Ends the scan body; ``__aexit__`` raises the error.
+                    self._error = e
+                    assert self._tg is not None
+                    self._tg.cancel_scope.cancel()
+                    return
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+_F = TypeVar("_F", bound=Callable[..., Awaitable[int]])
+
+
+def _grouped_placeholders(func: _F) -> _F:
+    """Run a ``scan_*`` function with its ``send_stream`` in a PlaceholderGroup."""
+    sig = inspect.signature(func)
+
+    @functools.wraps(func)
+    async def wrapper(*args: Any, **kwargs: Any) -> int:
+        bound = sig.bind(*args, **kwargs)
+        async with PlaceholderGroup(bound.arguments["send_stream"]) as group:
+            bound.arguments["send_stream"] = group
+            return await func(*bound.args, **bound.kwargs)
+
+    return cast(_F, wrapper)
+
+
+async def _queue_with_placeholder(
+    send_stream: "TaskProducer | PlaceholderGroup",
+    placeholder: Placeholder,
+    task: DocumentTask,
+) -> None:
+    """Add a document to the scan's PlaceholderGroup."""
+    if isinstance(send_stream, PlaceholderGroup):
+        await send_stream.add(placeholder, task)
+    else:
+        await write_placeholder_points([placeholder])
+        await send_stream.send(task)
+
+
 async def scan_user_documents(
     user_id: str,
     send_stream: TaskProducer,
@@ -1296,308 +1439,197 @@ async def _scan_user_documents(
         nextcloud_file_ids = set()
 
         try:
-            # Find tagged files via the OCS Tags API. find_files_by_tag also
-            # expands tagged directories into their indexable descendants (Depth:
-            # infinity SEARCH), so a tag on a folder applies to every indexable
-            # file beneath it. Two tags feed one pipeline: ``vector_sync_tag`` →
-            # hybrid (dense + sparse), ``vector_sync_keyword_tag`` → keyword
-            # (sparse only). Each file dict is stamped with ``_index_mode`` so the
-            # per-document processor knows which to apply; hybrid wins when a file
-            # carries both (it is a superset of keyword). ``vector_sync_keyword_tag``
-            # empty (default) disables the second tag entirely.
-            settings = get_settings()
-            if is_doc_type_allowed("file", allowed):
-                tagged_files = await _discover_tagged_files(nc_client, settings)
-            else:
-                # Files disabled by admin: discover nothing so no new file is
-                # indexed. The deletion-reconcile below then sees every indexed
-                # file as "missing" and purges it after the grace period — the
-                # backstop for the eager purge Astrolabe runs on disable.
-                # Asymmetry (intentional): files purge up to 1.5x scan_interval
-                # later than text types, which get immediate one-shot backstop
-                # deletes via _enqueue_deletes_for_disabled_types.
-                logger.debug(
-                    "[SCAN-%s] Files disabled by admin; skipping tagged-file discovery",
-                    scan_id,
-                )
-                tagged_files = []
-
-            # EXCLUDED_TAGS / ALLOWED_TAGS: see _filter_by_file_access. An
-            # ALLOWED_TAGS lookup failure raises into the handler below, which
-            # skips both indexing and the deletion reconcile for this pass.
-            tagged_files = await _filter_by_file_access(
-                nc_client, tagged_files, scan_id
-            )
-
-            # Escalation-tier fingerprint for the dead-letter skip below, computed
-            # once per scan. Lazy import: the document_processors stack
-            # (pymupdf/_isolation, Unix-only ``resource``; #877) must not load
-            # with the scanner module (API role).
-            from nextcloud_mcp_server.document_processors.escalation import (  # noqa: PLC0415
-                escalation_tiers_signature,
-                image_tiers_suffix,
-            )
-            from nextcloud_mcp_server.vector.image_ingest import (  # noqa: PLC0415
-                in_image_scope,
-            )
-
-            # Computed once; image files add a per-file suffix below.
-            base_tiers_sig = escalation_tiers_signature(get_settings())
-
-            # ADR-033 Phase 3: one folder-path -> fileid cache for this whole scan
-            # pass, so the lazy folder-ancestor backfill (in claim_existing_index)
-            # resolves each shared parent folder once instead of re-walking the
-            # ancestor chain per file under the same tree.
-            folder_ancestor_cache: dict[str, str | None] = {}
-
-            file_snapshot = await _local_mode_file_snapshot(
-                settings, {str(f["id"]) for f in tagged_files}
-            )
-
-            for file_info in tagged_files:
-                # Files are already filtered by MIME type in find_files_by_tag()
-                file_count += 1
-                # Normalize file ID to str — Qdrant doc_id payload is keyword-indexed
-                # and producers across doc_types must agree on a single type.
-                file_id = str(file_info["id"])
-                file_path = file_info["path"]  # Keep path for logging
-                # Which index mode this file's tag selected (hybrid default;
-                # keyword for keyword-index-tagged files). Threaded into the dedup
-                # claim and the DocumentTask so the processor embeds accordingly.
-                index_mode = file_info.get(
-                    "_index_mode", payload_keys.INDEX_MODE_HYBRID
-                )
-                nextcloud_file_ids.add(file_id)
-
-                # Use last_modified timestamp if available, otherwise use current time
-                modified_at = file_info.get("last_modified_timestamp", int(time.time()))
-                if isinstance(file_info.get("last_modified"), str):
-                    # Parse RFC 2822 date format if needed
-                    try:
-                        dt = parsedate_to_datetime(file_info["last_modified"])
-                        modified_at = int(dt.timestamp())
-                    except (ValueError, KeyError):
-                        logger.debug(
-                            "Unparseable last_modified %r",
-                            file_info.get("last_modified"),
-                        )
-
-                # Tenant-wide content dedup (Layer 1 / observed-access ACL): if
-                # this exact file content (fileid + etag) is already indexed under
-                # the current embedding model by ANY user in the tenant, skip
-                # re-parsing/re-embedding and just record that this user can read
-                # it. Eliminates the per-user reprocessing ping-pong that arises
-                # because chunk point IDs are user-agnostic (note 386945 #5).
-                etag = str(file_info.get("etag") or "")
-                # getcontentlength is already requested and parsed by the WebDAV
-                # discovery calls, so carrying it costs no extra request. The
-                # parser yields 0 when the property is absent; treat that as
-                # "unknown" so the processor falls back to the post-download
-                # guard rather than gating on a bogus zero.
-                size_bytes = file_info.get("size") or None
-                content_type = file_info.get("content_type") or None
-                # ADR-042 §3: the image model that must have produced this file's
-                # image point, or None when the file takes no part in the rule.
-                image_identity = (
-                    settings.get_image_embedding_identity()
-                    if content_type and in_image_scope(content_type, index_mode)
-                    else None
-                )
-                tiers_sig = base_tiers_sig + image_tiers_suffix(
-                    settings, file_path, index_mode
-                )
-
-                # ADR-033 Phase 2: record THIS user's mount path for the file
-                # (dedup hit or fresh index below), so search can substitute the
-                # querying user's own path for the owner-pinned Qdrant scalar.
-                # Best-effort and non-security: a failed upsert only means a
-                # reader temporarily sees the owner's path — never a wrong ACL.
-                #
-                # Unconditional by design here (accepted trade-off): this fires
-                # for every file/user/scan, not only shared docs, so the table is
-                # not sparse (see migration 009's write-volume note). Scoping it to
-                # genuine cross-user readers is a tracked ADR-033 follow-up.
-                try:
-                    await (await DocumentPathStore.shared()).upsert(
-                        user_id=user_id,
-                        doc_id=file_id,
-                        doc_type="file",
-                        file_path=file_path,
-                    )
-                except Exception as exc:  # noqa: BLE001 — display-only; next scan retries
-                    logger.debug(
-                        "Per-user path upsert failed for file %s (%s); "
-                        "next scan retries",
-                        describe_file(file_id, file_path),
-                        exc,
-                    )
-
-                if etag and await claim_existing_index(
-                    file_id,
-                    "file",
-                    etag,
-                    user_id,
-                    index_mode=index_mode,
-                    current_path=file_path,
-                    webdav=nc_client.webdav,
-                    folder_ancestor_cache=folder_ancestor_cache,
-                    image_identity=image_identity,
-                    snapshot=file_snapshot,
-                ):
-                    _potentially_deleted.pop((user_id, file_id, "file"), None)
-                    logger.debug(
-                        "Dedup: file %s already indexed in tenant; "
-                        "granted access without reprocessing",
-                        describe_file(file_id, file_path),
-                    )
-                    continue
-
-                # Tenant-wide dead-letter skip: a document that terminally failed
-                # parsing (no escalation tier) is recorded user-agnostically, so
-                # EVERY user's scan skips re-queuing it until its content (etag) or
-                # the escalation-tier set (tiers_sig, e.g. OCR enabled) changes.
-                # Unlike the per-user placeholder "failed" mark this is not
-                # defeated by a file shared across users -- whose single
-                # user-agnostic placeholder's user_id is overwritten by the last
-                # scanner, so every other user re-queued it on a loop.
-                if etag and await is_dead_lettered(
-                    file_id, "file", etag, tiers_sig, snapshot=file_snapshot
-                ):
-                    _potentially_deleted.pop((user_id, file_id, "file"), None)
-                    logger.debug(
-                        "Skipping dead-lettered file %s until content/tier change",
-                        describe_file(file_id, file_path),
-                    )
-                    continue
-
-                if initial_sync:
-                    # Send everything on first sync - write placeholder first
-                    await write_placeholder_point(
-                        doc_id=file_id,
-                        doc_type="file",
-                        user_id=user_id,
-                        modified_at=modified_at,
-                        etag=etag,
-                        file_path=file_path,
-                        image_pending=image_identity is not None,
-                    )
-                    await send_stream.send(
-                        DocumentTask(
-                            user_id=user_id,
-                            doc_id=file_id,
-                            doc_type="file",
-                            operation="index",
-                            modified_at=modified_at,
-                            file_path=file_path,
-                            etag=etag,
-                            index_mode=index_mode,
-                            size_bytes=size_bytes,
-                            content_type=content_type,
-                        )
-                    )
-                    file_queued += 1
+            # One placeholder group for the whole file pass (ADR-047 §8).
+            async with PlaceholderGroup(send_stream) as file_group:
+                # Find tagged files via the OCS Tags API. find_files_by_tag also
+                # expands tagged directories into their indexable descendants (Depth:
+                # infinity SEARCH), so a tag on a folder applies to every indexable
+                # file beneath it. Two tags feed one pipeline: ``vector_sync_tag`` →
+                # hybrid (dense + sparse), ``vector_sync_keyword_tag`` → keyword
+                # (sparse only). Each file dict is stamped with ``_index_mode`` so the
+                # per-document processor knows which to apply; hybrid wins when a file
+                # carries both (it is a superset of keyword). ``vector_sync_keyword_tag``
+                # empty (default) disables the second tag entirely.
+                settings = get_settings()
+                if is_doc_type_allowed("file", allowed):
+                    tagged_files = await _discover_tagged_files(nc_client, settings)
                 else:
-                    # Incremental sync: check if file exists and compare modified_at
-                    # If file reappeared, remove from potentially_deleted
-                    file_key = (user_id, file_id, "file")
-                    if file_key in _potentially_deleted:
-                        logger.debug(
-                            "File %s reappeared, removing from deletion grace period",
-                            describe_file(file_id, file_path),
-                        )
-                        del _potentially_deleted[file_key]
+                    # Files disabled by admin: discover nothing so no new file is
+                    # indexed. The deletion-reconcile below then sees every indexed
+                    # file as "missing" and purges it after the grace period — the
+                    # backstop for the eager purge Astrolabe runs on disable.
+                    # Asymmetry (intentional): files purge up to 1.5x scan_interval
+                    # later than text types, which get immediate one-shot backstop
+                    # deletes via _enqueue_deletes_for_disabled_types.
+                    logger.debug(
+                        "[SCAN-%s] Files disabled by admin; skipping tagged-file discovery",
+                        scan_id,
+                    )
+                    tagged_files = []
 
-                    # Query Qdrant for existing entry (placeholder or real)
-                    existing_metadata = await query_document_metadata(
-                        doc_id=file_id,
-                        doc_type="file",
-                        user_id=user_id,
-                        snapshot=file_snapshot,
+                # EXCLUDED_TAGS / ALLOWED_TAGS: see _filter_by_file_access. An
+                # ALLOWED_TAGS lookup failure raises into the handler below, which
+                # skips both indexing and the deletion reconcile for this pass.
+                tagged_files = await _filter_by_file_access(
+                    nc_client, tagged_files, scan_id
+                )
+
+                # Escalation-tier fingerprint for the dead-letter skip below, computed
+                # once per scan. Lazy import: the document_processors stack
+                # (pymupdf/_isolation, Unix-only ``resource``; #877) must not load
+                # with the scanner module (API role).
+                from nextcloud_mcp_server.document_processors.escalation import (  # noqa: PLC0415
+                    escalation_tiers_signature,
+                    image_tiers_suffix,
+                )
+                from nextcloud_mcp_server.vector.image_ingest import (  # noqa: PLC0415
+                    in_image_scope,
+                )
+
+                # Computed once; image files add a per-file suffix below.
+                base_tiers_sig = escalation_tiers_signature(get_settings())
+
+                # ADR-033 Phase 3: one folder-path -> fileid cache for this whole scan
+                # pass, so the lazy folder-ancestor backfill (in claim_existing_index)
+                # resolves each shared parent folder once instead of re-walking the
+                # ancestor chain per file under the same tree.
+                folder_ancestor_cache: dict[str, str | None] = {}
+
+                file_snapshot = await _local_mode_file_snapshot(
+                    settings, {str(f["id"]) for f in tagged_files}
+                )
+
+                for file_info in tagged_files:
+                    # Files are already filtered by MIME type in find_files_by_tag()
+                    file_count += 1
+                    # Normalize file ID to str — Qdrant doc_id payload is keyword-indexed
+                    # and producers across doc_types must agree on a single type.
+                    file_id = str(file_info["id"])
+                    file_path = file_info["path"]  # Keep path for logging
+                    # Which index mode this file's tag selected (hybrid default;
+                    # keyword for keyword-index-tagged files). Threaded into the dedup
+                    # claim and the DocumentTask so the processor embeds accordingly.
+                    index_mode = file_info.get(
+                        "_index_mode", payload_keys.INDEX_MODE_HYBRID
+                    )
+                    nextcloud_file_ids.add(file_id)
+
+                    # Use last_modified timestamp if available, otherwise use current time
+                    modified_at = file_info.get(
+                        "last_modified_timestamp", int(time.time())
+                    )
+                    if isinstance(file_info.get("last_modified"), str):
+                        # Parse RFC 2822 date format if needed
+                        try:
+                            dt = parsedate_to_datetime(file_info["last_modified"])
+                            modified_at = int(dt.timestamp())
+                        except (ValueError, KeyError):
+                            logger.debug(
+                                "Unparseable last_modified %r",
+                                file_info.get("last_modified"),
+                            )
+
+                    # Tenant-wide content dedup (Layer 1 / observed-access ACL): if
+                    # this exact file content (fileid + etag) is already indexed under
+                    # the current embedding model by ANY user in the tenant, skip
+                    # re-parsing/re-embedding and just record that this user can read
+                    # it. Eliminates the per-user reprocessing ping-pong that arises
+                    # because chunk point IDs are user-agnostic (note 386945 #5).
+                    etag = str(file_info.get("etag") or "")
+                    # getcontentlength is already requested and parsed by the WebDAV
+                    # discovery calls, so carrying it costs no extra request. The
+                    # parser yields 0 when the property is absent; treat that as
+                    # "unknown" so the processor falls back to the post-download
+                    # guard rather than gating on a bogus zero.
+                    size_bytes = file_info.get("size") or None
+                    content_type = file_info.get("content_type") or None
+                    # ADR-042 §3: the image model that must have produced this file's
+                    # image point, or None when the file takes no part in the rule.
+                    image_identity = (
+                        settings.get_image_embedding_identity()
+                        if content_type and in_image_scope(content_type, index_mode)
+                        else None
+                    )
+                    tiers_sig = base_tiers_sig + image_tiers_suffix(
+                        settings, file_path, index_mode
                     )
 
-                    # Send if never indexed or modified since last index
-                    # Compare against stored modified_at (not indexed_at!)
-                    needs_indexing = False
-                    if existing_metadata is None:
-                        # Never seen before
-                        needs_indexing = True
-                    elif existing_metadata.get("modified_at", 0) < modified_at:
-                        # File modified since last indexing
-                        needs_indexing = True
-                    elif existing_metadata.get("is_placeholder", False):
-                        # Placeholder exists - check its status / staleness.
-                        queued_at = existing_metadata.get("queued_at", 0)
-                        placeholder_age = time.time() - queued_at
-                        stale_threshold = get_settings().vector_sync_scan_interval * 5
-                        if existing_metadata.get("status") == "failed":
-                            # A permanent parse failure (e.g. an isolated-worker
-                            # OOM/timeout on a pathological PDF). Don't keep
-                            # re-queuing an unchanged file that will just fail
-                            # again -- the modified_at branch above still retries
-                            # it once the file actually changes.
-                            logger.debug(
-                                "Skipping file %s: previous parse failed permanently",
-                                describe_file(file_id, file_path),
-                            )
-                        elif placeholder_age > stale_threshold:
-                            # Only requeue if placeholder is older than 5x scan
-                            # interval (large PDFs can take minutes to process).
-                            logger.debug(
-                                "Found stale placeholder for file %s (age=%ss), requeuing",
-                                describe_file(file_id, file_path),
-                                format(placeholder_age, ".1f"),
-                            )
-                            needs_indexing = True
-                        else:
-                            logger.debug(
-                                "Skipping file %s with recent placeholder (age=%ss < %ss)",
-                                describe_file(file_id, file_path),
-                                format(placeholder_age, ".1f"),
-                                format(stale_threshold, ".1f"),
-                            )
-                    elif image_identity is not None and (
-                        existing_metadata.get(payload_keys.IMAGE_EMBEDDING_IDENTITY)
-                        != image_identity
-                    ):
-                        # ADR-042 §3: unchanged content whose image point is
-                        # missing (feature just enabled) or from another image
-                        # model. Re-queued once; the re-index stamps the identity.
-                        needs_indexing = True
-                    elif (
-                        # Default hybrid: points indexed before INDEX_MODE existed
-                        # carry no key and were dense+sparse, so they read as
-                        # hybrid and don't spuriously reindex under a hybrid scan.
-                        existing_metadata.get(
-                            payload_keys.INDEX_MODE, payload_keys.INDEX_MODE_HYBRID
-                        )
-                        != index_mode
-                    ):
-                        # Real point whose index mode changed at unchanged content
-                        # (a retag). In practice this is the keyword→hybrid upgrade:
-                        # the modified_at gate above is stable, and the dedup claim
-                        # can't reuse sparse-only points for a hybrid request, so
-                        # reprocess to add the dense vector. (The hybrid→keyword
-                        # downgrade is absorbed by the dedup no-downgrade rule and
-                        # never reaches here.)
-                        logger.info(
-                            "File %s index mode changed to %s; reindexing",
-                            describe_file(file_id, file_path),
-                            index_mode,
-                        )
-                        needs_indexing = True
-
-                    if needs_indexing:
-                        # Write placeholder before queuing
-                        await write_placeholder_point(
+                    # ADR-033 Phase 2: record THIS user's mount path for the file
+                    # (dedup hit or fresh index below), so search can substitute the
+                    # querying user's own path for the owner-pinned Qdrant scalar.
+                    # Best-effort and non-security: a failed upsert only means a
+                    # reader temporarily sees the owner's path — never a wrong ACL.
+                    #
+                    # Unconditional by design here (accepted trade-off): this fires
+                    # for every file/user/scan, not only shared docs, so the table is
+                    # not sparse (see migration 009's write-volume note). Scoping it to
+                    # genuine cross-user readers is a tracked ADR-033 follow-up.
+                    try:
+                        await (await DocumentPathStore.shared()).upsert(
+                            user_id=user_id,
                             doc_id=file_id,
                             doc_type="file",
-                            user_id=user_id,
-                            modified_at=modified_at,
-                            etag=etag,
                             file_path=file_path,
-                            image_pending=image_identity is not None,
                         )
-                        await send_stream.send(
+                    except Exception as exc:  # noqa: BLE001 — display-only; next scan retries
+                        logger.debug(
+                            "Per-user path upsert failed for file %s (%s); "
+                            "next scan retries",
+                            describe_file(file_id, file_path),
+                            exc,
+                        )
+
+                    if etag and await claim_existing_index(
+                        file_id,
+                        "file",
+                        etag,
+                        user_id,
+                        index_mode=index_mode,
+                        current_path=file_path,
+                        webdav=nc_client.webdav,
+                        folder_ancestor_cache=folder_ancestor_cache,
+                        image_identity=image_identity,
+                        snapshot=file_snapshot,
+                    ):
+                        _potentially_deleted.pop((user_id, file_id, "file"), None)
+                        logger.debug(
+                            "Dedup: file %s already indexed in tenant; "
+                            "granted access without reprocessing",
+                            describe_file(file_id, file_path),
+                        )
+                        continue
+
+                    # Tenant-wide dead-letter skip: a document that terminally failed
+                    # parsing (no escalation tier) is recorded user-agnostically, so
+                    # EVERY user's scan skips re-queuing it until its content (etag) or
+                    # the escalation-tier set (tiers_sig, e.g. OCR enabled) changes.
+                    # Unlike the per-user placeholder "failed" mark this is not
+                    # defeated by a file shared across users -- whose single
+                    # user-agnostic placeholder's user_id is overwritten by the last
+                    # scanner, so every other user re-queued it on a loop.
+                    if etag and await is_dead_lettered(
+                        file_id, "file", etag, tiers_sig, snapshot=file_snapshot
+                    ):
+                        _potentially_deleted.pop((user_id, file_id, "file"), None)
+                        logger.debug(
+                            "Skipping dead-lettered file %s until content/tier change",
+                            describe_file(file_id, file_path),
+                        )
+                        continue
+
+                    if initial_sync:
+                        # Send everything on first sync - write placeholder first
+                        await _queue_with_placeholder(
+                            file_group,
+                            Placeholder(
+                                doc_id=file_id,
+                                doc_type="file",
+                                user_id=user_id,
+                                modified_at=modified_at,
+                                etag=etag,
+                                file_path=file_path,
+                                image_pending=image_identity is not None,
+                            ),
                             DocumentTask(
                                 user_id=user_id,
                                 doc_id=file_id,
@@ -1609,111 +1641,231 @@ async def _scan_user_documents(
                                 index_mode=index_mode,
                                 size_bytes=size_bytes,
                                 content_type=content_type,
+                            ),
+                        )
+                        file_queued += 1
+                    else:
+                        # Incremental sync: check if file exists and compare modified_at
+                        # If file reappeared, remove from potentially_deleted
+                        file_key = (user_id, file_id, "file")
+                        if file_key in _potentially_deleted:
+                            logger.debug(
+                                "File %s reappeared, removing from deletion grace period",
+                                describe_file(file_id, file_path),
+                            )
+                            del _potentially_deleted[file_key]
+
+                        # Query Qdrant for existing entry (placeholder or real)
+                        existing_metadata = await query_document_metadata(
+                            doc_id=file_id,
+                            doc_type="file",
+                            user_id=user_id,
+                            snapshot=file_snapshot,
+                        )
+
+                        # Send if never indexed or modified since last index
+                        # Compare against stored modified_at (not indexed_at!)
+                        needs_indexing = False
+                        if existing_metadata is None:
+                            # Never seen before
+                            needs_indexing = True
+                        elif existing_metadata.get("modified_at", 0) < modified_at:
+                            # File modified since last indexing
+                            needs_indexing = True
+                        elif existing_metadata.get("is_placeholder", False):
+                            # Placeholder exists - check its status / staleness.
+                            queued_at = existing_metadata.get("queued_at", 0)
+                            placeholder_age = time.time() - queued_at
+                            stale_threshold = (
+                                get_settings().vector_sync_scan_interval * 5
+                            )
+                            if existing_metadata.get("status") == "failed":
+                                # A permanent parse failure (e.g. an isolated-worker
+                                # OOM/timeout on a pathological PDF). Don't keep
+                                # re-queuing an unchanged file that will just fail
+                                # again -- the modified_at branch above still retries
+                                # it once the file actually changes.
+                                logger.debug(
+                                    "Skipping file %s: previous parse failed permanently",
+                                    describe_file(file_id, file_path),
+                                )
+                            elif placeholder_age > stale_threshold:
+                                # Only requeue if placeholder is older than 5x scan
+                                # interval (large PDFs can take minutes to process).
+                                logger.debug(
+                                    "Found stale placeholder for file %s (age=%ss), requeuing",
+                                    describe_file(file_id, file_path),
+                                    format(placeholder_age, ".1f"),
+                                )
+                                needs_indexing = True
+                            else:
+                                logger.debug(
+                                    "Skipping file %s with recent placeholder (age=%ss < %ss)",
+                                    describe_file(file_id, file_path),
+                                    format(placeholder_age, ".1f"),
+                                    format(stale_threshold, ".1f"),
+                                )
+                        elif image_identity is not None and (
+                            existing_metadata.get(payload_keys.IMAGE_EMBEDDING_IDENTITY)
+                            != image_identity
+                        ):
+                            # ADR-042 §3: unchanged content whose image point is
+                            # missing (feature just enabled) or from another image
+                            # model. Re-queued once; the re-index stamps the identity.
+                            needs_indexing = True
+                        elif (
+                            # Default hybrid: points indexed before INDEX_MODE existed
+                            # carry no key and were dense+sparse, so they read as
+                            # hybrid and don't spuriously reindex under a hybrid scan.
+                            existing_metadata.get(
+                                payload_keys.INDEX_MODE, payload_keys.INDEX_MODE_HYBRID
+                            )
+                            != index_mode
+                        ):
+                            # Real point whose index mode changed at unchanged content
+                            # (a retag). In practice this is the keyword→hybrid upgrade:
+                            # the modified_at gate above is stable, and the dedup claim
+                            # can't reuse sparse-only points for a hybrid request, so
+                            # reprocess to add the dense vector. (The hybrid→keyword
+                            # downgrade is absorbed by the dedup no-downgrade rule and
+                            # never reaches here.)
+                            logger.info(
+                                "File %s index mode changed to %s; reindexing",
+                                describe_file(file_id, file_path),
+                                index_mode,
+                            )
+                            needs_indexing = True
+
+                        if needs_indexing:
+                            # Write placeholder before queuing
+                            await _queue_with_placeholder(
+                                file_group,
+                                Placeholder(
+                                    doc_id=file_id,
+                                    doc_type="file",
+                                    user_id=user_id,
+                                    modified_at=modified_at,
+                                    etag=etag,
+                                    file_path=file_path,
+                                    image_pending=image_identity is not None,
+                                ),
+                                DocumentTask(
+                                    user_id=user_id,
+                                    doc_id=file_id,
+                                    doc_type="file",
+                                    operation="index",
+                                    modified_at=modified_at,
+                                    file_path=file_path,
+                                    etag=etag,
+                                    index_mode=index_mode,
+                                    size_bytes=size_bytes,
+                                    content_type=content_type,
+                                ),
+                            )
+                            file_queued += 1
+                        elif (
+                            existing_metadata is not None
+                            and not existing_metadata.get("is_placeholder", False)
+                        ):
+                            # Reached only on the rename-with-stable-mtime path: a
+                            # fresh modified_at would have set needs_indexing, and an
+                            # etag dedup hit would have continued above -- so here the
+                            # content wasn't re-queued (modified_at stable) yet the
+                            # stored path may be stale from a rename/move (the fileid
+                            # is unchanged). Refresh path/title without re-embedding;
+                            # reconcile_document_path no-ops when the path matches.
+                            # Skip placeholders: reconcile only touches real chunks, so
+                            # a not-yet-indexed file would just incur a 0-point
+                            # set_payload (the real index writes the current path).
+                            try:
+                                # existing_metadata is user_id-scoped to this caller
+                                # (query_document_metadata filters on user_id), so this
+                                # path only ever fires for the point's own indexer —
+                                # never the thrash source. Pass the owner-gate params
+                                # (ADR-033 Phase 1) for consistency with the dedup-path
+                                # caller; a no-op today since owner_id == user_id here.
+                                await reconcile_document_path(
+                                    file_id,
+                                    "file",
+                                    existing_metadata.get("file_path"),
+                                    file_path,
+                                    caller_user_id=user_id,
+                                    owner_id=existing_metadata.get("owner_id"),
+                                )
+                            except Exception as exc:  # noqa: BLE001 — non-fatal
+                                logger.warning(
+                                    "Path reconcile failed for file %s (%s); "
+                                    "next scan retries",
+                                    describe_file(file_id, file_path),
+                                    exc,
+                                )
+
+                logger.info("[SCAN-%s] Found %s tagged files", scan_id, file_count)
+                record_vector_sync_scan(file_count)
+                # End of the discovered files: write their buffered claims and
+                # path changes before the deletion phase below.
+                await flush_active_payload_buffer()
+
+                # Check for deleted files (not initial sync). Fail-safe: an empty
+                # tag-discovery read (a flaky Nextcloud systemtag REPORT returning an
+                # empty 207) must not be mistaken for "all files gone" and delete the
+                # corpus. _plan_file_deletions gates deletions per index mode on a
+                # consecutive-empty streak; see its docstring.
+                if not initial_sync:
+                    # Which index modes did we actually attempt to discover this
+                    # cycle? Only an *attempted* mode that came back empty is
+                    # suspicious — an unattempted mode (files admin-disabled, or the
+                    # keyword tag disabled) is an intentional zero and must still
+                    # purge (the existing disable backstop).
+                    attempted_modes: set[str] = set()
+                    if is_doc_type_allowed("file", allowed):
+                        attempted_modes.add(payload_keys.INDEX_MODE_HYBRID)
+                        if settings.vector_sync_keyword_tag:
+                            attempted_modes.add(payload_keys.INDEX_MODE_KEYWORD)
+
+                    discovered_by_mode: dict[str, int] = {}
+                    for f in tagged_files:
+                        m = f.get("_index_mode", payload_keys.INDEX_MODE_HYBRID)
+                        discovered_by_mode[m] = discovered_by_mode.get(m, 0) + 1
+
+                    plan = _plan_file_deletions(
+                        user_id=user_id,
+                        indexed_by_mode=indexed_by_mode,
+                        nextcloud_file_ids=nextcloud_file_ids,
+                        discovered_by_mode=discovered_by_mode,
+                        attempted_modes=attempted_modes,
+                        grace_state=_potentially_deleted,
+                        streak_state=_empty_discovery_streak,
+                        now=current_time,
+                        grace_period=grace_period,
+                        empty_delete_threshold=(
+                            settings.vector_sync_empty_discovery_delete_threshold
+                        ),
+                    )
+
+                    for file_id in plan.to_delete:
+                        logger.info(
+                            "File ID %s missing beyond %ss grace period, sending deletion",
+                            file_id,
+                            format(grace_period, ".1f"),
+                        )
+                        await file_group.send(
+                            DocumentTask(
+                                user_id=user_id,
+                                doc_id=file_id,
+                                doc_type="file",
+                                operation="delete",
+                                modified_at=0,
                             )
                         )
                         file_queued += 1
-                    elif existing_metadata is not None and not existing_metadata.get(
-                        "is_placeholder", False
-                    ):
-                        # Reached only on the rename-with-stable-mtime path: a
-                        # fresh modified_at would have set needs_indexing, and an
-                        # etag dedup hit would have continued above -- so here the
-                        # content wasn't re-queued (modified_at stable) yet the
-                        # stored path may be stale from a rename/move (the fileid
-                        # is unchanged). Refresh path/title without re-embedding;
-                        # reconcile_document_path no-ops when the path matches.
-                        # Skip placeholders: reconcile only touches real chunks, so
-                        # a not-yet-indexed file would just incur a 0-point
-                        # set_payload (the real index writes the current path).
-                        try:
-                            # existing_metadata is user_id-scoped to this caller
-                            # (query_document_metadata filters on user_id), so this
-                            # path only ever fires for the point's own indexer —
-                            # never the thrash source. Pass the owner-gate params
-                            # (ADR-033 Phase 1) for consistency with the dedup-path
-                            # caller; a no-op today since owner_id == user_id here.
-                            await reconcile_document_path(
-                                file_id,
-                                "file",
-                                existing_metadata.get("file_path"),
-                                file_path,
-                                caller_user_id=user_id,
-                                owner_id=existing_metadata.get("owner_id"),
-                            )
-                        except Exception as exc:  # noqa: BLE001 — non-fatal
-                            logger.warning(
-                                "Path reconcile failed for file %s (%s); "
-                                "next scan retries",
-                                describe_file(file_id, file_path),
-                                exc,
-                            )
 
-            logger.info("[SCAN-%s] Found %s tagged files", scan_id, file_count)
-            record_vector_sync_scan(file_count)
-            # End of the discovered files: write their buffered claims and
-            # path changes before the deletion phase below.
-            await flush_active_payload_buffer()
-
-            # Check for deleted files (not initial sync). Fail-safe: an empty
-            # tag-discovery read (a flaky Nextcloud systemtag REPORT returning an
-            # empty 207) must not be mistaken for "all files gone" and delete the
-            # corpus. _plan_file_deletions gates deletions per index mode on a
-            # consecutive-empty streak; see its docstring.
-            if not initial_sync:
-                # Which index modes did we actually attempt to discover this
-                # cycle? Only an *attempted* mode that came back empty is
-                # suspicious — an unattempted mode (files admin-disabled, or the
-                # keyword tag disabled) is an intentional zero and must still
-                # purge (the existing disable backstop).
-                attempted_modes: set[str] = set()
-                if is_doc_type_allowed("file", allowed):
-                    attempted_modes.add(payload_keys.INDEX_MODE_HYBRID)
-                    if settings.vector_sync_keyword_tag:
-                        attempted_modes.add(payload_keys.INDEX_MODE_KEYWORD)
-
-                discovered_by_mode: dict[str, int] = {}
-                for f in tagged_files:
-                    m = f.get("_index_mode", payload_keys.INDEX_MODE_HYBRID)
-                    discovered_by_mode[m] = discovered_by_mode.get(m, 0) + 1
-
-                plan = _plan_file_deletions(
-                    user_id=user_id,
-                    indexed_by_mode=indexed_by_mode,
-                    nextcloud_file_ids=nextcloud_file_ids,
-                    discovered_by_mode=discovered_by_mode,
-                    attempted_modes=attempted_modes,
-                    grace_state=_potentially_deleted,
-                    streak_state=_empty_discovery_streak,
-                    now=current_time,
-                    grace_period=grace_period,
-                    empty_delete_threshold=(
-                        settings.vector_sync_empty_discovery_delete_threshold
-                    ),
-                )
-
-                for file_id in plan.to_delete:
-                    logger.info(
-                        "File ID %s missing beyond %ss grace period, sending deletion",
-                        file_id,
-                        format(grace_period, ".1f"),
+                    _record_suppressed_deletions(
+                        scan_id,
+                        plan,
+                        indexed_by_mode,
+                        settings.vector_sync_empty_discovery_delete_threshold,
                     )
-                    await send_stream.send(
-                        DocumentTask(
-                            user_id=user_id,
-                            doc_id=file_id,
-                            doc_type="file",
-                            operation="delete",
-                            modified_at=0,
-                        )
-                    )
-                    file_queued += 1
-
-                _record_suppressed_deletions(
-                    scan_id,
-                    plan,
-                    indexed_by_mode,
-                    settings.vector_sync_empty_discovery_delete_threshold,
-                )
 
         except Exception as e:
             logger.warning("Failed to scan tagged files: %s", e)
@@ -1883,6 +2035,7 @@ async def _shared_text_needs_indexing(
     return outcome == VERSION_NEEDS_INDEX
 
 
+@_grouped_placeholders
 async def scan_notes(
     user_id: str,
     send_stream: TaskProducer,
@@ -1927,21 +2080,22 @@ async def scan_notes(
             continue
 
         # Write placeholder before queuing
-        await write_placeholder_point(
-            doc_id=doc_id,
-            doc_type="note",
-            user_id=user_id,
-            modified_at=modified_at,
-            etag=note.get("etag", ""),
-        )
-        await send_stream.send(
+        await _queue_with_placeholder(
+            send_stream,
+            Placeholder(
+                doc_id=doc_id,
+                doc_type="note",
+                user_id=user_id,
+                modified_at=modified_at,
+                etag=note.get("etag", ""),
+            ),
             DocumentTask(
                 user_id=user_id,
                 doc_id=doc_id,
                 doc_type="note",
                 operation="index",
                 modified_at=modified_at,
-            )
+            ),
         )
         queued += 1
 
@@ -2001,6 +2155,7 @@ async def scan_notes(
     return queued
 
 
+@_grouped_placeholders
 async def scan_news_items(
     user_id: str,
     send_stream: TaskProducer,
@@ -2061,20 +2216,21 @@ async def scan_news_items(
 
         if initial_sync:
             # Send everything on first sync - write placeholder first
-            await write_placeholder_point(
-                doc_id=doc_id,
-                doc_type="news_item",
-                user_id=user_id,
-                modified_at=modified_at,
-            )
-            await send_stream.send(
+            await _queue_with_placeholder(
+                send_stream,
+                Placeholder(
+                    doc_id=doc_id,
+                    doc_type="news_item",
+                    user_id=user_id,
+                    modified_at=modified_at,
+                ),
                 DocumentTask(
                     user_id=user_id,
                     doc_id=doc_id,
                     doc_type="news_item",
                     operation="index",
                     modified_at=modified_at,
-                )
+                ),
             )
             queued += 1
         else:
@@ -2110,20 +2266,21 @@ async def scan_news_items(
                     needs_indexing = True
 
             if needs_indexing:
-                await write_placeholder_point(
-                    doc_id=doc_id,
-                    doc_type="news_item",
-                    user_id=user_id,
-                    modified_at=modified_at,
-                )
-                await send_stream.send(
+                await _queue_with_placeholder(
+                    send_stream,
+                    Placeholder(
+                        doc_id=doc_id,
+                        doc_type="news_item",
+                        user_id=user_id,
+                        modified_at=modified_at,
+                    ),
                     DocumentTask(
                         user_id=user_id,
                         doc_id=doc_id,
                         doc_type="news_item",
                         operation="index",
                         modified_at=modified_at,
-                    )
+                    ),
                 )
                 queued += 1
 
@@ -2176,6 +2333,7 @@ async def scan_news_items(
     return queued
 
 
+@_grouped_placeholders
 async def scan_collective_pages(
     user_id: str,
     send_stream: TaskProducer,
@@ -2320,13 +2478,14 @@ async def scan_collective_pages(
             ):
                 continue
 
-            await write_placeholder_point(
-                doc_id=doc_id,
-                doc_type="collective_page",
-                user_id=user_id,
-                modified_at=modified_at,
-            )
-            await send_stream.send(
+            await _queue_with_placeholder(
+                send_stream,
+                Placeholder(
+                    doc_id=doc_id,
+                    doc_type="collective_page",
+                    user_id=user_id,
+                    modified_at=modified_at,
+                ),
                 DocumentTask(
                     user_id=user_id,
                     doc_id=doc_id,
@@ -2334,7 +2493,7 @@ async def scan_collective_pages(
                     operation="index",
                     modified_at=modified_at,
                     metadata={COLLECTIVE_ID_KEY: collective_id},
-                )
+                ),
             )
             queued += 1
 
@@ -2422,6 +2581,7 @@ def _mark_mail_cap_logged(key: tuple[str, int]) -> bool:
     return True
 
 
+@_grouped_placeholders
 async def scan_mail_messages(
     user_id: str,
     send_stream: TaskProducer,
@@ -2569,13 +2729,14 @@ async def scan_mail_messages(
                 }
 
                 if initial_sync:
-                    await write_placeholder_point(
-                        doc_id=doc_id,
-                        doc_type="mail_message",
-                        user_id=user_id,
-                        modified_at=modified_at,
-                    )
-                    await send_stream.send(
+                    await _queue_with_placeholder(
+                        send_stream,
+                        Placeholder(
+                            doc_id=doc_id,
+                            doc_type="mail_message",
+                            user_id=user_id,
+                            modified_at=modified_at,
+                        ),
                         DocumentTask(
                             user_id=user_id,
                             doc_id=doc_id,
@@ -2583,7 +2744,7 @@ async def scan_mail_messages(
                             operation="index",
                             modified_at=modified_at,
                             metadata=task_metadata,
-                        )
+                        ),
                     )
                     queued += 1
                 else:
@@ -2647,13 +2808,14 @@ async def scan_mail_messages(
                         needs_indexing = True
 
                     if needs_indexing:
-                        await write_placeholder_point(
-                            doc_id=doc_id,
-                            doc_type="mail_message",
-                            user_id=user_id,
-                            modified_at=modified_at,
-                        )
-                        await send_stream.send(
+                        await _queue_with_placeholder(
+                            send_stream,
+                            Placeholder(
+                                doc_id=doc_id,
+                                doc_type="mail_message",
+                                user_id=user_id,
+                                modified_at=modified_at,
+                            ),
                             DocumentTask(
                                 user_id=user_id,
                                 doc_id=doc_id,
@@ -2661,7 +2823,7 @@ async def scan_mail_messages(
                                 operation="index",
                                 modified_at=modified_at,
                                 metadata=task_metadata,
-                            )
+                            ),
                         )
                         queued += 1
 
@@ -2740,6 +2902,7 @@ async def scan_mail_messages(
     return queued
 
 
+@_grouped_placeholders
 async def scan_deck_cards(
     user_id: str,
     send_stream: TaskProducer,
@@ -2844,13 +3007,14 @@ async def scan_deck_cards(
                 ):
                     continue
 
-                await write_placeholder_point(
-                    doc_id=doc_id,
-                    doc_type="deck_card",
-                    user_id=user_id,
-                    modified_at=modified_at,
-                )
-                await send_stream.send(
+                await _queue_with_placeholder(
+                    send_stream,
+                    Placeholder(
+                        doc_id=doc_id,
+                        doc_type="deck_card",
+                        user_id=user_id,
+                        modified_at=modified_at,
+                    ),
                     DocumentTask(
                         user_id=user_id,
                         doc_id=doc_id,
@@ -2858,7 +3022,7 @@ async def scan_deck_cards(
                         operation="index",
                         modified_at=modified_at,
                         metadata={"board_id": board.id, "stack_id": stack.id},
-                    )
+                    ),
                 )
                 queued += 1
 
