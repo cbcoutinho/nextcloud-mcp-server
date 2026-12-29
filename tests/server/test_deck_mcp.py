@@ -1015,3 +1015,55 @@ async def test_deck_board_shared_with_deleted_user_mcp(
             assert board.id in [b["id"] for b in boards]
     finally:
         await nc_client.deck.delete_board(board.id)
+
+
+async def test_deck_get_cards_by_due_date_lists_open_overdue_cards_mcp(
+    nc_mcp_client: ClientSession, nc_client: NextcloudClient
+):
+    """The default call (due before now) returns the open overdue cards of
+    every board in one call, with board and column titles; cards due later
+    and done overdue cards are left out (Deck card #2749)."""
+    suffix = uuid.uuid4().hex[:8]
+    # Due long ago, so these cards sort ahead of any other test's overdue
+    # cards and fit within the default limit.
+    overdue = ["2001-02-03T10:00:00Z", "2001-02-04T10:00:00Z"]
+    boards = []
+    expected: dict[int, tuple[str, str]] = {}
+    try:
+        for index, due in enumerate(overdue):
+            board = await nc_client.deck.create_board(
+                f"Due Test Board {index} {suffix}", "00AA00"
+            )
+            boards.append(board)
+            stack = await nc_client.deck.create_stack(board.id, f"Column {index}", 1)
+            late = await nc_client.deck.create_card(
+                board.id, stack.id, f"Overdue {index} {suffix}", duedate=due
+            )
+            expected[late.id] = (board.title, stack.title)
+            await nc_client.deck.create_card(
+                board.id, stack.id, f"Later {index}", duedate="2099-01-01T10:00:00Z"
+            )
+            if index == 0:
+                done = await nc_client.deck.create_card(
+                    board.id, stack.id, f"Done {suffix}", duedate=due
+                )
+                await nc_client.deck.update_card(
+                    board.id, stack.id, done.id, done="2001-02-05T10:00:00Z"
+                )
+
+        result = await nc_mcp_client.call_tool("deck_get_cards_by_due_date", {})
+        assert result.is_error is False, f"due-date call failed: {result.content}"
+        payload = json.loads(result.content[0].text)
+
+        board_ids = {b.id for b in boards}
+        ours = [c for c in payload["cards"] if c["boardId"] in board_ids]
+        assert {c["id"] for c in ours} == set(expected)
+        for card in ours:
+            assert (card["boardTitle"], card["stackTitle"]) == expected[card["id"]]
+            assert card["overdue"] is True
+        # Earliest due first: board 0's card is due a day before board 1's.
+        assert [c["boardId"] for c in ours] == [b.id for b in boards]
+        assert payload["omitted"] == payload["total"] - payload["returned"]
+    finally:
+        for board in boards:
+            await nc_client.deck.delete_board(board.id)

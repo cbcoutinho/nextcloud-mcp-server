@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from typing import List
 
 from nextcloud_client.models.deck import (
@@ -12,7 +13,7 @@ from nextcloud_client.models.deck import (
     DeckLabel,
     DeckStack,
 )
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_serializer
 
 from .base import BaseResponse, StatusResponse
 
@@ -253,3 +254,57 @@ class AttachmentOperationResponse(StatusResponse):
 
     card_id: int = Field(description="ID of the card the attachment belongs to")
     attachment_id: int = Field(description="ID of the affected attachment")
+
+
+def _iso_utc(value: datetime) -> str:
+    """ISO 8601 in UTC with a ``Z`` suffix; a naive value is taken as UTC."""
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+class DueCardRow(BaseModel):
+    """One open card with a due date, as listed by deck_get_cards_by_due_date.
+
+    The text fields are capped (title at 100 characters, board and column
+    titles at 40, each plus "…") so a single row always fits the tool's size
+    budget.
+    """
+
+    id: int = Field(description="Card ID")
+    title: str = Field(description="Card title (cut to 100 characters)")
+    boardId: int = Field(description="ID of the board holding the card")
+    boardTitle: str = Field(description="Board title (cut to 40 characters)")
+    stackId: int = Field(description="ID of the stack (column) holding the card")
+    stackTitle: str = Field(description="Stack (column) title (cut to 40 characters)")
+    duedate: datetime = Field(description="Due date, ISO 8601 in UTC")
+    overdue: bool = Field(description="Whether the due time has already passed")
+    url: str | None = Field(default=None, description=CARD_URL_DESCRIPTION)
+
+    @field_serializer("duedate")
+    def _serialize_duedate(self, value: datetime) -> str:
+        return _iso_utc(value)
+
+
+class CardsByDueDateResponse(BaseResponse):
+    """Open cards with a due date in ``[due_after, due_before)``, all boards."""
+
+    cards: list[DueCardRow] = Field(
+        default_factory=list, description="Matching cards, earliest due first"
+    )
+    total: int = Field(description="Number of matching cards across all boards")
+    returned: int = Field(description="Number of cards in ``cards``")
+    omitted: int = Field(description="Matching cards left out (total - returned)")
+    due_before: str = Field(description="Upper bound used (exclusive), ISO 8601")
+    due_after: str | None = Field(
+        default=None, description="Lower bound used (inclusive), ISO 8601"
+    )
+    failed_board_ids: list[int] = Field(
+        default_factory=list,
+        description="Boards that could not be read; their cards are not counted",
+    )
+    note: str | None = Field(
+        default=None,
+        description="Present only when cards were left out: how to narrow the query",
+        exclude_if=lambda v: v is None,
+    )

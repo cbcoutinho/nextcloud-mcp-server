@@ -44,7 +44,11 @@ from nextcloud_mcp_server.models.collectives import (
     PageInfo,
     UpdatePageContentResponse,
 )
-from nextcloud_mcp_server.models.deck import CardOperationResponse, CreateCardResponse
+from nextcloud_mcp_server.models.deck import (
+    CardOperationResponse,
+    CreateCardResponse,
+    DueCardRow,
+)
 from nextcloud_mcp_server.models.notes import (
     AppendContentResponse,
     CreateNoteResponse,
@@ -248,6 +252,7 @@ _URL_BUILDERS: dict[type[BaseModel], Callable[[_Bases, Any], str | None]] = {
     DeckAttachment: _attachment_url,
     DeckCardSummary: _card_url,
     CreateCardResponse: _card_url,
+    DueCardRow: _card_url,
     CardOperationResponse: _card_operation_url,
     Collective: _collective_url,
     CreateCollectiveResponse: _collective_url,
