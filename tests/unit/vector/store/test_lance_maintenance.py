@@ -1081,8 +1081,11 @@ def test_build_failure_logs_one_error_line(tmp_path, monkeypatch, db, caplog):
     monkeypatch.setattr(LanceVectorStore, "build_vector_index", boom)
     with pytest.raises(m.BuildPhaseError):
         m.maintain(settings, db, build_indexes=True)
-    errors = [r.getMessage() for r in caplog.records if r.levelname == "ERROR"]
+    records = [r for r in caplog.records if r.levelname == "ERROR"]
+    errors = [r.getMessage() for r in records]
     assert len(errors) == 1
+    # The traceback rides on the record; the message stays one line.
+    assert records[0].exc_info is not None
     assert "kind=vector" in errors[0]
     assert "RuntimeError: no memory left" in errors[0]
     assert "second line" not in errors[0]
@@ -1183,8 +1186,9 @@ def test_failed_build_check_keeps_the_recorded_success(tmp_path, monkeypatch, db
         raise OSError("stats unreadable")
 
     monkeypatch.setattr(m, "vector_build_reason", broken)
-    with pytest.raises(m.BuildPhaseError, match="maintenance succeeded"):
+    with pytest.raises(m.BuildPhaseError, match="maintenance succeeded") as raised:
         m.maintain(settings, db, build_indexes=True)
+    assert "the check before the index build failed" in str(raised.value)
     key = m.table_key(m.location_of(settings))
     assert db.last_success(key) is not None
     assert db.take_claim(key, "next")

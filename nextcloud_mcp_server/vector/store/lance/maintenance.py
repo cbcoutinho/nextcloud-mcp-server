@@ -391,6 +391,7 @@ def build_phase(
                     type(exc).__name__,
                     _first_line(exc),
                     timer() - started,
+                    exc_info=True,
                 )
             else:
                 logger.info(
@@ -413,6 +414,7 @@ def build_phase(
                 type(exc).__name__,
                 _first_line(exc),
                 timer() - started,
+                exc_info=True,
             )
         else:
             logger.info(
@@ -518,18 +520,21 @@ def maintain(
             failed: list[str] = []
             if build_indexes:
                 try:
-                    failed = build_phase(store, max_rows)
+                    failed = [
+                        f"{kind} index build" for kind in build_phase(store, max_rows)
+                    ]
                 except Exception as exc:  # noqa: BLE001 -- maintenance is recorded
                     logger.error(
                         "Lance index build failed: kind=check %s: %s",
                         type(exc).__name__,
                         _first_line(exc),
+                        exc_info=True,
                     )
-                    failed = ["vector or text"]
+                    failed = ["check before the index build"]
         if failed:
             raise BuildPhaseError(
                 f"Lance maintenance succeeded, but the {' and '.join(failed)} "
-                "index build failed; repeat it with `nextcloud-mcp-server "
+                "failed; repeat it with `nextcloud-mcp-server "
                 "vector-store build-index`"
             )
         return Outcome.DONE
