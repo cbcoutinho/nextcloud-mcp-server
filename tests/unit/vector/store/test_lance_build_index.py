@@ -390,10 +390,14 @@ async def test_build_beside_a_searching_and_writing_store(tmp_path, monkeypatch)
     next_id = 100
     search_errors: list[BaseException] = []
     while thread.is_alive():
+        # Read the flag before the upsert: only an upsert that began after the
+        # build read its start version may release it, so that write commits
+        # after ``start_version``.
+        build_had_started = started.is_set()
         await server.upsert_chunks([_chunk(next_id)])
         written.append(next_id)
         next_id += 1
-        if started.is_set():
+        if build_had_started:
             wrote.set()
         try:
             await server.search_dense(_vector(next_id), SearchRequest(limit=3))
