@@ -7,7 +7,8 @@ The steps, in this order:
    manifest was not copied yet; a failure stops the run before any removal);
 1. ``compact_files(materialize_deletions_threshold=0)``, so a fragment with a
    single deleted row is rewritten and the deleted text leaves the data files;
-2. ``optimize_indices()`` without retraining, so new rows join the indexes;
+2. ``optimize_indices()`` without retraining, so new rows join the indexes,
+   and each index's segments become one;
 3. on a ``postgres`` table, removal of the version rows older than
    ``LANCE_VERSION_RETENTION`` (never the latest), and of rows left over
    below the oldest version storage still lists;
@@ -67,6 +68,12 @@ FAILED_RUN_WAIT_SECONDS = 60 * 60
 STEP_ATTEMPTS = 3
 CLEANUP_CALLS = 3
 BACKOFF_SECONDS = 1.0
+# More than any index has: an index update merges all segments into one. By
+# default Lance mostly adds a vector index segment per update, and never compacts
+# fragments of different segments together.
+# shortcut: rewrites the whole vector index per update, bound it with
+# max_rows_to_consolidate when that takes minutes (tables of many million rows).
+MERGE_ALL_SEGMENTS = 1_000_000
 
 CLAIMS = "lance_maintenance_claims"
 RUNS = "lance_maintenance_runs"
@@ -296,7 +303,11 @@ def run_steps(
     )
     if store._ds().describe_indices():
         _repeat_on_conflict(
-            "index update", lambda: store._ds().optimize.optimize_indices(), sleep
+            "index update",
+            lambda: store._ds().optimize.optimize_indices(
+                num_indices_to_merge=MERGE_ALL_SEGMENTS
+            ),
+            sleep,
         )
     # One cut-off for steps 3 and 4, taken once: no step removes a version
     # newer than it, so a version never loses its files while its row stays.
@@ -793,7 +804,8 @@ def upkeep_steps(
         _repeat_on_conflict(
             "upkeep index update",
             lambda: store._ds().optimize.optimize_indices(
-                max_rows_per_task=UPKEEP_INDEX_ROWS_PER_TASK
+                num_indices_to_merge=MERGE_ALL_SEGMENTS,
+                max_rows_per_task=UPKEEP_INDEX_ROWS_PER_TASK,
             ),
             sleep,
         )
