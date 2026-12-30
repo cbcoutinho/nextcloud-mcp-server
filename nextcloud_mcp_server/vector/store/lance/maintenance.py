@@ -705,7 +705,7 @@ def upkeep(
             )
             result = UpkeepResult.CONFLICT
         else:
-            logger.error("Lance upkeep failed", exc_info=True)
+            logger.exception("Lance upkeep failed")
             result = UpkeepResult.FAILED
     finally:
         try:

@@ -35,6 +35,8 @@ WORDS = (
     "summary review draft plan quarter figure table chapter appendix note"
 ).split()
 BUFFER_BYTES = 256 * 1024 * 1024
+# The child reads the table path from the environment, not from its argv.
+TABLE_ENV = "UPKEEP_MEASURE_TABLE"
 
 
 def _store(path: str):
@@ -108,10 +110,14 @@ def child(path: str) -> None:
 
 
 def measure(path: str) -> dict:
-    env = {**os.environ, "LANCE_DEFAULT_IO_BUFFER_SIZE": str(BUFFER_BYTES)}
+    env = {
+        **os.environ,
+        "LANCE_DEFAULT_IO_BUFFER_SIZE": str(BUFFER_BYTES),
+        TABLE_ENV: path,
+    }
     started = time.monotonic()
-    out = subprocess.run(
-        [sys.executable, os.path.abspath(__file__), "--child", path],
+    out = subprocess.run(  # noqa: S603 -- fixed argv; the path goes by env
+        [sys.executable, os.path.abspath(__file__), "--child"],
         env=env,
         check=True,
         capture_output=True,
@@ -128,10 +134,10 @@ def main(argv: list[str] | None = None) -> dict | None:
     parser.add_argument("--rows", type=int, default=200_000)
     parser.add_argument("--fragment-rows", type=int, default=1_000)
     parser.add_argument("--dir", default=None, help="where to build the table")
-    parser.add_argument("--child", default=None, help=argparse.SUPPRESS)
+    parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.child:
-        child(args.child)
+        child(os.environ[TABLE_ENV])
         return None
     import lance
 
