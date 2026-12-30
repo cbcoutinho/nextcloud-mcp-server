@@ -32,10 +32,6 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from nextcloud_mcp_server.config import get_settings
-from nextcloud_mcp_server.vector.dead_letter import (
-    RedriveError,
-    clear_failed_documents,
-)
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +97,14 @@ async def clear_failed_documents_route(request: Request) -> Response:
     parsed = parse_body(raw)
     if isinstance(parsed, str):
         return _bad_request(parsed)
+
+    # Imported here, not at module load: dead_letter pulls in the semantic
+    # stack (fastembed), which a core-only install lacks. The route is mounted
+    # only with vector sync on, which already needs that stack.
+    from nextcloud_mcp_server.vector.dead_letter import (  # noqa: PLC0415
+        RedriveError,
+        clear_failed_documents,
+    )
 
     # One summary line per call: flag, reasons and counts, never ids or paths.
     try:

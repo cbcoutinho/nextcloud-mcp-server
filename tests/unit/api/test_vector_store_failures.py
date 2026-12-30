@@ -8,6 +8,7 @@ from starlette.applications import Starlette
 
 from nextcloud_mcp_server.api import vector_store_failures as failures_mod
 from nextcloud_mcp_server.config import _reload_config, get_settings
+from nextcloud_mcp_server.vector import dead_letter as dead_letter_mod
 from nextcloud_mcp_server.vector.dead_letter import RedriveError
 
 pytestmark = pytest.mark.unit
@@ -46,7 +47,8 @@ def configure(monkeypatch):
 @pytest.fixture
 def clear(mocker):
     return mocker.patch.object(
-        failures_mod,
+        # The route imports it on each call, so patch it at its source.
+        dead_letter_mod,
         "clear_failed_documents",
         return_value={
             "dry_run": True,
@@ -147,7 +149,8 @@ async def test_store_error_is_503_with_partial_counts(configure, mocker):
     """AC-7 (route)."""
     configure()
     mocker.patch.object(
-        failures_mod,
+        # The route imports it on each call, so patch it at its source.
+        dead_letter_mod,
         "clear_failed_documents",
         side_effect=RedriveError(
             "interrupted",
