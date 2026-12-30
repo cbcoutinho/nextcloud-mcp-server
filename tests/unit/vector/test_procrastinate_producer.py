@@ -10,6 +10,7 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 from procrastinate import App, JobContext, testing
+from procrastinate.periodic import PeriodicDeferrer
 
 import nextcloud_mcp_server.vector.queue.procrastinate as pq
 from nextcloud_mcp_server.vector import payload_keys
@@ -466,6 +467,27 @@ class TestGetIngestJobCounts:
         assert set(by_queue) == {"ingest-fast", "ingest-ocr"}
         assert by_queue["ingest-fast"]["todo"] == 3
         assert by_queue["ingest-ocr"]["failed"] == 2
+
+
+async def test_scheduled_reclaim_runs_before_older_document_jobs(app):
+    """A long backlog must not starve the reclaim (Deck #2869)."""
+    async with app.open_async():
+        await pq.ProcrastinateTaskProducer(app).send(_task())
+        (reclaim,) = app.periodic_registry.periodic_tasks.values()
+        await PeriodicDeferrer(registry=app.periodic_registry).defer_jobs(
+            [(reclaim, 300)]
+        )
+        worker_id = await app.job_manager.register_worker()
+        queues = [pq.INGEST_QUEUE_FAST, pq.INGEST_QUEUE_MAINTENANCE]
+        fetched = [
+            await app.job_manager.fetch_job(queues=queues, worker_id=worker_id)
+            for _ in range(2)
+        ]
+
+    assert [job.queue for job in fetched] == [
+        pq.INGEST_QUEUE_MAINTENANCE,
+        pq.INGEST_QUEUE_FAST,
+    ]
 
 
 def test_build_app_for_url_disables_psycopg_prepared_statements():
