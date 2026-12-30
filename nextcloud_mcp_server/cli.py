@@ -2,6 +2,7 @@ import contextlib
 import ipaddress
 import logging
 import logging.config
+import sys
 from importlib.metadata import version
 from typing import TYPE_CHECKING
 
@@ -38,6 +39,11 @@ from nextcloud_mcp_server.observability import (
 from nextcloud_mcp_server.server import AVAILABLE_APPS
 
 from .app import get_app
+
+if sys.platform == "win32":  # pragma: no cover - win32-only path
+    resource = None
+else:
+    import resource
 
 # Scopes the AS proxy requests from Nextcloud on top of what the MCP client
 # asks for, when NEXTCLOUD_OIDC_SCOPES is unset. Nextcloud grants the
@@ -319,6 +325,7 @@ def run(
     logging.config.dictConfig(uvicorn_log_config)
 
     _log_forwarded_allow_ips(settings.forwarded_allow_ips)
+    _raise_open_files_limit()
 
     uvicorn.run(
         app=app,
@@ -562,6 +569,35 @@ async def _run_worker(
     )
 
 
+_OPEN_FILES_TARGET = 65536
+
+
+def _raise_open_files_limit() -> None:
+    """Raise this process's soft limit for open files, up to the hard limit.
+
+    Containers commonly start with a soft limit of 1024. Lance opens a
+    connection per small file it reads from object storage, hundreds at once,
+    and past the limit anything can fail: a token file, a PDF, a database
+    connection. Never lowers a limit; a platform that refuses only warns.
+    """
+    if resource is None:
+        return
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    unlimited = resource.RLIM_INFINITY  # -1 on Linux, so never compare by size
+    target = _OPEN_FILES_TARGET if hard == unlimited else min(_OPEN_FILES_TARGET, hard)
+    if soft == unlimited or soft >= target:
+        logger.info("Open files limit: %s (hard limit %s)", soft, hard)
+        return
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (target, hard))
+    except (ValueError, OSError) as exc:
+        logger.warning("Open files limit stays at %s: %s", soft, exc)
+        return
+    logger.info(
+        "Open files limit raised from %s to %s (hard limit %s)", soft, target, hard
+    )
+
+
 def _sweep_spools_at_startup(settings) -> int:
     """Clear ingest spool files left behind by a previous worker; returns count.
 
@@ -667,6 +703,7 @@ def worker(concurrency: int | None, tier: str | None):
     # uvicorn, so it skips app.py's bootstrap (the WHY lives in the helper's
     # docstring). Done after the queue check so a misconfig fails fast.
     _init_worker_observability(settings)
+    _raise_open_files_limit()
 
     _sweep_spools_at_startup(settings)
 
@@ -984,6 +1021,7 @@ def build_index(only: str | None):
         log_level=settings.log_level,
         include_trace_context=settings.log_include_trace_context,
     )
+    _raise_open_files_limit()
     lance_build.default_io_buffer()  # before the first Lance read
     try:
         store = lance_build.open_table(settings)
@@ -1039,6 +1077,7 @@ def maintain():
         log_level=settings.log_level,
         include_trace_context=settings.log_include_trace_context,
     )
+    _raise_open_files_limit()
     lance_build.default_io_buffer()  # before the first Lance read
     try:
         db = lance_maintenance.MaintenanceDB(get_database_url())
