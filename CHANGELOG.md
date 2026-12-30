@@ -5,6 +5,16 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.303.0 (2026-12-30)
+
+### Feat
+
+- **observability**: route Lance's log lines through Python logging
+
+### Fix
+
+- **lance**: finish a recorded manifest copy on the commit store's read path
+
 ## v0.302.1 (2026-12-30)
 
 ### Fix
