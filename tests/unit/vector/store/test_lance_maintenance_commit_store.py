@@ -150,3 +150,24 @@ def test_version_rows_keep_the_latest(vdb, folder):
     rows = _versions(vdb, store.table_id)
     assert removed > 0
     assert [v for v, _p in rows] == [store._ds().latest_version]
+
+
+@pytest.mark.postgres
+def test_migration_upgrades_and_downgrades_on_postgres():
+    import sqlalchemy as sa
+
+    from nextcloud_mcp_server.migrations import downgrade_database, upgrade_database
+    from tests.fixtures.storage_backend import _postgres_reachable, _postgres_url
+
+    url = _postgres_url()
+    if url is None or not _postgres_reachable(url):
+        pytest.skip("postgres-test service not reachable (TEST_DATABASE_URL)")
+    upgrade_database(url, "head")
+    engine = sa.create_engine(m.sync_url(url), poolclass=sa.pool.NullPool)
+    try:
+        assert {m.CLAIMS, m.RUNS} <= set(sa.inspect(engine).get_table_names())
+        downgrade_database(url, "017")
+        assert not {m.CLAIMS, m.RUNS} & set(sa.inspect(engine).get_table_names())
+    finally:
+        upgrade_database(url, "head")
+        engine.dispose()

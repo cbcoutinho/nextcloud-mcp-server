@@ -731,3 +731,34 @@ def test_overlapping_runs_after_an_early_expiry_are_harmless(tmp_path, db):
         assert r is m.Outcome.DONE or str(r)
     assert lance.dataset(store.uri).count_rows() == rows
     _every_version_opens(store.uri)
+
+
+def test_searches_return_the_same_after_maintenance(tmp_path):
+    from nextcloud_mcp_server.vector.store import SearchRequest
+    from nextcloud_mcp_server.vector.store.lance.store import _SCALAR_INDEXES
+
+    store = _table(tmp_path, 64)
+    store._ensure_indexes(lance.dataset(store.uri))
+    asyncio.run(store.upsert_chunks([_chunk(i) for i in range(100, 110)]))
+    field = _SCALAR_INDEXES[0][0]
+
+    async def searches():
+        dense = await store.search_dense(_vector(105), SearchRequest(limit=5))
+        keyword = await store.search_keyword(
+            SparseVector((105,), (1.0,)), SearchRequest(limit=5)
+        )
+        exact = await store.count()
+        return (
+            [h.id for h in dense.hits],
+            [h.id for h in keyword.hits],
+            exact,
+        )
+
+    before = anyio.run(searches)
+    assert before[0][0] == 105
+    m.run_steps(store, m.timedelta(days=1), sleep=lambda _s: None)
+    assert anyio.run(searches) == before
+    ds = lance.dataset(store.uri)
+    for idx in ds.describe_indices():
+        if idx.field_names[0] == field:
+            assert ds.stats.index_stats(idx.name)["num_unindexed_rows"] == 0
