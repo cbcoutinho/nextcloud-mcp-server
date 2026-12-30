@@ -915,7 +915,10 @@ class LanceVectorStore:
                 # No live registry row (or another one) for this folder.
                 self.table_id = None
                 self._check_table_id(ds)
-        if self.commit_mode == "auto" and recorded is not None:
+        if self.commit_mode == "auto" and recorded in (
+            COMMIT_METHOD_CONDITIONAL,
+            COMMIT_METHOD_POSTGRES,
+        ):
             self.method = recorded
         return ds
 
