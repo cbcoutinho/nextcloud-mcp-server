@@ -116,7 +116,7 @@ you.
 
 ## Version Management
 
-This project uses [commitizen](https://commitizen-tools.github.io/commitizen/) for version management following PEP 440 (`major_version_zero = true`, 0.x.x for pre-1.0).
+This project uses [release-please](https://github.com/googleapis/release-please) for version management. Versions stay at 0.x.x until 1.0: a breaking change bumps the minor version.
 
 > **Note:** The Helm chart has been moved to [cbcoutinho/helm-charts](https://github.com/cbcoutinho/helm-charts). The Astrolabe Nextcloud app has been moved to [cbcoutinho/astrolabe](https://github.com/cbcoutinho/astrolabe).
 
@@ -133,37 +133,13 @@ docs: update README
 
 ### Release Workflow
 
-#### 1. Make Changes with Conventional Commits
+1. Merge PRs with conventional commits. `feat`, `fix`, `perf`, `refactor` and
+   breaking changes lead to a release; `docs`, `ci`, `chore` and `test` alone
+   do not.
+2. release-please keeps one release PR open with the next version and its
+   changelog, and updates it as more changes merge.
+3. When the maintainer merges the release PR, the version is tagged and
+   published to PyPI, the container registry and GitHub Releases.
 
-```bash
-git commit -m "feat: add calendar sync"
-```
-
-#### 2. Bump Version
-
-```bash
-./scripts/bump-mcp.sh
-# → Creates tag: v0.54.0
-# → Updates: pyproject.toml
-```
-
-#### 3. Push Tags
-
-```bash
-git push --follow-tags
-```
-
-### Manual Version Bumps
-
-For specific increments:
-
-```bash
-# Patch bump (0.53.0 → 0.53.1)
-uv run cz bump --increment PATCH
-
-# Minor bump (0.53.0 → 0.54.0)
-uv run cz bump --increment MINOR
-
-# Major bump (0.53.0 → 1.0.0)
-uv run cz bump --increment MAJOR
-```
+Don't edit version numbers or `CHANGELOG.md` by hand. To release a specific
+version, merge a commit with a `Release-As: 1.0.0` footer.

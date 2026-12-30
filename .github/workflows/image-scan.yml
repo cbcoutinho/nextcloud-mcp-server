@@ -35,6 +35,8 @@ permissions:
 
 jobs:
   scan:
+    # Release PRs change only versions and the changelog.
+    if: ${{ !startsWith(github.head_ref, 'release-please--') }}
     name: trivy (nextcloud-mcp-server${{ matrix.plugins && format(', PLUGINS={0}', matrix.plugins) || '' }})
     runs-on: ubuntu-latest
     strategy:

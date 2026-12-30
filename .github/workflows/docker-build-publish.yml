@@ -1,10 +1,15 @@
 name: Build and Publish Docker Image
 
 on:
-  push:
-    tags:
-      - "v*"
+  # No `push: tags`: release-please pushes tags as a GitHub App, which would
+  # start a second run next to the workflow_call from release-please.yml.
   workflow_call:
+    inputs:
+      tag:
+        description: 'The tag to release (e.g. v0.70.2)'
+        required: true
+        type: string
+  workflow_dispatch:
     inputs:
       tag:
         description: 'The tag to release (e.g. v0.70.2)'
@@ -29,13 +34,8 @@ jobs:
         env:
           INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ -n "$INPUT_TAG" ]; then
-            TAG="$INPUT_TAG"
-          else
-            TAG="${GITHUB_REF#refs/tags/}"
-          fi
-          echo "tag=$TAG" >> $GITHUB_OUTPUT
-          echo "version=${TAG#v}" >> $GITHUB_OUTPUT
+          echo "tag=$INPUT_TAG" >> $GITHUB_OUTPUT
+          echo "version=${INPUT_TAG#v}" >> $GITHUB_OUTPUT
 
   build:
     needs: resolve-tag
@@ -87,9 +87,8 @@ jobs:
           # Without an explicit context, build-push-action builds from the
           # implicit Git context, which resolves to the *event* commit
           # (github.sha) and silently ignores the checkout above. Called from
-          # `Bump version`, that is the commit pushed to master -- the parent of
-          # the bump commit -- so every image shipped the right code carrying the
-          # previous release's version string.
+          # release-please.yml or started by hand, that need not be the tagged
+          # commit, so the image could carry another release's version string.
           context: .
           # The published image keeps SAR (plugins/sar) until the plugin is
           # extracted to its own repository and image (ADR-044 §7).
