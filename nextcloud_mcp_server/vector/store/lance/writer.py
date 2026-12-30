@@ -20,7 +20,7 @@ from typing import Any
 import anyio
 import anyio.to_thread
 
-from nextcloud_mcp_server.vector.store.types import And, AnyOf, Eq, Filter
+from nextcloud_mcp_server.vector.store.types import And, AnyOf, Eq, Filter, Or
 
 # Kinds of operation, and of commit group: one group holds one kind.
 UPSERT = "upsert"
@@ -68,7 +68,15 @@ def as_error(exc: BaseException) -> Exception:
 def doc_scope(node: Filter) -> frozenset[str] | None:
     """The doc_ids a filter is limited to, or None when it can span
     documents: a top-level ``Eq``/``AnyOf`` on ``doc_id``, alone or as a
-    child of an ``And``."""
+    child of an ``And``. An ``Or`` is limited to the union of its children's
+    scopes when every child has one (a document write's cleanup delete,
+    ADR-047 §8); with an unscoped child it can span documents."""
+    if isinstance(node, Or):
+        children = [doc_scope(child) for child in node.children]
+        scoped = [c for c in children if c is not None]
+        if not children or len(scoped) < len(children):
+            return None
+        return frozenset().union(*scoped)
     nodes = node.children if isinstance(node, And) else (node,)
     scopes = []
     for child in nodes:

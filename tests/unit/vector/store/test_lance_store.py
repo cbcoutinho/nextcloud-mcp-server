@@ -4,9 +4,11 @@ Every table lives in a pytest ``tmp_path``; all data is invented.
 """
 
 import asyncio
+import dataclasses
 import json
 import tempfile
 import threading
+import uuid
 from collections import Counter
 from types import SimpleNamespace
 
@@ -19,6 +21,9 @@ from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
 from nextcloud_mcp_server.providers.bm25 import ScriptStemmer
+from nextcloud_mcp_server.vector import payload_keys, processor
+from nextcloud_mcp_server.vector import placeholder as placeholder_mod
+from nextcloud_mcp_server.vector.placeholder import _generate_placeholder_id
 from nextcloud_mcp_server.vector.store import (
     ChunkRecord,
     Eq,
@@ -40,6 +45,7 @@ from nextcloud_mcp_server.vector.store.lance import (
     keyword_tokens,
     recover_counts,
 )
+from nextcloud_mcp_server.vector.store.lance.store import encode_id
 
 pytestmark = pytest.mark.unit
 
@@ -715,3 +721,292 @@ def test_range_bound_must_be_finite(bad):
 
     with pytest.raises(ValueError, match="finite"):
         _bound("chunk_index", bad)
+
+
+# --- two-commit document write (Deck card #2825, ADR-047 §8) -------------------
+
+_GARDEN = "Garden plan - spring.md"
+
+
+def _uid(name: str) -> str:
+    return str(uuid.uuid5(uuid.NAMESPACE_DNS, name))
+
+
+def _doc_chunks(doc, n, *, doc_type="note", etag="old", user="alice"):
+    return [
+        ChunkRecord(
+            id=_uid(f"{doc_type}:{doc}:chunk:{i}"),
+            payload={
+                "doc_id": doc,
+                "doc_type": doc_type,
+                "user_id": user,
+                "chunk_index": i,
+                "etag": etag,
+                "excerpt": f"{_GARDEN} part {i} ({etag})",
+            },
+            dense=(1.0, float(i), 0.0, 0.0),
+            sparse=SparseVector((i + 1,), (1.0,)),
+        )
+        for i in range(n)
+    ]
+
+
+def _image_point(doc, user="alice"):
+    return ChunkRecord(
+        id=payload_keys.image_point_id(doc),
+        payload={
+            "doc_id": doc,
+            "doc_type": "file",
+            "user_id": user,
+            "vector_kind": "image",
+            "etag": "old",
+        },
+        image=(0.25, 0.5, 0.75, 1.0),
+    )
+
+
+def _placeholder(doc, *, doc_type="note", user="alice", point_id=None):
+    return ChunkRecord(
+        id=point_id or _generate_placeholder_id(doc_type, doc),
+        payload={
+            "doc_id": doc,
+            "doc_type": doc_type,
+            "user_id": user,
+            "is_placeholder": True,
+        },
+        dense=(0.0, 0.0, 0.0, 0.0),
+    )
+
+
+def _task(doc, doc_type="note", user="alice"):
+    return SimpleNamespace(doc_id=doc, doc_type=doc_type, user_id=user)
+
+
+def _rows(store) -> list[dict]:
+    rows = lance.dataset(store.uri).to_table().to_pylist()
+    return sorted(rows, key=lambda r: r["id"])
+
+
+def _versions(store) -> int:
+    return len(lance.dataset(store.uri).versions())
+
+
+def _legacy(store) -> None:
+    store.capabilities = dataclasses.replace(
+        store.capabilities, combined_cleanup_delete=False
+    )
+
+
+@pytest.fixture
+def image_vectors_on(monkeypatch):
+    monkeypatch.setattr(processor, "image_vector_ready", lambda: True)
+
+
+@pytest.fixture
+async def two_stores(tmp_path, monkeypatch):
+    """A store on the new path and one on today's four-call sequence."""
+    new, old = _store(tmp_path / "new"), _store(tmp_path / "old")
+    await new.ensure_ready()
+    await old.ensure_ready()
+    _legacy(old)
+
+    async def _old_store():
+        return old
+
+    monkeypatch.setattr(placeholder_mod, "get_vector_store", _old_store)
+    return new, old
+
+
+_CASES = {
+    # A re-index from 4 chunks to 2.
+    "shrink": dict(
+        start=_doc_chunks("g1", 4),
+        points=_doc_chunks("g1", 2, etag="new"),
+        task=_task("g1"),
+        content_type="text/markdown",
+        image_written=False,
+    ),
+    # An image file whose new content gets no image vector.
+    "image_lost": dict(
+        start=[*_doc_chunks("g2", 1, doc_type="file"), _image_point("g2")],
+        points=_doc_chunks("g2", 1, doc_type="file", etag="new"),
+        task=_task("g2", "file"),
+        content_type="image/png",
+        image_written=False,
+    ),
+    # A document with a pending placeholder of this user.
+    "placeholder": dict(
+        start=[_placeholder("g3"), *_doc_chunks("g3", 2)],
+        points=_doc_chunks("g3", 2, etag="new"),
+        task=_task("g3"),
+        content_type="text/markdown",
+        image_written=False,
+    ),
+}
+
+
+async def _write(store, case) -> None:
+    points = case["points"]
+    await processor.write_document_points(
+        store,
+        case["task"],
+        list(points),
+        kept_chunks=sum(1 for p in points if "chunk_index" in p.payload),
+        content_type=case["content_type"],
+        image_written=case["image_written"],
+    )
+
+
+@pytest.mark.parametrize("name", sorted(_CASES))
+async def test_document_write_is_two_commits_with_todays_rows(
+    two_stores, image_vectors_on, name
+):
+    new, old = two_stores
+    case = _CASES[name]
+    other = [*_doc_chunks("other", 3), _placeholder("other")]
+    for s in (new, old):
+        await s.upsert_chunks([*case["start"], *other])
+    before = _versions(new)
+    await _write(new, case)
+    assert _versions(new) == before + 2
+    await _write(old, case)
+    assert _rows(new) == _rows(old)
+
+
+async def test_document_write_leaves_other_users_and_documents(store, image_vectors_on):
+    """An image-only write (kept_chunks == 0) keeps the old chunks."""
+    bobs = _placeholder("g4", doc_type="file", user="bob", point_id=_uid("bob-ph"))
+    other = [
+        *_doc_chunks("other", 2, doc_type="file"),
+        _image_point("other"),
+        _placeholder("other", doc_type="file"),
+    ]
+    await store.upsert_chunks(
+        [
+            _placeholder("g4", doc_type="file"),
+            bobs,
+            *_doc_chunks("g4", 3, doc_type="file"),
+            *other,
+        ]
+    )
+    image = _image_point("g4")
+    await processor.write_document_points(
+        store,
+        _task("g4", "file"),
+        [image],
+        kept_chunks=0,
+        content_type="image/png",
+        image_written=True,
+    )
+    ids = {r["id"] for r in _rows(store)}
+    want = {
+        encode_id(c.id) for c in [bobs, *_doc_chunks("g4", 3, doc_type="file"), *other]
+    }
+    assert ids == want | {encode_id(image.id)}
+    assert encode_id(_generate_placeholder_id("file", "g4")) not in ids
+
+
+async def test_document_write_opens_the_table_once_per_commit(store):
+    await store.upsert_chunks([_placeholder("g5"), *_doc_chunks("g5", 4)])
+    opens: list[str] = []
+    real = store._ds
+
+    def counted():
+        opens.append("open")
+        return real()
+
+    commits: list[tuple[str, int]] = []
+    store._before_commit = lambda kind, n: commits.append((kind, len(opens)))
+    store._ds = counted
+    await processor.write_document_points(
+        store,
+        _task("g5"),
+        _doc_chunks("g5", 2, etag="new"),
+        kept_chunks=2,
+        content_type="text/markdown",
+        image_written=False,
+    )
+    assert [k for k, _ in commits] == ["upsert", "delete"]
+    assert len(opens) == 2
+
+
+async def test_failed_cleanup_leaves_leftovers_the_next_index_removes(store):
+    old = _doc_chunks("g6", 4)
+    await store.upsert_chunks([_placeholder("g6"), *old])
+    real = store._delete_many
+    calls = []
+
+    def fail_once(ops):
+        calls.append(ops)
+        if len(calls) == 1:
+            raise OSError("object store unavailable")
+        return real(ops)
+
+    store._delete_many = fail_once
+    new = _doc_chunks("g6", 2, etag="new")
+
+    async def index():
+        await processor.write_document_points(
+            store,
+            _task("g6"),
+            list(new),
+            kept_chunks=2,
+            content_type="text/markdown",
+            image_written=False,
+        )
+
+    await index()
+    ids = {r["id"] for r in _rows(store)}
+    leftovers = {encode_id(c.id) for c in [_placeholder("g6"), *old[2:]]}
+    assert leftovers <= ids
+    back = await store.get_chunks([c.id for c in new])
+    assert {c.payload["etag"] for c in back} == {"new"}
+    await index()
+    assert not leftovers & {r["id"] for r in _rows(store)}
+    assert {r["id"] for r in _rows(store)} == {encode_id(c.id) for c in new}
+
+
+def _table_of(rows: int):
+    """Documents of 5 rows (4 chunks and an image point)."""
+    return [
+        record
+        for d in range(rows // 5)
+        for record in [
+            *_doc_chunks(f"s{d}", 4, doc_type="file"),
+            _image_point(f"s{d}"),
+        ]
+    ]
+
+
+async def _cleanup_read_iops(path, rows: int) -> int:
+    store = _store(path)
+    await store.ensure_ready()
+    records = _table_of(rows)
+    for start in range(0, len(records), 10_000):
+        await store.upsert_chunks(records[start : start + 10_000])
+    store._ds().optimize.optimize_indices()
+    used = []
+    real = store._writable
+
+    def recording():
+        ds = real()
+        used.append(ds)
+        return ds
+
+    store._writable = recording
+    stats = []
+    for doc in ("s1", "s2"):  # the first one warms the session up
+        used.clear()
+        selection = processor.cleanup_selection(
+            _task(doc, "file"), kept_chunks=2, drop_image=True
+        )
+        await store.delete_where(selection)
+        [ds] = used
+        stats.append(ds.io_stats_incremental().read_iops)
+    return stats[-1]
+
+
+async def test_cleanup_delete_reads_do_not_grow_with_the_table(tmp_path):
+    small = await _cleanup_read_iops(tmp_path / "small", 4_000)
+    large = await _cleanup_read_iops(tmp_path / "large", 40_000)
+    assert large <= small + 3
