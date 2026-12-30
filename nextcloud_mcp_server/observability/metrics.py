@@ -1005,6 +1005,16 @@ oidc_discovery_state = Gauge(
     ["state"],
 )
 
+#: States of the Nextcloud brute-force allowlist check (Deck card #2853).
+BRUTEFORCE_ALLOWLIST_STATES = ("allowlisted", "not_allowlisted", "unknown")
+
+nextcloud_bruteforce_allowlist_state = Gauge(
+    "mcp_nextcloud_bruteforce_allowlist_state",
+    "Nextcloud brute-force allowlist state for this server's address "
+    "(1 on the current state, 0 on the others)",
+    ["state"],
+)
+
 dependency_check_duration_seconds = Histogram(
     "mcp_dependency_check_duration_seconds",
     "Dependency health check duration in seconds",
@@ -1567,6 +1577,14 @@ def set_oidc_discovery_state(state: str) -> None:
     """Put 1 on ``state`` and 0 on every other OIDC discovery state."""
     for name in OIDC_DISCOVERY_STATES:
         oidc_discovery_state.labels(state=name).set(1 if name == state else 0)
+
+
+def set_bruteforce_allowlist_state(state: str) -> None:
+    """Put 1 on ``state`` and 0 on every other brute-force allowlist state."""
+    for name in BRUTEFORCE_ALLOWLIST_STATES:
+        nextcloud_bruteforce_allowlist_state.labels(state=name).set(
+            1 if name == state else 0
+        )
 
 
 def record_dependency_check(dependency: str, duration: float) -> None:

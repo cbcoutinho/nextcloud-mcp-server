@@ -82,7 +82,7 @@ from nextcloud_mcp_server.auth.oidc_setup import (
 from nextcloud_mcp_server.auth.storage import RefreshTokenStorage, get_shared_storage
 from nextcloud_mcp_server.auth.token_broker import TokenBrokerService
 from nextcloud_mcp_server.auth.unified_verifier import UnifiedTokenVerifier
-from nextcloud_mcp_server.capabilities import warn_unless_allowlisted
+from nextcloud_mcp_server.capabilities import bruteforce_allowlist_loop
 from nextcloud_mcp_server.config import (
     Settings,
     get_document_processor_config,
@@ -2999,8 +2999,16 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
                     _deferred_oidc_setup, tg, oidc_setup, oidc_attempt
                 )
             _vector_sync_state.eviction_task_group = tg
-            if oauth_enabled or settings.enable_multi_user_basic_auth:
-                tg.start_soon(warn_unless_allowlisted, settings.nextcloud_host)
+            bruteforce_scope: anyio.CancelScope | None = None
+            if settings.nextcloud_host and (
+                oauth_enabled or settings.enable_multi_user_basic_auth
+            ):
+                # An endless loop: keep its scope so shutdown can stop it.
+                bruteforce_scope = await tg.start(
+                    bruteforce_allowlist_loop,
+                    settings.nextcloud_host,
+                    settings.nextcloud_bruteforce_check_interval,
+                )
             async with (
                 _lance_maintenance(),
                 _mcp_session_with_login_flow(app),
@@ -3025,6 +3033,8 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
             # waits for the sync tasks to drain via shutdown_event (set in
             # teardown) rather than force-cancelling them mid-work.
             readiness_scope.cancel()
+            if bruteforce_scope is not None:
+                bruteforce_scope.cancel()
 
     # Health check endpoints for Kubernetes probes
     def health_live(request):
