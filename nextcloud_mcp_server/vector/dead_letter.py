@@ -138,6 +138,20 @@ def _dead_letter_filter(doc_id: str, doc_type: str) -> Filter:
     )
 
 
+def dead_letter_selection(doc_id: str, doc_type: str) -> Filter:
+    """Match one document's marker of EITHER kind, terminal or soft counting
+    (unlike ``_dead_letter_filter``). Only markers carry ``dead_letter``, so
+    the document's placeholders and chunks, and other documents' rows, never
+    match. Used in a combined cleanup delete (ADR-047 §8), where the marker
+    goes in the same commit as the placeholder and the stale chunks."""
+    return all_of(
+        Eq("doc_id", doc_id),
+        Eq("doc_type", doc_type),
+        Eq("is_placeholder", True),
+        AnyOf(DEAD_LETTER_KEY, (True, False)),
+    )
+
+
 async def _upsert_marker(
     doc_id: str,
     doc_type: str,

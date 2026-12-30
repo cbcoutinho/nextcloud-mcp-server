@@ -424,6 +424,38 @@ vector_store_upkeep_runs_total = Counter(
     "Lance upkeep runs of the vector store during imports",
     ["store", "result"],  # result: done | skipped | busy | conflict | failed
 )
+# Batched writes that may wait (ADR-047 §8).
+vector_store_write_wait_seconds = Histogram(
+    "mcp_vector_store_write_wait_seconds",
+    "Seconds from a store operation's arrival to the start of its Lance commit",
+    ["store"],
+    buckets=(0.01, 0.05, 0.1, 0.5, 1, 2, 5, 10, 20, 30, 60, 120),
+)
+vector_store_write_queue_rows = Gauge(
+    "mcp_vector_store_write_queue_rows",
+    "Rows queued in the Lance writer of the vector store",
+    ["store"],
+)
+vector_store_commit_rows = Histogram(
+    "mcp_vector_store_commit_rows",
+    "Rows in one Lance upsert commit of the vector store",
+    ["store"],
+    buckets=(1, 5, 10, 50, 100, 200, 500, 1000, 2000, 5000),
+)
+vector_store_batches_total = Counter(
+    "mcp_vector_store_batches_total",
+    "Lance write batches of the vector store, by why they committed",
+    ["store", "reason"],  # min_rows | max_wait | all_waiting | unmarked | cancelled
+)
+vector_store_split_commits_total = Counter(
+    "mcp_vector_store_split_commits_total",
+    "Extra Lance commits made to isolate the failing operations of an upsert",
+    ["store"],
+)
+ingest_prepare_deferrals_total = Counter(
+    "mcp_ingest_prepare_deferrals_total",
+    "Ingest document jobs deferred because no prepare slot was free",
+)
 vector_store_search_duration_seconds = Histogram(
     "mcp_vector_store_search_duration_seconds",
     "Duration of one vector store search",

@@ -46,6 +46,7 @@ from nextcloud_mcp_server.vector.store.lance import (
     recover_counts,
 )
 from nextcloud_mcp_server.vector.store.lance.store import encode_id
+from nextcloud_mcp_server.vector.store.lance.writer import doc_scope
 
 pytestmark = pytest.mark.unit
 
@@ -1010,3 +1011,78 @@ async def test_cleanup_delete_reads_do_not_grow_with_the_table(tmp_path):
     small = await _cleanup_read_iops(tmp_path / "small", 4_000)
     large = await _cleanup_read_iops(tmp_path / "large", 40_000)
     assert large <= small + 3
+
+
+def _marker(doc, *, terminal: bool, doc_type="file"):
+    from nextcloud_mcp_server.vector.dead_letter import (  # noqa: PLC0415
+        _generate_dead_letter_id,
+    )
+
+    return ChunkRecord(
+        id=_generate_dead_letter_id(doc_type, doc),
+        payload={
+            "doc_id": doc,
+            "doc_type": doc_type,
+            "is_placeholder": True,
+            "dead_letter": terminal,
+            "attempts": 3 if terminal else 1,
+            "etag": "old",
+        },
+        dense=(0.0, 0.0, 0.0, 0.0),
+    )
+
+
+async def _index_with_marker(store, doc) -> None:
+    await processor.write_document_points(
+        store,
+        _task(doc, "file"),
+        _doc_chunks(doc, 2, doc_type="file", etag="new"),
+        kept_chunks=2,
+        content_type="text/markdown",
+        image_written=False,
+        clear_marker=True,
+    )
+
+
+@pytest.mark.parametrize("terminal", [True, False])
+async def test_document_write_clears_its_marker_in_two_commits(store, terminal):
+    """The marker goes in the cleanup delete: no third commit, and only
+    this document's marker (of either kind) is removed."""
+    mine = _marker("g7", terminal=terminal)
+    others = [
+        _marker("other", terminal=terminal),
+        _placeholder("g7", doc_type="file", user="bob", point_id=_uid("bob-ph")),
+        *_doc_chunks("other", 2, doc_type="file"),
+    ]
+    await store.upsert_chunks([mine, _placeholder("g7", doc_type="file"), *others])
+    before = _versions(store)
+    await _index_with_marker(store, "g7")
+    assert _versions(store) == before + 2
+    ids = {r["id"] for r in _rows(store)}
+    assert encode_id(mine.id) not in ids
+    assert {encode_id(c.id) for c in others} <= ids
+
+
+@pytest.mark.parametrize("terminal", [True, False])
+async def test_a_failed_upsert_keeps_the_marker(store, terminal):
+    mine = _marker("g8", terminal=terminal)
+    await store.upsert_chunks([mine, _placeholder("g8", doc_type="file")])
+
+    def down(_chunks):
+        raise OSError("object store unavailable")
+
+    store._upsert = down
+    with pytest.raises(OSError):
+        await _index_with_marker(store, "g8")
+    assert encode_id(mine.id) in {r["id"] for r in _rows(store)}
+
+
+def test_cleanup_selection_without_marker_is_unchanged():
+    task = _task("g9", "file")
+    plain = processor.cleanup_selection(task, kept_chunks=2, drop_image=False)
+    marked = processor.cleanup_selection(
+        task, kept_chunks=2, drop_image=False, clear_marker=True
+    )
+    assert marked.children[: len(plain.children)] == plain.children
+    assert len(marked.children) == len(plain.children) + 1
+    assert doc_scope(marked) == frozenset({"g9"})

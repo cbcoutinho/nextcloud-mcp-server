@@ -265,9 +265,8 @@ unwritten group, and the next scan finds those documents again.
 keys and the `payload` key, unknown filter nodes, untyped fields, and the
 recorded commit method (read once per store). A call that fails its check
 raises at once and never joins a batch, so one caller's bad input fails no
-other caller. A writer with no commit running commits a new operation at
-once, with no batching delay. Operations that arrive while a commit runs wait
-and share the next batch, of at most `LANCE_WRITE_BATCH_MAX_ROWS` rows
+other caller. Operations that arrive while a commit runs wait and share the
+next batch, of at most `LANCE_WRITE_BATCH_MAX_ROWS` rows
 (chunks for an upsert, ids for an id-selected delete or update, 1 for a
 filter-selected operation or a metadata write); a single larger operation is
 a batch of its own and is not split. One batch commits at a time per store.
@@ -275,6 +274,92 @@ The writer is driven by its callers: a caller that finds no commit running
 commits the queue in a worker thread and wakes the others, and no background
 task outlives a call. `ensure_ready` runs outside the batches but alone. The
 writer uses only Lance's own write calls and dataset versions.
+
+**Writes that may wait.** An ingest worker runs each document job inside a
+context (`vector/write_pacing.py`, `document_in_flight()`) that marks its
+store writes as "may wait" and counts the job as in flight in this process.
+The store copies the marker into each queued operation; no protocol method
+changes and Qdrant ignores it. Every other write (the scanner's
+placeholders, the API server, sharing and payload updates, the
+`vector-store` commands) is unmarked and commits as before: at once when no
+commit runs, else in the next batch. A batch whose queued operations are all
+marked commits as soon as one of these holds: its rows reach
+`LANCE_WRITE_MIN_ROWS`; its oldest operation has waited
+`LANCE_WRITE_MAX_WAIT` since it arrived (a running commit included); or every
+document in flight in this process is already queued, so no other write is
+on its way (a lone document commits at once). An unmarked operation, or a
+caller cancelled while its operation waits, ends the wait at once; the
+cancelled operation is still committed. The writer stays caller-driven: the
+caller that would drive waits on the deadline or until a new operation or a
+finished commit wakes it, then checks again; it also re-checks at least every
+0.25 s, because a document that leaves flight without a write, or starts to
+wait for a prepare slot, wakes no one. `LANCE_WRITE_MAX_WAIT=0` is the
+old behaviour. `LANCE_WRITE_QUEUE_MAX_ROWS` bounds the queued rows: a marked
+operation that would exceed it waits before it is queued until a commit
+frees room; a single larger operation is admitted alone into an empty queue,
+and unmarked operations are never held back, so the scanner never waits
+behind an import. Documents held back still hold their built points, so the
+memory of waiting writes is bounded by the queue limit plus the job
+concurrency times one document's points (about 31 KB per row with a
+768-dimension vector, see `docs/configuration.md`). A document's job still
+returns only after every one of its writes returned, so nothing is marked
+indexed while its rows wait; a crash while rows wait leaves the job in
+`doing`, and the re-run's `merge_insert` on `id` writes each row once.
+
+**Time in `doing`.** Writes that may wait lengthen an ingest job's time in
+`doing`, which the time-in-`doing` backstop (`INGEST_DOING_MAX_SECONDS`)
+counts, waiting included. A live job's time in `doing` has three parts: its
+preparation (bounded by the parse and OCR timeouts, plus fetch and
+embedding); at most one wait for room in the writer's queue; and two commits
+(upsert and combined delete), each after at most one wait of
+`LANCE_WRITE_MAX_WAIT` and at most `LANCE_WRITE_RETRY_TIMEOUT_SECONDS` of
+conflict retries. `INGEST_PREPARE_SLOTS` limits the documents of a process
+that prepare at once; the slot is taken before a job's first fetch and store
+write and released before its store writes (a document that claims an
+existing index releases it before its placeholder delete), and a job waiting for it does not
+count as in flight. A job that gets no slot within
+`INGEST_PREPARE_WAIT_SECONDS` raises `PrepareBusy`, which the retry strategy
+turns into a retry on the job's own queue after 30 s plus up to 30 s of
+jitter, as for a pending batch OCR job: the job leaves `doing` and is logged
+as deferred. So the prepare wait is part of the time in `doing` only up to
+`INGEST_PREPARE_WAIT_SECONDS`, and startup refuses settings where that wait
+(with `INGEST_PREPARE_SLOTS` set) plus 2 × `LANCE_WRITE_MAX_WAIT` exceeds half
+of `INGEST_DOING_MAX_SECONDS`. The worker heartbeat continues while a job
+waits, so the heartbeat sweep does not fire, and the backstop and its query
+are unchanged: a job really stuck under a live worker is still reclaimed.
+Procrastinate 3.11's `RetryDecision` cannot change a job's arguments, so a
+deferral cannot be counted in the task: each deferral advances the job's
+attempt count, which the transient-retry cap also reads. That is accepted,
+because the default wait makes deferrals rare.
+
+**Failures.** A failed commit group fails its operations and every operation
+of the later groups, without replaying any of them, when the error concerns
+the store (`is_store_error` in `store.py`): any `OSError` (storage, network
+and IO errors, and a commit conflict whose retries are spent),
+`TimeoutError`, `CommitConflictError`, the commit store's
+`VersionStoreError` and `ClaimLost` (an unknown claim outcome included), the
+table-level `CommitMethodMismatch`, `PayloadFormatMismatch`,
+`PrimaryKeyMissing` and `WriteRaceError`, and any `BaseException` that is not
+an `Exception`. Splitting could not isolate a bad operation there, and the
+queue retries the jobs. An upsert group failing with any other error is split
+in halves, committed in order, down to single operations, so only the
+operations that fail alone get the error. The extra commits of one batch are
+capped (`SPLIT_MAX_EXTRA_COMMITS`, 16, enough to isolate one bad operation
+among 256); once the cap is reached the operations not yet committed fail
+with the group's first error, and a store error during a split fails the
+rest with that error. The replay is safe because a `merge_insert` on `id`
+gives the same rows when applied again, even when the failed commit landed.
+Delete, update and metadata groups are not split: a read-derived update is
+not always the same when applied again. After a split the later groups still
+commit in order, and a later operation that must keep its order with a
+failed one (same id or `doc_id`) fails with that operation's error.
+
+**What batching each part adds.** A document write is at most two commits
+(one upsert, one combined cleanup delete). Upkeep during imports compacts
+small fragments and updates the indexes, which keeps each commit's reads
+bounded (§11). Writes that may wait collect the writes of many documents in
+one commit on purpose, bound the queue's memory, and keep one bad document
+from failing its batch-mates.
 
 **One document per id.** A chunk id belongs to one `doc_id` for good and never
 moves to another document. This holds for chunk, placeholder, dead-letter and
@@ -320,9 +405,13 @@ store calls (Deck card #2825), so at most two commits:
    of the clauses due: this user's placeholder of the document (always), the
    image point (`doc_id`, `doc_type = file`, `vector_kind = image`) when the
    write had no image vector for an image file while image vectors are on,
-   and the chunks with `chunk_index >= kept_chunks` when `kept_chunks > 0`.
-   These are the rows the separate placeholder, image point and prune deletes
-   removed. Every column is BTREE-indexed, so the delete reads the indexes,
+   the chunks with `chunk_index >= kept_chunks` when `kept_chunks > 0`, and,
+   for a file with an etag, the document's dead-letter marker of either kind,
+   terminal or counting (`dead_letter` is set only on markers). These are the
+   rows the separate placeholder, image point, prune and marker deletes
+   removed; the marker's own delete was a third commit even when no marker
+   existed. Deletes of a document (release) still clear the marker
+   separately. Every column is BTREE-indexed, so the delete reads the indexes,
    not the table: with up-to-date indexes and a warm session, its reads do
    not grow with the row count (`test_lance_store.py`).
 

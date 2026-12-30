@@ -294,6 +294,9 @@ _DEFAULTS: dict[str, Any] = {
     "lance_preload_timeout_seconds": 120,
     "lance_search_candidates": 40,
     "lance_write_batch_max_rows": 1000,
+    "lance_write_max_wait": "10s",
+    "lance_write_min_rows": 500,
+    "lance_write_queue_max_rows": 5000,
     "lance_write_conflict_rounds": 5,
     "lance_write_retry_timeout_seconds": 120,
     "lance_version_retention": "1d",
@@ -692,6 +695,11 @@ _DEFAULTS: dict[str, Any] = {
     # (BatchPending -> retry_in), so a job never legitimately holds ``doing`` this
     # long; 1800s is deep headroom. (Deck: ingest doing-strand reclaim.)
     "ingest_doing_max_seconds": 1800,
+    # Per-process slots for a document's preparation (fetch, parse, chunking,
+    # embedding); None = no limit beyond job concurrency. A job that waits
+    # longer than INGEST_PREPARE_WAIT_SECONDS for one is deferred.
+    "ingest_prepare_slots": None,
+    "ingest_prepare_wait_seconds": 600,
     # Delete succeeded ingest jobs (keeps the queue table lean + the KEDA
     # queue-depth metric clean). Set false to retain succeeded rows for audit
     # (note: indexing success is also recorded in logs/metrics regardless).
@@ -1546,6 +1554,8 @@ class Settings:
             ),
             "LANCE_WRITE_BATCH_MAX_ROWS": (self.lance_write_batch_max_rows, 1000),
             "LANCE_WRITE_CONFLICT_ROUNDS": (self.lance_write_conflict_rounds, 5),
+            "LANCE_WRITE_MIN_ROWS": (self.lance_write_min_rows, 500),
+            "LANCE_WRITE_QUEUE_MAX_ROWS": (self.lance_write_queue_max_rows, 5000),
         }
         if self.vector_backend != "lance":
             changed = [
@@ -1612,6 +1622,7 @@ class Settings:
             )
         for name, (value, _default) in lance_fields.items():
             lance_options.check_positive(name, value)
+        self._validate_lance_write_wait()
         lance_options.check_auto_or_positive("LANCE_NPROBES", self.lance_nprobes)
         lance_options.check_auto_or_positive(
             "LANCE_VECTOR_INDEX_PARTITIONS", self.lance_vector_index_partitions
@@ -1634,6 +1645,59 @@ class Settings:
             raise ValueError(
                 "LANCE_SEARCH_CANDIDATES must be 0 or a positive integer; "
                 f"got {candidates!r}"
+            )
+
+    def _validate_prepare_settings(self) -> None:
+        """INGEST_PREPARE_* and the bound on a live job's time in ``doing``
+        (ADR-047 §8): the prepare wait plus two write waits must stay within
+        half of INGEST_DOING_MAX_SECONDS."""
+        slots = self.ingest_prepare_slots
+        if isinstance(slots, str):
+            slots = slots.strip() or None
+        if slots is not None:
+            if isinstance(slots, str) and slots.isdigit():
+                slots = int(slots)
+            if isinstance(slots, bool) or not isinstance(slots, int) or slots < 1:
+                raise ValueError(
+                    "INGEST_PREPARE_SLOTS must be a positive integer; "
+                    f"got {self.ingest_prepare_slots!r}"
+                )
+        self.ingest_prepare_slots = slots
+        self.ingest_prepare_wait_seconds = _positive_number(
+            "INGEST_PREPARE_WAIT_SECONDS", self.ingest_prepare_wait_seconds
+        )
+        if self.vector_backend != "lance":
+            write_wait = 0
+        else:
+            write_wait = self.lance_write_max_wait_seconds()
+        prepare_wait = self.ingest_prepare_wait_seconds if slots is not None else 0
+        if prepare_wait + 2 * write_wait > self.ingest_doing_max_seconds / 2:
+            raise ValueError(
+                "INGEST_PREPARE_WAIT_SECONDS + 2 x LANCE_WRITE_MAX_WAIT must not "
+                "exceed half of INGEST_DOING_MAX_SECONDS; got "
+                f"{prepare_wait:g} + 2 x {write_wait} > "
+                f"{self.ingest_doing_max_seconds} / 2"
+            )
+
+    def lance_write_max_wait_seconds(self) -> int:
+        """LANCE_WRITE_MAX_WAIT in seconds (0 = writes never wait)."""
+        return lance_options.parse_duration(
+            "LANCE_WRITE_MAX_WAIT", self.lance_write_max_wait
+        )
+
+    def _validate_lance_write_wait(self) -> None:
+        """Startup checks of the batched-write wait (ADR-047 §8)."""
+        self.lance_write_max_wait_seconds()
+        if self.lance_write_min_rows > self.lance_write_batch_max_rows:
+            raise ValueError(
+                "LANCE_WRITE_MIN_ROWS must not exceed LANCE_WRITE_BATCH_MAX_ROWS; "
+                f"got {self.lance_write_min_rows} > {self.lance_write_batch_max_rows}"
+            )
+        if self.lance_write_queue_max_rows < self.lance_write_batch_max_rows:
+            raise ValueError(
+                "LANCE_WRITE_QUEUE_MAX_ROWS must be at least "
+                "LANCE_WRITE_BATCH_MAX_ROWS; got "
+                f"{self.lance_write_queue_max_rows} < {self.lance_write_batch_max_rows}"
             )
 
     def lance_s3_settings(self) -> lance_options.S3Settings:
@@ -1775,6 +1839,12 @@ class Settings:
     lance_search_candidates: int = 40
     # Rows one upsert call holds on Lance (Capabilities.upsert_batch_rows).
     lance_write_batch_max_rows: int = 1000
+    # Batched writes that may wait (ADR-047 §8): the longest wait of an
+    # ingest write for more documents (0 = off), the rows that end it, and
+    # the rows the writer's queue may hold.
+    lance_write_max_wait: str | int = "10s"
+    lance_write_min_rows: int = 500
+    lance_write_queue_max_rows: int = 5000
     # Commits one read-derived payload update may make after conflicts.
     lance_write_conflict_rounds: int = 5
     # Seconds Lance's own conflict retries of a write may take (ADR-047 §8).
@@ -2121,6 +2191,8 @@ class Settings:
     mcp_role: str = "all"  # api | worker | all (Deck #183 two-pod model)
     ingest_stalled_job_seconds: int = 300  # crashed-worker reclaim threshold
     ingest_doing_max_seconds: int = 1800  # backstop: reclaim live-worker doing strands
+    ingest_prepare_slots: int | str | None = None  # per-process prepare limit
+    ingest_prepare_wait_seconds: float | int | str = 600  # then deferred
     ingest_delete_succeeded_jobs: bool = True  # drop succeeded ingest jobs
     ingest_listen_notify: bool = True  # False = poll-only (txn-mode pooler, Deck #424)
     ingest_escalation_enabled: bool = True  # per-tier queue-hop (Deck #323)
@@ -2250,6 +2322,7 @@ class Settings:
                 f"got {self.vector_backend!r}"
             )
         self._validate_lance_settings()
+        self._validate_prepare_settings()
 
         # Ensure mutual exclusivity
         if self.qdrant_url and self.qdrant_location:

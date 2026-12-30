@@ -51,6 +51,10 @@ from nextcloud_mcp_server import lance_settings as lance_options
 from nextcloud_mcp_server.observability import metrics
 from nextcloud_mcp_server.vector.store.lance import probe as probe_mod
 from nextcloud_mcp_server.vector.store.lance import writer as batching
+from nextcloud_mcp_server.vector.store.lance.commit_store import (
+    ClaimLost,
+    VersionStoreError,
+)
 from nextcloud_mcp_server.vector.store.lance.keyword import (
     Bm25Params,
     keyword_tokens,
@@ -226,6 +230,54 @@ def is_commit_conflict(exc: BaseException) -> bool:
         return False
     text = str(exc)
     return "Too many concurrent writers" in text or "commit conflict" in text.lower()
+
+
+def is_store_error(exc: BaseException) -> bool:
+    """Whether ``exc`` concerns the store rather than one operation's rows,
+    so splitting the failed upsert group could not isolate a bad operation
+    (ADR-047 §8, "Failures"):
+
+    - ``OSError`` (``TimeoutError`` included): pylance reports storage,
+      network and IO errors, and a commit conflict whose retries are spent,
+      this way (:func:`is_commit_conflict`);
+    - ``CommitConflictError``: another writer won the commit;
+    - ``VersionStoreError`` and ``ClaimLost``: the Postgres commit store
+      failed, or the outcome of a version claim is unknown;
+    - ``CommitMethodMismatch``, ``PayloadFormatMismatch``,
+      ``PrimaryKeyMissing`` and ``WriteRaceError``: the table itself refuses
+      writes, whatever rows they hold;
+    - any ``BaseException`` that is not an ``Exception``, cancellation
+      included: nothing should commit after it.
+    """
+    if not isinstance(exc, Exception):
+        return True
+    return isinstance(
+        exc,
+        (
+            OSError,
+            TimeoutError,
+            CommitConflictError,
+            VersionStoreError,
+            ClaimLost,
+            CommitMethodMismatch,
+            PayloadFormatMismatch,
+            PrimaryKeyMissing,
+            WriteRaceError,
+        ),
+    )
+
+
+# Extra commits one batch may make to isolate failing upserts: enough to
+# isolate one bad operation among 256 (two halves per level, 8 levels).
+SPLIT_MAX_EXTRA_COMMITS = 16
+
+
+class _SplitStopped(Exception):
+    """A store error ended a split; ``error`` fails the rest."""
+
+    def __init__(self, error: Exception) -> None:
+        super().__init__(str(error))
+        self.error = error
 
 
 # pylance 15.0.0 reports a data, deletion or index file that vanished under
@@ -461,6 +513,9 @@ class LanceVectorStore:
         write_conflict_rounds: int = 5,
         commit_store: Any = None,
         write_retry_timeout_seconds: float = 120.0,
+        write_max_wait_seconds: float = 0.0,
+        write_min_rows: int = 500,
+        write_queue_max_rows: int | None = None,
     ) -> None:
         # Each upsert call is at least one commit, which takes seconds on
         # object storage: the processor sends calls of this many rows.
@@ -515,8 +570,16 @@ class LanceVectorStore:
         # LANCE_WRITE_RETRY_TIMEOUT_SECONDS); Lance's default is 30 s.
         self.write_retry_timeout = timedelta(seconds=write_retry_timeout_seconds)
         # The batching writer (ADR-047 §8): one batch commits at a time.
+        # Ingest writes may wait for more documents (write_pacing).
+        self.write_max_wait_seconds = write_max_wait_seconds
+        self.write_min_rows = write_min_rows
+        self.write_queue_max_rows = write_queue_max_rows
         self._writer = batching.Writer(
-            self._commit_batch, lambda: self.write_batch_max_rows
+            self._commit_batch,
+            lambda: self.write_batch_max_rows,
+            max_wait=lambda: self.write_max_wait_seconds,
+            min_rows=lambda: self.write_min_rows,
+            queue_max_rows=lambda: self.write_queue_max_rows,
         )
         # Wakes this process's upkeep runner, if it has one (ADR-047 §11).
         self._writer.on_commit = _notify_upkeep
@@ -618,25 +681,101 @@ class LanceVectorStore:
         return returned
 
     def _commit_batch(self, batch: list[batching.Op]) -> None:
-        """Commit one batch, group by group (``writer.plan``). A failed
-        group fails its operations and every one not committed yet; none
-        of them is applied later."""
+        """Commit one batch, group by group (``writer.plan``).
+
+        A group failing with a store error (:func:`is_store_error`), or any
+        failed delete, update or metadata group, fails its operations and
+        every one not committed yet; none of them is applied later. An
+        upsert group failing with another error is split in halves down to
+        single operations (:meth:`_split_upsert`), so only the operations
+        that fail alone get the error; the later groups still commit, and
+        a later operation that conflicts with a failed one fails with its
+        error."""
         groups = batching.plan(batch)
+        known: dict[str, str] = {}
+        for op in batch:
+            known.update(op.id_docs)
+        failed: list[batching.Op] = []
+        budget = [SPLIT_MAX_EXTRA_COMMITS]
         for n, (kind, ops) in enumerate(groups):
+            pending = []
+            for op in ops:
+                cause = next(
+                    (f for f in failed if batching.conflicts(f, op, known)), None
+                )
+                if cause is not None:
+                    op.error, op.done = cause.error, True
+                    failed.append(op)
+                else:
+                    pending.append(op)
+            if not pending:
+                continue
             try:
-                self._commit_group(kind, ops)
+                self._commit_group(kind, pending)
             except BaseException as exc:
                 err = batching.as_error(exc)
-                for _, rest in groups[n:]:
-                    for op in rest:
-                        op.error, op.done = err, True
-                return
-            for op in ops:
+                stop: Exception | None = err
+                if kind == batching.UPSERT and not is_store_error(exc):
+                    try:
+                        failed.extend(self._split_upsert(pending, err, budget, err))
+                        stop = None
+                    except _SplitStopped as stopped:
+                        stop = stopped.error
+                if stop is not None:
+                    for _, rest in groups[n:]:
+                        for op in rest:
+                            if not op.done:
+                                op.error, op.done = stop, True
+                    return
+                continue
+            for op in pending:
                 op.done = True
+
+    def _split_upsert(
+        self,
+        ops: list[batching.Op],
+        err: Exception,
+        budget: list[int],
+        original: Exception,
+    ) -> list[batching.Op]:
+        """Commit the halves of a failed upsert group in order, down to
+        single operations; return the operations that failed. ``budget``
+        holds the extra commits the batch may still make: once it is spent,
+        the operations not committed yet fail with ``original``, the
+        group's first error. A store error
+        raises :class:`_SplitStopped`. Replaying an upsert is safe: a
+        ``merge_insert`` on ``id`` gives the same rows when applied again."""
+        if len(ops) == 1:
+            ops[0].error, ops[0].done = err, True
+            return list(ops)
+        mid = len(ops) // 2
+        failed: list[batching.Op] = []
+        for half in (ops[:mid], ops[mid:]):
+            if budget[0] <= 0:
+                for op in half:
+                    op.error, op.done = original, True
+                failed.extend(half)
+                continue
+            budget[0] -= 1
+            metrics.vector_store_split_commits_total.labels(store=self.name).inc()
+            try:
+                self._commit_group(batching.UPSERT, half)
+            except BaseException as exc:
+                sub = batching.as_error(exc)
+                if is_store_error(exc):
+                    raise _SplitStopped(sub) from exc
+                failed.extend(self._split_upsert(half, sub, budget, original))
+                continue
+            for op in half:
+                op.done = True
+        return failed
 
     def _commit_group(self, kind: str, ops: list[batching.Op]) -> None:
         if kind == batching.UPSERT:
             chunks = [c for op in ops for c in op.args]
+            metrics.vector_store_commit_rows.labels(store=self.name).observe(
+                len(chunks)
+            )
             self._commit(kind, len(ops), self._upsert, chunks)
         elif kind == batching.DELETE:
             self._commit(kind, len(ops), self._delete_many, ops)

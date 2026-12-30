@@ -616,6 +616,9 @@ search answers 422 `unsupported_by_store`).
 | `LANCE_NPROBES` | `auto` | Minimum index partitions probed when the vector index is used. `auto` is ceil(partitions / 5) of the built index, at least 1 (7 for 32 partitions); the store reads the partition count from the index itself, so an index built elsewhere or with other settings is probed correctly. A positive integer sets it. Provisional, see *Index defaults*. |
 | `LANCE_SEARCH_CANDIDATES` | `40` | Candidates the vector index hands to the exact re-rank of an indexed dense search: Lance's `refine_factor` is `max(1, ceil(candidates / limit))`, so results always carry full-vector distances. `0` turns the re-rank off (approximate distances of the compressed index, lower recall). |
 | `LANCE_WRITE_BATCH_MAX_ROWS` | `1000` | Chunks per `upsert_chunks` call when the processor writes a document. Each call is at least one commit, so a document of N chunks takes ceil(N / 1000) upsert commits. It also caps the rows of a batch the store's writer shares among calls that wait for a running commit. Must be a positive integer. |
+| `LANCE_WRITE_MAX_WAIT` | `10s` | Longest time an ingest worker's write may wait in the store's writer so that the writes of several documents share one commit (a duration such as `10s`, `1m`, or seconds). A batch of such writes commits as soon as `LANCE_WRITE_MIN_ROWS` rows are queued, its oldest write has waited this long, or every document the process is working on is already queued; a lone document commits at once. Writes from the scanner, the API server and the `vector-store` commands never wait. `0` turns waiting off. Negative or malformed values stop startup. |
+| `LANCE_WRITE_MIN_ROWS` | `500` | Queued rows that end the wait of `LANCE_WRITE_MAX_WAIT` at once. A positive integer, at most `LANCE_WRITE_BATCH_MAX_ROWS`. |
+| `LANCE_WRITE_QUEUE_MAX_ROWS` | `5000` | Rows the writer's queue may hold. An ingest write that would exceed it waits, before it is queued, until a commit frees room; a single larger write is admitted alone into an empty queue, and other writes are never held back. A queued row of a document with a 768-dimension dense vector, a 2,000-character excerpt and 150 sparse terms takes about 31 KB of memory (about 39 KB at 1024 dimensions, measured with `tracemalloc` on the built points), so the default holds about 150 to 200 MB. Documents held back still hold their built points, so the total is bounded by this limit plus the job concurrency times one document's points. A positive integer, at least `LANCE_WRITE_BATCH_MAX_ROWS`. |
 | `LANCE_WRITE_CONFLICT_ROUNDS` | `5` | Commits one payload update step may make on Lance when other processes write the same table at the same time. A payload update whose values come from a read (a JSON payload key, or rows chosen by a filter) never replays its old values after a commit conflict: it reads again and commits anew, up to this many commits, and then fails its callers. Must be a positive integer. Ignored by Qdrant. |
 | `LANCE_WRITE_RETRY_TIMEOUT_SECONDS` | `120` | Seconds a Lance write that keeps Lance's own conflict retries (an upsert, a delete, a payload update of typed columns only) may spend retrying after commit conflicts with other processes. Lance always makes one attempt and starts no new one after this time; its own default of 30 s allows only a few attempts when commits are slow (for example a distant commit store database), and the write then fails with "Too many concurrent writers". Writes whose values come from a read are bounded by `LANCE_WRITE_CONFLICT_ROUNDS` instead. Must be a positive number; startup stops otherwise. Ignored by Qdrant. |
 | `LANCE_VECTOR_INDEX_TYPE` | `IVF_PQ` | One of `IVF_FLAT`, `IVF_PQ`, `IVF_SQ`, `IVF_RQ`, `IVF_HNSW_PQ`, `IVF_HNSW_SQ`. |
@@ -2398,6 +2401,28 @@ Notes:
   `DROP TABLE IF EXISTS procrastinate_jobs, procrastinate_events,
   procrastinate_periodic_defers, procrastinate_workers CASCADE;` (plus the
   `procrastinate_*` types/functions if removing the extension entirely).
+- **Prepare slots.** `INGEST_PREPARE_SLOTS` (a positive integer, unset by
+  default) limits the documents of one worker process that fetch, parse,
+  chunk and embed at once; unset means no limit beyond the job concurrency.
+  The slot is taken before a job's first fetch and released before its store
+  writes, so an operator can raise the worker's job concurrency (more
+  documents waiting for a shared commit, see `LANCE_WRITE_MAX_WAIT`) while
+  preparation stays as limited as before. PDF parses stay limited by
+  `DOCUMENT_PARSE_PROCESS_SLOTS`, and waiting for a slot counts against no
+  parse timeout. A job that gets no slot within
+  `INGEST_PREPARE_WAIT_SECONDS` (a positive number, default `600`; it has an
+  effect only with `INGEST_PREPARE_SLOTS`) is deferred on its own queue for
+  30 s plus up to 30 s of jitter, logged as `outcome=deferred` and counted in
+  `mcp_ingest_prepare_deferrals_total`. It leaves `doing`, so the stalled-job
+  sweep never re-queues it. Each deferral is a procrastinate retry and
+  advances the job's attempt count, which the transient-retry cap
+  (`INGEST_TRANSIENT_MAX_ATTEMPTS`) also reads; with the default wait
+  deferrals are rare.
+- **Bound on time in `doing`.** Startup refuses settings where
+  `INGEST_PREPARE_WAIT_SECONDS` (counted only with `INGEST_PREPARE_SLOTS`)
+  plus 2 × `LANCE_WRITE_MAX_WAIT` (Lance only) exceeds half of
+  `INGEST_DOING_MAX_SECONDS`; the other half is left for preparation and
+  commits.
 
 ---
 
