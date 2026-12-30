@@ -89,6 +89,42 @@ def _invoke(monkeypatch, settings_fn, *args: str):
     return CliRunner().invoke(cli_mod.cli, ["vector-store", "build-index", *args])
 
 
+@pytest.fixture
+def root_handlers():
+    root = logging.getLogger()
+    saved, level = list(root.handlers), root.level
+    yield
+    root.handlers[:] = saved
+    root.setLevel(level)
+
+
+def test_build_index_logs_in_the_configured_json_format(
+    tmp_path, monkeypatch, root_handlers
+):
+    """Deck card #2823: the command uses setup_logging, not basicConfig."""
+    import json  # noqa: PLC0415
+
+    from nextcloud_mcp_server.observability import logging_config  # noqa: PLC0415
+
+    monkeypatch.setattr(cli_mod, "setup_logging", logging_config.setup_logging)
+    _bare_table(tmp_path, 64)
+    result = _invoke(
+        monkeypatch, lambda: _settings(tmp_path, log_format="json"), "--only", "text"
+    )
+    assert result.exit_code == 0, result.output
+    records = []
+    for line in result.output.splitlines():
+        try:
+            records.append(json.loads(line))
+        except ValueError:
+            continue
+    assert any(
+        r.get("name") == "root" and "Logging configured" in r.get("message", "")
+        for r in records
+    ), result.output
+    assert all({"level", "name", "message"} <= set(r) for r in records)
+
+
 # --- AC-1: what each run builds ------------------------------------------------
 
 

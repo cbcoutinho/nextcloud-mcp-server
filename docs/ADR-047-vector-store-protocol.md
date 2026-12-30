@@ -566,11 +566,18 @@ goes through it, with no change to the writer.
   reported as failed may thus be committed: every store write is repeatable
   (`merge_insert` on the primary key, deletes by predicate, metadata
   replacement).
-- *Reader repair.* `describe_table_version`/`list_table_versions` return the
-  recorded path as is, so Lance's reader copies a staging manifest left by a
-  writer that crashed between claim and copy. After an open the store checks
-  the final manifest exists with the recorded size and updates the row, only
-  where it still names that staging path.
+- *Reader repair.* `describe_table_version`/`list_table_versions` never
+  hand Lance a staging path (Deck card #2823): a row that still names one (a
+  writer between claim and repoint, or one that crashed there) has its
+  recorded staging manifest copied to the final path when that is missing or
+  of another size, and the row is repointed, only where it still names that
+  staging path; the answer is the final path. A row that already names a
+  `.manifest` path costs no storage request. Lance would otherwise finalize
+  the staging manifest itself and log a warning that the external manifest
+  index could not be updated (`put_if_exists` is not supported for
+  namespace stores). When the copy fails, the row is returned as stored and
+  Lance copies it itself, as before. After an open the store still repairs
+  the latest row (`repair_latest`).
 - *Table identity.* `lance_tables` holds one unretired random table id per
   location, written into the schema metadata (`nextcloud_mcp.table_id`);
   version rows are keyed by it, never by location (Lance assumes one
@@ -839,6 +846,33 @@ answers from the target.
   a vector build at 300,000 rows was killed at a 1536Mi limit; with 256 MiB a
   build at one million rows (a vector-only table) peaked at about 0.9 GB.
   The server and the worker keep Lance's default.
+
+### 12. Lance's own log lines
+
+pylance installs a Rust logger at `import lance` whose line format cannot be
+set (`[<timestamp> <LEVEL> <target>] <message>`). The Lance package
+(`vector/store/lance/__init__.py`) calls
+`observability.lance_logs.install()` before its first `import lance`: Lance's
+log file (`LANCE_LOG_FILE`) is pointed at a pipe for that import only, and
+its lines come through the process's Python logging, in its `LOG_FORMAT`
+(the server, the ingest worker and the `vector-store` commands, which set
+logging up with `setup_logging` too). A line's level maps
+`ERROR`/`WARN`/`INFO` to the same and `DEBUG`/`TRACE` to `DEBUG`; its
+logger name is `lance.` plus the Rust target with `::` as `.` (for example
+`lance.lance_table.io.commit.external_manifest`). A line that does not
+parse is logged at WARNING on `lance`. Find them in Loki with
+`{...} | json | name =~ "lance.*"`.
+
+- `LANCE_LOG` (the level filter, default `warn`) works as before.
+- An operator who sets `LANCE_LOG_FILE` turns this off: Lance writes to that
+  file in its own format. Without `/proc/self/fd` (not Linux) Lance writes to
+  stderr as before.
+- A slow log handler never blocks Lance: a reader thread keeps a bounded
+  queue and drops the oldest lines when it is full; the count is logged as
+  one WARNING from time to time. On a normal exit (SIGTERM, `sys.exit`, an
+  unhandled exception) the pipe is drained before logging shuts down; a
+  process killed with SIGKILL or by the OOM killer loses the lines not read
+  yet.
 
 ## Generalisation table
 

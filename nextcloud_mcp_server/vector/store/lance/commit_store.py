@@ -575,6 +575,48 @@ class PostgresNamespace(LanceNamespace):
             timestamp_millis=int(row[3]),
         )
 
+    def _published(
+        self, table_id: str, row: tuple[int, str, int | None, int]
+    ) -> tuple[int, str, int | None, int]:
+        """The row as Lance must see it: a final manifest path.
+
+        A row that still names a staging path (a writer between claim and
+        repoint, or one that died there) has its recorded staging manifest
+        copied to the final path, then repointed. Lance would otherwise
+        finalize it itself and log that the external manifest index could
+        not be updated (``put_if_exists`` is not supported for namespace
+        stores). Only the recorded staging path is ever copied, and nothing
+        is deleted, so concurrent or repeated calls give the same result.
+        A failed copy returns the row as stored, for Lance to try itself.
+        """
+        version, path, size, created = row
+        if path.endswith(".manifest"):
+            return row
+        final = final_path(path)
+        try:
+            found = self.storage.size(final)
+            if found is None or (size is not None and found != size):
+                self.copy_manifest(path, final)
+        except Exception as exc:  # noqa: BLE001 -- Lance finalizes it itself
+            # The type only: storage errors name the manifest path.
+            logger.warning(
+                "Lance commit store: could not finish the manifest copy of "
+                "version %d on read (%s); Lance finalizes it itself",
+                version,
+                type(exc).__name__,
+            )
+            return row
+        try:
+            self.repoint(table_id, version, path)
+        except Exception as exc:  # noqa: BLE001 -- the final manifest exists
+            logger.warning(
+                "Lance commit store: version %d copied on read, but its row "
+                "still names the staging manifest (%s)",
+                version,
+                type(exc).__name__,
+            )
+        return (version, final, size, created)
+
     def describe_table_version(self, request: Any) -> DescribeTableVersionResponse:
         table_id = _f(request, "id")[-1]
         if _f(request, "version") is None:
@@ -595,15 +637,19 @@ class PostgresNamespace(LanceNamespace):
             raise FileNotFoundError(
                 f"Lance table version {_f(request, 'version')} not found"
             )
-        return DescribeTableVersionResponse(version=self._version(rows[0]))  # type: ignore[arg-type]
+        row = self._published(table_id, rows[0])  # type: ignore[arg-type]
+        return DescribeTableVersionResponse(version=self._version(row))
 
     def list_table_versions(self, request: Any) -> ListTableVersionsResponse:
+        table_id = _f(request, "id")[-1]
         rows = self._versions(
-            _f(request, "id")[-1],
+            table_id,
             descending=bool(_f(request, "descending")),
             limit=_f(request, "limit"),
         )
-        return ListTableVersionsResponse(versions=[self._version(r) for r in rows])
+        return ListTableVersionsResponse(
+            versions=[self._version(self._published(table_id, r)) for r in rows]
+        )
 
     def batch_delete_table_versions(
         self, request: Any

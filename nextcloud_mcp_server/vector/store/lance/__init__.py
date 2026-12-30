@@ -4,11 +4,18 @@ Imported only when ``VECTOR_BACKEND=lance``, by the store factory: importing
 it needs the ``lance`` extra (``pylance``).
 """
 
+# ruff: noqa: E402 -- lance_logs.install() runs before the store imports
 from __future__ import annotations
 
 import logging
 
 import anyio
+
+from nextcloud_mcp_server.observability import lance_logs
+
+# Before the first ``import lance`` (in .store): Lance's log lines go through
+# Python logging, in the process's LOG_FORMAT.
+lance_logs.install()
 
 from nextcloud_mcp_server import lance_settings as lance_options
 from nextcloud_mcp_server.config import get_settings
