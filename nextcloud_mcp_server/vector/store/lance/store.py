@@ -461,6 +461,9 @@ class LanceVectorStore:
         write_conflict_rounds: int = 5,
         commit_store: Any = None,
         write_retry_timeout_seconds: float = 120.0,
+        write_max_wait_seconds: float = 0.0,
+        write_min_rows: int = 500,
+        write_queue_max_rows: int | None = None,
     ) -> None:
         # Each upsert call is at least one commit, which takes seconds on
         # object storage: the processor sends calls of this many rows.
@@ -515,8 +518,16 @@ class LanceVectorStore:
         # LANCE_WRITE_RETRY_TIMEOUT_SECONDS); Lance's default is 30 s.
         self.write_retry_timeout = timedelta(seconds=write_retry_timeout_seconds)
         # The batching writer (ADR-047 §8): one batch commits at a time.
+        # Ingest writes may wait for more documents (write_pacing).
+        self.write_max_wait_seconds = write_max_wait_seconds
+        self.write_min_rows = write_min_rows
+        self.write_queue_max_rows = write_queue_max_rows
         self._writer = batching.Writer(
-            self._commit_batch, lambda: self.write_batch_max_rows
+            self._commit_batch,
+            lambda: self.write_batch_max_rows,
+            max_wait=lambda: self.write_max_wait_seconds,
+            min_rows=lambda: self.write_min_rows,
+            queue_max_rows=lambda: self.write_queue_max_rows,
         )
         # Wakes this process's upkeep runner, if it has one (ADR-047 §11).
         self._writer.on_commit = _notify_upkeep

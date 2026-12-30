@@ -294,6 +294,9 @@ _DEFAULTS: dict[str, Any] = {
     "lance_preload_timeout_seconds": 120,
     "lance_search_candidates": 40,
     "lance_write_batch_max_rows": 1000,
+    "lance_write_max_wait": "10s",
+    "lance_write_min_rows": 500,
+    "lance_write_queue_max_rows": 5000,
     "lance_write_conflict_rounds": 5,
     "lance_write_retry_timeout_seconds": 120,
     "lance_version_retention": "1d",
@@ -1546,6 +1549,8 @@ class Settings:
             ),
             "LANCE_WRITE_BATCH_MAX_ROWS": (self.lance_write_batch_max_rows, 1000),
             "LANCE_WRITE_CONFLICT_ROUNDS": (self.lance_write_conflict_rounds, 5),
+            "LANCE_WRITE_MIN_ROWS": (self.lance_write_min_rows, 500),
+            "LANCE_WRITE_QUEUE_MAX_ROWS": (self.lance_write_queue_max_rows, 5000),
         }
         if self.vector_backend != "lance":
             changed = [
@@ -1612,6 +1617,7 @@ class Settings:
             )
         for name, (value, _default) in lance_fields.items():
             lance_options.check_positive(name, value)
+        self._validate_lance_write_wait()
         lance_options.check_auto_or_positive("LANCE_NPROBES", self.lance_nprobes)
         lance_options.check_auto_or_positive(
             "LANCE_VECTOR_INDEX_PARTITIONS", self.lance_vector_index_partitions
@@ -1634,6 +1640,27 @@ class Settings:
             raise ValueError(
                 "LANCE_SEARCH_CANDIDATES must be 0 or a positive integer; "
                 f"got {candidates!r}"
+            )
+
+    def lance_write_max_wait_seconds(self) -> int:
+        """LANCE_WRITE_MAX_WAIT in seconds (0 = writes never wait)."""
+        return lance_options.parse_duration(
+            "LANCE_WRITE_MAX_WAIT", self.lance_write_max_wait
+        )
+
+    def _validate_lance_write_wait(self) -> None:
+        """Startup checks of the batched-write wait (ADR-047 §8)."""
+        self.lance_write_max_wait_seconds()
+        if self.lance_write_min_rows > self.lance_write_batch_max_rows:
+            raise ValueError(
+                "LANCE_WRITE_MIN_ROWS must not exceed LANCE_WRITE_BATCH_MAX_ROWS; "
+                f"got {self.lance_write_min_rows} > {self.lance_write_batch_max_rows}"
+            )
+        if self.lance_write_queue_max_rows < self.lance_write_batch_max_rows:
+            raise ValueError(
+                "LANCE_WRITE_QUEUE_MAX_ROWS must be at least "
+                "LANCE_WRITE_BATCH_MAX_ROWS; got "
+                f"{self.lance_write_queue_max_rows} < {self.lance_write_batch_max_rows}"
             )
 
     def lance_s3_settings(self) -> lance_options.S3Settings:
@@ -1775,6 +1802,12 @@ class Settings:
     lance_search_candidates: int = 40
     # Rows one upsert call holds on Lance (Capabilities.upsert_batch_rows).
     lance_write_batch_max_rows: int = 1000
+    # Batched writes that may wait (ADR-047 §8): the longest wait of an
+    # ingest write for more documents (0 = off), the rows that end it, and
+    # the rows the writer's queue may hold.
+    lance_write_max_wait: str | int = "10s"
+    lance_write_min_rows: int = 500
+    lance_write_queue_max_rows: int = 5000
     # Commits one read-derived payload update may make after conflicts.
     lance_write_conflict_rounds: int = 5
     # Seconds Lance's own conflict retries of a write may take (ADR-047 §8).

@@ -58,6 +58,7 @@ from procrastinate.jobs import Job, Status
 from procrastinate.manager import QUEUEING_LOCK_CONSTRAINT
 
 from ...config import get_procrastinate_conninfo, get_settings
+from .. import write_pacing
 from ..scanner import DocumentTask
 
 if TYPE_CHECKING:
@@ -262,7 +263,9 @@ async def _run_document_task(
 
     try:
         # Durable retry is procrastinate's job; disable the in-process loop.
-        await process_document(task, nc_client, max_retries=1, tier=tier)
+        # Its store writes may wait for other documents' (ADR-047 §8).
+        with write_pacing.document_in_flight():
+            await process_document(task, nc_client, max_retries=1, tier=tier)
     finally:
         await nc_client.close()
 
