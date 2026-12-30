@@ -17,7 +17,10 @@ from nextcloud_mcp_server.lance_settings import S3Settings
 
 logger = logging.getLogger(__name__)
 
-_NO_CONDITIONAL = "storage without conditional writes is not available yet"
+_NO_CONDITIONAL = (
+    "set LANCE_COMMIT=postgres with a version store (LANCE_VERSION_STORE_DSN "
+    "or a PostgreSQL DATABASE_URL) to commit without them"
+)
 
 
 class ProbeOutcome(enum.Enum):

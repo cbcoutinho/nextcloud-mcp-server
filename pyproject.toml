@@ -1,6 +1,6 @@
 [project]
 name = "nextcloud-mcp-server"
-version = "0.297.0"
+version = "0.298.0"
 description = "Model Context Protocol (MCP) server for Nextcloud integration - enables AI assistants to interact with Nextcloud data"
 authors = [
     {name = "Chris Coutinho", email = "chris@coutinho.io"}
@@ -12,7 +12,7 @@ keywords = ["nextcloud", "mcp", "model-context-protocol", "llm", "ai", "claude",
 dependencies = [
     # The Nextcloud API clients (packages/nextcloud-client, a workspace member).
     # Released in lockstep: commitizen bumps this pin with the version.
-    "nextcloud-client==0.297.0",
+    "nextcloud-client==0.298.0",
     "mcp[cli] (>=2.4,<2.5)",
     "httpx2>=2.5.0",
     # Imported directly at runtime. Each was previously reachable only because
@@ -283,6 +283,10 @@ lance = [
     "pylance>=15.0.0,<16",
     # The store builds Arrow schemas and tables itself; pylance needs >=14.
     "pyarrow>=14",
+    # The Postgres commit store implements LanceNamespace and returns its
+    # response models; both ship with pylance, pinned here as direct imports.
+    "lance-namespace>=0.13.0,<0.14",
+    "lance-namespace-urllib3-client>=0.13.0,<0.14",
     # The conditional-write probe (put_object IfNoneMatch, botocore 1.35.2).
     "boto3>=1.35.0",
     "botocore>=1.35.2",

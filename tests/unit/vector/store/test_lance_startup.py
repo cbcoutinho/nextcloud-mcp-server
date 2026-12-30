@@ -107,7 +107,8 @@ def test_ignored_or_unsupported_condition_stops_startup(client, outcome):
     with pytest.raises(probe_mod.ProbeFailed) as exc:
         probe_mod.probe(URI, client)
     assert exc.value.outcome is outcome
-    assert "not available yet" in str(exc.value)
+    assert "not available yet" not in str(exc.value)
+    assert "LANCE_COMMIT=postgres" in str(exc.value)
 
 
 @pytest.mark.parametrize(

@@ -279,6 +279,7 @@ _DEFAULTS: dict[str, Any] = {
     "lance_path_style": False,
     "lance_s3_unsigned_payload": False,
     "lance_commit": "auto",
+    "lance_version_store_dsn": None,
     "lance_index_cache_size_bytes": 512 * 1024 * 1024,
     "lance_metadata_cache_size_bytes": 64 * 1024 * 1024,
     "lance_preload_timeout_seconds": 120,
@@ -1539,6 +1540,8 @@ class Settings:
                     changed.append(name)
             if self.lance_commit != "auto":
                 changed.append("LANCE_COMMIT")
+            if self.lance_version_store_dsn:
+                changed.append("LANCE_VERSION_STORE_DSN")
             if changed:
                 logger.warning(
                     "%s set while VECTOR_BACKEND=%s; the LANCE_* settings apply "
@@ -1555,6 +1558,9 @@ class Settings:
             )
         lance_options.check_table_uri(uri)
         lance_options.check_commit_mode(self.lance_commit)
+        dsn = self.lance_version_store_url()
+        if self.lance_commit == "postgres" and dsn is None:
+            raise lance_options.no_version_store_error()
         if lance_options.is_s3(uri):
             lance_options.check_credentials(self.lance_s3_settings())
         if self.lance_vector_index_type not in lance_options.VECTOR_INDEX_TYPES:
@@ -1595,6 +1601,12 @@ class Settings:
             secret_access_key=self.lance_secret_access_key or None,
             path_style=bool(self.lance_path_style),
             unsigned_payload=bool(self.lance_s3_unsigned_payload),
+        )
+
+    def lance_version_store_url(self) -> str | None:
+        """The libpq DSN of the Lance commit store, or None (no Postgres)."""
+        return lance_options.version_store_dsn(
+            self.lance_version_store_dsn, get_database_url()
         )
 
     @property
@@ -1666,6 +1678,9 @@ class Settings:
     lance_path_style: bool = False
     lance_s3_unsigned_payload: bool = False
     lance_commit: str = "auto"
+    # The commit store of LANCE_COMMIT=postgres; defaults to a Postgres
+    # DATABASE_URL (``lance_version_store_url``).
+    lance_version_store_dsn: str | None = None
     # Shared lance.Session caches and the index preload at start.
     lance_index_cache_size_bytes: int = 512 * 1024 * 1024
     lance_metadata_cache_size_bytes: int = 64 * 1024 * 1024

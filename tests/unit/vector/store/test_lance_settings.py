@@ -84,14 +84,10 @@ def test_ambient_aws_keys_do_not_matter_for_a_local_folder(
     assert _lance(lance_table_uri=str(tmp_path)).lance_table_uri == str(tmp_path)
 
 
-@pytest.mark.parametrize(
-    ("value", "text"),
-    [("postgres", "not available yet"), ("dynamo", "must be one of")],
-)
-def test_lance_commit_refuses_postgres_and_unknown_values(tmp_path, value, text):
+def test_lance_commit_refuses_unknown_values(tmp_path):
     with pytest.raises(ValueError, match="LANCE_COMMIT") as exc:
-        _lance(lance_table_uri=str(tmp_path), lance_commit=value)
-    assert text in str(exc.value)
+        _lance(lance_table_uri=str(tmp_path), lance_commit="dynamo")
+    assert "must be one of" in str(exc.value)
     assert not re.search(r"#\d", str(exc.value))
 
 
