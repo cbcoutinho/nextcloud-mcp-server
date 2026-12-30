@@ -5,6 +5,18 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.295.0 (2026-12-30)
+
+### Feat
+
+- **lance**: repeat a filter group when another commit landed in between
+- **lance**: commit adjacent filter-selected payload updates as one group
+- **lance**: never replay a read-derived payload update after a conflict
+
+### Perf
+
+- **lance**: read a filter-selected group with one scan
+
 ## v0.294.0 (2026-12-30)
 
 ### Feat
