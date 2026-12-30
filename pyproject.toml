@@ -11,8 +11,8 @@ requires-python = ">=3.11,<3.15"  # onnxruntime has no cp315 wheels yet
 keywords = ["nextcloud", "mcp", "model-context-protocol", "llm", "ai", "claude", "webdav", "caldav", "carddav"]
 dependencies = [
     # The Nextcloud API clients (packages/nextcloud-client, a workspace member).
-    # Released in lockstep: commitizen bumps this pin with the version.
-    "nextcloud-client==0.310.0",
+    # Released in lockstep: release-please bumps this pin with the version.
+    "nextcloud-client==0.310.0", # x-release-please-version
     "mcp[cli] (>=2.4,<2.5)",
     "httpx2>=2.5.0",
     # Imported directly at runtime. Each was previously reachable only because
@@ -96,22 +96,6 @@ testpaths = [
 timeout = 180  # 3 minutes default timeout per test (includes fixture setup)
 timeout_func_only = false  # Timeout includes fixture setup/teardown
 
-[tool.commitizen]
-name = "cz_conventional_commits"
-tag_format = "v$version"
-version_scheme = "pep440"
-version_provider = "uv"
-update_changelog_on_bump = true
-major_version_zero = true
-# nextcloud-client is released in lockstep with the server: bump its version
-# and the server's exact pin on it, then re-lock so uv.lock records both
-# (cz commits with -a, so the refreshed lock lands in the bump commit).
-version_files = [
-    "packages/nextcloud-client/pyproject.toml:^version",
-    "pyproject.toml:nextcloud-client==",
-]
-pre_bump_hooks = ["uv lock"]
-
 [tool.ruff.lint]
 # ruff 0.17 widened the default rule set (1698 new findings); pin the pre-0.17
 # defaults so adopting the new rules is a deliberate, separate change.
@@ -188,7 +172,6 @@ dev = [
     # The suite still covers SAR across core (status, scopes, the provider
     # pact's SAR states), so the dev environment installs it.
     "nextcloud-mcp-sar",
-    "commitizen>=4.8.2",
     "deptry>=0.20.0",
     "ipython>=9.2.0",
     "playwright>=1.49.1",

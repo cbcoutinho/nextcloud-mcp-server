@@ -1,0 +1,24 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "include-component-in-tag": false,
+  "bump-minor-pre-major": true,
+  "changelog-sections": [
+    { "type": "feat", "section": "Features" },
+    { "type": "fix", "section": "Bug Fixes" },
+    { "type": "perf", "section": "Performance Improvements" },
+    { "type": "refactor", "section": "Code Refactoring" },
+    { "type": "revert", "section": "Reverts" }
+  ],
+  "packages": {
+    ".": {
+      "release-type": "python",
+      "package-name": "nextcloud-mcp-server",
+      "extra-files": [
+        { "type": "generic", "path": "pyproject.toml" },
+        { "type": "toml", "path": "packages/nextcloud-client/pyproject.toml", "jsonpath": "$.project.version" },
+        { "type": "toml", "path": "uv.lock", "jsonpath": "$.package[?(@.name.value=='nextcloud-mcp-server')].version" },
+        { "type": "toml", "path": "uv.lock", "jsonpath": "$.package[?(@.name.value=='nextcloud-client')].version" }
+      ]
+    }
+  }
+}

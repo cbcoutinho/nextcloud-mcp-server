@@ -189,6 +189,8 @@ jobs:
           "
 
   integration-test:
+    # Release PRs change only versions and the changelog.
+    if: ${{ !startsWith(github.head_ref, 'release-please--') }}
     runs-on: ubuntu-latest
     needs: [linting]
     strategy:
@@ -598,6 +600,8 @@ jobs:
   # docling-serve-cpu image is large, CPU OCR is slow, and it needs no Nextcloud
   # version matrix — a single NC image (the compose default) is enough.
   docling-integration:
+    # Release PRs change only versions and the changelog.
+    if: ${{ !startsWith(github.head_ref, 'release-please--') }}
     name: integration (docling)
     runs-on: ubuntu-latest
     needs: [linting]
@@ -729,6 +733,8 @@ jobs:
   # Its own job for the same reason as docling: an extra large image, and no
   # need for the Nextcloud version matrix.
   collabora-integration:
+    # Release PRs change only versions and the changelog.
+    if: ${{ !startsWith(github.head_ref, 'release-please--') }}
     name: integration (collabora)
     runs-on: ubuntu-latest
     needs: [linting]

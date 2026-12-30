@@ -19,7 +19,10 @@ jobs:
     # gate every contributor PR carried a failing `claude-review` check.
     # Skipping the job outright leaves no check at all, which is the intent --
     # do not "fix" that red check by removing this condition.
-    if: github.event.pull_request.head.repo.full_name == github.repository
+    # Release PRs (release-please) change only versions and the changelog.
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository
+      && !startsWith(github.head_ref, 'release-please--')
 
     runs-on: ubuntu-latest
     # Bounds the wait for CI (~15 min at most, below) plus the review itself.

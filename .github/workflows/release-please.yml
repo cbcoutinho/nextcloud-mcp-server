@@ -1,0 +1,77 @@
+name: Release Please
+
+# On every push to master, release-please opens or updates one release PR with
+# the next version and its changelog. Merging that PR tags the merge commit,
+# creates the GitHub Release, and runs the publish jobs below.
+#
+# Runs as the astrolabe-cloud-releaser GitHub App (homelab-terraform
+# github-releaser.tf): PRs opened with GITHUB_TOKEN would get no CI.
+#
+# If a publish job fails, re-run the failed jobs, or start release.yml /
+# docker-build-publish.yml by hand with the tag.
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+
+permissions:
+  contents: read
+
+# Queue instead of cancelling, so a run that is tagging or publishing finishes.
+concurrency:
+  group: release-please
+  cancel-in-progress: false
+
+jobs:
+  release-please:
+    runs-on: ubuntu-latest
+    outputs:
+      released: ${{ steps.release.outputs.release_created }}
+      tag: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
+        id: app-token
+        with:
+          client-id: ${{ secrets.RELEASER_CLIENT_ID }}
+          private-key: ${{ secrets.RELEASER_PRIVATE_KEY }}
+
+      - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
+        id: release
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          target-branch: master
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
+
+  release:
+    needs: release-please
+    if: needs.release-please.outputs.released == 'true'
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag }}
+    permissions:
+      id-token: write
+      contents: read
+
+  docker:
+    needs: release-please
+    if: needs.release-please.outputs.released == 'true'
+    uses: ./.github/workflows/docker-build-publish.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag }}
+    permissions:
+      contents: read
+      packages: write
+
+  # After `docker`: the record asserts "this version is in production", which is
+  # only true once the image has published.
+  pact-record-deployment:
+    needs: [release-please, docker]
+    uses: ./.github/workflows/pact-record-deployment.yml
+    with:
+      tag: ${{ needs.release-please.outputs.tag }}
+    secrets: inherit
+    permissions:
+      contents: read

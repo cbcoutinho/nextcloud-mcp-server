@@ -5,17 +5,12 @@ name: Pact record deployment
 # checks the candidate against whatever is currently in `production`, and this
 # workflow tells the broker what `production` now contains.
 #
-# Trigger: called by bump-version.yml after it cuts a tag. It deliberately does
-# NOT trigger on `push: tags: v*` — the bump workflow pushes tags with
-# GITHUB_TOKEN, and tags pushed with GITHUB_TOKEN do not trigger workflows. This
-# workflow was originally wired that way and consequently never ran once.
+# Trigger: called by release-please.yml once the image has published.
 #
-# Version identity: as a called workflow, ${{ github.sha }} is the caller's
-# triggering commit — the master commit that prompted the bump. That is exactly
-# the SHA pact.yml used when it published this repo's consumer pacts and
-# provider verification results for that master push, so the deployment record
-# lines up with already-verified pacts. Recording the "bump: version ..." commit
-# or the tag string instead would NOT match and can-i-deploy would stay red.
+# Version identity: the release tag's first parent, the master commit the
+# release PR was merged onto. pact.yml published this repo's pacts and
+# verification results under that SHA when it landed. The release commit's own
+# pact.yml run races this job, and the tag string has no pacts at all.
 #
 # The broker is only reachable over Tailscale; the step no-ops when the broker
 # secrets are absent (e.g. forks).
@@ -26,8 +21,13 @@ name: Pact record deployment
 
 on:
   workflow_call:
+    inputs:
+      tag:
+        description: 'The release tag (e.g. v0.70.2)'
+        required: true
+        type: string
 
-# Two bumps landing close together could overlap; don't cancel an in-flight
+# Two releases landing close together could overlap; don't cancel an in-flight
 # recording — let it complete.
 concurrency:
   group: pact-record-deployment-${{ github.ref }}
@@ -50,9 +50,11 @@ jobs:
       contents: read
     timeout-minutes: 5
     steps:
-      # Needed for .github/scripts/install-pact-cli.sh; this job previously ran
-      # without a working copy.
+      # Needed for .github/scripts/install-pact-cli.sh, and for the tag's parent.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.tag }}
+          fetch-depth: 2
 
       - name: Join tailnet
         if: ${{ env.PACT_BROKER != '' }}
@@ -74,5 +76,5 @@ jobs:
             --broker-username "$PACT_USERNAME" \
             --broker-password "$PACT_PASSWORD" \
             --pacticipant nextcloud-mcp-server \
-            --version "$GITHUB_SHA" \
+            --version "$(git rev-parse HEAD^1)" \
             --environment production
