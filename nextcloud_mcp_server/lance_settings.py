@@ -24,12 +24,21 @@ VECTOR_INDEX_TYPES: tuple[str, ...] = (
 COMMIT_MODES: tuple[str, ...] = ("auto", "conditional")
 
 # Session cache defaults: they fit a 1 GiB pod together with the rest of the
-# server (pylance's own defaults are 6 GiB and 1 GiB).
-DEFAULT_INDEX_CACHE_SIZE_BYTES = 256 * 1024 * 1024
+# server (pylance's own defaults are 6 GiB and 1 GiB). 512 MiB keeps every
+# vector partition and the full-text indexes of about 100,000 chunks, with
+# pylance 15 counting the PQ codebook once per cached partition.
+DEFAULT_INDEX_CACHE_SIZE_BYTES = 512 * 1024 * 1024
 DEFAULT_METADATA_CACHE_SIZE_BYTES = 64 * 1024 * 1024
 DEFAULT_PRELOAD_TIMEOUT_SECONDS = 120
 # 0 keeps today's behaviour: the search asks ``nearest`` for exactly ``k``.
-DEFAULT_SEARCH_CANDIDATES = 100
+# Provisional index defaults (ADR-047 §8), measured on about 100,000 chunks.
+DEFAULT_SEARCH_CANDIDATES = 40
+AUTO = "auto"
+DEFAULT_NPROBES = AUTO
+DEFAULT_VECTOR_INDEX_PARTITIONS = AUTO
+_ROWS_PER_PARTITION = 3072
+_MIN_PARTITIONS = 16
+_MAX_PARTITIONS = 4096
 
 _NO_CONDITIONAL = "storage without conditional writes is not available yet"
 
@@ -97,6 +106,33 @@ def check_credentials(s3: S3Settings, environ: Mapping[str, str] | None = None) 
 def check_positive(name: str, value: Any) -> None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
         raise ValueError(f"{name} must be a positive integer; got {value!r}")
+
+
+def is_auto(value: Any) -> bool:
+    return isinstance(value, str) and value.strip().lower() == AUTO
+
+
+def check_auto_or_positive(name: str, value: Any) -> None:
+    """``auto`` or a positive integer (LANCE_NPROBES, LANCE_VECTOR_INDEX_PARTITIONS)."""
+    if is_auto(value):
+        return
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise ValueError(f"{name} must be 'auto' or a positive integer; got {value!r}")
+
+
+def auto_partitions(rows: int) -> int:
+    """The power of two nearest to rows / 3072, within 16 and 4096."""
+    target = rows / _ROWS_PER_PARTITION
+    if target <= _MIN_PARTITIONS:
+        return _MIN_PARTITIONS
+    low = 1 << (int(target).bit_length() - 1)
+    best = low if target - low <= 2 * low - target else 2 * low
+    return min(_MAX_PARTITIONS, max(_MIN_PARTITIONS, best))
+
+
+def auto_nprobes(partitions: int) -> int:
+    """ceil(partitions / 5), at least 1."""
+    return max(1, -(-partitions // 5))
 
 
 def storage_options(s3: S3Settings) -> dict[str, str]:

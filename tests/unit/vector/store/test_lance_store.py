@@ -604,14 +604,20 @@ async def test_search_method_follows_the_filtered_row_count(tmp_path, monkeypatc
     assert "refine_factor" not in seen[-1]
 
 
-def test_search_candidates_default_is_100():
+def test_provisional_search_and_index_defaults():
+    from nextcloud_mcp_server import lance_settings  # noqa: PLC0415
     from nextcloud_mcp_server.config import Settings  # noqa: PLC0415
-    from nextcloud_mcp_server.lance_settings import (  # noqa: PLC0415
-        DEFAULT_SEARCH_CANDIDATES,
-    )
 
-    assert DEFAULT_SEARCH_CANDIDATES == 100
-    assert Settings.lance_search_candidates == 100
+    assert lance_settings.DEFAULT_SEARCH_CANDIDATES == 40
+    assert Settings.lance_search_candidates == 40
+    assert Settings.lance_vector_index_partitions == "auto"
+    assert Settings.lance_nprobes == "auto"
+    assert Settings.lance_index_cache_size_bytes == 512 * 1024 * 1024
+    assert lance_settings.DEFAULT_INDEX_CACHE_SIZE_BYTES == 512 * 1024 * 1024
+    store = LanceVectorStore("/nowhere", "chunks", bm25_params=PARAMS)
+    assert store.nprobes == "auto"
+    assert store.vector_index_partitions == "auto"
+    assert store.search_candidates == 40
 
 
 # --- images (AC-6) --------------------------------------------------------------

@@ -349,9 +349,11 @@ class LanceVectorStore:
         dense_dimension: int | None = None,
         image_dimension: int | None = None,
         exact_scan_max_rows: int = 1000,
-        nprobes: int = 200,
+        nprobes: int | str = lance_options.DEFAULT_NPROBES,
         vector_index_type: str = "IVF_PQ",
-        vector_index_partitions: int = 1024,
+        vector_index_partitions: int | str = (
+            lance_options.DEFAULT_VECTOR_INDEX_PARTITIONS
+        ),
         vector_index_num_bits: int = 8,
         vector_index_sample_rate: int = 64,
         storage_options: dict[str, str] | None = None,
@@ -374,7 +376,8 @@ class LanceVectorStore:
         self.commit_mode = commit_mode
         self._probe = probe
         self.probe_outcome: str | None = None
-        # "pending" until the index preload finished, failed or timed out.
+        # "pending" until the index preload ends: "done" (every index loaded),
+        # "partial", "failed" (none loaded) or "timed_out".
         self.preload_state = "pending"
         if lance_options.is_s3(table_uri):
             self.uri = f"{table_uri.strip().rstrip('/')}/{collection}.lance"
@@ -389,6 +392,9 @@ class LanceVectorStore:
             index_cache_size_bytes=index_cache_size_bytes,
             metadata_cache_size_bytes=metadata_cache_size_bytes,
         )
+        self._index_cache_size_bytes = index_cache_size_bytes
+        # Partition count of a built vector index, by its segment uuids.
+        self._partitions_by_index: dict[tuple[str, ...], int] = {}
         self.collection = collection
         self.bm25_params = bm25_params
         self.dense_dimension = dense_dimension
@@ -803,15 +809,79 @@ class LanceVectorStore:
         """True once the preload finished, failed or reached its limit."""
         return self.preload_state != "pending"
 
-    def _preload(self) -> None:
+    # Preload order: every hybrid search uses ``keyword``, then the vector
+    # index, then the other full-text indexes.
+    _PRELOAD_ORDER: tuple[tuple[str, str], ...] = (
+        ("keyword", "INVERTED"),
+        ("dense", "IVF"),
+        ("excerpt", "INVERTED"),
+        ("file_path", "INVERTED"),
+    )
+
+    def _preload(self) -> tuple[list[str], list[str]]:
+        """Warm the search indexes in a fixed order; return (loaded, missing).
+
+        Each index is warmed on its own: a failure is logged and the next
+        index is still loaded.
+        """
         ds = self._ds()
+        found: dict[tuple[str, str], str] = {}
         for idx in ds.describe_indices():
-            field = idx.field_names[0] if len(idx.field_names) == 1 else None
+            if len(idx.field_names) != 1:
+                continue
             kind = str(idx.index_type).upper()
-            if field == "dense" and "IVF" in kind:
-                ds.prewarm_index(idx.name)
-            elif field in ("excerpt", "keyword", "file_path") and "INVERTED" in kind:
-                ds.prewarm_index(idx.name, with_position=field == "excerpt")
+            for field, want in self._PRELOAD_ORDER:
+                if idx.field_names[0] == field and want in kind:
+                    found.setdefault((field, want), idx.name)
+        loaded: list[str] = []
+        missing: list[str] = []
+        for field, want in self._PRELOAD_ORDER:
+            name = found.get((field, want))
+            if name is None:
+                continue
+            label = f"{field} ({want})"
+            try:
+                if want == "IVF":
+                    ds.prewarm_index(name)
+                else:
+                    ds.prewarm_index(name, with_position=field == "excerpt")
+            except Exception as exc:  # noqa: BLE001 -- logged, next index
+                first = (str(exc).splitlines() or [""])[0]
+                logger.warning(
+                    "Lance index preload of %s failed: %s: %s",
+                    label,
+                    type(exc).__name__,
+                    first,
+                )
+                missing.append(label)
+            else:
+                loaded.append(label)
+        logger.info(
+            "Lance index preload: loaded %s; missing %s",
+            ", ".join(loaded) or "none",
+            ", ".join(missing) or "none",
+        )
+        self._log_cache_size()
+        return loaded, missing
+
+    def _log_cache_size(self) -> None:
+        """Log the index cache's size (Lance's own count) against its cap."""
+        cap = self._index_cache_size_bytes
+        size = int(self.session.index_cache_size_bytes())
+        logger.info(
+            "Lance index cache after preload: %d of %d bytes "
+            "(LANCE_INDEX_CACHE_SIZE_BYTES; Lance's count, above the real memory)",
+            size,
+            cap,
+        )
+        if size >= 0.9 * cap:
+            logger.warning(
+                "Lance index cache holds %d bytes, at least 90%% of "
+                "LANCE_INDEX_CACHE_SIZE_BYTES=%d: indexes may be evicted and "
+                "read again; raise LANCE_INDEX_CACHE_SIZE_BYTES",
+                size,
+                cap,
+            )
 
     def start_preload(self, timeout_seconds: float) -> threading.Thread:
         """Start the preload in the background and return its watcher thread.
@@ -825,11 +895,11 @@ class LanceVectorStore:
         Either way the store becomes ready, with a cold cache if need be.
         """
         done = threading.Event()
-        result: dict[str, BaseException | None] = {}
+        result: dict[str, Any] = {}
 
         def work() -> None:
             try:
-                self._preload()
+                result["loaded"], result["missing"] = self._preload()
                 result["error"] = None
             except BaseException as exc:  # noqa: BLE001 -- logged below
                 result["error"] = exc
@@ -857,6 +927,13 @@ class LanceVectorStore:
                     "Lance index preload failed; ready with a cold cache: %s",
                     result["error"],
                 )
+            elif result.get("missing") and not result.get("loaded"):
+                self.preload_state = "failed"
+                logger.warning(
+                    "Lance index preload loaded no index; ready with a cold cache"
+                )
+            elif result.get("missing"):
+                self.preload_state = "partial"
             else:
                 self.preload_state = "done"
 
@@ -875,8 +952,11 @@ class LanceVectorStore:
     def build_vector_index(self) -> None:
         """Build the dense vector index from the LANCE_VECTOR_INDEX_* settings."""
         ds = self._writable()
+        partitions = self.vector_index_partitions
+        if lance_options.is_auto(partitions):
+            partitions = lance_options.auto_partitions(ds.count_rows())
         kwargs: dict[str, Any] = {
-            "num_partitions": self.vector_index_partitions,
+            "num_partitions": int(partitions),
             "metric": "cosine",
             "replace": True,
         }
@@ -886,7 +966,8 @@ class LanceVectorStore:
             kwargs["num_sub_vectors"] = max(
                 d
                 for d in range(1, self.dense_dimension + 1)
-                if self.dense_dimension % d == 0 and d <= 16
+                if self.dense_dimension % d == 0
+                and d <= max(1, self.dense_dimension // 8)
             )
         kwargs["sample_rate"] = self.vector_index_sample_rate
         ds.create_index("dense", self.vector_index_type, **kwargs)
@@ -1216,8 +1297,11 @@ class LanceVectorStore:
         where: str | None,
         k: int,
     ) -> list[tuple[str, float]]:
-        clause = f"{column} IS NOT NULL" + (f" AND {where}" if where else "")
-        allowed = ds.count_rows(clause)
+        # No ``<column> IS NOT NULL``: it would read the whole vector column.
+        # A row without a vector never matches: the flat KNN skips null
+        # distances and the index holds no such row. ``allowed`` may count
+        # such rows, which only raises the cap on ``k``.
+        allowed = ds.count_rows(where) if where else ds.count_rows()
         if allowed == 0:
             return []
         nearest: dict[str, Any] = {
@@ -1226,12 +1310,12 @@ class LanceVectorStore:
             "k": min(k, allowed),
             "metric": "cosine",
         }
-        has_index = self._has_vector_index(ds, column)
-        if allowed <= self.exact_scan_max_rows or not has_index:
+        index = self._vector_index(ds, column)
+        if allowed <= self.exact_scan_max_rows or index is None:
             nearest["use_index"] = False
         else:
             nearest["use_index"] = True
-            nearest["minimum_nprobes"] = self.nprobes
+            nearest["minimum_nprobes"] = self._nprobes(ds, index)
             if self.search_candidates > 0:
                 # Full vectors re-rank at least this many index candidates;
                 # refine_factor=1 still re-ranks the k results when k is as
@@ -1242,7 +1326,7 @@ class LanceVectorStore:
         table = ds.to_table(
             columns=["id", "_distance"],
             nearest=nearest,
-            filter=clause,
+            filter=where,
             prefilter=True,
         )
         return [
@@ -1254,11 +1338,27 @@ class LanceVectorStore:
             )
         ]
 
-    def _has_vector_index(self, ds: lance.LanceDataset, column: str) -> bool:
+    def _vector_index(self, ds: lance.LanceDataset, column: str) -> Any | None:
         for idx in ds.describe_indices():
             if column in idx.field_names and "IVF" in str(idx.index_type).upper():
-                return True
-        return False
+                return idx
+        return None
+
+    def _nprobes(self, ds: lance.LanceDataset, index: Any) -> int:
+        """LANCE_NPROBES, or for ``auto`` ceil(partitions / 5) of the built index."""
+        if not lance_options.is_auto(self.nprobes):
+            return int(self.nprobes)
+        return lance_options.auto_nprobes(self._index_partitions(ds, index))
+
+    def _index_partitions(self, ds: lance.LanceDataset, index: Any) -> int:
+        """The partition count of the built index (not of the setting)."""
+        key = (index.name, *(str(getattr(s, "uuid", "")) for s in index.segments))
+        known = self._partitions_by_index.get(key)
+        if known is None:
+            stats = ds.stats.index_stats(index.name)
+            known = max(int(s["num_partitions"]) for s in stats["segments"])
+            self._partitions_by_index[key] = known
+        return known
 
     def _keyword_ranking(
         self, ds: lance.LanceDataset, sparse: SparseVector, where: str | None, k: int

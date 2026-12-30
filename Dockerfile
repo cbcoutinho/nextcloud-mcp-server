@@ -61,7 +61,7 @@ ARG PLUGINS=""
 # is uv_build, which runs inside uv, and --no-build only forbids *editable*
 # installs of them, so --no-editable keeps both syncs under the flag.
 RUN uv sync --locked --no-dev --no-install-workspace --no-build --no-cache \
-    --extra semantic --extra postgres --extra observability \
+    --extra semantic --extra postgres --extra observability --extra lance \
     $(for p in $PLUGINS; do printf -- '--group plugin-%s ' "$p"; done)
 
 # Explicit sources rather than `COPY . .` (docker:S6470); .dockerignore is an
@@ -71,7 +71,7 @@ COPY packages/ packages/
 COPY plugins/ plugins/
 
 RUN uv sync --locked --no-dev --no-editable --no-build --no-cache \
-    --extra semantic --extra postgres --extra observability \
+    --extra semantic --extra postgres --extra observability --extra lance \
     $(for p in $PLUGINS; do printf -- '--group plugin-%s ' "$p"; done)
 
 ENV PYTHONUNBUFFERED=1

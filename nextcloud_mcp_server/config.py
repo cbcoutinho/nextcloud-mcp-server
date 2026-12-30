@@ -267,9 +267,9 @@ _DEFAULTS: dict[str, Any] = {
     # Lance store on a local folder (VECTOR_BACKEND=lance)
     "lance_table_uri": None,
     "lance_exact_scan_max_rows": 1000,
-    "lance_nprobes": 200,
+    "lance_nprobes": "auto",
     "lance_vector_index_type": "IVF_PQ",
-    "lance_vector_index_partitions": 1024,
+    "lance_vector_index_partitions": "auto",
     "lance_vector_index_num_bits": 8,
     "lance_vector_index_sample_rate": 64,
     "lance_endpoint": None,
@@ -279,10 +279,10 @@ _DEFAULTS: dict[str, Any] = {
     "lance_path_style": False,
     "lance_s3_unsigned_payload": False,
     "lance_commit": "auto",
-    "lance_index_cache_size_bytes": 256 * 1024 * 1024,
+    "lance_index_cache_size_bytes": 512 * 1024 * 1024,
     "lance_metadata_cache_size_bytes": 64 * 1024 * 1024,
     "lance_preload_timeout_seconds": 120,
-    "lance_search_candidates": 100,
+    "lance_search_candidates": 40,
     "lance_write_batch_max_rows": 1000,
     # Qdrant
     "qdrant_url": None,
@@ -1502,8 +1502,6 @@ class Settings:
         """Startup checks of the LANCE_* settings (ADR-047, local folder)."""
         lance_fields = {
             "LANCE_EXACT_SCAN_MAX_ROWS": (self.lance_exact_scan_max_rows, 1000),
-            "LANCE_NPROBES": (self.lance_nprobes, 200),
-            "LANCE_VECTOR_INDEX_PARTITIONS": (self.lance_vector_index_partitions, 1024),
             "LANCE_VECTOR_INDEX_NUM_BITS": (self.lance_vector_index_num_bits, 8),
             "LANCE_VECTOR_INDEX_SAMPLE_RATE": (
                 self.lance_vector_index_sample_rate,
@@ -1519,6 +1517,12 @@ class Settings:
             ]
             if self.lance_table_uri:
                 changed.insert(0, "LANCE_TABLE_URI")
+            for name, value in (
+                ("LANCE_NPROBES", self.lance_nprobes),
+                ("LANCE_VECTOR_INDEX_PARTITIONS", self.lance_vector_index_partitions),
+            ):
+                if not lance_options.is_auto(value):
+                    changed.append(name)
             if self.lance_vector_index_type != "IVF_PQ":
                 changed.append("LANCE_VECTOR_INDEX_TYPE")
             for name, value in (
@@ -1559,6 +1563,10 @@ class Settings:
             )
         for name, (value, _default) in lance_fields.items():
             lance_options.check_positive(name, value)
+        lance_options.check_auto_or_positive("LANCE_NPROBES", self.lance_nprobes)
+        lance_options.check_auto_or_positive(
+            "LANCE_VECTOR_INDEX_PARTITIONS", self.lance_vector_index_partitions
+        )
         for name, value in (
             ("LANCE_INDEX_CACHE_SIZE_BYTES", self.lance_index_cache_size_bytes),
             ("LANCE_METADATA_CACHE_SIZE_BYTES", self.lance_metadata_cache_size_bytes),
@@ -1641,9 +1649,11 @@ class Settings:
     # provisional until it is measured on object storage.
     lance_table_uri: str | None = None
     lance_exact_scan_max_rows: int = 1000
-    lance_nprobes: int = 200
+    # "auto" (the default) or a positive integer: ceil(partitions / 5) of the
+    # built index, and the power of two nearest to rows / 3072 (16 to 4096).
+    lance_nprobes: int | str = "auto"
     lance_vector_index_type: str = "IVF_PQ"
-    lance_vector_index_partitions: int = 1024
+    lance_vector_index_partitions: int | str = "auto"
     lance_vector_index_num_bits: int = 8
     lance_vector_index_sample_rate: int = 64
     # S3-compatible storage with conditional writes (an s3:// LANCE_TABLE_URI).
@@ -1655,11 +1665,11 @@ class Settings:
     lance_s3_unsigned_payload: bool = False
     lance_commit: str = "auto"
     # Shared lance.Session caches and the index preload at start.
-    lance_index_cache_size_bytes: int = 256 * 1024 * 1024
+    lance_index_cache_size_bytes: int = 512 * 1024 * 1024
     lance_metadata_cache_size_bytes: int = 64 * 1024 * 1024
     lance_preload_timeout_seconds: int = 120
     # Candidates the dense search re-ranks with full vectors; 0 = off.
-    lance_search_candidates: int = 100
+    lance_search_candidates: int = 40
     # Rows one upsert call holds on Lance (Capabilities.upsert_batch_rows).
     lance_write_batch_max_rows: int = 1000
 

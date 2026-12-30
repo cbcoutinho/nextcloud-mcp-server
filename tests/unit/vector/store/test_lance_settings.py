@@ -192,6 +192,21 @@ def test_numeric_settings_must_be_positive_integers(tmp_path, field, name, value
         _lance(lance_table_uri=str(tmp_path), **{field: value})
 
 
+@pytest.mark.parametrize(
+    ("field", "name"),
+    [
+        ("lance_nprobes", "LANCE_NPROBES"),
+        ("lance_vector_index_partitions", "LANCE_VECTOR_INDEX_PARTITIONS"),
+    ],
+)
+def test_auto_settings_take_auto_or_a_positive_integer(tmp_path, field, name):
+    for value in ("auto", "AUTO", 1, 64):
+        assert getattr(_lance(lance_table_uri=str(tmp_path), **{field: value}), field)
+    for value in (0, -1, "automatic", "", 2.5, True):
+        with pytest.raises(ValueError, match=name):
+            _lance(lance_table_uri=str(tmp_path), **{field: value})
+
+
 def test_plain_path_and_file_uri_are_accepted(tmp_path):
     assert _lance(lance_table_uri=str(tmp_path)).lance_table_uri == str(tmp_path)
     uri = f"file://{tmp_path}"
