@@ -3,7 +3,7 @@
 import logging
 import re
 from collections.abc import Iterable
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
@@ -17,6 +17,14 @@ COLLECTIVE_URL_DESCRIPTION = (
     "Link that opens this collective in the Nextcloud Collectives app. Offer it to "
     "the user when referring to the collective. None for a trashed collective, or "
     "when the server has no browser-reachable Nextcloud base URL configured."
+)
+
+#: The ``doc_type`` every linkable row carries, in nc_semantic_search's words
+#: (``INDEXED_DOC_TYPES``). A client pairs it with ``url`` to link the row
+#: without guessing its type from the row's shape; see ADR-035 §5.
+DOC_TYPE_DESCRIPTION = (
+    "Item type, as nc_semantic_search names it: always 'collective_page'. Lets a "
+    "client link the item by its url without guessing what it is."
 )
 PAGE_URL_DESCRIPTION = (
     "Link that opens this page in the Nextcloud Collectives app. Offer it to the "
@@ -90,6 +98,9 @@ class PageInfo(BaseModel):
     )
     tags: list[int] = Field(default_factory=list, description=PAGE_TAGS_DESCRIPTION)
     url: str | None = Field(default=None, description=PAGE_URL_DESCRIPTION)
+    doc_type: Literal["collective_page"] = Field(
+        default="collective_page", description=DOC_TYPE_DESCRIPTION
+    )
 
 
 def page_file_path(page: PageInfo) -> str | None:
@@ -277,6 +288,9 @@ class CreatePageResponse(BaseResponse):
         description="Version tag of the page's markdown file after content was written",
     )
     url: str | None = Field(default=None, description=PAGE_URL_DESCRIPTION)
+    doc_type: Literal["collective_page"] = Field(
+        default="collective_page", description=DOC_TYPE_DESCRIPTION
+    )
 
 
 class UpdatePageContentResponse(BaseResponse):
@@ -293,6 +307,9 @@ class UpdatePageContentResponse(BaseResponse):
     )
     size: int = Field(description="Size of the page content in bytes")
     url: str | None = Field(default=None, description=PAGE_URL_DESCRIPTION)
+    doc_type: Literal["collective_page"] = Field(
+        default="collective_page", description=DOC_TYPE_DESCRIPTION
+    )
 
 
 class PageOperationResponse(StatusResponse):

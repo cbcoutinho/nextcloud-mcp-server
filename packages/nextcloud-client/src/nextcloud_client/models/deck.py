@@ -1,5 +1,5 @@
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Literal, Optional, Union
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -30,6 +30,14 @@ CARD_URL_DESCRIPTION = (
     "when referring to the card so they can open it in place. None when the "
     "server has no browser-reachable Nextcloud base URL configured, or when the "
     "card's board is not known from the response or the tool's arguments."
+)
+
+#: The ``doc_type`` every linkable row carries, in nc_semantic_search's words
+#: (``INDEXED_DOC_TYPES``). A client pairs it with ``url`` to link the row
+#: without guessing its type from the row's shape; see ADR-035 §5.
+DOC_TYPE_DESCRIPTION = (
+    "Item type, as nc_semantic_search names it: always 'deck_card'. Lets a "
+    "client link the item by its url without guessing what it is."
 )
 
 
@@ -130,6 +138,9 @@ class DeckCard(BaseModel):
     overdue: Optional[int] = None
     etag: Optional[str] = Field(default=None, alias="ETag")
     url: str | None = Field(default=None, description=CARD_URL_DESCRIPTION)
+    doc_type: Literal["deck_card"] = Field(
+        default="deck_card", description=DOC_TYPE_DESCRIPTION
+    )
 
     @field_validator("owner", mode="before")
     @classmethod
@@ -203,6 +214,9 @@ class DeckCardSummary(BaseModel):
         default=None, description="Truncated preview of the card description"
     )
     url: str | None = Field(default=None, description=CARD_URL_DESCRIPTION)
+    doc_type: Literal["deck_card"] = Field(
+        default="deck_card", description=DOC_TYPE_DESCRIPTION
+    )
 
 
 class DeckBoardSummary(BaseModel):

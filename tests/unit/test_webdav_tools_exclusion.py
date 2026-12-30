@@ -1738,3 +1738,41 @@ async def test_allowed_collectives_tag_admits_a_page_to_read(
         with pytest.raises(ToolError, match="excluded tag"):
             await fn(path=f"/{ONBOARDING}", ctx=_mock_ctx(fake_client))
         fake_client.webdav.stream_to_file.assert_not_called()
+
+
+async def test_find_by_type_rows_carry_doc_type_and_url(
+    webdav_tools, fake_client, patch_get_client, patch_excluded
+):
+    # Deck card #895: a client links each row by url and labels it by doc_type.
+    patch_get_client(fake_client)
+    patch_excluded(set())
+    fake_client.webdav.find_by_type = AsyncMock(
+        return_value=[
+            {
+                "path": "/Reports/q1.pdf",
+                "name": "q1.pdf",
+                "is_directory": False,
+                "file_id": 501,
+            },
+            {
+                "path": "/Reports/q2.pdf",
+                "name": "q2.pdf",
+                "is_directory": False,
+                "file_id": 502,
+            },
+        ]
+    )
+    base = "https://cloud.example.test"
+
+    fn = webdav_tools["nc_webdav_find_by_type"].fn
+    with patch(
+        "nextcloud_mcp_server.astrolabe_links.get_settings",
+        return_value=SimpleNamespace(nextcloud_browser_url=base),
+    ):
+        result = await fn(mime_type="application/pdf", ctx=_mock_ctx(fake_client))
+
+    rows = result.model_dump()["results"]
+    assert [(r["doc_type"], r["url"]) for r in rows] == [
+        ("file", f"{base}/index.php/f/501"),
+        ("file", f"{base}/index.php/f/502"),
+    ]

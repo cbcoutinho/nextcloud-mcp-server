@@ -15,6 +15,14 @@ NOTE_URL_DESCRIPTION = (
     "the server has no browser-reachable Nextcloud base URL configured."
 )
 
+#: The ``doc_type`` every linkable row carries, in nc_semantic_search's words
+#: (``INDEXED_DOC_TYPES``). A client pairs it with ``url`` to link the row
+#: without guessing its type from the row's shape; see ADR-035 §5.
+DOC_TYPE_DESCRIPTION = (
+    "Item type, as nc_semantic_search names it: always 'note'. Lets a "
+    "client link the item by its url without guessing what it is."
+)
+
 
 class Note(BaseModel):
     """Model for a Nextcloud note."""
@@ -30,6 +38,7 @@ class Note(BaseModel):
     etag: str = Field(description="ETag for versioning")
     readonly: bool = Field(default=False, description="Whether note is read-only")
     url: str | None = Field(default=None, description=NOTE_URL_DESCRIPTION)
+    doc_type: Literal["note"] = Field(default="note", description=DOC_TYPE_DESCRIPTION)
 
     @property
     def modified_datetime(self) -> datetime:
@@ -45,6 +54,7 @@ class NoteSearchResult(BaseModel):
     category: str = Field(default="", description="Note category")
     score: Optional[float] = Field(None, description="Search relevance score")
     url: str | None = Field(default=None, description=NOTE_URL_DESCRIPTION)
+    doc_type: Literal["note"] = Field(default="note", description=DOC_TYPE_DESCRIPTION)
 
 
 class NotesSettings(BaseModel):
@@ -62,6 +72,7 @@ class CreateNoteResponse(IdResponse):
     category: str = Field(description="The created note category")
     etag: str = Field(description="Current ETag for the created note")
     url: str | None = Field(default=None, description=NOTE_URL_DESCRIPTION)
+    doc_type: Literal["note"] = Field(default="note", description=DOC_TYPE_DESCRIPTION)
 
 
 class UpdateNoteResponse(BaseResponse):
@@ -72,6 +83,7 @@ class UpdateNoteResponse(BaseResponse):
     category: str = Field(description="The updated note category")
     etag: str = Field(description="Current ETag for the updated note")
     url: str | None = Field(default=None, description=NOTE_URL_DESCRIPTION)
+    doc_type: Literal["note"] = Field(default="note", description=DOC_TYPE_DESCRIPTION)
 
 
 class DeleteNoteResponse(StatusResponse):
@@ -127,6 +139,7 @@ class AppendContentResponse(BaseResponse):
     category: str = Field(description="The updated note category")
     etag: str = Field(description="Current ETag for the updated note")
     url: str | None = Field(default=None, description=NOTE_URL_DESCRIPTION)
+    doc_type: Literal["note"] = Field(default="note", description=DOC_TYPE_DESCRIPTION)
 
 
 class SearchNotesResponse(BaseResponse):
