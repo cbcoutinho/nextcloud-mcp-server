@@ -5,6 +5,16 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.299.0 (2026-12-30)
+
+### Feat
+
+- **vector**: daily Lance maintenance (compaction, index updates, version cleanup)
+
+### Fix
+
+- **vector**: one cut-off for version rows and cleanup; abandon a hanging metric read
+
 ## v0.298.1 (2026-12-30)
 
 ### Fix
