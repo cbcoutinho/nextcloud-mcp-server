@@ -695,6 +695,11 @@ _DEFAULTS: dict[str, Any] = {
     # (BatchPending -> retry_in), so a job never legitimately holds ``doing`` this
     # long; 1800s is deep headroom. (Deck: ingest doing-strand reclaim.)
     "ingest_doing_max_seconds": 1800,
+    # Per-process slots for a document's preparation (fetch, parse, chunking,
+    # embedding); None = no limit beyond job concurrency. A job that waits
+    # longer than INGEST_PREPARE_WAIT_SECONDS for one is deferred.
+    "ingest_prepare_slots": None,
+    "ingest_prepare_wait_seconds": 600,
     # Delete succeeded ingest jobs (keeps the queue table lean + the KEDA
     # queue-depth metric clean). Set false to retain succeeded rows for audit
     # (note: indexing success is also recorded in logs/metrics regardless).
@@ -1642,6 +1647,38 @@ class Settings:
                 f"got {candidates!r}"
             )
 
+    def _validate_prepare_settings(self) -> None:
+        """INGEST_PREPARE_* and the bound on a live job's time in ``doing``
+        (ADR-047 §8): the prepare wait plus two write waits must stay within
+        half of INGEST_DOING_MAX_SECONDS."""
+        slots = self.ingest_prepare_slots
+        if isinstance(slots, str):
+            slots = slots.strip() or None
+        if slots is not None:
+            if isinstance(slots, str) and slots.isdigit():
+                slots = int(slots)
+            if isinstance(slots, bool) or not isinstance(slots, int) or slots < 1:
+                raise ValueError(
+                    "INGEST_PREPARE_SLOTS must be a positive integer; "
+                    f"got {self.ingest_prepare_slots!r}"
+                )
+        self.ingest_prepare_slots = slots
+        self.ingest_prepare_wait_seconds = _positive_number(
+            "INGEST_PREPARE_WAIT_SECONDS", self.ingest_prepare_wait_seconds
+        )
+        if self.vector_backend != "lance":
+            write_wait = 0
+        else:
+            write_wait = self.lance_write_max_wait_seconds()
+        prepare_wait = self.ingest_prepare_wait_seconds if slots is not None else 0
+        if prepare_wait + 2 * write_wait > self.ingest_doing_max_seconds / 2:
+            raise ValueError(
+                "INGEST_PREPARE_WAIT_SECONDS + 2 x LANCE_WRITE_MAX_WAIT must not "
+                "exceed half of INGEST_DOING_MAX_SECONDS; got "
+                f"{prepare_wait:g} + 2 x {write_wait} > "
+                f"{self.ingest_doing_max_seconds} / 2"
+            )
+
     def lance_write_max_wait_seconds(self) -> int:
         """LANCE_WRITE_MAX_WAIT in seconds (0 = writes never wait)."""
         return lance_options.parse_duration(
@@ -2154,6 +2191,8 @@ class Settings:
     mcp_role: str = "all"  # api | worker | all (Deck #183 two-pod model)
     ingest_stalled_job_seconds: int = 300  # crashed-worker reclaim threshold
     ingest_doing_max_seconds: int = 1800  # backstop: reclaim live-worker doing strands
+    ingest_prepare_slots: int | str | None = None  # per-process prepare limit
+    ingest_prepare_wait_seconds: float | int | str = 600  # then deferred
     ingest_delete_succeeded_jobs: bool = True  # drop succeeded ingest jobs
     ingest_listen_notify: bool = True  # False = poll-only (txn-mode pooler, Deck #424)
     ingest_escalation_enabled: bool = True  # per-tier queue-hop (Deck #323)
@@ -2283,6 +2322,7 @@ class Settings:
                 f"got {self.vector_backend!r}"
             )
         self._validate_lance_settings()
+        self._validate_prepare_settings()
 
         # Ensure mutual exclusivity
         if self.qdrant_url and self.qdrant_location:

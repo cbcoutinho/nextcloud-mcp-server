@@ -224,7 +224,7 @@ async def process_document_task(context: JobContext, **task_kwargs: Any) -> None
 
 # Control-flow signals of the tiered pipeline (document_processors.escalation),
 # matched by name: that module is not importable on the API pod.
-_DEFERRING_EXCEPTIONS = frozenset({"EscalateError", "BatchPending"})
+_DEFERRING_EXCEPTIONS = frozenset({"EscalateError", "BatchPending", "PrepareBusy"})
 
 
 def _job_log_fields(task: DocumentTask) -> dict[str, Any]:
@@ -501,6 +501,12 @@ class TieredEscalationStrategy(BaseRetryStrategy):
         )
 
         exc = _first_leaf(exception)
+
+        if isinstance(exc, write_pacing.PrepareBusy):
+            # No prepare slot came free (ADR-047 §8): defer on the SAME queue,
+            # exempt from the transient cap like BatchPending, so a job that
+            # only waits leaves `doing` and is never stall-reclaimed.
+            return RetryDecision(retry_in={"seconds": exc.retry_in})
 
         if isinstance(exc, BatchPending):
             # Batch OCR job still in flight (Deck #332): defer a re-poll on the

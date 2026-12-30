@@ -56,7 +56,7 @@ from nextcloud_mcp_server.providers import get_bm25_service, get_provider
 from nextcloud_mcp_server.search.pdf_highlighter import PDFHighlighter
 from nextcloud_mcp_server.usage import UsageEvent, UsageEventStore
 from nextcloud_mcp_server.utils.validation import is_valid_nextcloud_doc_id
-from nextcloud_mcp_server.vector import payload_keys
+from nextcloud_mcp_server.vector import payload_keys, write_pacing
 from nextcloud_mcp_server.vector._errors import format_exception_group
 from nextcloud_mcp_server.vector.collection_metadata import build_embedding_identity
 from nextcloud_mcp_server.vector.collective_content import (
@@ -1243,14 +1243,14 @@ async def process_document(
     # already imports them via get_registry regardless). When tier is None neither
     # can be raised, so the guards below stay inert. Bound as a tuple so the guards
     # treat both identically: propagate untouched, never record an error/drop.
-    control_flow_excs: tuple[type[BaseException], ...] = ()
+    control_flow_excs: tuple[type[BaseException], ...] = (write_pacing.PrepareBusy,)
     if tier is not None:
         from nextcloud_mcp_server.document_processors.escalation import (  # noqa: PLC0415
             BatchPending,
             EscalateError,
         )
 
-        control_flow_excs = (EscalateError, BatchPending)
+        control_flow_excs = (EscalateError, BatchPending, write_pacing.PrepareBusy)
 
     start_time = time.time()
 
@@ -1595,7 +1595,17 @@ async def _index_document(
     belongs to and no caller has to remember to unlink it (see
     ``document_source.spool_target``).
     """
-    async with AsyncExitStack() as stack:
+    settings = get_settings()
+    slots = settings.ingest_prepare_slots
+    # The prepare slot (INGEST_PREPARE_SLOTS) is taken before the first fetch
+    # and store write, and released before the document's store writes.
+    async with (
+        write_pacing.prepare_slot(
+            None if slots is None else int(slots),
+            float(settings.ingest_prepare_wait_seconds),
+        ),
+        AsyncExitStack() as stack,
+    ):
         return await _index_document_inner(
             doc_task, nc_client, store, tier=tier, exit_stack=stack
         )
@@ -3077,6 +3087,8 @@ async def _index_document_inner(
             )
         )
 
+    # Preparation is done: the store writes may wait without a slot.
+    write_pacing.release_prepare_slot()
     await write_document_points(
         store,
         doc_task,

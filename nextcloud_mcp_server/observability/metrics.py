@@ -452,6 +452,10 @@ vector_store_split_commits_total = Counter(
     "Extra Lance commits made to isolate the failing operations of an upsert",
     ["store"],
 )
+ingest_prepare_deferrals_total = Counter(
+    "mcp_ingest_prepare_deferrals_total",
+    "Ingest document jobs deferred because no prepare slot was free",
+)
 vector_store_search_duration_seconds = Histogram(
     "mcp_vector_store_search_duration_seconds",
     "Duration of one vector store search",
