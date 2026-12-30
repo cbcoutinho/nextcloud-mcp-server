@@ -463,3 +463,93 @@ def test_chunk_record_maps_the_point_vector_onto_the_store_record():
     )
     assert keyword.dense is None
     assert keyword.sparse == processor.SparseVector((3, 9), (0.5, 1.5))
+
+
+_METERING_ARGS = dict(
+    enabled=True,
+    provider="mistral",
+    model="mistral-embed",
+    doc_type="file",
+    user_id="alice",
+    index_mode="hybrid",
+    chunk_count=7,
+    token_count=300,
+    total_chars=2100,
+    page_count=2,
+    bytes_ingested=4096,
+    bytes_stored=2300,
+    pipeline_tier="fast",
+)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("backend", ["qdrant", "lance"])
+async def test_chunks_ingested_carries_the_vector_backend(store_spy, backend):
+    """Deck #2699: the label is on chunks_ingested (and the document's other
+    events, which share its metadata); nothing else changes with it."""
+    await processor.record_indexing_usage(**_METERING_ARGS, vector_backend=backend)
+    events = _events(store_spy)
+    store_spy.record_usage_events.reset_mock()
+    other = "lance" if backend == "qdrant" else "qdrant"
+    await processor.record_indexing_usage(**_METERING_ARGS, vector_backend=other)
+    baseline = _events(store_spy)
+
+    chunks = next(e for e in events if e.metric == "chunks_ingested")
+    assert chunks.metadata["vector_backend"] == backend
+    assert chunks.value == 7
+    assert all(e.metadata["vector_backend"] == backend for e in events)
+    assert [(e.metric, e.value) for e in events] == [
+        (e.metric, e.value) for e in baseline
+    ]
+    for got, ref in zip(events, baseline, strict=True):
+        assert {k: v for k, v in got.metadata.items() if k != "vector_backend"} == {
+            k: v for k, v in ref.metadata.items() if k != "vector_backend"
+        }
+    assert set(chunks.metadata) == {
+        "provider",
+        "model",
+        "doc_type",
+        "user_id",
+        "index_mode",
+        "total_chars",
+        "pipeline_tier",
+        "vector_backend",
+    }
+
+
+@pytest.mark.unit
+async def test_vector_backend_is_required(store_spy):
+    with pytest.raises(TypeError, match="vector_backend"):
+        await processor.record_indexing_usage(**_METERING_ARGS)  # type: ignore[call-arg]  # ty: ignore[missing-argument]
+    store_spy.record_usage_events.assert_not_awaited()
+
+
+@pytest.mark.unit
+def test_document_pipeline_passes_the_configured_vector_backend():
+    """The one call site (in the per-document indexing path that
+    process_document runs) passes ``settings.vector_backend``, where
+    ``settings`` is that function's ``get_settings()``."""
+    import ast  # noqa: PLC0415
+    import inspect  # noqa: PLC0415
+
+    tree = ast.parse(inspect.getsource(processor))
+    calls = [
+        (fn, node)
+        for fn in ast.walk(tree)
+        if isinstance(fn, ast.AsyncFunctionDef | ast.FunctionDef)
+        for node in ast.walk(fn)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "record_indexing_usage"
+    ]
+    assert [fn.name for fn, _ in calls] == ["_index_document_inner"]
+    fn, call = calls[0]
+    passed = {kw.arg: ast.unparse(kw.value) for kw in call.keywords}
+    assert passed["vector_backend"] == "settings.vector_backend"
+    assigned = [
+        ast.unparse(n.value)
+        for n in ast.walk(fn)
+        if isinstance(n, ast.Assign)
+        and any(isinstance(t, ast.Name) and t.id == "settings" for t in n.targets)
+    ]
+    assert assigned == ["get_settings()"]
