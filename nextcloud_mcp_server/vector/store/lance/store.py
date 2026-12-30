@@ -154,6 +154,7 @@ LANCE_CAPABILITIES = Capabilities(
     grouping=Grouping.CLIENT,
     read_after_write=ReadAfterWrite.AFTER_REFRESH,
     image_search=False,
+    combined_cleanup_delete=True,
 )
 
 _RESERVED = {"id", "dense", "sparse_indices", "sparse_values", "image", "keyword"}

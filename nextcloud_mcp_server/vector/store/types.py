@@ -170,6 +170,10 @@ class Capabilities:
     # How many chunks one ``upsert_chunks`` call should hold (ADR-047 §4).
     # The processor splits a document's chunks into calls of this size.
     upsert_batch_rows: int = DEFAULT_UPSERT_BATCH_ROWS
+    # A document write may upsert first and then clean up with one
+    # ``delete_where`` of an ``Or`` (ADR-047 §8). A store whose commits are
+    # slow states it, so a document write costs two commits, not four.
+    combined_cleanup_delete: bool = False
 
 
 class UnsupportedByStore(Exception):

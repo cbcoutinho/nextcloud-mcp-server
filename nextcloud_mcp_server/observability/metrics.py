@@ -381,6 +381,15 @@ vector_store_commits_total = Counter(
     "Lance commits of the vector store, counted once per commit",
     ["store", "result"],  # result: success | conflict | failed
 )
+# One per ``write_placeholder_points`` call that reached the store, so the
+# scanner's placeholder commits can be told apart from a document write's
+# two commits (ADR-047 §8). A placeholder write that shares a commit with
+# chunk upserts is counted in both.
+vector_placeholder_writes_total = Counter(
+    "mcp_vector_placeholder_writes_total",
+    "Placeholder writes that reached the vector store, one per call",
+    ["store"],
+)
 vector_store_commit_duration_seconds = Histogram(
     "mcp_vector_store_commit_duration_seconds",
     "Duration of one Lance commit of the vector store",
