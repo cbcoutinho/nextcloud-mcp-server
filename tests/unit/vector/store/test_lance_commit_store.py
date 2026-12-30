@@ -473,13 +473,50 @@ def test_a_stalled_writer_resumes_after_another_committed(db, folder):
 
 
 class CrashBeforeCopy(cs.PostgresNamespace):
+    """A writer that dies between claim and copy: after the failed copy it
+    answers nothing more, as a dead process would not."""
+
     crash = False
+    dead = False
 
     def copy_manifest(self, staging, final):
         if self.crash:
-            self.crash = False
+            self.crash, self.dead = False, True
             raise OSError("writer crashed between claim and copy")
         super().copy_manifest(staging, final)
+
+    def describe_table_version(self, request):
+        if self.dead:
+            raise OSError("writer is gone")
+        return super().describe_table_version(request)
+
+    def list_table_versions(self, request):
+        if self.dead:
+            raise OSError("writer is gone")
+        return super().list_table_versions(request)
+
+
+class Recording(cs.PostgresNamespace):
+    """Records every path the read path answered, and its own copies."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.answers: list[str] = []
+        self.copies = 0
+
+    def copy_manifest(self, staging, final):
+        self.copies += 1
+        super().copy_manifest(staging, final)
+
+    def describe_table_version(self, request):
+        out = super().describe_table_version(request)
+        self.answers.append(out.version.manifest_path)
+        return out
+
+    def list_table_versions(self, request):
+        out = super().list_table_versions(request)
+        self.answers.extend(v.manifest_path for v in out.versions)
+        return out
 
 
 def test_a_crash_between_claim_and_copy_is_read_by_another_server(db, folder):
@@ -491,10 +528,125 @@ def test_a_crash_between_claim_and_copy_is_read_by_another_server(db, folder):
     except Exception:  # noqa: BLE001 -- the writer may report an error
         pass
     latest = _versions(db, store.table_id)[-1]
-    other = _ready(_store(folder, _ns(db, folder)))
+    assert not latest[1].endswith(".manifest")  # the writer never copied
+    reader = _ns(db, folder, Recording)
+    other = _ready(_store(folder, reader))
     assert asyncio.run(other.count()) == 2
+    # The other server's read path made the final copy, not Lance.
+    assert reader.copies >= 1
+    assert reader.answers
+    assert all(p.endswith(".manifest") for p in reader.answers)
     row = dict(_versions(db, store.table_id))[latest[0]]
     assert row.endswith(".manifest")
+
+
+class HeldWriter(Recording):
+    """Holds the writer once, before its copy or after it (in repoint)."""
+
+    hold_at: str | None = None
+
+    def _hold(self, where: str) -> None:
+        if self.hold_at == where:
+            self.hold_at = None
+            self.held.set()
+            assert self.release.wait(60)
+
+    def copy_manifest(self, staging, final):
+        self._hold("copy")
+        super().copy_manifest(staging, final)
+
+    def repoint(self, table_id, version, staging):
+        self._hold("repoint")
+        return super().repoint(table_id, version, staging)
+
+
+@pytest.mark.parametrize("hold_at", ["copy", "repoint"])
+def test_a_reader_between_claim_and_repoint_gets_the_new_version(db, folder, hold_at):
+    ns = _ns(db, folder, HeldWriter)
+    store = _ready(_store(folder, ns))
+    asyncio.run(store.upsert_chunks([_chunk(1)]))
+    ns.held, ns.release = threading.Event(), threading.Event()
+    ns.hold_at = hold_at
+    errors: list[BaseException] = []
+
+    def write():
+        try:
+            asyncio.run(store.upsert_chunks([_chunk(2)]))
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    writer = threading.Thread(target=write)
+    writer.start()
+    try:
+        assert ns.held.wait(60)
+        reader = _ns(db, folder, Recording)
+        other = _ready(_store(folder, reader))
+        assert asyncio.run(other.count()) == 2
+        assert reader.answers
+        assert all(p.endswith(".manifest") for p in reader.answers)
+    finally:
+        ns.release.set()
+        writer.join(timeout=120)
+    assert errors == []
+    assert asyncio.run(store.count()) == 2
+    assert all(p.endswith(".manifest") for _v, p in _versions(db, store.table_id))
+
+
+class CountingStorage(cs.LocalStorage):
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def size(self, path):
+        self.calls += 1
+        return super().size(path)
+
+    def copy(self, src, dst):
+        self.calls += 1
+        super().copy(src, dst)
+
+    def any_under(self, prefix):
+        self.calls += 1
+        return super().any_under(prefix)
+
+
+def test_the_read_path_makes_no_storage_request_for_final_rows(db, folder):
+    storage = CountingStorage()
+    ns = cs.PostgresNamespace(
+        db.connect,
+        table_location(str(folder), "chunks"),
+        paramstyle=db.paramstyle,
+        storage=storage,
+    )
+    store = _ready(_store(folder, ns))
+    asyncio.run(store.upsert_chunks([_chunk(1)]))
+    assert all(p.endswith(".manifest") for _v, p in _versions(db, store.table_id))
+    storage.calls = 0
+    ns.describe_table_version({"id": [store.table_id], "version": None})
+    ns.describe_table_version({"id": [store.table_id], "version": 1})
+    ns.list_table_versions({"id": [store.table_id], "descending": True})
+    assert storage.calls == 0
+
+
+class CopyFails(cs.PostgresNamespace):
+    def copy_manifest(self, staging, final):
+        raise OSError("storage unavailable")
+
+
+def test_a_failing_copy_on_the_read_path_returns_the_staging_path(db, folder):
+    ns = _ns(db, folder, CopyFails)
+    table_id = ns.register()
+    staging = f"{ns.location}/_versions/1.manifest-{uuid.uuid4()}"
+    request = {
+        "version": 1,
+        "manifest_path": staging,
+        "manifest_size": 10,
+        "naming_scheme": "V2",
+    }
+    assert ns.claim(table_id, request)
+    described = ns.describe_table_version({"id": [table_id], "version": 1})
+    assert described.version.manifest_path == staging
+    listed = ns.list_table_versions({"id": [table_id]})
+    assert [v.manifest_path for v in listed.versions] == [staging]
 
 
 def test_two_stores_creating_one_table_end_on_one_table(db, folder):
