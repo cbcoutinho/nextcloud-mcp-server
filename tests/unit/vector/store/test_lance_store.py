@@ -4,6 +4,7 @@ Every table lives in a pytest ``tmp_path``; all data is invented.
 """
 
 import asyncio
+import json
 import tempfile
 import threading
 from collections import Counter
@@ -312,7 +313,7 @@ async def test_id_update_does_not_move_ahead_of_a_filter_update(store):
 
 _FIELDS = {
     "etag": ("e-a", "e-b"),
-    "index_mode": ("full", "light"),
+    "index_mode": ("full", None),  # None: null column, key gone from payload
     "status": ("new", "o'ld"),  # kept in the JSON column
 }
 _change = st.dictionaries(
@@ -355,6 +356,18 @@ async def test_one_call_equals_applying_the_updates_one_by_one(updates):
     got = [c.payload for c in await batched.get_chunks([1, 2, 3, 9])]
     want = [c.payload for c in await single.get_chunks([1, 2, 3, 9])]
     assert got == want
+    # The stored ``payload`` JSON and the typed columns agree too.
+    columns = ["id", "payload", "etag", "index_mode"]
+    got_rows, want_rows = (
+        sorted(lance.dataset(s.uri).to_table(columns=columns).to_pylist(), key=str)
+        for s in (batched, single)
+    )
+    assert got_rows == want_rows
+    for row in got_rows:
+        payload = json.loads(row["payload"])
+        for key in ("etag", "index_mode"):
+            column = None if row[key] is None else json.loads(row[key])
+            assert payload.get(key) == column
 
 
 # --- the write lock -------------------------------------------------------------

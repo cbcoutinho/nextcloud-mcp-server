@@ -352,13 +352,26 @@ async def test_a_chunk_written_during_the_group_gets_the_update(store, second):
     inserter = Inserter(store, second, rounds=2)
     await store.update_payloads(
         [
-            PayloadUpdate(changes={"mine": "x"}, filter=Eq("doc_id", "doc-a")),
-            PayloadUpdate(changes={"seen": 1}, filter=Eq("doc_id", "doc-b")),
+            PayloadUpdate(
+                changes={"mine": "x", "doc_type": "note"},
+                filter=Eq("doc_id", "doc-a"),
+            ),
+            PayloadUpdate(changes={"etag": "e-1"}, filter=Eq("doc_id", "doc-b")),
         ]
     )
     assert inserter.added == [10, 11]
+    rows = {
+        r["id"]: r
+        for r in lance.dataset(store.uri)
+        .to_table(columns=["id", "payload", "doc_type"])
+        .to_pylist()
+    }
     for i in (1, 2, 10, 11):
         assert (await _payload(store, i))["mine"] == "x"
+        # The typed key is in both the typed column and the payload column.
+        row = rows[encode_id(i)]
+        assert json.loads(row["doc_type"]) == "note"
+        assert json.loads(row["payload"])["doc_type"] == "note"
 
 
 async def test_the_race_check_gives_up_after_the_limit(store, second):
