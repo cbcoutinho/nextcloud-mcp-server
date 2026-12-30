@@ -773,6 +773,9 @@ class LanceVectorStore:
     def _commit_group(self, kind: str, ops: list[batching.Op]) -> None:
         if kind == batching.UPSERT:
             chunks = [c for op in ops for c in op.args]
+            metrics.vector_store_commit_rows.labels(store=self.name).observe(
+                len(chunks)
+            )
             self._commit(kind, len(ops), self._upsert, chunks)
         elif kind == batching.DELETE:
             self._commit(kind, len(ops), self._delete_many, ops)

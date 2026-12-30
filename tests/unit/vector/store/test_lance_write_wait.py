@@ -56,6 +56,12 @@ async def test_two_hundred_documents_share_few_commits(tmp_path):
         write_min_rows=60,
     )
     await store.ensure_ready()
+    rows_before = (
+        REGISTRY.get_sample_value(
+            "mcp_vector_store_commit_rows_sum", {"store": "lance"}
+        )
+        or 0.0
+    )
     before = store._ds()
     versions_before = before.version
     fragments_before = len(before.get_fragments())
@@ -87,6 +93,11 @@ async def test_two_hundred_documents_share_few_commits(tmp_path):
     assert len(ids) == len(set(ids))
     assert new_versions <= docs / 5
     assert new_fragments <= docs / 5
+    # Rows per upsert commit are recorded: every upserted row once.
+    rows_after = REGISTRY.get_sample_value(
+        "mcp_vector_store_commit_rows_sum", {"store": "lance"}
+    )
+    assert rows_after == rows_before + docs * chunks
 
 
 # --- the wait rules (a fake commit) -----------------------------------------
@@ -278,12 +289,10 @@ async def test_wait_and_commit_rows_metrics_are_recorded():
         return REGISTRY.get_sample_value(name, {"store": "lance"}) or 0.0
 
     waits = count("mcp_vector_store_write_wait_seconds_count")
-    rows = count("mcp_vector_store_commit_rows_sum")
     rec = Recorder()
     w, _ = _writer(rec, in_flight=1, max_wait=1.0)
     await w.submit(_op("a", rows=7))
     assert count("mcp_vector_store_write_wait_seconds_count") == waits + 1
-    assert count("mcp_vector_store_commit_rows_sum") == rows + 7
 
 
 def test_document_in_flight_marks_and_counts():

@@ -25,7 +25,6 @@ import anyio.to_thread
 
 from nextcloud_mcp_server.observability.metrics import (
     vector_store_batches_total,
-    vector_store_commit_rows,
     vector_store_write_queue_rows,
     vector_store_write_wait_seconds,
 )
@@ -356,9 +355,6 @@ class Writer:
         wait = vector_store_write_wait_seconds.labels(store=STORE_LABEL)
         for op in batch:
             wait.observe(max(0.0, now - op.arrived))
-        upserted = sum(op.rows for op in batch if op.kind == UPSERT)
-        if upserted:
-            vector_store_commit_rows.labels(store=STORE_LABEL).observe(upserted)
         self._set_gauge()
 
     async def _drive(self, own: Op | None, reason: str) -> None:
