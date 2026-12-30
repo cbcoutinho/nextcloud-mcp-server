@@ -735,6 +735,83 @@ The numeric settings must be positive integers (`LANCE_SEARCH_CANDIDATES` may
 be `0`; `LANCE_NPROBES` and `LANCE_VECTOR_INDEX_PARTITIONS` may be `auto`). `LANCE_*` settings set while `VECTOR_BACKEND=qdrant` are ignored with
 a warning.
 
+**Maintenance: compaction, index updates and version cleanup.** Deleting a
+document only marks its rows as deleted; its text stays in the table's files
+until maintenance rewrites them and removes the old versions. Maintenance
+runs these steps, in this order:
+
+1. open the table (a `postgres` table first completes a version a writer
+   claimed but did not finish; if that fails, nothing is removed);
+2. compact the files, rewriting every fragment with a deleted row;
+3. add new rows to the existing full-text, scalar and vector indexes (no
+   retraining);
+4. on a `postgres` table, remove the version rows older than
+   `LANCE_VERSION_RETENTION` (never the latest);
+5. remove the files of the versions older than `LANCE_VERSION_RETENTION`.
+   Files left by a write that never committed are removed only once Lance
+   considers them at least 7 days old. When the storage refuses deletes, the
+   cleanup is tried up to 3 times, then the run fails.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `LANCE_VERSION_RETENTION` | `1d` | Versions older than this are removed; the latest never is. |
+| `LANCE_MAINTENANCE_INTERVAL` | `1d` | How often the in-process schedule runs; `0` turns it off. |
+
+Both take a number of seconds or a number with `s`, `m`, `h` or `d`
+(`90s`, `30m`, `12h`, `1d`). An invalid value stops the server at startup
+(and makes the command exit 2).
+
+*Where it runs.* By default the server maintains its own table once per
+interval: in the ingest worker with `INGEST_QUEUE=postgres`, and in the API
+server otherwise. Every replica schedules it; a claim row in the server's
+database (`DATABASE_URL`) lets only one run at a time. The claim lasts 15
+minutes and the running process renews it every minute, so a crashed run
+blocks the next one for at most 15 minutes. The table is due when no success
+is recorded yet, or when the last success recorded in the database is at
+least one interval old, so a server that restarts often still maintains its
+table. After a failed run (or a run skipped because another one held the
+claim) the schedule waits 1 hour before it tries again; a restarted process
+may try once right away. **An API server with `INGEST_QUEUE=postgres` and
+no worker running never maintains its table.** Maintenance never runs inside
+`/health/ready`, and it never holds the store's write lock: writes keep
+committing while it runs.
+
+*From an external scheduler.* Set `LANCE_MAINTENANCE_INTERVAL=0` on the
+server and worker, and run the command as a scheduled job with the same
+`LANCE_*`, `VECTOR_BACKEND` and `DATABASE_URL` settings:
+
+```bash
+nextcloud-mcp-server vector-store maintain
+```
+
+The command runs whenever it is called (it does not check whether the table
+is due), but takes the same claim. Exit codes: `0` the table was maintained,
+or the run was skipped because another run holds the claim; `1` the run
+failed (deletes still failing after 3 tries included); `2` invalid usage or
+settings, for example a store other than Lance or an invalid
+`LANCE_VERSION_RETENTION`.
+
+The gauge `mcp_vector_store_maintenance_last_success_timestamp_seconds`
+(label `store`) exports the last success recorded in the database, from
+every server and worker process, so a run of the command shows up too.
+
+*How long deleted text stays in storage.*
+
+- **Storage that keeps no hidden versions** (a local folder, or a bucket
+  without versioning): about 2 days with the defaults (a daily run, versions
+  kept 1 day).
+- **A versioned bucket** with a lifecycle rule that permanently deletes
+  hidden (noncurrent) versions after 1 day: 3 to 4 days.
+- **Files left by a write that never committed** stay until Lance's 7-day
+  limit has passed and the next run has run: up to 7 days longer than above,
+  plus the lifecycle rule's delay on a versioned bucket.
+
+A versioned bucket keeps every removed file as a hidden version. **It needs a
+lifecycle rule that permanently deletes noncurrent versions**, or erased text
+stays in them; see your storage provider's documentation on lifecycle rules
+for noncurrent object versions. The server never lists or deletes hidden
+versions itself.
+
 **Building the indexes: `nextcloud-mcp-server vector-store build-index`.**
 An index build on a large table needs more memory than the server has, so it
 runs as a separate, short-lived job (for example a one-off or scheduled job

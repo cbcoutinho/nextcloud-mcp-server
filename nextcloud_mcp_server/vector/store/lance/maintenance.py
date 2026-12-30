@@ -1,0 +1,511 @@
+"""Lance table maintenance (ADR-047 §10): compaction, index updates, cleanup.
+
+``vector-store maintain`` and the in-process schedule both call ``maintain``.
+The steps, in this order:
+
+0. open the table (a ``postgres`` table completes a claimed version whose
+   manifest was not copied yet; a failure stops the run before any removal);
+1. ``compact_files(materialize_deletions_threshold=0)``, so a fragment with a
+   single deleted row is rewritten and the deleted text leaves the data files;
+2. ``optimize_indices()`` without retraining, so new rows join the indexes;
+3. on a ``postgres`` table, removal of the version rows older than
+   ``LANCE_VERSION_RETENTION`` (never the latest), and of rows left over
+   below the oldest version storage still lists;
+4. ``cleanup_old_versions`` for the versions older than the same cut-off,
+   never with ``delete_unverified``: files of a write that never committed
+   go only by Lance's own 7-day rule.
+
+The cut-off (now minus the retention) is taken once per run, before step 3,
+and every cleanup call's ``older_than`` is computed from it.
+
+Rows go before files: a crash in between leaves every listed version
+openable. The run never holds the batching writer: writes keep committing,
+and a conflict with compaction or an index update is Lance's retryable
+conflict on either side.
+
+One run per table at a time: a claim row in the server's database
+(``DATABASE_URL``), 15 minutes long and renewed every minute, taken and
+released in short transactions without session state (PgBouncer in
+transaction mode).
+"""
+
+from __future__ import annotations
+
+import enum
+import hashlib
+import logging
+import threading
+import time
+import uuid
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager, nullcontext
+from datetime import timedelta
+from typing import Any
+
+import sqlalchemy as sa
+import sqlalchemy.exc
+import sqlalchemy.pool
+
+from nextcloud_mcp_server.config import Settings, get_database_url
+
+logger = logging.getLogger(__name__)
+
+STORE_LABEL = "lance"
+CLAIM_SECONDS = 15 * 60
+RENEW_SECONDS = 60
+FAILED_RUN_WAIT_SECONDS = 60 * 60
+STEP_ATTEMPTS = 3
+CLEANUP_CALLS = 3
+BACKOFF_SECONDS = 1.0
+
+CLAIMS = "lance_maintenance_claims"
+RUNS = "lance_maintenance_runs"
+
+
+class Outcome(enum.Enum):
+    DONE = "done"
+    SKIPPED = "skipped"
+
+
+class MaintenanceError(RuntimeError):
+    """A run that failed; no success is recorded."""
+
+
+def table_key(location: str) -> str:
+    """A key for the table that carries no tenant or user data."""
+    return hashlib.sha256(location.encode()).hexdigest()[:32]
+
+
+def _now() -> float:
+    return time.time()
+
+
+def sync_url(url: str) -> str:
+    """A synchronous SQLAlchemy URL for ``DATABASE_URL``."""
+    lowered = url.lower()
+    if lowered.startswith("sqlite"):
+        return "sqlite://" + url.split("://", 1)[1]
+    if lowered.startswith(("postgres://", "postgresql")):
+        return "postgresql+psycopg://" + url.split("://", 1)[1]
+    return url
+
+
+class MaintenanceDB:
+    """Claim and last-success rows. Every call is one short transaction."""
+
+    def __init__(self, url: str, clock: Callable[[], float] = _now) -> None:
+        self.engine = sa.create_engine(sync_url(url), poolclass=sa.pool.NullPool)
+        self.clock = clock
+
+    def _ms(self) -> int:
+        return int(self.clock() * 1000)
+
+    def take_claim(self, key: str, owner: str) -> bool:
+        now = self._ms()
+        try:
+            with self.engine.begin() as conn:
+                conn.execute(
+                    sa.text(
+                        f"DELETE FROM {CLAIMS} WHERE table_key = :k "
+                        "AND expires_at <= :now"
+                    ),
+                    {"k": key, "now": now},
+                )
+                conn.execute(
+                    sa.text(
+                        f"INSERT INTO {CLAIMS} (table_key, owner, expires_at) "
+                        "VALUES (:k, :o, :e)"
+                    ),
+                    {"k": key, "o": owner, "e": now + CLAIM_SECONDS * 1000},
+                )
+        except sa.exc.IntegrityError:
+            return False
+        return True
+
+    def renew_claim(self, key: str, owner: str) -> bool:
+        with self.engine.begin() as conn:
+            result = conn.execute(
+                sa.text(
+                    f"UPDATE {CLAIMS} SET expires_at = :e "
+                    "WHERE table_key = :k AND owner = :o"
+                ),
+                {"k": key, "o": owner, "e": self._ms() + CLAIM_SECONDS * 1000},
+            )
+        return result.rowcount > 0
+
+    def release_claim(self, key: str, owner: str) -> None:
+        with self.engine.begin() as conn:
+            conn.execute(
+                sa.text(f"DELETE FROM {CLAIMS} WHERE table_key = :k AND owner = :o"),
+                {"k": key, "o": owner},
+            )
+
+    def last_success(self, key: str) -> float | None:
+        with self.engine.begin() as conn:
+            row = conn.execute(
+                sa.text(f"SELECT last_success_at FROM {RUNS} WHERE table_key = :k"),
+                {"k": key},
+            ).first()
+        return None if row is None else row[0] / 1000
+
+    def record_success(self, key: str) -> None:
+        at = self._ms()
+        with self.engine.begin() as conn:
+            updated = conn.execute(
+                sa.text(f"UPDATE {RUNS} SET last_success_at = :t WHERE table_key = :k"),
+                {"k": key, "t": at},
+            ).rowcount
+            if not updated:
+                conn.execute(
+                    sa.text(
+                        f"INSERT INTO {RUNS} (table_key, last_success_at) "
+                        "VALUES (:k, :t)"
+                    ),
+                    {"k": key, "t": at},
+                )
+
+
+def is_commit_conflict(exc: BaseException) -> bool:
+    from nextcloud_mcp_server.vector.store.lance.build import (  # noqa: PLC0415
+        is_commit_conflict as conflict,
+    )
+
+    return conflict(exc)
+
+
+def _repeat_on_conflict(
+    name: str, fn: Callable[[], Any], sleep: Callable[[float], None]
+) -> Any:
+    for attempt in range(1, STEP_ATTEMPTS + 1):
+        try:
+            return fn()
+        except Exception as exc:
+            if not is_commit_conflict(exc) or attempt == STEP_ATTEMPTS:
+                raise
+            logger.warning(
+                "Lance maintenance: %s conflicted with a concurrent change "
+                "(attempt %d of %d); repeating",
+                name,
+                attempt,
+                STEP_ATTEMPTS,
+            )
+            sleep(BACKOFF_SECONDS * attempt)
+    raise AssertionError("unreachable")  # pragma: no cover
+
+
+def remove_version_rows(store: Any, cutoff: float) -> int:
+    """Step 3: drop the version rows older than ``cutoff``, never the latest.
+
+    Also drops rows left over from earlier runs: rows whose version is lower
+    than the oldest version storage still lists (their manifest is gone, so
+    they are no longer in ``ds.versions()``).
+    """
+    ds = store._ds()
+    latest = ds.latest_version
+    listed = [(int(v["version"]), v["timestamp"].timestamp()) for v in ds.versions()]
+    old = [v for v, ts in listed if v != latest and ts < cutoff]
+    ranges = [{"start_version": v, "end_version": v + 1} for v in sorted(old)]
+    oldest = min((v for v, _ts in listed), default=None)
+    if oldest is not None and oldest > 1:
+        # ``oldest`` <= ``latest`` and the end is exclusive: never the latest.
+        ranges.insert(0, {"start_version": 0, "end_version": min(oldest, latest)})
+    if not ranges:
+        return 0
+    response = store._namespace().batch_delete_table_versions(
+        {"id": [store._table_id()], "ranges": ranges}
+    )
+    return int(getattr(response, "deleted_count", 0) or 0)
+
+
+def cleanup(
+    store: Any,
+    cutoff: float,
+    sleep: Callable[[float], None],
+    clock: Callable[[], float] = _now,
+) -> Any:
+    """Step 4, called again while deletes fail, up to ``CLEANUP_CALLS`` calls.
+
+    Every call removes only versions older than the run's one ``cutoff`` (the
+    one step 3 used): ``older_than`` is computed from it at each call, since
+    Lance counts it back from the moment of the call.
+    """
+
+    def call() -> Any:
+        ds = store._ds()
+        older_than = timedelta(seconds=max(0.0, clock() - cutoff))
+        return ds.cleanup_old_versions(older_than=older_than)
+
+    stats = None
+    for attempt in range(1, CLEANUP_CALLS + 1):
+        stats = _repeat_on_conflict("cleanup", call, sleep)
+        failed = int(getattr(stats, "failed_deletes", 0) or 0)
+        if failed == 0:
+            return stats
+        logger.warning(
+            "Lance maintenance: cleanup could not delete %d files (call %d of %d)",
+            failed,
+            attempt,
+            CLEANUP_CALLS,
+        )
+        if attempt < CLEANUP_CALLS:
+            sleep(BACKOFF_SECONDS * attempt)
+    raise MaintenanceError(
+        f"Lance cleanup could not delete {failed} files after {CLEANUP_CALLS} calls"
+    )
+
+
+def run_steps(
+    store: Any,
+    retention: timedelta,
+    *,
+    sleep: Callable[[float], None] = time.sleep,
+    clock: Callable[[], float] = _now,
+) -> None:
+    """Steps 1 to 4 on an opened store (step 0 is ``open_table``)."""
+    from nextcloud_mcp_server.vector.store.lance.store import (  # noqa: PLC0415
+        COMMIT_METHOD_POSTGRES,
+    )
+
+    _repeat_on_conflict(
+        "compaction",
+        lambda: store._ds().optimize.compact_files(materialize_deletions_threshold=0),
+        sleep,
+    )
+    if store._ds().describe_indices():
+        _repeat_on_conflict(
+            "index update", lambda: store._ds().optimize.optimize_indices(), sleep
+        )
+    # One cut-off for steps 3 and 4, taken once: no step removes a version
+    # newer than it, so a version never loses its files while its row stays.
+    cutoff = clock() - retention.total_seconds()
+    if store.method == COMMIT_METHOD_POSTGRES:
+        removed = remove_version_rows(store, cutoff)
+        logger.info("Lance maintenance: removed %d version rows", removed)
+    stats = cleanup(store, cutoff, sleep, clock)
+    logger.info(
+        "Lance maintenance: removed %d old versions (%d bytes)",
+        int(getattr(stats, "old_versions", 0) or 0),
+        int(getattr(stats, "bytes_removed", 0) or 0),
+    )
+
+
+def open_table(settings: Settings) -> Any:
+    """Step 0: the existing table, opened as ``build-index`` opens it."""
+    from nextcloud_mcp_server.vector.store.lance import build  # noqa: PLC0415
+
+    return build.open_table(settings)
+
+
+def location_of(settings: Settings) -> str:
+    from nextcloud_mcp_server.vector.store.lance.store import (  # noqa: PLC0415
+        table_location,
+    )
+
+    return table_location(
+        settings.lance_table_uri or "", settings.get_collection_name()
+    )
+
+
+class _Renewer:
+    """Renews the claim every ``RENEW_SECONDS`` until stopped."""
+
+    def __init__(self, db: MaintenanceDB, key: str, owner: str, every: float) -> None:
+        self._stop = threading.Event()
+        self._thread = threading.Thread(
+            target=self._loop, args=(db, key, owner, every), daemon=True
+        )
+
+    def _loop(self, db: MaintenanceDB, key: str, owner: str, every: float) -> None:
+        while not self._stop.wait(every):
+            try:
+                if not db.renew_claim(key, owner):
+                    logger.warning(
+                        "Lance maintenance: the claim was taken by another run; "
+                        "this run goes on"
+                    )
+            except Exception:  # noqa: BLE001 -- the run goes on
+                logger.warning("Lance maintenance: claim renewal failed", exc_info=True)
+
+    def __enter__(self) -> _Renewer:
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._stop.set()
+        self._thread.join()
+
+
+def is_due(last: float | None, interval: float, now: float) -> bool:
+    return last is None or now - last >= interval
+
+
+def maintain(
+    settings: Settings,
+    db: MaintenanceDB,
+    *,
+    scheduled: bool = False,
+    open_store: Callable[[Settings], Any] = open_table,
+    sleep: Callable[[float], None] = time.sleep,
+    renew_every: float = RENEW_SECONDS,
+) -> Outcome:
+    """One run: claim, (scheduled: due again?), steps, success, release.
+
+    Returns ``SKIPPED`` when another run holds the claim, or (scheduled only)
+    when the table is no longer due after the claim was taken. Raises
+    ``MaintenanceError`` or the step's error on a failure.
+    """
+    key = table_key(location_of(settings))
+    owner = uuid.uuid4().hex
+    if not db.take_claim(key, owner):
+        logger.info("Lance maintenance skipped: another run holds the table's claim")
+        return Outcome.SKIPPED
+    try:
+        if scheduled:
+            interval = settings.lance_maintenance_interval_seconds()
+            if not is_due(db.last_success(key), interval, db.clock()):
+                logger.info("Lance maintenance skipped: another run finished meanwhile")
+                return Outcome.SKIPPED
+        retention = timedelta(seconds=settings.lance_version_retention_seconds())
+        with _Renewer(db, key, owner, renew_every):
+            store = open_store(settings)
+            run_steps(store, retention, sleep=sleep, clock=db.clock)
+        db.record_success(key)
+        logger.info("Lance maintenance finished")
+        return Outcome.DONE
+    finally:
+        try:
+            db.release_claim(key, owner)
+        except Exception:  # noqa: BLE001 -- the claim lapses on its own
+            logger.warning("Lance maintenance: claim release failed", exc_info=True)
+
+
+def refresh_metric(db: MaintenanceDB, key: str) -> None:
+    from nextcloud_mcp_server.observability.metrics import (  # noqa: PLC0415
+        vector_store_maintenance_last_success,
+    )
+
+    last = db.last_success(key)
+    if last is not None:
+        vector_store_maintenance_last_success.labels(store=STORE_LABEL).set(last)
+
+
+async def run_schedule(
+    settings: Settings,
+    db: MaintenanceDB | None = None,
+    *,
+    run: Callable[[], Outcome] | None = None,
+    sleep: Callable[[float], Any] | None = None,
+) -> None:
+    """The in-process schedule: run when due, wait an hour after a failure.
+
+    Due is read from the database (the last success plus the interval, or
+    now when no success is recorded), never counted from process start.
+    """
+    import anyio  # noqa: PLC0415
+
+    interval = settings.lance_maintenance_interval_seconds()
+    if interval == 0:
+        logger.info("Lance maintenance schedule off (LANCE_MAINTENANCE_INTERVAL=0)")
+        return
+    db = db or MaintenanceDB(get_database_url())
+    key = table_key(location_of(settings))
+    sleep = sleep or anyio.sleep
+    if run is None:
+
+        def run() -> Outcome:
+            return maintain(settings, db, scheduled=True)
+
+    while True:
+        try:
+            last = await anyio.to_thread.run_sync(db.last_success, key)
+        except Exception:  # noqa: BLE001 -- try again later
+            logger.warning("Lance maintenance: last success unreadable", exc_info=True)
+            await sleep(FAILED_RUN_WAIT_SECONDS)
+            continue
+        now = db.clock()
+        if last is not None and not is_due(last, interval, now):
+            await sleep(last + interval - now)
+            continue
+        try:
+            outcome = await anyio.to_thread.run_sync(run)
+        except Exception as exc:  # noqa: BLE001 -- the schedule goes on
+            logger.error(
+                "Lance maintenance failed: %s: %s; next try in 1 hour",
+                type(exc).__name__,
+                (str(exc).splitlines() or [""])[0],
+            )
+            outcome = None
+        try:
+            await anyio.to_thread.run_sync(refresh_metric, db, key)
+        except Exception:  # noqa: BLE001
+            logger.debug("Lance maintenance metric refresh failed", exc_info=True)
+        if outcome is not Outcome.DONE:
+            await sleep(FAILED_RUN_WAIT_SECONDS)
+
+
+async def export_metric(
+    settings: Settings, every: float = 60.0, timeout: float = 10.0
+) -> None:
+    """Refresh the last-success gauge from the database in the background."""
+    import anyio  # noqa: PLC0415
+
+    db = MaintenanceDB(get_database_url())
+    key = table_key(location_of(settings))
+    while True:
+        try:
+            with anyio.fail_after(timeout):
+                # abandon_on_cancel: the timeout (and shutdown) do not wait
+                # for a database read that hangs in its thread.
+                await anyio.to_thread.run_sync(
+                    refresh_metric, db, key, abandon_on_cancel=True
+                )
+        except Exception:  # noqa: BLE001 -- a slow database never blocks
+            logger.debug("Lance maintenance metric refresh failed", exc_info=True)
+        await anyio.sleep(every)
+
+
+def schedules_here(settings: Settings, *, worker: bool) -> bool:
+    """The worker schedules with INGEST_QUEUE=postgres, the API server otherwise."""
+    if settings.vector_backend != "lance":
+        return False
+    postgres_queue = (settings.ingest_queue or "").strip().lower() == "postgres"
+    return postgres_queue if worker else not postgres_queue
+
+
+async def run_in_process(settings: Settings, *, worker: bool) -> None:
+    """Start the schedule (when this process schedules) and the gauge export."""
+    import anyio  # noqa: PLC0415
+
+    if settings.vector_backend != "lance":
+        return
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(export_metric, settings)
+        if schedules_here(settings, worker=worker):
+            tg.start_soon(run_schedule, settings)
+
+
+async def _guarded(settings: Settings, worker: bool) -> None:
+    try:
+        await run_in_process(settings, worker=worker)
+    except Exception:  # noqa: BLE001 -- maintenance never stops the server
+        logger.exception("Lance maintenance schedule stopped")
+
+
+@asynccontextmanager
+async def in_background(settings: Settings, *, worker: bool) -> AsyncGenerator[None]:
+    """Run the schedule and the gauge export beside the body; stop on exit."""
+    import anyio  # noqa: PLC0415
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(_guarded, settings, worker)
+        try:
+            yield
+        finally:
+            tg.cancel_scope.cancel()
+
+
+def background(settings: Settings, *, worker: bool) -> Any:
+    """``in_background`` on a Lance store, else a context that does nothing."""
+    if settings.vector_backend != "lance":
+        return nullcontext()
+    return in_background(settings, worker=worker)

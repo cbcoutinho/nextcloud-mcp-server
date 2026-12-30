@@ -188,3 +188,30 @@ def no_version_store_error() -> ValueError:
         "or a PostgreSQL DATABASE_URL (neither LANCE_VERSION_STORE_DSN nor "
         "DATABASE_URL is a PostgreSQL URL)"
     )
+
+
+# Maintenance (ADR-047 §10): compaction, index updates and version cleanup.
+DEFAULT_VERSION_RETENTION = "1d"
+DEFAULT_MAINTENANCE_INTERVAL = "1d"
+_DURATION = re.compile(r"^\s*(\d+)\s*([smhd]?)\s*$", re.I)
+_UNIT_SECONDS = {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}
+
+
+def parse_duration(name: str, value: Any) -> int:
+    """Seconds of a duration such as ``1d``, ``12h``, ``30m``, ``90s`` or ``3600``.
+
+    ``0`` is allowed (``LANCE_MAINTENANCE_INTERVAL=0`` turns the schedule off).
+    """
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be a duration such as 1d, 12h or 30m")
+    if isinstance(value, int):
+        if value < 0:
+            raise ValueError(f"{name} must not be negative; got {value!r}")
+        return value
+    match = _DURATION.match(str(value))
+    if match is None:
+        raise ValueError(
+            f"{name} must be a duration such as 1d, 12h, 30m, 90s or a number "
+            f"of seconds; got {value!r}"
+        )
+    return int(match.group(1)) * _UNIT_SECONDS[match.group(2).lower()]

@@ -1,3 +1,4 @@
+import contextlib
 import ipaddress
 import logging
 import logging.config
@@ -514,22 +515,8 @@ async def _run_ingest_worker(
                 settings.ingest_listen_notify,
             )
             state["startup_complete"] = True
-            await app.run_worker_async(
-                queues=queues,
-                concurrency=workers,
-                install_signal_handlers=True,
-                # Drop succeeded jobs (default) so the queue table stays lean and
-                # the KEDA queue-depth metric reflects only outstanding work; set
-                # INGEST_DELETE_SUCCEEDED_JOBS=false to retain them for audit.
-                delete_jobs="successful"
-                if settings.ingest_delete_succeeded_jobs
-                else "never",
-                # LISTEN/NOTIFY for near-instant job pickup. Set
-                # INGEST_LISTEN_NOTIFY=false to run poll-only when DATABASE_URL
-                # routes through a transaction-mode pooler (PgBouncer), which
-                # drops the LISTEN registration on backend checkin (Deck #424).
-                listen_notify=settings.ingest_listen_notify,
-            )
+            async with _lance_maintenance(settings):
+                await _run_worker(app, settings, queues, workers)
 
     try:
         await _loop()
@@ -543,6 +530,36 @@ async def _run_ingest_worker(
             "profiles — see Deck #908)"
         )
         await _loop()
+
+
+def _lance_maintenance(settings: Settings):
+    """The worker's Lance maintenance schedule (ADR-047 §10), or a no-op."""
+    if settings.vector_backend != "lance":
+        return contextlib.nullcontext()
+    from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415
+        maintenance,
+    )
+
+    return maintenance.background(settings, worker=True)
+
+
+async def _run_worker(
+    app: "procrastinate.App", settings: Settings, queues: list[str], workers: int
+) -> None:
+    await app.run_worker_async(
+        queues=queues,
+        concurrency=workers,
+        install_signal_handlers=True,
+        # Drop succeeded jobs (default) so the queue table stays lean and
+        # the KEDA queue-depth metric reflects only outstanding work; set
+        # INGEST_DELETE_SUCCEEDED_JOBS=false to retain them for audit.
+        delete_jobs="successful" if settings.ingest_delete_succeeded_jobs else "never",
+        # LISTEN/NOTIFY for near-instant job pickup. Set
+        # INGEST_LISTEN_NOTIFY=false to run poll-only when DATABASE_URL
+        # routes through a transaction-mode pooler (PgBouncer), which
+        # drops the LISTEN registration on backend checkin (Deck #424).
+        listen_notify=settings.ingest_listen_notify,
+    )
 
 
 def _sweep_spools_at_startup(settings) -> int:
@@ -976,6 +993,50 @@ def build_index(only: str | None):
         raise click.ClickException(
             f"Index build failed: {type(exc).__name__}: {first}"
         ) from exc
+
+
+@vector_store.command("maintain")
+def maintain():
+    """Maintain the Lance table: compaction, index updates, version cleanup.
+
+    Runs whenever it is called (no due check) but takes the table's claim:
+    a run that finds another run's claim is skipped. Exit codes: 0 maintained
+    or skipped, 1 failed (deletes still failing included), 2 invalid usage or
+    settings (for example a store other than Lance).
+    """
+    try:
+        settings = get_settings()
+        settings.lance_version_retention_seconds()
+        settings.lance_maintenance_interval_seconds()
+    except ValueError as exc:
+        raise click.UsageError(f"Invalid settings: {exc}") from exc
+    if settings.vector_backend != "lance":
+        raise click.UsageError(
+            "vector-store maintain applies only to the Lance store "
+            f"(VECTOR_BACKEND=lance); got VECTOR_BACKEND={settings.vector_backend!r}"
+        )
+    try:
+        from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415
+            maintenance as lance_maintenance,
+        )
+    except ImportError as exc:
+        raise click.UsageError(
+            "VECTOR_BACKEND=lance needs the 'lance' extra (pylance), which is "
+            f"not installed: {exc}"
+        ) from exc
+    if not logging.getLogger().handlers:
+        logging.basicConfig(
+            level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+        )
+    try:
+        db = lance_maintenance.MaintenanceDB(get_database_url())
+        outcome = lance_maintenance.maintain(settings, db)
+    except Exception as exc:  # noqa: BLE001 -- one clear line, exit 1
+        first = (str(exc).splitlines() or [""])[0]
+        raise click.ClickException(
+            f"Maintenance failed: {type(exc).__name__}: {first}"
+        ) from exc
+    click.echo(f"Lance maintenance {outcome.value}")
 
 
 # Create CLI group with subcommands

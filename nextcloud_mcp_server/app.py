@@ -8,7 +8,7 @@ import os
 import time
 import traceback
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, urlparse
@@ -432,6 +432,22 @@ def notify_user_provisioned() -> None:
     signal = _vector_sync_state.provision_signal
     if signal is not None:
         signal.ring()
+
+
+def _lance_maintenance() -> Any:
+    """The API server's Lance maintenance schedule (ADR-047 §10).
+
+    It schedules only with ``INGEST_QUEUE`` other than ``postgres`` (the worker
+    schedules otherwise), and exports the last-success gauge either way.
+    """
+    settings = get_settings()
+    if settings.vector_backend != "lance":
+        return nullcontext()
+    from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415
+        maintenance,
+    )
+
+    return maintenance.background(settings, worker=False)
 
 
 def background_task_group() -> TaskGroup | None:
@@ -2980,7 +2996,10 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
                     _deferred_oidc_setup, tg, oidc_setup, oidc_attempt
                 )
             _vector_sync_state.eviction_task_group = tg
-            async with _mcp_session_with_login_flow(app):
+            async with (
+                _lance_maintenance(),
+                _mcp_session_with_login_flow(app),
+            ):
                 try:
                     yield
                 finally:

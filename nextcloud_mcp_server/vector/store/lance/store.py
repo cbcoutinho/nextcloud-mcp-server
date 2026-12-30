@@ -219,6 +219,19 @@ def is_commit_conflict(exc: BaseException) -> bool:
     return "Too many concurrent writers" in text or "commit conflict" in text.lower()
 
 
+# pylance 15.0.0 reports a data, deletion or index file that vanished under
+# an open version as an IO error naming the file; a permission or network
+# error has another text.
+_REMOVED_FILE = re.compile(r"\bNot found: \S*/(?:data|_deletions|_indices)/\S+")
+
+
+def is_removed_file(exc: BaseException) -> bool:
+    """True only for Lance's "not found" on a file of an opened version."""
+    return isinstance(exc, (OSError, ValueError)) and bool(
+        _REMOVED_FILE.search(str(exc))
+    )
+
+
 def is_dataset_not_found(exc: BaseException) -> bool:
     """True only for Lance's "dataset not found" (ADR-047, missing table)."""
     return isinstance(exc, ValueError) and bool(_NOT_FOUND.match(str(exc)))
@@ -533,7 +546,21 @@ class LanceVectorStore:
 
     async def _run(self, fn, *args):
         """A read or search: no lock. Each call opens the latest table
-        version itself, so it neither waits for nor blocks a write."""
+        version itself, so it neither waits for nor blocks a write.
+
+        A read whose data or index file was removed by maintenance (the
+        version it opened was cleaned up meanwhile) opens the latest version
+        and tries once more; a second failure is raised (ADR-047 §11)."""
+        try:
+            return await anyio.to_thread.run_sync(fn, *args)
+        except Exception as exc:
+            if not is_removed_file(exc):
+                raise
+            logger.info(
+                "Lance table %r: a file of the opened version was removed; "
+                "reading the latest version",
+                self.collection,
+            )
         return await anyio.to_thread.run_sync(fn, *args)
 
     async def _run_exclusive(self, fn, *args):

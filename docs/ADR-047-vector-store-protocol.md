@@ -745,6 +745,68 @@ answers from the target.
   index with Nextcloud after the restart. This is expected, not yet tested for
   every kind of change. The operator's move must test it before it is used.
 
+### 11. Maintenance: compaction, index updates and version cleanup
+
+`vector-store maintain` and the in-process schedule run the same code
+(`vector/store/lance/maintenance.py`).
+
+- **Order.** Open the table (a `postgres` table completes a claimed version
+  whose manifest was not copied yet; a failure stops the run before anything
+  is removed), `compact_files(materialize_deletions_threshold=0)`,
+  `optimize_indices()`, on a `postgres` table the removal of the version rows
+  older than `LANCE_VERSION_RETENTION` (never the latest), then
+  `cleanup_old_versions` for the versions older than the same cut-off. The threshold of
+  0 rewrites a fragment with a single deleted row; with Lance's default (10%)
+  the deleted text stays in the data file. Rows go before files: a crash in
+  between leaves every listed version openable, and the next run removes the
+  files. In the other order the store would list versions that can no longer
+  be opened.
+- **One cut-off per run.** The cut-off (now minus `LANCE_VERSION_RETENTION`)
+  is taken once, before the version rows are removed. Each
+  `cleanup_old_versions` call gets `older_than` = now minus that cut-off, because
+  Lance counts `older_than` back from the moment of the call. Otherwise a
+  version that passes the retention age between the two steps would lose its
+  files while its row stays, and since `versions()` lists only the manifests
+  still in storage, no later run would remove that row. Row removal also drops
+  rows below the oldest version storage still lists (rows left over from
+  earlier runs), never the latest.
+- **No `delete_unverified`.** Files of a write that never committed are
+  removed only by Lance's own 7-day rule, on every kind of table; there is
+  no fence or write pause.
+- **`failed_deletes`.** pylance 15 does not raise when the storage refuses a
+  delete; it counts it. A count above 0 calls the cleanup again, up to 3
+  calls with a short backoff, then the run fails and records no success.
+  Two cleanups at once are harmless: a file that is already gone counts as
+  removed. A step that fails with a retryable commit conflict (compaction or
+  an index update against a concurrent write) is repeated up to 3 times.
+- **Claim.** One run per table at a time across processes: a row in the
+  server's database, 15 minutes long, renewed every minute by the running
+  process and released when the run ends. A run that finds a valid claim is
+  skipped. Statements run in short transactions without session state, so
+  they work through PgBouncer in transaction mode. A claim that expires too
+  early lets two runs overlap, which is harmless for the reasons above.
+- **Second due check.** A scheduled run reads the last success again after it
+  takes the claim and stops (skipped) when another replica finished a run
+  meanwhile. The command does not check.
+- **No write lock.** Maintenance never holds the batching writer. Writes keep
+  committing; a write that conflicts with a compaction or an index update is
+  retried by Lance's own conflict retries, or fails with an error to its
+  caller.
+- **Read retry.** A read that opened a version whose files the cleanup has
+  just removed fails with Lance's "not found" error. On a quiet table the
+  version just replaced can already be older than the retention. Such a read
+  or search opens the latest version and tries once more; a second failure
+  is raised. Only Lance's "not found" on a data, deletion or index file
+  triggers the retry, not a permission, network or other error.
+- **Upgrade blocker.** The pylance 17.0.0 betas refuse `cleanup_old_versions`
+  on a namespace-managed table, so the pin stays below 16.
+- **Memory.** `optimize_indices` in pylance 15.0.0 adds new rows to the
+  existing indexes without retraining by default; its work is split into
+  tasks bounded by `max_rows_per_task`. The in-process run uses the memory of
+  the process it runs in (the worker, or the API server). To move it to a
+  separate job with its own memory limit, set `LANCE_MAINTENANCE_INTERVAL=0`
+  and run `vector-store maintain` from an external scheduler.
+
 ## Generalisation table
 
 How each Qdrant call or filter the server uses maps onto Lance, and why.

@@ -286,6 +286,8 @@ _DEFAULTS: dict[str, Any] = {
     "lance_search_candidates": 40,
     "lance_write_batch_max_rows": 1000,
     "lance_write_conflict_rounds": 5,
+    "lance_version_retention": "1d",
+    "lance_maintenance_interval": "1d",
     # Qdrant
     "qdrant_url": None,
     "qdrant_location": None,
@@ -1558,6 +1560,8 @@ class Settings:
             )
         lance_options.check_table_uri(uri)
         lance_options.check_commit_mode(self.lance_commit)
+        self.lance_version_retention_seconds()
+        self.lance_maintenance_interval_seconds()
         dsn = self.lance_version_store_url()
         if self.lance_commit == "postgres" and dsn is None:
             raise lance_options.no_version_store_error()
@@ -1601,6 +1605,18 @@ class Settings:
             secret_access_key=self.lance_secret_access_key or None,
             path_style=bool(self.lance_path_style),
             unsigned_payload=bool(self.lance_s3_unsigned_payload),
+        )
+
+    def lance_version_retention_seconds(self) -> int:
+        """LANCE_VERSION_RETENTION in seconds; ValueError when invalid."""
+        return lance_options.parse_duration(
+            "LANCE_VERSION_RETENTION", self.lance_version_retention
+        )
+
+    def lance_maintenance_interval_seconds(self) -> int:
+        """LANCE_MAINTENANCE_INTERVAL in seconds (0 = off); ValueError when invalid."""
+        return lance_options.parse_duration(
+            "LANCE_MAINTENANCE_INTERVAL", self.lance_maintenance_interval
         )
 
     def lance_version_store_url(self) -> str | None:
@@ -1691,6 +1707,10 @@ class Settings:
     lance_write_batch_max_rows: int = 1000
     # Commits one read-derived payload update may make after conflicts.
     lance_write_conflict_rounds: int = 5
+    # Maintenance (ADR-047 §10): versions older than the retention are
+    # removed; the in-process schedule runs once per interval (0 = off).
+    lance_version_retention: str | int = "1d"
+    lance_maintenance_interval: str | int = "1d"
 
     # Qdrant settings (mutually exclusive modes)
     qdrant_url: str | None = None  # Network mode: http://qdrant:6333
