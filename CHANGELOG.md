@@ -5,6 +5,22 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.298.0 (2026-12-30)
+
+### Feat
+
+- **vector**: build-index opens a postgres table through the commit store
+- **vector**: Postgres commit store for Lance (LANCE_COMMIT=postgres)
+
+### Fix
+
+- **vector**: harden the Lance commit store after review
+- **vector**: auto follows only a known recorded commit method
+
+### Refactor
+
+- **vector**: type the commit store's transaction as a Generator
+
 ## v0.297.0 (2026-12-30)
 
 ### Feat
