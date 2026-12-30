@@ -12,10 +12,17 @@ and ``held_rows``: how long that attempt holds this process's writes. It
 prints one JSON line with the child's peak RSS, its run time, the held
 attempt, the row count and the Lance version.
 
+With ``--vector-build`` the child instead builds the default vector index
+(``IVF_PQ``, ``auto`` partitions, as the upkeep's build does through
+``build.build_vector``) on a table of ``--dim`` dimensions (default 1,024 in
+this mode), and the JSON line adds ``vector_index``, ``partitions`` and
+``build_seconds``.
+
 Not collected by pytest and not run in CI (a unit test runs it at a tiny row
 count). Usage::
 
     uv run python scripts/measure_upkeep_memory.py --rows 200000
+    uv run python scripts/measure_upkeep_memory.py --vector-build --rows 200000
 """
 
 # Lance and the server package load lazily: importing the script stays cheap.
@@ -34,6 +41,7 @@ import tempfile
 import time
 
 DIM = 384
+VECTOR_BUILD_DIM = 1024
 WORDS = (
     "alpha beta gamma delta invoice report contract meeting budget project "
     "summary review draft plan quarter figure table chapter appendix note"
@@ -41,9 +49,12 @@ WORDS = (
 BUFFER_BYTES = 256 * 1024 * 1024
 # The child reads the table path from the environment, not from its argv.
 TABLE_ENV = "UPKEEP_MEASURE_TABLE"
+MODE_ENV = "UPKEEP_MEASURE_MODE"
+DIM_ENV = "UPKEEP_MEASURE_DIM"
+VECTOR_BUILD = "vector-build"
 
 
-def _store(path: str):
+def _store(path: str, dim: int = DIM):
     from nextcloud_mcp_server.vector.store.lance.keyword import Bm25Params
     from nextcloud_mcp_server.vector.store.lance.store import LanceVectorStore
 
@@ -51,11 +62,13 @@ def _store(path: str):
         path,
         "chunks",
         bm25_params=Bm25Params(k=1.2, b=0.75, avg_len=256.0),
-        dense_dimension=DIM,
+        dense_dimension=dim,
     )
 
 
-def build(path: str, rows: int, fragment_rows: int, seed: int = 1) -> None:
+def build(
+    path: str, rows: int, fragment_rows: int, seed: int = 1, dim: int = DIM
+) -> None:
     import lance
     import pyarrow as pa
 
@@ -65,8 +78,8 @@ def build(path: str, rows: int, fragment_rows: int, seed: int = 1) -> None:
         _without_meta,
     )
 
-    store = _store(path)
-    schema = _schema(DIM, None)
+    store = _store(path, dim)
+    schema = _schema(dim, None)
     lance.write_dataset(schema.empty_table(), store.uri, schema=schema, mode="create")
     store._ensure_indexes(store._ds())
     rng = random.Random(seed)
@@ -84,7 +97,7 @@ def build(path: str, rows: int, fragment_rows: int, seed: int = 1) -> None:
                     "excerpt": text,
                     "file_path": f"/docs/{i // 10}.pdf",
                 },
-                dense=tuple(rng.uniform(-1, 1) for _ in range(DIM)),
+                dense=tuple(rng.uniform(-1, 1) for _ in range(dim)),
                 sparse=SparseVector((i % 1000,), (1.0,)),
             )
             batch.append(store._row(chunk, columns))
@@ -118,11 +131,37 @@ def child(path: str) -> None:
     )
 
 
-def measure(path: str) -> dict:
+def vector_child(path: str, dim: int) -> None:
+    """Runs in the measured process: the upkeep's vector build, no claim."""
+    from nextcloud_mcp_server.vector.store.lance import build as b
+    from nextcloud_mcp_server.vector.store.lance import maintenance as m
+
+    store = _store(path, dim)
+    rows = store._ds().count_rows()
+    started = time.monotonic()
+    b.build_vector(store)
+    ds = store._ds()
+    index = store._vector_index(ds, "dense")
+    print(
+        json.dumps(
+            {
+                "vector_index": index is not None,
+                "index_type": store.vector_index_type,
+                "partitions": m._partitions_for(store, rows),
+                "dim": dim,
+                "build_seconds": time.monotonic() - started,
+            }
+        )
+    )
+
+
+def measure(path: str, mode: str = "upkeep", dim: int = DIM) -> dict:
     env = {
         **os.environ,
         "LANCE_DEFAULT_IO_BUFFER_SIZE": str(BUFFER_BYTES),
         TABLE_ENV: path,
+        MODE_ENV: mode,
+        DIM_ENV: str(dim),
     }
     started = time.monotonic()
     out = subprocess.run(  # noqa: S603 -- fixed argv; the path goes by env
@@ -143,21 +182,33 @@ def main(argv: list[str] | None = None) -> dict | None:
     parser.add_argument("--rows", type=int, default=200_000)
     parser.add_argument("--fragment-rows", type=int, default=1_000)
     parser.add_argument("--dir", default=None, help="where to build the table")
+    parser.add_argument(
+        "--vector-build",
+        action="store_true",
+        help="measure the upkeep's vector index build instead",
+    )
+    parser.add_argument("--dim", type=int, default=None, help="dense dimensions")
     parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.child:
-        child(os.environ[TABLE_ENV])
+        if os.environ.get(MODE_ENV) == VECTOR_BUILD:
+            vector_child(os.environ[TABLE_ENV], int(os.environ[DIM_ENV]))
+        else:
+            child(os.environ[TABLE_ENV])
         return None
+    mode = VECTOR_BUILD if args.vector_build else "upkeep"
+    dim = args.dim or (VECTOR_BUILD_DIM if args.vector_build else DIM)
     import lance
 
     folder = args.dir or tempfile.mkdtemp(prefix="upkeep-measure-")
     path = os.path.join(folder, "table")
-    build(path, args.rows, args.fragment_rows)
+    build(path, args.rows, args.fragment_rows, dim=dim)
     report = {
+        "mode": mode,
         "rows": args.rows,
         "fragment_rows": args.fragment_rows,
         "lance": lance.__version__,
-        **measure(path),
+        **measure(path, mode, dim),
     }
     print(json.dumps(report))
     return report

@@ -937,7 +937,7 @@ def test_build_success_logs_one_info_line(tmp_path, monkeypatch, db_url, caplog)
     ]
     assert len(lines) == 1
     line = lines[0]
-    assert "reason=missing" in line
+    assert "reason=missing source=command" in line
     assert f"rows={BUILD_ROWS}" in line
     assert "partitions=16" in line
     assert "seconds=" in line

@@ -77,6 +77,11 @@ MERGE_ALL_SEGMENTS = 1_000_000
 
 CLAIMS = "lance_maintenance_claims"
 RUNS = "lance_maintenance_runs"
+BUILDS = "lance_vector_builds"
+# A build start with no recorded end (a process killed during the build, for
+# example for memory), or a failed build, blocks another upkeep build this
+# long. A conflict or a cancellation is tried again at the next check.
+VECTOR_BUILD_RETRY_SECONDS = 60 * 60
 
 
 class Outcome(enum.Enum):
@@ -192,6 +197,87 @@ class MaintenanceDB:
                     ),
                     {"k": key, "t": at},
                 )
+
+    def record_build_start(self, key: str, owner: str) -> None:
+        """The upkeep run ``owner`` starts the vector build: a start, no end."""
+        at = self._ms()
+        with self.engine.begin() as conn:
+            updated = conn.execute(
+                sa.text(
+                    f"UPDATE {BUILDS} SET started_at = :t, owner = :o, "
+                    "ended_at = NULL, result = NULL WHERE table_key = :k"
+                ),
+                {"k": key, "o": owner, "t": at},
+            ).rowcount
+            if not updated:
+                conn.execute(
+                    sa.text(
+                        f"INSERT INTO {BUILDS} "
+                        "(table_key, started_at, owner, ended_at, result) "
+                        "VALUES (:k, :t, :o, NULL, NULL)"
+                    ),
+                    {"k": key, "o": owner, "t": at},
+                )
+
+    def record_build_end(self, key: str, owner: str, result: str) -> None:
+        """The build that ``owner`` started ended with ``result`` (``done``,
+        ``conflict``, ``failed`` or ``cancelled``); another owner's start is
+        left as it is."""
+        with self.engine.begin() as conn:
+            conn.execute(
+                sa.text(
+                    f"UPDATE {BUILDS} SET ended_at = :t, result = :r "
+                    "WHERE table_key = :k AND owner = :o AND ended_at IS NULL"
+                ),
+                {"k": key, "o": owner, "r": result, "t": self._ms()},
+            )
+
+    def last_build(self, key: str) -> BuildRecord | None:
+        """The table's last recorded upkeep build, or None."""
+        with self.engine.begin() as conn:
+            row = conn.execute(
+                sa.text(
+                    f"SELECT started_at, owner, ended_at, result FROM {BUILDS} "
+                    "WHERE table_key = :k"
+                ),
+                {"k": key},
+            ).first()
+        if row is None:
+            return None
+        return BuildRecord(
+            started=row[0] / 1000,
+            owner=str(row[1]),
+            ended=None if row[2] is None else row[2] / 1000,
+            result=None if row[3] is None else str(row[3]),
+        )
+
+    def unended_build_start(self, key: str) -> float | None:
+        """The start of a build with no recorded end, or None."""
+        last = self.last_build(key)
+        return None if last is None or last.ended is not None else last.started
+
+
+@dataclass(frozen=True)
+class BuildRecord:
+    """A row of ``lance_vector_builds`` (times in unix seconds)."""
+
+    started: float
+    owner: str
+    ended: float | None
+    result: str | None
+
+    def backoff_seconds(self, now: float) -> float | None:
+        """How long ago the start (no end) or the failure (``failed``) was,
+        while that is under ``VECTOR_BUILD_RETRY_SECONDS``; else None.
+
+        A ``done``, ``conflict`` or ``cancelled`` end never backs off."""
+        if self.ended is None:
+            age = now - self.started
+        elif self.result == "failed":
+            age = now - self.ended
+        else:
+            return None
+        return age if age < VECTOR_BUILD_RETRY_SECONDS else None
 
 
 def is_commit_conflict(exc: BaseException) -> bool:
@@ -322,7 +408,11 @@ def run_steps(
         int(getattr(stats, "bytes_removed", 0) or 0),
     )
     try:
-        export_table_state(table_state(store._ds()))
+        state = table_state(store._ds())
+        export_table_state(state)
+        export_vector_index_missing(
+            state.vector_index_missing(int(store.exact_scan_max_rows))
+        )
     except Exception:  # noqa: BLE001 -- a gauge never fails the run
         logger.warning("Lance maintenance: table state unreadable", exc_info=True)
 
@@ -423,8 +513,8 @@ def build_phase(
             except Exception as exc:  # noqa: BLE001 -- logged; the text step goes on
                 failed.append(build.VECTOR)
                 logger.error(
-                    "Lance index build failed: kind=vector reason=%s %s: %s "
-                    "seconds=%.1f",
+                    "Lance index build failed: kind=vector reason=%s source=command "
+                    "%s: %s seconds=%.1f",
                     vector_reason,
                     type(exc).__name__,
                     _first_line(exc),
@@ -433,8 +523,8 @@ def build_phase(
                 )
             else:
                 logger.info(
-                    "Lance index build done: kind=vector reason=%s rows=%d "
-                    "partitions=%d seconds=%.1f",
+                    "Lance index build done: kind=vector reason=%s source=command "
+                    "rows=%d partitions=%d seconds=%.1f",
                     vector_reason,
                     rows,
                     partitions,
@@ -447,7 +537,8 @@ def build_phase(
         except Exception as exc:  # noqa: BLE001 -- logged; reported by the caller
             failed.append(build.TEXT)
             logger.error(
-                "Lance index build failed: kind=text reason=%s %s: %s seconds=%.1f",
+                "Lance index build failed: kind=text reason=%s source=command %s: %s "
+                "seconds=%.1f",
                 MISSING,
                 type(exc).__name__,
                 _first_line(exc),
@@ -456,8 +547,8 @@ def build_phase(
             )
         else:
             logger.info(
-                "Lance index build done: kind=text reason=%s rows=%d columns=%s "
-                "seconds=%.1f",
+                "Lance index build done: kind=text reason=%s source=command rows=%d "
+                "columns=%s seconds=%.1f",
                 MISSING,
                 rows,
                 ",".join(missing),
@@ -573,6 +664,11 @@ class TableState:
     unindexed_rows: int
     large_fragment_ids: tuple[int, ...]
     rows_by_fragment: tuple[tuple[int, int], ...] = ()
+    vector_index: bool = False
+
+    def vector_index_missing(self, exact_scan_max_rows: int) -> bool:
+        """More live rows than an exact scan serves, and no vector index."""
+        return self.live_rows > exact_scan_max_rows and not self.vector_index
 
     def rows_gone_since(self, before: TableState) -> int:
         """Live rows of ``before``'s fragments that are no longer listed."""
@@ -614,13 +710,42 @@ def table_state(ds: Any, small_rows: int | None = None) -> TableState:
             small += 1
         else:
             large.append(fid)
-    indexed = [
-        int(i.num_rows_indexed or 0) for i in ds.describe_indices() if _is_text_index(i)
-    ]
+    indices = list(ds.describe_indices())
+    indexed = [int(i.num_rows_indexed or 0) for i in indices if _is_text_index(i)]
     unindexed = max(0, live - min(indexed)) if indexed else 0
     return TableState(
-        len(fragments), small, live, unindexed, tuple(large), tuple(by_id)
+        len(fragments),
+        small,
+        live,
+        unindexed,
+        tuple(large),
+        tuple(by_id),
+        any(_is_dense_vector_index(i) for i in indices),
     )
+
+
+def _is_dense_vector_index(index: Any) -> bool:
+    """An IVF index on ``dense`` (the test of ``LanceVectorStore._vector_index``)."""
+    return (
+        "dense" in list(getattr(index, "field_names", []) or [])
+        and "IVF" in str(getattr(index, "index_type", "")).upper()
+    )
+
+
+def export_vector_index_missing(missing: bool) -> None:
+    from nextcloud_mcp_server.observability.metrics import (  # noqa: PLC0415
+        vector_store_vector_index_missing,
+    )
+
+    vector_store_vector_index_missing.labels(store=STORE_LABEL).set(int(missing))
+
+
+def count_vector_build(result: str) -> None:
+    from nextcloud_mcp_server.observability.metrics import (  # noqa: PLC0415
+        vector_store_vector_builds_total,
+    )
+
+    vector_store_vector_builds_total.labels(store=STORE_LABEL, result=result).inc()
 
 
 def export_table_state(state: TableState) -> None:
@@ -813,6 +938,125 @@ def upkeep_steps(
         raise lost
 
 
+class _BuildLost(Exception):
+    """The upkeep's vector build lost every attempt to a concurrent change."""
+
+
+class _BuildFailed(Exception):
+    """The upkeep's vector build failed otherwise (already logged)."""
+
+
+def vector_build_blocked(store: Any, db: MaintenanceDB, key: str) -> str | None:
+    """Why the upkeep builds no vector index now (counted and logged), or None.
+
+    ``backoff``: a start with no end, or a failure, under
+    ``VECTOR_BUILD_RETRY_SECONDS`` ago. ``shortfall``: too few rows to train.
+    The runner asks before the parse gate and the claim; the build asks again
+    under the claim, for the race with another process.
+    """
+    from nextcloud_mcp_server.vector.store.lance import build  # noqa: PLC0415
+
+    last = db.last_build(key)
+    age = None if last is None else last.backoff_seconds(db.clock())
+    if last is not None and age is not None:
+        logger.info(
+            "Lance index build backed off: kind=vector reason=%s source=upkeep; "
+            "a build %s %.0f seconds ago",
+            MISSING,
+            "started with no recorded end" if last.ended is None else "failed",
+            age,
+        )
+        count_vector_build("backoff")
+        return "backoff"
+    shortfall = build.vector_shortfall(store)
+    if shortfall is not None:
+        if not _logged_once("shortfall"):
+            logger.info(shortfall)
+        count_vector_build("shortfall")
+        return "shortfall"
+    return None
+
+
+def upkeep_vector_build(
+    store: Any,
+    db: MaintenanceDB,
+    key: str,
+    *,
+    owner: str,
+    timer: Callable[[], float] = time.monotonic,
+) -> str:
+    """The upkeep's build of a missing vector index; the counted result.
+
+    Runs under the upkeep's claim (``owner``) and never inside the writer's
+    hold: a vector index commits on top of a concurrent delete, append or
+    update, and only a compaction can make it lose. Results: ``done``,
+    ``backoff`` and ``shortfall`` (``vector_build_blocked``), ``conflict``
+    (raises ``_BuildLost``) and ``failed`` (``_BuildFailed``). Each end is
+    recorded under ``owner``; a failure backs off, a conflict does not.
+    """
+    from nextcloud_mcp_server.vector.store.lance import build  # noqa: PLC0415
+
+    blocked = vector_build_blocked(store, db, key)
+    if blocked is not None:
+        return blocked
+    rows = store._ds().count_rows()
+    partitions = _partitions_for(store, rows)
+    started = timer()
+    db.record_build_start(key, owner)
+    result = "failed"
+    try:
+        build.build_vector(store)
+        result = "done"
+    except Exception as exc:
+        conflict = is_commit_conflict(exc) or isinstance(exc, build.BuildError)
+        result = "conflict" if conflict else "failed"
+        log = logger.warning if conflict else logger.error
+        log(
+            "Lance index build %s: kind=vector reason=%s source=upkeep %s: %s "
+            "seconds=%.1f",
+            "conflicted" if conflict else "failed",
+            MISSING,
+            type(exc).__name__,
+            _first_line(exc),
+            timer() - started,
+            exc_info=not conflict,
+        )
+        count_vector_build(result)
+        if conflict:
+            raise _BuildLost(str(exc)) from exc
+        raise _BuildFailed(str(exc)) from exc
+    finally:
+        _end_build(db, key, owner, result)
+    logger.info(
+        "Lance index build done: kind=vector reason=%s source=upkeep rows=%d "
+        "partitions=%d seconds=%.1f",
+        MISSING,
+        rows,
+        partitions,
+        timer() - started,
+    )
+    count_vector_build("done")
+    return "done"
+
+
+def _end_build(db: MaintenanceDB, key: str, owner: str, result: str) -> None:
+    try:
+        db.record_build_end(key, owner, result)
+    except Exception:  # noqa: BLE001 -- the back-off lapses on its own
+        logger.warning("Lance index build: end not recorded", exc_info=True)
+
+
+_once: set[str] = set()
+
+
+def _logged_once(what: str) -> bool:
+    """True when ``what`` was already logged in this process (then marks it)."""
+    if what in _once:
+        return True
+    _once.add(what)
+    return False
+
+
 def upkeep(
     store: Any,
     db: MaintenanceDB,
@@ -826,8 +1070,13 @@ def upkeep(
     owner: str | None = None,
     stop: threading.Event | None = None,
     hold: Hold | None = None,
+    compact: bool = True,
+    build_vector: bool = False,
 ) -> UpkeepResult:
     """One upkeep under the table's claim (owner ``upkeep:…``); never raises.
+
+    ``compact`` runs the compaction and index update; ``build_vector`` then
+    builds the missing vector index (``upkeep_vector_build``), never held.
 
     A held claim gives ``SKIPPED``; a step that still conflicts after its
     repeats gives ``CONFLICT``; any other error ``FAILED``. Records no
@@ -854,21 +1103,31 @@ def upkeep(
         with _Renewer(db, key, owner, renew_every):
             before = table_state(store._ds())
             try:
-                upkeep_steps(
-                    store,
-                    sleep=sleep,
-                    max_source_rows=max_source_rows,
-                    stop=stop,
-                    hold=hold,
-                    stats=stats,
-                )
+                if compact:
+                    upkeep_steps(
+                        store,
+                        sleep=sleep,
+                        max_source_rows=max_source_rows,
+                        stop=stop,
+                        hold=hold,
+                        stats=stats,
+                    )
+                if build_vector and not (stop is not None and stop.is_set()):
+                    upkeep_vector_build(store, db, key, owner=owner, timer=timer)
             finally:
                 after = table_state(store._ds())
                 compacted = after.rows_gone_since(before)
                 export_table_state(after)
+                exact = getattr(store, "exact_scan_max_rows", None)
+                if build_vector and exact is not None:
+                    export_vector_index_missing(after.vector_index_missing(exact))
         result = UpkeepResult.DONE
     except Exception as exc:  # noqa: BLE001 -- the next request tries again
-        if is_commit_conflict(exc):
+        if isinstance(exc, _BuildLost):
+            result = UpkeepResult.CONFLICT
+        elif isinstance(exc, _BuildFailed):
+            result = UpkeepResult.FAILED  # its one ERROR line is logged
+        elif is_commit_conflict(exc):
             logger.warning(
                 "Lance upkeep: a step still conflicted after %d attempts "
                 "(another process's write won); the next request tries again",
@@ -953,7 +1212,11 @@ class UpkeepRunner:
 
     ``request`` (the writer's hook) only sets a flag. The runner reads the
     table state at most once per ``CHECK_SECONDS`` and starts an upkeep when
-    ``should_start``; a request while an upkeep runs is dropped.
+    ``should_start``, or when the table needs its vector index built
+    (``build_wanted``, at once); a request while an upkeep runs is dropped.
+
+    ``parse_gate``: this process parses PDFs, so the upkeep runs under the
+    parse gate (and can give ``busy``). Off, the gate is never touched.
     """
 
     def __init__(
@@ -965,7 +1228,11 @@ class UpkeepRunner:
         open_store: Callable[[], Any] = _opened_lance_store,
         clock: Callable[[], float] = time.monotonic,
         run: Callable[..., UpkeepResult] | None = None,
+        parse_gate: bool = True,
     ) -> None:
+        self.parse_gate = parse_gate
+        self.exact_scan_max_rows = int(settings.lance_exact_scan_max_rows)
+        self.vector_build_max_rows = settings.lance_upkeep_vector_build_max_rows_value()
         self.small_fragments = settings.lance_upkeep_small_fragments_value()
         self.unindexed_rows = settings.lance_upkeep_unindexed_rows_value()
         self.interval = settings.lance_upkeep_min_interval_seconds()
@@ -1001,19 +1268,26 @@ class UpkeepRunner:
             return None
         state = await anyio.to_thread.run_sync(lambda: table_state(store._ds()))
         export_table_state(state)
-        if not should_start(
+        build = self.build_wanted(state)
+        if build:
+            # Decided before the gate and the claim: a back-off or a
+            # shortfall stops neither PDF parses nor another process.
+            build = await anyio.to_thread.run_sync(self._build_not_blocked, store)
+        due = should_start(
             state,
             small_fragments=self.small_fragments,
             unindexed_rows=self.unindexed_rows,
             interval=self.interval,
             last_start=self.last_start,
             now=now,
-        ):
+        )
+        if not due and not build:
             return None
-        self.last_start = now
+        if due:
+            self.last_start = now
         self.running = True
         try:
-            result = await self._gated(store)
+            result = await self._gated(store, compact=due, build_vector=build)
         finally:
             self.running = False
             self.requested = False  # requests during the run are dropped
@@ -1023,15 +1297,88 @@ class UpkeepRunner:
             self.busy_streak = 0
         return result
 
-    async def _gated(self, store: Any) -> UpkeepResult:
-        """The upkeep under the parse gate; the claim is taken inside it.
+    def build_wanted(self, state: TableState) -> bool:
+        """The vector index is missing above the threshold and the upkeep may
+        build it (``LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS``). Sets the gauge."""
+        missing = state.vector_index_missing(self.exact_scan_max_rows)
+        export_vector_index_missing(missing)
+        if not missing:
+            return False
+        if not _logged_once("wanted"):
+            logger.info(
+                "Lance vector index build wanted: rows=%d above "
+                "LANCE_EXACT_SCAN_MAX_ROWS=%d and no vector index",
+                state.live_rows,
+                self.exact_scan_max_rows,
+            )
+        if self.vector_build_max_rows == 0:
+            return False
+        if state.live_rows > self.vector_build_max_rows:
+            count_vector_build("too_large")
+            if not _logged_once("too_large"):
+                logger.warning(
+                    "Lance upkeep builds no vector index: the table has %d rows, "
+                    "above LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS=%d. The daily "
+                    "`vector-store maintain` builds it up to "
+                    "LANCE_INDEX_BUILD_MAX_ROWS, and `vector-store build-index` "
+                    "beyond that",
+                    state.live_rows,
+                    self.vector_build_max_rows,
+                )
+            return False
+        return True
+
+    def _build_not_blocked(self, store: Any) -> bool:
+        try:
+            return vector_build_blocked(store, self.db, self.key) is None
+        except Exception:  # noqa: BLE001 -- the next check tries again
+            logger.warning(
+                "Lance index build: check before the gate failed", exc_info=True
+            )
+            return False
+
+    async def _gated(
+        self, store: Any, *, compact: bool = True, build_vector: bool = False
+    ) -> UpkeepResult:
+        """The upkeep under the parse gate (with ``parse_gate``); the claim is
+        taken inside it.
 
         On cancellation (``in_background`` exits) the runner does not wait
         for a step still running in its thread: it stops further steps,
-        releases its own claim and reopens the gate.
+        releases its own claim (marking its own build ended) and reopens the gate.
         """
         import anyio  # noqa: PLC0415
         import anyio.to_thread  # noqa: PLC0415
+
+        owner = UPKEEP_OWNER_PREFIX + uuid.uuid4().hex
+        stop = threading.Event()
+
+        async def call(gate_seconds: float) -> UpkeepResult:
+            kwargs: dict[str, Any] = {
+                "owner": owner,
+                "stop": stop,
+                "gate_seconds": gate_seconds,
+                "hold": getattr(store, "hold_writes", None),
+            }
+            if not compact:
+                kwargs["compact"] = False
+            if build_vector:
+                kwargs["build_vector"] = True
+            try:
+                return await anyio.to_thread.run_sync(
+                    lambda: self.run_upkeep(store, **kwargs),
+                    abandon_on_cancel=True,
+                )
+            except anyio.get_cancelled_exc_class():
+                stop.set()
+                with anyio.CancelScope(shield=True):
+                    await anyio.to_thread.run_sync(
+                        self._release, owner, build_vector, abandon_on_cancel=True
+                    )
+                raise
+
+        if not self.parse_gate:
+            return await call(0.0)
 
         from nextcloud_mcp_server.document_processors import (  # noqa: PLC0415
             _isolation,
@@ -1041,30 +1388,11 @@ class UpkeepRunner:
         gate = _isolation.parse_gate()
         limiter = _isolation.parse_process_limiter(self.parse_slots)
         waited_from = self.clock()
-        owner = UPKEEP_OWNER_PREFIX + uuid.uuid4().hex
-        stop = threading.Event()
         try:
             async with gate.hold(limiter, bound):
                 gate_seconds = self.clock() - waited_from
                 held_from = self.clock()
-                try:
-                    result = await anyio.to_thread.run_sync(
-                        lambda: self.run_upkeep(
-                            store,
-                            owner=owner,
-                            stop=stop,
-                            gate_seconds=gate_seconds,
-                            hold=getattr(store, "hold_writes", None),
-                        ),
-                        abandon_on_cancel=True,
-                    )
-                except anyio.get_cancelled_exc_class():
-                    stop.set()
-                    with anyio.CancelScope(shield=True):
-                        await anyio.to_thread.run_sync(
-                            self._release, owner, abandon_on_cancel=True
-                        )
-                    raise
+                result = await call(gate_seconds)
                 held = self.clock() - held_from
                 if held > GATE_WARN_SECONDS:
                     logger.warning(
@@ -1079,7 +1407,11 @@ class UpkeepRunner:
             count_upkeep(UpkeepResult.BUSY)
             return UpkeepResult.BUSY
 
-    def _release(self, owner: str) -> None:
+    def _release(self, owner: str, build_vector: bool = False) -> None:
+        if build_vector:
+            # Ends only a build this run started (owner); another process's
+            # start is left as it is.
+            _end_build(self.db, self.key, owner, "cancelled")
         try:
             self.db.release_claim(self.key, owner)
         except Exception:  # noqa: BLE001 -- the claim lapses on its own
@@ -1089,6 +1421,8 @@ class UpkeepRunner:
         import anyio  # noqa: PLC0415
 
         sleep = sleep or anyio.sleep
+        # One check at start: a restarted process repeats a cut-off build.
+        self.requested = self.interval > 0
         while True:
             try:
                 await self.step()

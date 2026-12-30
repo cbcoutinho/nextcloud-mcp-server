@@ -253,3 +253,27 @@ async def test_lance_without_the_extra_fails_naming_it(monkeypatch, tmp_path):
 
 def test_write_conflict_rounds_default_to_five(tmp_path):
     assert _lance(lance_table_uri=str(tmp_path)).lance_write_conflict_rounds == 5
+
+
+@pytest.mark.parametrize(("queue", "default"), [("", 50_000), ("postgres", 200_000)])
+def test_upkeep_vector_build_cap_default_and_explicit(
+    tmp_path, monkeypatch, queue, default
+):
+    """The measured peak (about 1.5 GB at 200,000 rows) is above 0.9 GB: the
+    default is 50,000 where the API server runs the upkeep, 200,000 in the
+    worker; an explicit value wins in both."""
+    from nextcloud_mcp_server.vector.store.lance.maintenance import (  # noqa: PLC0415
+        schedules_here,
+    )
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@db/app")
+    base = {
+        "vector_backend": "lance",
+        "lance_table_uri": str(tmp_path),
+        "ingest_queue": queue,
+    }
+    settings = Settings(**base)
+    assert schedules_here(settings, worker=False) is (queue == "")
+    assert settings.lance_upkeep_vector_build_max_rows_value() == default
+    explicit = Settings(**base, lance_upkeep_vector_build_max_rows="50000")
+    assert explicit.lance_upkeep_vector_build_max_rows_value() == 50_000

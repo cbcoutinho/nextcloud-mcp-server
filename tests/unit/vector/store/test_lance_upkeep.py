@@ -576,6 +576,8 @@ def test_import_keeps_fragments_and_unindexed_rows_bounded(tmp_path, db, clock):
         lance_upkeep_small_fragments=small,
         lance_upkeep_unindexed_rows=unindexed,
         lance_upkeep_min_interval="1s",
+        # This test covers compaction only: no vector build at 1,000 rows.
+        lance_exact_scan_max_rows=1_000_000,
     )
     runner = m.UpkeepRunner(
         settings,
@@ -1373,3 +1375,431 @@ def test_too_many_writers_on_every_index_update_counts_conflict(
     before = _counter("conflict")
     assert m.upkeep(store, db, KEY, sleep=_no_sleep) is m.UpkeepResult.CONFLICT
     assert _counter("conflict") == before + 1
+
+
+# --- vector index build in the upkeep (ADR-047 §11) -------------------------
+
+from nextcloud_mcp_server.observability.metrics import (  # noqa: E402
+    vector_store_vector_builds_total,
+    vector_store_vector_index_missing,
+)
+
+EXACT = 40
+
+
+def _builds(result: str) -> float:
+    return vector_store_vector_builds_total.labels(
+        store=m.STORE_LABEL, result=result
+    )._value.get()
+
+
+def _missing_gauge() -> float:
+    return vector_store_vector_index_missing.labels(store=m.STORE_LABEL)._value.get()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_once(monkeypatch):
+    monkeypatch.setattr(m, "_once", set())
+
+
+def _build_table(path, rows: int) -> LanceVectorStore:
+    """A table of ``rows`` rows (one commit), searched exactly at EXACT rows,
+    with an IVF_FLAT index of 2 partitions (trains on few rows)."""
+    store = _indexed_table(path, [rows] if rows else [])
+    store.exact_scan_max_rows = EXACT
+    store.vector_index_type = "IVF_FLAT"
+    store.vector_index_partitions = 2
+    return store
+
+
+def _build_runner(
+    tmp_path, db, clock, store, *, parse_gate: bool = False, **settings: Any
+) -> m.UpkeepRunner:
+    s = _settings(
+        tmp_path / "t",
+        lance_exact_scan_max_rows=EXACT,
+        lance_upkeep_min_interval="1s",
+        **settings,
+    )
+    return m.UpkeepRunner(
+        s,
+        db,
+        KEY,
+        open_store=lambda: store,
+        clock=clock,
+        run=lambda st, **kw: m.upkeep(st, db, KEY, sleep=_no_sleep, **kw),
+        parse_gate=parse_gate,
+    )
+
+
+def _has_vector_index(store: LanceVectorStore) -> bool:
+    return store._vector_index(store._ds(), "dense") is not None
+
+
+def _check(runner: m.UpkeepRunner, clock: Clock) -> m.UpkeepResult | None:
+    clock.now += m.CHECK_SECONDS
+    runner.request()
+    return asyncio.run(runner.step())
+
+
+def test_runner_builds_a_missing_vector_index(tmp_path, db, clock, caplog):
+    """AC-1, AC-10, AC-12, AC-18: rows imported past the threshold, then one
+    runner check (no maintain(), no gate) builds the index."""
+    store = _build_table(tmp_path / "t", 0)
+    runner = _build_runner(tmp_path, db, clock, store)
+    for start in range(0, 60, 20):
+        asyncio.run(store.upsert_chunks([_chunk(start + j) for j in range(20)]))
+    done = _builds("done")
+    busy = _counter("busy")
+    with caplog.at_level("INFO"):
+        assert _check(runner, clock) is m.UpkeepResult.DONE
+        assert _has_vector_index(store)
+        assert _missing_gauge() == 0
+        assert _check(runner, clock) is None  # nothing more to do
+    assert _builds("done") == done + 1
+    assert _counter("busy") == busy
+    messages = [r.getMessage() for r in caplog.records]
+    done_lines = [x for x in messages if "Lance index build done: kind=vector" in x]
+    assert len(done_lines) == 1
+    assert "reason=missing source=upkeep rows=60" in done_lines[0]
+    assert sum("vector index build wanted" in x for x in messages) == 1
+    assert db.unended_build_start(KEY) is None
+    assert db.claim_owner(KEY) is None
+
+
+def test_upkeep_builds_with_no_queue_job_or_gate(tmp_path, db):
+    """AC-18: upkeep() alone, outside any event loop and without the gate."""
+    store = _build_table(tmp_path / "t", 60)
+    result = m.upkeep(store, db, KEY, sleep=_no_sleep, compact=False, build_vector=True)
+    assert result is m.UpkeepResult.DONE
+    assert _has_vector_index(store)
+
+
+def test_gauge_and_log_once_per_process(tmp_path, db, clock, caplog):
+    """AC-10: the gauge is 1 above the threshold with no index; INFO once."""
+    store = _build_table(tmp_path / "t", 60)
+    runner = _build_runner(
+        tmp_path, db, clock, store, lance_upkeep_vector_build_max_rows=0
+    )
+    with caplog.at_level("INFO"):
+        assert _check(runner, clock) is None
+        assert _missing_gauge() == 1
+        assert _check(runner, clock) is None
+    wanted = [
+        r for r in caplog.records if "vector index build wanted" in r.getMessage()
+    ]
+    assert len(wanted) == 1
+    assert not _has_vector_index(store)
+
+
+@pytest.mark.parametrize("rows", [0, EXACT])
+def test_nothing_built_at_or_below_the_threshold(tmp_path, db, clock, rows):
+    """AC-6, AC-10."""
+    store = _build_table(tmp_path / "t", rows)
+    runner = _build_runner(tmp_path, db, clock, store)
+    done = _builds("done")
+    assert _check(runner, clock) is None
+    assert not _has_vector_index(store)
+    assert _missing_gauge() == 0
+    assert _builds("done") == done
+
+
+def test_existing_index_is_not_rebuilt_for_growth(tmp_path, db, clock, monkeypatch):
+    """AC-7: even where the daily job would rebuild for growth."""
+    store = _build_table(tmp_path / "t", 60)
+    store.build_vector_index()
+    monkeypatch.setattr(m, "vector_build_reason", lambda *_a: m.GROWTH)
+    calls: list[int] = []
+    monkeypatch.setattr(store, "build_vector_index", lambda: calls.append(1))
+    runner = _build_runner(tmp_path, db, clock, store)
+    assert _check(runner, clock) is None
+    assert calls == []
+
+
+def test_cap_too_large_and_off(tmp_path, db, clock, caplog):
+    """AC-8: above the cap no build, one WARNING over two checks, counted."""
+    store = _build_table(tmp_path / "t", 60)
+    runner = _build_runner(
+        tmp_path, db, clock, store, lance_upkeep_vector_build_max_rows=50
+    )
+    too_large = _builds("too_large")
+    with caplog.at_level("INFO"):
+        assert _check(runner, clock) is None
+        assert _check(runner, clock) is None
+    warnings = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warnings) == 1
+    assert "rows" in warnings[0].getMessage() and "=50" in warnings[0].getMessage()
+    assert _builds("too_large") == too_large + 2
+    assert not _has_vector_index(store)
+    off = _build_runner(
+        tmp_path, db, clock, store, lance_upkeep_vector_build_max_rows=0
+    )
+    assert _check(off, clock) is None
+    assert not _has_vector_index(store)
+
+
+@pytest.mark.parametrize("value", ["-1", "many", True])
+def test_invalid_vector_build_cap_fails_the_settings_check(tmp_path, value):
+    with pytest.raises(ValueError, match="LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS"):
+        _settings(tmp_path, lance_upkeep_vector_build_max_rows=value)
+
+
+def test_vector_build_cap_default(tmp_path):
+    assert _settings(tmp_path).lance_upkeep_vector_build_max_rows_value() == 50_000
+
+
+def test_recent_unended_start_backs_off(tmp_path, db, clock):
+    """AC-4: a start with no end, under an hour old, stops the build."""
+    store = _build_table(tmp_path / "t", 60)
+    db.record_build_start(KEY, "upkeep:other")
+    runner = _build_runner(tmp_path, db, clock, store)
+    backoff = _builds("backoff")
+    clock.now += m.VECTOR_BUILD_RETRY_SECONDS - 2 * m.CHECK_SECONDS
+    assert _check(runner, clock) is None  # decided before the gate and claim
+    assert _builds("backoff") == backoff + 1
+    assert not _has_vector_index(store)
+    clock.now += 2 * m.CHECK_SECONDS
+    assert _check(runner, clock) is m.UpkeepResult.DONE
+    assert _has_vector_index(store)
+    assert db.unended_build_start(KEY) is None
+
+
+def test_failed_build_backs_off(tmp_path, db, clock, monkeypatch):
+    """A failed build is not repeated at the next check, only after
+    VECTOR_BUILD_RETRY_SECONDS."""
+    store = _build_table(tmp_path / "t", 60)
+    calls: list[int] = []
+    real = LanceVectorStore.build_vector_index
+
+    def failing(self) -> None:
+        calls.append(1)
+        raise OSError("storage unavailable")
+
+    monkeypatch.setattr(LanceVectorStore, "build_vector_index", failing)
+    runner = _build_runner(tmp_path, db, clock, store)
+    failed = _builds("failed")
+    backoff = _builds("backoff")
+    assert _check(runner, clock) is m.UpkeepResult.FAILED
+    assert _check(runner, clock) is None  # 60 s later: backed off
+    assert calls == [1]
+    assert _builds("failed") == failed + 1
+    assert _builds("backoff") == backoff + 1
+    last = db.last_build(KEY)
+    assert last is not None and last.result == "failed"
+    monkeypatch.setattr(LanceVectorStore, "build_vector_index", real)
+    clock.now += m.VECTOR_BUILD_RETRY_SECONDS
+    assert _check(runner, clock) is m.UpkeepResult.DONE
+    assert _has_vector_index(store)
+    assert db.last_build(KEY).result == "done"
+
+
+@pytest.mark.parametrize("blocked", ["backoff", "shortfall"])
+async def test_blocked_build_takes_neither_gate_nor_claim(
+    tmp_path, db, clock, monkeypatch, blocked
+):
+    """With only the build wanted, a back-off or a shortfall is decided before
+    the parse gate and the claim."""
+    store = await anyio.to_thread.run_sync(_build_table, tmp_path / "t", 60)
+    if blocked == "backoff":
+        db.record_build_start(KEY, "upkeep:other")
+    else:
+        store.vector_index_partitions = 1000  # more than 60 rows can train
+    runner = _build_runner(tmp_path, db, clock, store, parse_gate=True)
+
+    def touched(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("gate or claim touched")
+
+    monkeypatch.setattr(iso, "parse_gate", touched)
+    monkeypatch.setattr(db, "take_claim", touched)
+    before = _builds(blocked)
+    clock.now += m.CHECK_SECONDS
+    runner.request()
+    assert await runner.step() is None
+    assert _builds(blocked) == before + 1
+    assert not _has_vector_index(store)
+
+
+async def test_cancel_leaves_another_owners_start(tmp_path, db, clock):
+    """A cancelled upkeep that started no build ends no other run's start."""
+    store = await anyio.to_thread.run_sync(_build_table, tmp_path / "t", 60)
+    entered = threading.Event()
+    finish = threading.Event()
+
+    def racing(_store: Any, **_kw: Any) -> m.UpkeepResult:
+        # Another process starts its build after this runner's check.
+        db.record_build_start(KEY, "upkeep:other")
+        entered.set()
+        finish.wait(10)
+        return m.UpkeepResult.DONE
+
+    runner = _build_runner(tmp_path, db, clock, store, parse_gate=True)
+    runner.run_upkeep = racing
+    runner.request()
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(runner.step)
+        await anyio.to_thread.run_sync(entered.wait, 10)
+        tg.cancel_scope.cancel()
+    finish.set()
+    last = db.last_build(KEY)
+    assert last is not None
+    assert last.owner == "upkeep:other"
+    assert last.ended is None
+
+
+def test_build_lost_to_compaction_ends_conflict(tmp_path, db, clock, monkeypatch):
+    """AC-2: every attempt loses to a compaction (second handle, injected loss)."""
+    store = _build_table(tmp_path / "t", 0)
+    for start in range(0, 60, 10):
+        asyncio.run(store.upsert_chunks([_chunk(start + j) for j in range(10)]))
+    other = LanceVectorStore(
+        str(tmp_path / "t"), "chunks", bm25_params=PARAMS, dense_dimension=DIM
+    )
+    real = LanceVectorStore.build_vector_index
+
+    def losing(self) -> None:
+        ds = self._writable()
+        lance.dataset(other.uri).optimize.compact_files(target_rows_per_fragment=1000)
+        # The compaction above committed after this build read its version;
+        # the loss is injected, as a create_index over a small table can be
+        # rebased onto a compaction instead of conflicting.
+        del ds
+        raise CommitConflictError("conflict")
+
+    monkeypatch.setattr(LanceVectorStore, "build_vector_index", losing)
+    runner = _build_runner(tmp_path, db, clock, store)
+    conflict = _builds("conflict")
+    assert _check(runner, clock) is m.UpkeepResult.CONFLICT
+    assert _builds("conflict") == conflict + 1
+    assert db.claim_owner(KEY) is None
+    assert db.unended_build_start(KEY) is None
+    monkeypatch.setattr(LanceVectorStore, "build_vector_index", real)
+    assert _check(runner, clock) is m.UpkeepResult.DONE
+    assert _has_vector_index(store)
+
+
+async def test_cancelled_build_is_ended_and_repeated(tmp_path, db, clock, monkeypatch):
+    """AC-3: shutdown during the build releases the claim and the gate and
+    marks the build ended; a new runner's first check builds."""
+    store = await anyio.to_thread.run_sync(_build_table, tmp_path / "t", 60)
+    entered = threading.Event()
+    finish = threading.Event()
+    real = LanceVectorStore.build_vector_index
+
+    def slow(self) -> None:
+        entered.set()
+        finish.wait(10)
+
+    monkeypatch.setattr(LanceVectorStore, "build_vector_index", slow)
+    runner = _build_runner(tmp_path, db, clock, store, parse_gate=True)
+    runner.request()
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(runner.step)
+        await anyio.to_thread.run_sync(entered.wait, 10)
+        assert db.unended_build_start(KEY) is not None
+        tg.cancel_scope.cancel()
+    assert db.claim_owner(KEY) is None
+    assert iso.parse_gate().is_open
+    assert db.unended_build_start(KEY) is None
+    finish.set()
+    monkeypatch.setattr(LanceVectorStore, "build_vector_index", real)
+    fresh = _build_runner(tmp_path, db, clock, store)
+    fresh.requested = True  # as run() asks for one check at start
+    assert await fresh.step() is m.UpkeepResult.DONE
+    assert _has_vector_index(store)
+
+
+async def test_runner_asks_for_one_check_at_start(tmp_path, db, clock):
+    store = await anyio.to_thread.run_sync(_build_table, tmp_path / "t", 60)
+    runner = _build_runner(tmp_path, db, clock, store)
+
+    async def stop(_s: float) -> None:
+        raise anyio.get_cancelled_exc_class()()
+
+    with pytest.raises(anyio.get_cancelled_exc_class()):
+        await runner.run(sleep=stop)
+    assert _has_vector_index(store)
+
+
+async def test_gate_busy_means_no_build(
+    tmp_path, db, clock, fake_classified, monkeypatch
+):
+    """AC-9: with the flag on, a parse holding the gate past the bound gives
+    busy and no build."""
+    monkeypatch.setattr(m, "GATE_WAIT_SECONDS", 0.2)
+    store = await anyio.to_thread.run_sync(_build_table, tmp_path / "t", 60)
+    runner = _build_runner(tmp_path, db, clock, store, parse_gate=True)
+    release = threading.Event()
+    started: list[int] = []
+    parses: list[Any] = []
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(
+            lambda: _collect(parses, _parse(_fake_parse(release, started), 30))
+        )
+        with anyio.fail_after(5):
+            while not started:
+                await anyio.sleep(0.01)
+        clock.now += m.CHECK_SECONDS
+        runner.request()
+        assert await runner.step() is m.UpkeepResult.BUSY
+        assert not _has_vector_index(store)
+        release.set()
+    clock.now += m.CHECK_SECONDS
+    runner.request()
+    assert await runner.step() is m.UpkeepResult.DONE
+    assert _has_vector_index(store)
+
+
+def test_writes_during_the_build_are_kept(tmp_path, db, monkeypatch):
+    """AC-5: a delete, an append and an update commit during the build,
+    unheld; the build ends done."""
+    store = _build_table(tmp_path / "t", 60)
+    real = LanceVectorStore.build_vector_index
+    holds: list[int] = []
+    monkeypatch.setattr(store, "hold_writes", lambda fn: holds.append(1) or (fn(), 0))
+
+    def with_writes(self) -> None:
+        ds = self._writable()
+        writer = LanceVectorStore(
+            str(tmp_path / "t"), "chunks", bm25_params=PARAMS, dense_dimension=DIM
+        )
+        asyncio.run(writer.delete_documents(["1"]))
+        asyncio.run(writer.upsert_chunks([_chunk(100)]))
+        asyncio.run(writer.upsert_chunks([_moved(2)]))
+        ds.create_index(
+            "dense", "IVF_FLAT", num_partitions=2, metric="cosine", replace=True
+        )
+
+    monkeypatch.setattr(LanceVectorStore, "build_vector_index", with_writes)
+    result = m.upkeep(
+        store,
+        db,
+        KEY,
+        sleep=_no_sleep,
+        compact=False,
+        build_vector=True,
+        hold=store.hold_writes,
+    )
+    assert result is m.UpkeepResult.DONE
+    monkeypatch.setattr(LanceVectorStore, "build_vector_index", real)
+    assert holds == []
+    assert _has_vector_index(store)
+    ds = store._ds()
+    ids = set(ds.to_table(columns=["id"]).column("id").to_pylist())
+    assert encode_id(1) not in ids and encode_id(100) in ids
+    assert ds.count_rows() == 60
+    moved = ds.to_table(filter=f"id = '{encode_id(2)}'").to_pylist()
+    assert moved and moved[0]["file_path"] == _moved(2).payload["file_path"]
+
+
+async def test_search_above_the_threshold_without_index(tmp_path):
+    """AC-11: dense and hybrid search scan, return results and do not raise."""
+    store = await anyio.to_thread.run_sync(_build_table, tmp_path / "t", 60)
+    assert not _has_vector_index(store)
+    from nextcloud_mcp_server.vector.store import SearchRequest  # noqa: PLC0415
+
+    dense = await store.search_dense(_vector(3), SearchRequest(limit=5))
+    assert dense.hits
+    hybrid = await store.search_hybrid(
+        SearchRequest(limit=5), dense=_vector(3), sparse=SparseVector((3,), (1.0,))
+    )
+    assert hybrid.hits
