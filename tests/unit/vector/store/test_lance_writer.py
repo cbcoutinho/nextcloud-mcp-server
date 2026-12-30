@@ -8,6 +8,7 @@ test releases it. All data is invented.
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 
 import anyio
 import pytest
@@ -17,11 +18,13 @@ from prometheus_client import REGISTRY
 
 from nextcloud_mcp_server.observability import metrics
 from nextcloud_mcp_server.vector.placeholder import _placeholder_selection
+from nextcloud_mcp_server.vector.processor import cleanup_selection
 from nextcloud_mcp_server.vector.store import (
     And,
     AnyOf,
     ChunkRecord,
     Eq,
+    Or,
     PayloadUpdate,
     SearchRequest,
     SparseVector,
@@ -29,6 +32,13 @@ from nextcloud_mcp_server.vector.store import (
 )
 from nextcloud_mcp_server.vector.store.lance import Bm25Params, LanceVectorStore
 from nextcloud_mcp_server.vector.store.lance.store import encode_id
+from nextcloud_mcp_server.vector.store.lance.writer import (
+    DELETE,
+    UPSERT,
+    Op,
+    doc_scope,
+    plan,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -551,3 +561,96 @@ async def test_a_cancelled_write_is_not_left_in_the_queue(store):
         gates.release[1].set()
     # No further write: E's operation must still have been committed.
     assert await _ids(store) == {1, 2, 3, 5}
+
+
+# --- the combined cleanup delete of a document write (Deck card #2825) --------
+
+
+def _cleanup(doc: str) -> Op:
+    selection = cleanup_selection(
+        SimpleNamespace(doc_id=doc, doc_type="file", user_id="alice"),
+        kept_chunks=2,
+        drop_image=True,
+    )
+    return Op(
+        DELETE,
+        ("filter", selection),
+        rows=1,
+        docs=doc_scope(selection) or frozenset(),
+        doc_scoped=True,
+    )
+
+
+def _upsert_op(i: int, doc: str) -> Op:
+    key = encode_id(i)
+    return Op(
+        UPSERT,
+        [],
+        rows=1,
+        ids=frozenset({key}),
+        docs=frozenset({doc}),
+        id_docs={key: doc},
+    )
+
+
+def test_doc_scope_of_an_or():
+    assert doc_scope(Or((Eq("doc_id", "a"), And((Eq("doc_id", "b"), Eq("x", 1)))))) == {
+        "a",
+        "b",
+    }
+    assert doc_scope(Or((Eq("doc_id", "a"), Eq("user_id", "alice")))) is None
+    assert doc_scope(Or(())) is None
+    assert doc_scope(_cleanup("a").args[1]) == {"a"}
+
+
+def test_plan_groups_cleanup_deletes_and_keeps_document_order():
+    a, b = _cleanup("A"), _cleanup("B")
+    assert not a.barrier and a.doc_scoped
+    assert plan([a, b]) == [(DELETE, [a, b])]
+    up_a, up_b = _upsert_op(1, "A"), _upsert_op(2, "B")
+    groups = plan([up_a, up_b, a, b])
+    assert groups == [(UPSERT, [up_a, up_b]), (DELETE, [a, b])]
+    # A scanner placeholder upsert for A after A's cleanup lands after it.
+    ph = _upsert_op(3, "A")
+    groups = plan([a, ph])
+    assert groups == [(DELETE, [a]), (UPSERT, [ph])]
+    # An id-delete of an unknown document keeps its order too.
+    blind = Op(DELETE, ("ids", frozenset({"x"})), rows=1, ids=frozenset({"x"}))
+    later = _upsert_op(4, "B")
+    assert plan([a, blind, later])[:2] == [(DELETE, [a]), (DELETE, [blind])]
+
+
+async def test_two_document_writes_share_one_commit_per_kind(store):
+    """The upserts of two documents queued behind a running commit share
+    one Lance commit, and their cleanup deletes queued the same way share
+    one more."""
+    docs = {"d1": 10, "d2": 20}
+    await store.upsert_chunks(
+        [
+            _chunk(base + 5, d, doc_type="file", chunk_index=5)
+            for d, base in docs.items()
+        ]
+    )
+    gate = Gate(store)
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(store.upsert_chunks, [_chunk(1000, "held")])
+        await gate.wait_started()
+        for d, base in docs.items():
+            tg.start_soon(
+                store.upsert_chunks,
+                [_chunk(base + k, d, doc_type="file", chunk_index=k) for k in range(2)],
+            )
+        await _settle()
+        gate.open()
+    assert [(k, n) for k, n, _ in gate.commits[1:]] == [("upsert", 2)]
+
+    gate = Gate(store)
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(store.upsert_chunks, [_chunk(1001, "held")])
+        await gate.wait_started()
+        for d in docs:
+            tg.start_soon(store.delete_where, _cleanup(d).args[1])
+        await _settle()
+        gate.open()
+    assert [(k, n) for k, n, _ in gate.commits[1:]] == [("delete", 2)]
+    assert await _ids(store) == {10, 11, 20, 21, 1000, 1001}

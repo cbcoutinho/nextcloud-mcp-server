@@ -303,11 +303,58 @@ at which its group is applied, not when it is queued, which matters for
 the first group of its kind after the last group holding an operation it must
 follow. A group of upserts is one `merge_insert`, a group of deletes one
 `delete` of the OR of their predicates, so upserts and deletes on disjoint
-documents never need a commit per operation. Indexing alternates each
-document's placeholder delete with its upsert, so documents indexed at the
-same time share two commits: all the deletes, then all the upserts. Payload
+documents never need a commit per operation. Documents indexed at the same
+time share their commits: all the upserts, then all the cleanup deletes (see
+below). Payload
 updates commit once per id-selected group of one field set and once per group
 of filter-selected updates.
+
+**Two commits per document write.** A store that states
+`Capabilities.combined_cleanup_delete` (Lance) writes a document with two
+store calls (Deck card #2825), so at most two commits:
+
+1. `upsert_chunks` with all of the document's points, the image point
+   included: one call when they fit in `upsert_batch_rows`, else today's
+   slices.
+2. After every upsert returned, one `delete_where` whose filter is an `Or`
+   of the clauses due: this user's placeholder of the document (always), the
+   image point (`doc_id`, `doc_type = file`, `vector_kind = image`) when the
+   write had no image vector for an image file while image vectors are on,
+   and the chunks with `chunk_index >= kept_chunks` when `kept_chunks > 0`.
+   These are the rows the separate placeholder, image point and prune deletes
+   removed. Every column is BTREE-indexed, so the delete reads the indexes,
+   not the table: with up-to-date indexes and a warm session, its reads do
+   not grow with the row count (`test_lance_store.py`).
+
+The upsert goes first. A failed upsert raises and deletes nothing. A crash or
+a failed delete in between leaves old rows next to new ones, never a
+document without rows. A failed delete is logged and metered as a failed
+delete, and does not fail the document. The leftovers are removed later as
+before: stale chunks and a stale image point by the next index of the
+document, a placeholder by the next successful index or dedup claim, or by
+the startup sweep of another instance's placeholders.
+
+The call is skipped only when no clause is due. With today's task data that
+never happens, since nothing tells whether a placeholder was written: a
+delete that matches no row still makes a new table version (pylance 15.0.0),
+so a skip would save a commit but cannot be proven safe without a read.
+
+`doc_scope` of an `Or` is the union of its children's scopes when every
+child has one, and `None` (a barrier) otherwise. The combined delete is
+therefore scoped to its document: it keeps arrival order against that
+document's upserts, a scanner placeholder upsert for it and id-deletes of an
+unknown document, while the combined deletes of different documents share
+one delete group, and so one `ds.delete` commit.
+
+Lance's `merge_insert(...).when_not_matched_by_source_delete(...)` could
+make the write one commit, but it reads the whole key column on every call;
+on tables of millions of rows that cost grows with the table, so it was
+rejected. Qdrant does not state the capability and keeps its four calls
+(placeholder delete, upserts, image point delete, prune): its writes are not
+commits, so there is nothing to save, and its order stays as tested. The
+scanner's placeholder writes are counted in
+`mcp_vector_placeholder_writes_total{store}`, one per call that reached the
+store, so commits per indexed file can be told apart from them.
 
 **Filter-selected updates in groups.** Adjacent filter-selected updates, in
 the order the writer applies them, form a group. The fields a filter reads
