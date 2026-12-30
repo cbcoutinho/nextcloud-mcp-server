@@ -295,3 +295,46 @@ def test_document_in_flight_marks_and_counts():
         assert _op("a").may_wait is True
     assert write_pacing.in_flight() == base
     assert Op(UPSERT, [], rows=1).may_wait is False
+
+
+# --- settings ----------------------------------------------------------------
+
+
+def _settings(path, **kwargs):
+    from nextcloud_mcp_server.config import Settings
+
+    return Settings(
+        vector_backend="lance",
+        lance_table_uri=str(path),
+        qdrant_collection="chunks",
+        **kwargs,
+    )
+
+
+def test_write_wait_setting_defaults(tmp_path):
+    s = _settings(tmp_path)
+    assert s.lance_write_max_wait_seconds() == 10
+    assert s.lance_write_min_rows == 500
+    assert s.lance_write_queue_max_rows == 5000
+
+
+def test_write_max_wait_zero_turns_waiting_off(tmp_path):
+    s = _settings(tmp_path, lance_write_max_wait="0")
+    assert s.lance_write_max_wait_seconds() == 0
+
+
+@pytest.mark.parametrize(
+    ("field", "name", "value"),
+    [
+        ("lance_write_max_wait", "LANCE_WRITE_MAX_WAIT", "-1"),
+        ("lance_write_max_wait", "LANCE_WRITE_MAX_WAIT", "soon"),
+        ("lance_write_min_rows", "LANCE_WRITE_MIN_ROWS", -5),
+        ("lance_write_min_rows", "LANCE_WRITE_MIN_ROWS", 0),
+        ("lance_write_queue_max_rows", "LANCE_WRITE_QUEUE_MAX_ROWS", -1),
+        ("lance_write_min_rows", "LANCE_WRITE_MIN_ROWS", 1001),
+        ("lance_write_queue_max_rows", "LANCE_WRITE_QUEUE_MAX_ROWS", 999),
+    ],
+)
+def test_invalid_write_wait_setting_stops_startup(tmp_path, field, name, value):
+    with pytest.raises(ValueError, match=name):
+        _settings(tmp_path, **{field: value})
