@@ -769,7 +769,7 @@ runs these steps, in this order:
 | `LANCE_UPKEEP_SMALL_FRAGMENTS` | `32` | Small fragments (under 50,000 live rows) that start an upkeep during imports; `0` turns this trigger off. See *Upkeep during imports* below. |
 | `LANCE_UPKEEP_UNINDEXED_ROWS` | `10000` | Rows not yet in the scalar and full-text indexes that start an upkeep; `0` turns this trigger off. |
 | `LANCE_UPKEEP_MIN_INTERVAL` | `10m` | The shortest time between two upkeeps of one process, in the duration format below; `0` turns the upkeep off. |
-| `LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS` | `200000` | The largest table the upkeep builds a missing vector index on; `0` turns the upkeep's build off. Lower it (for example to `50000`) where the API server runs the upkeep at 1Gi. See *Upkeep during imports* below. |
+| `LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS` | `200000` in the worker, `50000` in the API server | The largest table the upkeep builds a missing vector index on; `0` turns the upkeep's build off. The lower default applies where the API server runs the upkeep (no `INGEST_QUEUE=postgres`). See *Upkeep during imports* below. |
 | `LANCE_INDEX_BUILD_MAX_ROWS` | `1000000` | The largest table `vector-store maintain` builds indexes on; `0` turns its builds off. See *Index builds of the command* below. |
 
 The two durations take a number of seconds or a number with `s`, `m`, `h` or `d`
@@ -903,9 +903,11 @@ while the index is missing above the threshold, and
 `mcp_vector_store_vector_builds_total{result}` counts `done`, `conflict`,
 `failed`, `too_large`, `shortfall` and `backoff`. An index built this early
 is trained on few rows and costs about 3 points of Recall@20 until the daily
-run retrains it at the next growth step. **An API server that runs the upkeep
-at a 1Gi memory limit** should lower `LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS`
-(for example to `50000`).
+run retrains it at the next growth step. A build at 200,000 rows of 1,024
+dimensions peaked at about 1.5 GB of memory, so **where the API server runs
+the upkeep** (no `INGEST_QUEUE=postgres`) the cap defaults to 50,000 rows,
+which suits a 1Gi memory limit; raise it only with more memory. The worker
+defaults to 200,000 rows within a 2.5Gi limit.
 
 The gauge `mcp_vector_store_maintenance_last_success_timestamp_seconds`
 (label `store`) exports the last success recorded in the database, from

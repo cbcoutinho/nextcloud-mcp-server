@@ -1155,8 +1155,10 @@ answers from the target.
       only a compaction can make it lose. A build that loses all 3 attempts
       ends the upkeep as `conflict`; any other error as `failed`, with one
       ERROR line.
-    - *Cap.* `LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS` (default 200,000; `0` = the
-      upkeep never builds) caps the table the upkeep builds on. Above it one
+    - *Cap.* `LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS` (`0` = the upkeep never
+      builds) caps the table the upkeep builds on. Unset, it is 50,000 where
+      the API server runs the upkeep (no `INGEST_QUEUE=postgres`) and
+      200,000 elsewhere (see *Memory*); an explicit value wins in both. Above it one
       WARNING per process names the daily `vector-store maintain` (up to
       `LANCE_INDEX_BUILD_MAX_ROWS`) and `vector-store build-index` beyond
       that. A table too small to train logs one INFO line per process and is
@@ -1192,13 +1194,16 @@ answers from the target.
       and 40 re-ranked candidates over 200 queries against an exact scan,
       Recall@20 was 0.878 trained on 1,100 rows, 0.893 on 4,400, 0.902 on
       8,800 and 0.911 on all rows: early training costs about 3 points.
-    - *Memory.* The interpreter and its imports are about 0.64 GB; earlier
-      measurements of vector builds with the 256 MiB buffer suggest about
-      0.6 to 0.7 GB more at the 200,000-row cap, so about 1.1 to 1.3 GB in
-      total, within the worker's 2.5Gi limit. The measured peak at the cap is
-      still to be recorded here; an API server at 1Gi that runs the upkeep
-      should lower `LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS` (for example to
-      50,000).
+    - *Memory.* `scripts/measure_upkeep_memory.py --vector-build` builds
+      the default `IVF_PQ` index (`auto` partitions: 64 at this size) on a
+      synthetic local table with the store's schema, 1,024 dimensions and
+      200,000 rows, in a child process with the 256 MiB buffer. With pylance
+      15.0.0 on a local disk the child peaked at about 1.49 GB RSS (1,495 MB)
+      and took about 30 s (the build alone about 27 s), process start
+      included. That is within the worker's 2.5Gi limit, but above the API
+      server's 1Gi limit and above 0.9 GB, so the default cap is 50,000 rows
+      where the API server runs the upkeep and 200,000 elsewhere. On object
+      storage the build takes longer.
   - *Metrics.* `mcp_vector_store_fragments` and
     `mcp_vector_store_unindexed_rows` (set at each check and after the daily
     run), and `mcp_vector_store_upkeep_runs_total{result}` with `done`,

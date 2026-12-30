@@ -1505,7 +1505,7 @@ def test_invalid_vector_build_cap_fails_the_settings_check(tmp_path, value):
 
 
 def test_vector_build_cap_default(tmp_path):
-    assert _settings(tmp_path).lance_upkeep_vector_build_max_rows_value() == 200_000
+    assert _settings(tmp_path).lance_upkeep_vector_build_max_rows_value() == 50_000
 
 
 def test_recent_unended_start_backs_off(tmp_path, db, clock):

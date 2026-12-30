@@ -305,7 +305,8 @@ _DEFAULTS: dict[str, Any] = {
     "lance_upkeep_small_fragments": 32,
     "lance_upkeep_unindexed_rows": 10_000,
     "lance_upkeep_min_interval": "10m",
-    "lance_upkeep_vector_build_max_rows": 200_000,
+    # None: 50,000 in the API server when it runs the upkeep, else 200,000.
+    "lance_upkeep_vector_build_max_rows": None,
     # Qdrant
     "qdrant_url": None,
     "qdrant_location": None,
@@ -1748,8 +1749,17 @@ class Settings:
         return value
 
     def lance_upkeep_vector_build_max_rows_value(self) -> int:
-        """LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS (0 = off); ValueError when invalid."""
+        """LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS (0 = off); ValueError when invalid.
+
+        Unset: 50,000 where the API server runs the upkeep (no
+        ``INGEST_QUEUE=postgres``), else 200,000. A build at 200,000 rows of
+        1,024 dimensions peaked at about 1.5 GB (ADR-047 §11), above an API
+        server's 1Gi limit.
+        """
         value = self.lance_upkeep_vector_build_max_rows
+        if value is None or (isinstance(value, str) and not value.strip()):
+            postgres = (self.ingest_queue or "").strip().lower() == "postgres"
+            return 200_000 if postgres else 50_000
         if isinstance(value, str) and value.strip().isdigit():
             value = int(value.strip())
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
@@ -1888,7 +1898,7 @@ class Settings:
     lance_upkeep_min_interval: str | int = "10m"
     # The upkeep builds a missing vector index on a table of at most this
     # many rows (0 = it never builds); above it the daily job builds.
-    lance_upkeep_vector_build_max_rows: int | str = 200_000
+    lance_upkeep_vector_build_max_rows: int | str | None = None
 
     # Qdrant settings (mutually exclusive modes)
     qdrant_url: str | None = None  # Network mode: http://qdrant:6333
