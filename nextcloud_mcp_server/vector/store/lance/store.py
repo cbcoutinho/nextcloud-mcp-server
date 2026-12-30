@@ -749,7 +749,7 @@ class LanceVectorStore:
         if ds is not None:
             check_primary_key(ds, self.collection)
             self._check_widths(ds)
-            self._ensure_indexes(ds)
+            self._indexes_at_start(ds)
             if self.image_dimension is not None and "image" not in ds.schema.names:
                 self._check_writable(ds)
                 ds.add_columns(
@@ -790,12 +790,42 @@ class LanceVectorStore:
             ds = existing
         check_primary_key(ds, self.collection)
         self._check_widths(ds)
-        self._ensure_indexes(ds)
+        self._indexes_at_start(ds)
+
+    def missing_indexes(self, ds: lance.LanceDataset) -> list[str]:
+        """The columns of ``_SCALAR_INDEXES`` that have no index yet."""
+        have = {
+            name
+            for idx in ds.describe_indices()
+            if len(idx.field_names) == 1
+            for name in idx.field_names
+        }
+        return [f for f, _kind, _opts in _SCALAR_INDEXES if f not in have]
+
+    def _indexes_at_start(self, ds: lance.LanceDataset) -> None:
+        """Index an empty table at start; only warn about a table with rows.
+
+        Building an index on a large table takes more memory than the server
+        has, so that is the ``vector-store build-index`` command's job.
+        """
+        if ds.count_rows() == 0:
+            self._ensure_indexes(ds)
+            return
+        missing = self.missing_indexes(ds)
+        if missing:
+            logger.warning(
+                "Lance table %r holds rows and lacks the indexes on %s; the "
+                "server builds none and searches scan. Run "
+                "'nextcloud-mcp-server vector-store build-index' to build them",
+                self.collection,
+                ", ".join(missing),
+            )
 
     def _ensure_indexes(self, ds: lance.LanceDataset) -> None:
         """Create the scalar and full-text indexes the table lacks.
 
-        Runs under the write lock (``ensure_ready``). The vector index is a
+        Runs under the write lock (``ensure_ready``) on an empty table, or in
+        the ``vector-store build-index`` command. The vector index is a
         separate build (``build_vector_index``) and is never created here.
         """
         attempts = 2 * len(_SCALAR_INDEXES) + 2
@@ -813,15 +843,8 @@ class LanceVectorStore:
                 ds = self._ds()
 
     def _create_missing_indexes(self, ds: lance.LanceDataset) -> None:
-        have = {
-            name
-            for idx in ds.describe_indices()
-            if len(idx.field_names) == 1
-            for name in idx.field_names
-        }
-        missing = [
-            (f, kind, opts) for f, kind, opts in _SCALAR_INDEXES if f not in have
-        ]
+        names = set(self.missing_indexes(ds))
+        missing = [(f, kind, opts) for f, kind, opts in _SCALAR_INDEXES if f in names]
         if not missing:
             return
         self._check_writable(ds)
