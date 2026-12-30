@@ -912,6 +912,29 @@ answers from the target.
     to a write is repeated up to 3 times; when it still conflicts, the upkeep
     ends with a WARNING (`conflict`) and nothing is half-applied. Writes keep
     their own conflict handling, so a write that races the upkeep succeeds.
+  - *Parse gate.* No upkeep runs while a PDF is parsed in the same process.
+    The runner closes the parse gate (`document_processors/_isolation.py`),
+    so new parses and page slices wait before they ask for a slot. It then
+    takes every token of the event loop's parse limiter and waits until no
+    parse thread is live. The count is kept in the thread that owns the parse
+    subprocess, so a parse whose caller was cancelled still counts. Only then
+    does it take the claim. A parse waits at the gate and the limiter before
+    its timeout starts, so waiting never fails it with `timeout`. When the
+    gate cannot be held within 60 seconds, the runner gives the tokens back,
+    reopens the gate, takes no claim and counts `busy`. After 3 `busy`
+    results in a row, the next attempt waits without that bound. The gate
+    stops new parses, so only the running and queued ones, each ending within
+    the parse timeout, can delay it. The gate and the tokens are released as
+    soon as the upkeep ends. Documents that wait meanwhile stay in `doing`,
+    so an upkeep must stay well below `INGEST_DOING_MAX_SECONDS`; one that
+    holds the gate longer than 10 minutes logs a WARNING.
+  - *Shutdown.* When `in_background` exits, the runner starts no further
+    step, releases its own `upkeep:` claim, reopens the gate and returns,
+    without waiting for a Lance step still running in its thread. The daily
+    run of another process can take the claim at once. A step still running
+    in the exiting process may overlap that run's first step, and Lance's
+    retryable commit conflict then fails one of them, which is repeated. A
+    process killed without a shutdown leaves its claim until it expires.
   - *Metrics.* `mcp_vector_store_fragments` and
     `mcp_vector_store_unindexed_rows` (set at each check and after the daily
     run), and `mcp_vector_store_upkeep_runs_total{result}` with `done`,
