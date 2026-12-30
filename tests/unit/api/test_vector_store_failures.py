@@ -145,7 +145,7 @@ async def test_empty_body_defaults_to_dry_run_every_reason(configure, clear):
     clear.assert_awaited_once_with(dry_run=True, reasons=None)
 
 
-async def test_store_error_is_503_with_partial_counts(configure, mocker):
+async def test_store_error_is_503_with_partial_counts(configure, mocker, caplog):
     """AC-7 (route)."""
     configure()
     mocker.patch.object(
@@ -171,3 +171,6 @@ async def test_store_error_is_503_with_partial_counts(configure, mocker):
         "cleared": 2,
         "by_reason": {"error": {"matched": 3, "cleared": 2}},
     }
+    # The store error is logged with its traceback, not only its type name.
+    (record,) = [r for r in caplog.records if "interrupted" in r.getMessage()]
+    assert record.exc_info is not None

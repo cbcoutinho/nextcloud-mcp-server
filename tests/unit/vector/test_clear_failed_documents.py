@@ -246,6 +246,23 @@ async def test_second_run_finds_nothing(store):
     assert (again["matched"], again["cleared"], again["by_reason"]) == (0, 0, {})
 
 
+async def test_marker_without_doc_id_is_skipped(store):
+    """A malformed terminal marker never puts None into the delete filter."""
+    bad = _marker("999", "error")
+    payload = dict(bad.payload)
+    del payload["doc_id"]
+    await store.upsert_chunks(
+        [ChunkRecord(id=bad.id, payload=payload, dense=ZERO, sparse=EMPTY)]
+    )
+
+    result = await clear_failed_documents(dry_run=False)
+
+    assert result["matched"] == 3
+    assert result["by_reason"]["error"] == {"matched": 1, "cleared": 1}
+    page = await store.list_chunks(Eq("is_placeholder", True), limit=100)
+    assert bad.id in {str(c.id) for c in page.chunks}
+
+
 class _Wrapper:
     """Delegates to a real store; tests hook single calls."""
 

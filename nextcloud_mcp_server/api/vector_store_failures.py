@@ -117,15 +117,14 @@ async def clear_failed_documents_route(request: Request) -> Response:
             cleared=e.deleted,
             by_reason=e.by_reason,
         )
-        logger.error(
+        logger.exception(
             "Failed-documents clear interrupted (dry_run=%s, reasons=%s): "
-            "matched=%s cleared=%s by_reason=%s: %s",
+            "matched=%s cleared=%s by_reason=%s",
             parsed["dry_run"],
             parsed["reasons"],
             body["matched"],
             body["cleared"],
             body["by_reason"],
-            type(e.__cause__).__name__ if e.__cause__ else "error",
         )
         return JSONResponse(body, status_code=503)
 

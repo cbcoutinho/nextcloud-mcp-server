@@ -590,6 +590,13 @@ async def clear_failed_documents(
                     path_prefix=path_prefix,
                 ):
                     continue
+                if (
+                    reason != PLACEHOLDER_FAILED_REASON
+                    and payload.get("doc_id") is None
+                ):
+                    # A marker always carries a doc_id; skip a malformed one
+                    # rather than put None into the AnyOf delete filter.
+                    continue
                 if reason == PLACEHOLDER_FAILED_REASON:
                     placeholder_ids.append(point.id)
                 else:
