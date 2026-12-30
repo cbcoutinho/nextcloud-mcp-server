@@ -727,12 +727,17 @@ async def test_busy_then_no_starvation(
     release = threading.Event()
     busy = _counter("busy")
     parses: list[Any] = []
+    started: list[int] = []
     async with anyio.create_task_group() as tg:
-        tg.start_soon(lambda: _collect(parses, _parse(_fake_parse(release), 30)))
-        # Wait until the parse holds the gate: a fixed short sleep raced the
-        # parse thread's start on a loaded runner.
+        tg.start_soon(
+            lambda: _collect(parses, _parse(_fake_parse(release, started), 30))
+        )
+        # Wait until this test's own parse runs in its thread (inside
+        # ``counted``). ``live`` alone is not enough: the session shares one
+        # event loop, so a parse thread left over from another test can make
+        # it non-zero and then end before this parse has taken its slot.
         with anyio.fail_after(5):
-            while iso.parse_gate().live == 0:
+            while not started:
                 await anyio.sleep(0.01)
         for attempt in range(m.BUSY_STREAK):
             clock.now += 3600
