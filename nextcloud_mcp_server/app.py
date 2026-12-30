@@ -3157,6 +3157,14 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
 
     routes.extend(vector_store_status_routes(settings))
 
+    # Clear failed documents for the control plane (Deck #2826): only with
+    # vector sync and VECTOR_STORE_FAILURES_TOKEN set; its own bearer.
+    from nextcloud_mcp_server.api.vector_store_failures import (  # noqa: PLC0415
+        vector_store_failures_routes,
+    )
+
+    routes.extend(vector_store_failures_routes(settings))
+
     # Add management API endpoints for Nextcloud PHP app
     # Tier 1: Public endpoints (no auth required)
     # These let Astrolabe show basic server status even in single-user BasicAuth mode

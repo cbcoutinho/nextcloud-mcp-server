@@ -200,6 +200,9 @@ _DEFAULTS: dict[str, Any] = {
     # Bearer token for GET /internal/vector-store/status; unset (the default)
     # leaves the route unregistered (404).
     "vector_store_status_token": None,
+    # Bearer token for POST /internal/vector-store/failed-documents/clear;
+    # unset (the default) leaves the route unregistered (404).
+    "vector_store_failures_token": None,
     # Vector sync
     "vector_sync_scan_interval": 300,
     # The scanner writes placeholders in groups: at this many documents, or
@@ -1430,6 +1433,10 @@ class Settings:
     # Bearer token for GET /internal/vector-store/status (Deck #2699). The
     # route is registered only when vector sync is enabled and this is set.
     vector_store_status_token: str | None = None
+    # Bearer token for POST /internal/vector-store/failed-documents/clear
+    # (Deck #2826). Separate from the status token: that route only reads,
+    # this one deletes failure state. Registered only with vector sync on.
+    vector_store_failures_token: str | None = None
     # Internal URL override for webhook registration. Highest-priority
     # source for the URL we register with NC (above
     # nextcloud_mcp_server_url and the docker-detection fallback).
