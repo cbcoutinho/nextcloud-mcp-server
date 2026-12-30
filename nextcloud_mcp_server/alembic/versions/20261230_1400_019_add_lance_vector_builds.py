@@ -1,9 +1,11 @@
 """Add the Lance upkeep's vector build record (ADR-047 §11).
 
 - ``lance_vector_builds``: per table key, the start (unix ms) of the
-  upkeep's last vector index build and its end (NULL while it runs). A start
-  with no end that is less than an hour old stops another upkeep build, so a
-  process killed during a build does not start it again in a loop.
+  upkeep's last vector index build, the upkeep run that started it
+  (``owner``, the only run that may record its end), its end (NULL while it
+  runs) and its result. A start with no end, or a ``failed`` result, that is
+  less than an hour old stops another upkeep build, so a process killed
+  during a build, or a build that keeps failing, is not repeated in a loop.
 
 The table key is a hash of the table's location: the table holds no tenant
 or user data. It works on SQLite and Postgres.
@@ -28,7 +30,9 @@ def upgrade() -> None:
         "lance_vector_builds",
         sa.Column("table_key", sa.Text, primary_key=True),
         sa.Column("started_at", sa.BigInteger, nullable=False),
+        sa.Column("owner", sa.Text, nullable=False),
         sa.Column("ended_at", sa.BigInteger, nullable=True),
+        sa.Column("result", sa.Text, nullable=True),
     )
 
 

@@ -893,8 +893,10 @@ tried again at the next check. It never rebuilds an existing index (growth is
 left to the daily run). Above `LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS` it logs one
 WARNING and leaves the build to the daily `vector-store maintain` (up to
 `LANCE_INDEX_BUILD_MAX_ROWS`) or `vector-store build-index`. A build start
-with no recorded end less than an hour old (a process killed during a build)
-stops another upkeep build. **The index should exist within 10 minutes** of
+with no recorded end (a process killed during a build), or a failed build,
+less than an hour old stops another upkeep build; a conflict or a cancelled
+build is tried again at the next check. That back-off and a table too small
+to train are checked before the parse gate, so they hold back no PDF parse. **The index should exist within 10 minutes** of
 the table passing the threshold, once that process is up; `busy` results
 while PDFs are parsed, that back-off, and a process that stops first do not
 count (a stopped process repeats the build at its next start, and the daily

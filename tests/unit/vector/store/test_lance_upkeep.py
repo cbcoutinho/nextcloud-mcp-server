@@ -1511,17 +1511,99 @@ def test_vector_build_cap_default(tmp_path):
 def test_recent_unended_start_backs_off(tmp_path, db, clock):
     """AC-4: a start with no end, under an hour old, stops the build."""
     store = _build_table(tmp_path / "t", 60)
-    db.record_build_start(KEY)
+    db.record_build_start(KEY, "upkeep:other")
     runner = _build_runner(tmp_path, db, clock, store)
     backoff = _builds("backoff")
     clock.now += m.VECTOR_BUILD_RETRY_SECONDS - 2 * m.CHECK_SECONDS
-    assert _check(runner, clock) is m.UpkeepResult.DONE
+    assert _check(runner, clock) is None  # decided before the gate and claim
     assert _builds("backoff") == backoff + 1
     assert not _has_vector_index(store)
     clock.now += 2 * m.CHECK_SECONDS
     assert _check(runner, clock) is m.UpkeepResult.DONE
     assert _has_vector_index(store)
     assert db.unended_build_start(KEY) is None
+
+
+def test_failed_build_backs_off(tmp_path, db, clock, monkeypatch):
+    """A failed build is not repeated at the next check, only after
+    VECTOR_BUILD_RETRY_SECONDS."""
+    store = _build_table(tmp_path / "t", 60)
+    calls: list[int] = []
+    real = LanceVectorStore.build_vector_index
+
+    def failing(self) -> None:
+        calls.append(1)
+        raise OSError("storage unavailable")
+
+    monkeypatch.setattr(LanceVectorStore, "build_vector_index", failing)
+    runner = _build_runner(tmp_path, db, clock, store)
+    failed = _builds("failed")
+    backoff = _builds("backoff")
+    assert _check(runner, clock) is m.UpkeepResult.FAILED
+    assert _check(runner, clock) is None  # 60 s later: backed off
+    assert calls == [1]
+    assert _builds("failed") == failed + 1
+    assert _builds("backoff") == backoff + 1
+    last = db.last_build(KEY)
+    assert last is not None and last.result == "failed"
+    monkeypatch.setattr(LanceVectorStore, "build_vector_index", real)
+    clock.now += m.VECTOR_BUILD_RETRY_SECONDS
+    assert _check(runner, clock) is m.UpkeepResult.DONE
+    assert _has_vector_index(store)
+    assert db.last_build(KEY).result == "done"
+
+
+@pytest.mark.parametrize("blocked", ["backoff", "shortfall"])
+async def test_blocked_build_takes_neither_gate_nor_claim(
+    tmp_path, db, clock, monkeypatch, blocked
+):
+    """With only the build wanted, a back-off or a shortfall is decided before
+    the parse gate and the claim."""
+    store = await anyio.to_thread.run_sync(_build_table, tmp_path / "t", 60)
+    if blocked == "backoff":
+        db.record_build_start(KEY, "upkeep:other")
+    else:
+        store.vector_index_partitions = 1000  # more than 60 rows can train
+    runner = _build_runner(tmp_path, db, clock, store, parse_gate=True)
+
+    def touched(*_a: Any, **_k: Any) -> Any:
+        raise AssertionError("gate or claim touched")
+
+    monkeypatch.setattr(iso, "parse_gate", touched)
+    monkeypatch.setattr(db, "take_claim", touched)
+    before = _builds(blocked)
+    clock.now += m.CHECK_SECONDS
+    runner.request()
+    assert await runner.step() is None
+    assert _builds(blocked) == before + 1
+    assert not _has_vector_index(store)
+
+
+async def test_cancel_leaves_another_owners_start(tmp_path, db, clock):
+    """A cancelled upkeep that started no build ends no other run's start."""
+    store = await anyio.to_thread.run_sync(_build_table, tmp_path / "t", 60)
+    entered = threading.Event()
+    finish = threading.Event()
+
+    def racing(_store: Any, **_kw: Any) -> m.UpkeepResult:
+        # Another process starts its build after this runner's check.
+        db.record_build_start(KEY, "upkeep:other")
+        entered.set()
+        finish.wait(10)
+        return m.UpkeepResult.DONE
+
+    runner = _build_runner(tmp_path, db, clock, store, parse_gate=True)
+    runner.run_upkeep = racing
+    runner.request()
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(runner.step)
+        await anyio.to_thread.run_sync(entered.wait, 10)
+        tg.cancel_scope.cancel()
+    finish.set()
+    last = db.last_build(KEY)
+    assert last is not None
+    assert last.owner == "upkeep:other"
+    assert last.ended is None
 
 
 def test_build_lost_to_compaction_ends_conflict(tmp_path, db, clock, monkeypatch):

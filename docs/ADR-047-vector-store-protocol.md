@@ -1164,13 +1164,18 @@ answers from the target.
       that. A table too small to train logs one INFO line per process and is
       checked again later.
     - *Back-off.* Before a build the upkeep records its start in
-      `lance_vector_builds` (server database); every end (done, conflict,
-      failed, or a cancellation at shutdown, recorded in a shielded step) is
-      recorded too. A start with no end that is less than an hour old
-      (`VECTOR_BUILD_RETRY_SECONDS`) stops another upkeep build, so a process
-      killed during a build (for example for memory) does not loop. A build
-      cancelled at scale to zero has an end and is repeated at the next start
-      or check; the daily job is the backstop.
+      `lance_vector_builds` (server database), with the upkeep run that
+      started it as owner; every end (done, conflict, failed, or a
+      cancellation at shutdown, recorded in a shielded step) is recorded
+      with its result, and a run ends only a start it owns. A start with no
+      end, or a failure, less than an hour old (`VECTOR_BUILD_RETRY_SECONDS`)
+      stops another upkeep build, so a process killed during a build (for
+      example for memory) or a build that keeps failing does not loop. A
+      conflict, and a build cancelled at scale to zero, are repeated at the
+      next check or start; the daily job is the backstop. The runner checks
+      the back-off and the training shortfall before it takes the parse gate
+      or the claim, so a build that will not run stops no PDF parse, and the
+      build checks again under the claim.
     - *Metrics and logs.* `mcp_vector_store_vector_index_missing{store}` is 1
       above the threshold with no vector index (set at each check and after
       the daily run), and `mcp_vector_store_vector_builds_total{store,result}`

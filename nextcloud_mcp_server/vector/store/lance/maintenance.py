@@ -71,8 +71,9 @@ BACKOFF_SECONDS = 1.0
 CLAIMS = "lance_maintenance_claims"
 RUNS = "lance_maintenance_runs"
 BUILDS = "lance_vector_builds"
-# A build start with no recorded end blocks another upkeep build this long
-# (a process killed during the build, for example for memory).
+# A build start with no recorded end (a process killed during the build, for
+# example for memory), or a failed build, blocks another upkeep build this
+# long. A conflict or a cancellation is tried again at the next check.
 VECTOR_BUILD_RETRY_SECONDS = 60 * 60
 
 
@@ -190,48 +191,86 @@ class MaintenanceDB:
                     {"k": key, "t": at},
                 )
 
-    def record_build_start(self, key: str) -> None:
-        """The upkeep's vector build starts: a start with no end."""
+    def record_build_start(self, key: str, owner: str) -> None:
+        """The upkeep run ``owner`` starts the vector build: a start, no end."""
         at = self._ms()
         with self.engine.begin() as conn:
             updated = conn.execute(
                 sa.text(
-                    f"UPDATE {BUILDS} SET started_at = :t, ended_at = NULL "
-                    "WHERE table_key = :k"
+                    f"UPDATE {BUILDS} SET started_at = :t, owner = :o, "
+                    "ended_at = NULL, result = NULL WHERE table_key = :k"
                 ),
-                {"k": key, "t": at},
+                {"k": key, "o": owner, "t": at},
             ).rowcount
             if not updated:
                 conn.execute(
                     sa.text(
-                        f"INSERT INTO {BUILDS} (table_key, started_at, ended_at) "
-                        "VALUES (:k, :t, NULL)"
+                        f"INSERT INTO {BUILDS} "
+                        "(table_key, started_at, owner, ended_at, result) "
+                        "VALUES (:k, :t, :o, NULL, NULL)"
                     ),
-                    {"k": key, "t": at},
+                    {"k": key, "o": owner, "t": at},
                 )
 
-    def record_build_end(self, key: str) -> None:
-        """The upkeep's vector build ended (any result, or a cancellation)."""
+    def record_build_end(self, key: str, owner: str, result: str) -> None:
+        """The build that ``owner`` started ended with ``result`` (``done``,
+        ``conflict``, ``failed`` or ``cancelled``); another owner's start is
+        left as it is."""
         with self.engine.begin() as conn:
             conn.execute(
                 sa.text(
-                    f"UPDATE {BUILDS} SET ended_at = :t "
-                    "WHERE table_key = :k AND ended_at IS NULL"
+                    f"UPDATE {BUILDS} SET ended_at = :t, result = :r "
+                    "WHERE table_key = :k AND owner = :o AND ended_at IS NULL"
                 ),
-                {"k": key, "t": self._ms()},
+                {"k": key, "o": owner, "r": result, "t": self._ms()},
             )
 
-    def unended_build_start(self, key: str) -> float | None:
-        """The start of a build with no recorded end, or None."""
+    def last_build(self, key: str) -> BuildRecord | None:
+        """The table's last recorded upkeep build, or None."""
         with self.engine.begin() as conn:
             row = conn.execute(
                 sa.text(
-                    f"SELECT started_at FROM {BUILDS} WHERE table_key = :k "
-                    "AND ended_at IS NULL"
+                    f"SELECT started_at, owner, ended_at, result FROM {BUILDS} "
+                    "WHERE table_key = :k"
                 ),
                 {"k": key},
             ).first()
-        return None if row is None else row[0] / 1000
+        if row is None:
+            return None
+        return BuildRecord(
+            started=row[0] / 1000,
+            owner=str(row[1]),
+            ended=None if row[2] is None else row[2] / 1000,
+            result=None if row[3] is None else str(row[3]),
+        )
+
+    def unended_build_start(self, key: str) -> float | None:
+        """The start of a build with no recorded end, or None."""
+        last = self.last_build(key)
+        return None if last is None or last.ended is not None else last.started
+
+
+@dataclass(frozen=True)
+class BuildRecord:
+    """A row of ``lance_vector_builds`` (times in unix seconds)."""
+
+    started: float
+    owner: str
+    ended: float | None
+    result: str | None
+
+    def backoff_seconds(self, now: float) -> float | None:
+        """How long ago the start (no end) or the failure (``failed``) was,
+        while that is under ``VECTOR_BUILD_RETRY_SECONDS``; else None.
+
+        A ``done``, ``conflict`` or ``cancelled`` end never backs off."""
+        if self.ended is None:
+            age = now - self.started
+        elif self.result == "failed":
+            age = now - self.ended
+        else:
+            return None
+        return age if age < VECTOR_BUILD_RETRY_SECONDS else None
 
 
 def is_commit_conflict(exc: BaseException) -> bool:
@@ -895,30 +934,25 @@ class _BuildFailed(Exception):
     """The upkeep's vector build failed otherwise (already logged)."""
 
 
-def upkeep_vector_build(
-    store: Any,
-    db: MaintenanceDB,
-    key: str,
-    *,
-    timer: Callable[[], float] = time.monotonic,
-) -> str:
-    """The upkeep's build of a missing vector index; the counted result.
+def vector_build_blocked(store: Any, db: MaintenanceDB, key: str) -> str | None:
+    """Why the upkeep builds no vector index now (counted and logged), or None.
 
-    Runs under the upkeep's claim and never inside the writer's hold: a
-    vector index commits on top of a concurrent delete, append or update,
-    and only a compaction can make it lose. Results: ``done``, ``backoff``
-    (a recent start with no end), ``shortfall`` (too few rows to train),
-    ``conflict`` (raises ``_BuildLost``) and ``failed`` (``_BuildFailed``).
+    ``backoff``: a start with no end, or a failure, under
+    ``VECTOR_BUILD_RETRY_SECONDS`` ago. ``shortfall``: too few rows to train.
+    The runner asks before the parse gate and the claim; the build asks again
+    under the claim, for the race with another process.
     """
     from nextcloud_mcp_server.vector.store.lance import build  # noqa: PLC0415
 
-    unended = db.unended_build_start(key)
-    if unended is not None and db.clock() - unended < VECTOR_BUILD_RETRY_SECONDS:
+    last = db.last_build(key)
+    age = None if last is None else last.backoff_seconds(db.clock())
+    if last is not None and age is not None:
         logger.info(
             "Lance index build backed off: kind=vector reason=%s source=upkeep; "
-            "a build started %.0f seconds ago has no recorded end",
+            "a build %s %.0f seconds ago",
             MISSING,
-            db.clock() - unended,
+            "started with no recorded end" if last.ended is None else "failed",
+            age,
         )
         count_vector_build("backoff")
         return "backoff"
@@ -928,12 +962,39 @@ def upkeep_vector_build(
             logger.info(shortfall)
         count_vector_build("shortfall")
         return "shortfall"
+    return None
+
+
+def upkeep_vector_build(
+    store: Any,
+    db: MaintenanceDB,
+    key: str,
+    *,
+    owner: str,
+    timer: Callable[[], float] = time.monotonic,
+) -> str:
+    """The upkeep's build of a missing vector index; the counted result.
+
+    Runs under the upkeep's claim (``owner``) and never inside the writer's
+    hold: a vector index commits on top of a concurrent delete, append or
+    update, and only a compaction can make it lose. Results: ``done``,
+    ``backoff`` and ``shortfall`` (``vector_build_blocked``), ``conflict``
+    (raises ``_BuildLost``) and ``failed`` (``_BuildFailed``). Each end is
+    recorded under ``owner``; a failure backs off, a conflict does not.
+    """
+    from nextcloud_mcp_server.vector.store.lance import build  # noqa: PLC0415
+
+    blocked = vector_build_blocked(store, db, key)
+    if blocked is not None:
+        return blocked
     rows = store._ds().count_rows()
     partitions = _partitions_for(store, rows)
     started = timer()
-    db.record_build_start(key)
+    db.record_build_start(key, owner)
+    result = "failed"
     try:
         build.build_vector(store)
+        result = "done"
     except Exception as exc:
         conflict = is_commit_conflict(exc) or isinstance(exc, build.BuildError)
         result = "conflict" if conflict else "failed"
@@ -953,7 +1014,7 @@ def upkeep_vector_build(
             raise _BuildLost(str(exc)) from exc
         raise _BuildFailed(str(exc)) from exc
     finally:
-        _end_build(db, key)
+        _end_build(db, key, owner, result)
     logger.info(
         "Lance index build done: kind=vector reason=%s source=upkeep rows=%d "
         "partitions=%d seconds=%.1f",
@@ -966,9 +1027,9 @@ def upkeep_vector_build(
     return "done"
 
 
-def _end_build(db: MaintenanceDB, key: str) -> None:
+def _end_build(db: MaintenanceDB, key: str, owner: str, result: str) -> None:
     try:
-        db.record_build_end(key)
+        db.record_build_end(key, owner, result)
     except Exception:  # noqa: BLE001 -- the back-off lapses on its own
         logger.warning("Lance index build: end not recorded", exc_info=True)
 
@@ -1040,7 +1101,7 @@ def upkeep(
                         stats=stats,
                     )
                 if build_vector and not (stop is not None and stop.is_set()):
-                    upkeep_vector_build(store, db, key, timer=timer)
+                    upkeep_vector_build(store, db, key, owner=owner, timer=timer)
             finally:
                 after = table_state(store._ds())
                 compacted = after.rows_gone_since(before)
@@ -1196,6 +1257,10 @@ class UpkeepRunner:
         state = await anyio.to_thread.run_sync(lambda: table_state(store._ds()))
         export_table_state(state)
         build = self.build_wanted(state)
+        if build:
+            # Decided before the gate and the claim: a back-off or a
+            # shortfall stops neither PDF parses nor another process.
+            build = await anyio.to_thread.run_sync(self._build_not_blocked, store)
         due = should_start(
             state,
             small_fragments=self.small_fragments,
@@ -1251,6 +1316,15 @@ class UpkeepRunner:
             return False
         return True
 
+    def _build_not_blocked(self, store: Any) -> bool:
+        try:
+            return vector_build_blocked(store, self.db, self.key) is None
+        except Exception:  # noqa: BLE001 -- the next check tries again
+            logger.warning(
+                "Lance index build: check before the gate failed", exc_info=True
+            )
+            return False
+
     async def _gated(
         self, store: Any, *, compact: bool = True, build_vector: bool = False
     ) -> UpkeepResult:
@@ -1259,7 +1333,7 @@ class UpkeepRunner:
 
         On cancellation (``in_background`` exits) the runner does not wait
         for a step still running in its thread: it stops further steps,
-        releases its own claim (marking a build ended) and reopens the gate.
+        releases its own claim (marking its own build ended) and reopens the gate.
         """
         import anyio  # noqa: PLC0415
         import anyio.to_thread  # noqa: PLC0415
@@ -1323,7 +1397,9 @@ class UpkeepRunner:
 
     def _release(self, owner: str, build_vector: bool = False) -> None:
         if build_vector:
-            _end_build(self.db, self.key)
+            # Ends only a build this run started (owner); another process's
+            # start is left as it is.
+            _end_build(self.db, self.key, owner, "cancelled")
         try:
             self.db.release_claim(self.key, owner)
         except Exception:  # noqa: BLE001 -- the claim lapses on its own
