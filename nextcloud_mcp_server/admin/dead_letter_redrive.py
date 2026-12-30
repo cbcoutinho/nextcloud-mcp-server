@@ -13,7 +13,10 @@ Request body (JSON)::
 
 ``dry_run`` defaults to true; at least one filter key is required, so an empty
 body cannot clear everything by accident. The response is
-``{"dry_run", "matched", "deleted", "sample"}`` with at most 20 sample entries.
+``{"dry_run", "matched", "deleted", "sample", "by_reason"}`` with at most 20
+sample entries. Failed placeholders are cleared too when ``reason`` is absent
+or ``placeholder_failed`` (Deck #2826), through the same core function as the
+control-plane route ``/internal/vector-store/failed-documents/clear``.
 """
 
 from __future__ import annotations
@@ -133,6 +136,7 @@ async def handle_dead_letter_redrive(request: Request) -> JSONResponse:
                 "dry_run": parsed["dry_run"],
                 "matched": e.matched,
                 "deleted": e.deleted,
+                "by_reason": e.by_reason,
             },
             status_code=503,
         )
