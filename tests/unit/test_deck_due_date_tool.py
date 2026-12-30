@@ -5,6 +5,7 @@ cards with a due date in ``[due_after, due_before)`` and fits the result
 under a character budget measured on the text the MCP SDK sends.
 """
 
+import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -444,3 +445,25 @@ async def test_every_row_carries_a_card_deep_link(client):
     result = await deck_get_cards_by_due_date(ctx=_ctx())
 
     assert result.cards[0].url == f"{BASE}/index.php/apps/deck/card/42"
+
+
+async def test_every_sent_row_names_its_doc_type_within_the_budget(client):
+    # Deck card #895: a client links each row by its url and labels it by
+    # doc_type, so both must be in the text the SDK sends, and adding the
+    # field must not push a full result over the size budget.
+    client.deck.get_boards.return_value = [_board(1, title="B" * 300)]
+    cards = [
+        _card(i, NOW - timedelta(days=300 - i), title=f"{i:03d}" + "x" * 300)
+        for i in range(200)
+    ]
+    client.deck.get_stacks.return_value = [_stack(11, 1, cards, title="S" * 300)]
+
+    result = await deck_get_cards_by_due_date(ctx=_ctx(), limit=50)
+
+    text = _sdk_text(result)
+    assert len(text.encode()) <= deck_server._DUE_RESULT_MAX_BYTES
+    rows = json.loads(text)["cards"]
+    assert rows and len(rows) == result.returned
+    for row in rows:
+        assert row["doc_type"] == "deck_card"
+        assert row["url"] == f"{BASE}/index.php/apps/deck/card/{row['id']}"

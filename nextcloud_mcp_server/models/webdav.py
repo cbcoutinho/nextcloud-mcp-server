@@ -39,6 +39,14 @@ class FileInfo(BaseModel):
             "configured, or when this entry carries no file_id."
         ),
     )
+    doc_type: Literal["file"] = Field(
+        default="file",
+        description=(
+            "Item type, as nc_semantic_search names it: always 'file', for "
+            "folders too. Lets a client link the entry by its url without "
+            "guessing what it is."
+        ),
+    )
 
     @property
     def last_modified_datetime(self) -> Optional[datetime]:

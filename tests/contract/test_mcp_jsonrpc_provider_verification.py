@@ -19,7 +19,9 @@ index, with one indexed file (4242), and note 77, whose text each record
 viewer state picks (``open_record`` marks a passage when its offsets fit the
 text; it does not read the index). The in-repo example plugin is served
 enabled, for its view-callable ``example_ping`` (``nextcloud-mcp/views``,
-Deck card #2422).
+Deck card #2422). The Deck tools are served too, over one fake board with an
+overdue card, for ``tools/call deck_get_cards_by_due_date``: Astrolabe links
+its rows by ``url`` and ``doc_type`` (Deck card #895).
 
 Environment-gated like the ``/api/v1`` verifier; one pact source is needed:
 - ``PACT_VERIFY_MCP=true`` with ``PACT_BROKER`` (+ ``PACT_USERNAME`` /
@@ -49,11 +51,19 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import uvicorn
+from nextcloud_client.models.deck import (
+    DeckBoard,
+    DeckCard,
+    DeckPermissions,
+    DeckStack,
+    DeckUser,
+)
 from pact import Verifier
 
 from tests.support.fake_qdrant import FakeQdrant
@@ -139,7 +149,55 @@ _PROVIDER_STATES = {
     "the record viewer tools are listed": _no_setup,
     "note 77 is indexed with a passage at offsets 0..43": _serve_note(_NOTE_43),
     "note 77 is indexed but no passage has offsets 1..43": _serve_note(_NOTE_42),
+    # Deck card #895: deck_get_cards_by_due_date rows carry doc_type and url.
+    "a deck card with a due date exists": _no_setup,
 }
+
+# The one Deck board behind "a deck card with a due date exists": card 314,
+# due on a fixed past date, so both the consumer's call (``due_before``
+# 2027-03-01T00:00:00+01:00) and the tool's default range (everything overdue)
+# list it. Cards link through Deck's redirect route, which needs no
+# capability lookup, under the fixed browser base below.
+DUE_CARD_ID = 314
+_DUE_AT = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
+_BROWSER_BASE = "https://cloud.example.test"
+
+
+def _due_board() -> tuple[list[DeckBoard], list[DeckStack]]:
+    perms = DeckPermissions(
+        PERMISSION_READ=True,
+        PERMISSION_EDIT=True,
+        PERMISSION_MANAGE=True,
+        PERMISSION_SHARE=True,
+    )
+    owner = DeckUser(primaryKey="pact", uid="pact", displayname="Pact")
+    board = DeckBoard(
+        id=9,
+        title="Team tasks",
+        owner=owner,
+        color="0082c9",
+        archived=False,
+        labels=[],
+        acl=[],
+        permissions=perms,
+        users=[],
+        deletedAt=0,
+    )
+    card = DeckCard(
+        id=DUE_CARD_ID,
+        title="Renew the certificate",
+        stackId=21,
+        type="plain",
+        order=0,
+        archived=False,
+        owner="pact",
+        duedate=_DUE_AT,
+        deletedAt=0,
+    )
+    stack = DeckStack(
+        id=21, title="To do", boardId=9, order=0, deletedAt=0, cards=[card]
+    )
+    return [board], [stack]
 
 
 _EXAMPLE_SRC = Path(__file__).parents[2] / "plugins" / "example" / "src"
@@ -176,6 +234,9 @@ def _fake_client() -> MagicMock:
         return {"id": note_id, **_current_note}
 
     client.notes.get_note = AsyncMock(side_effect=get_note)
+    boards, stacks = _due_board()
+    client.deck.get_boards = AsyncMock(return_value=boards)
+    client.deck.get_stacks = AsyncMock(return_value=stacks)
     return client
 
 
@@ -188,6 +249,7 @@ def provider_url() -> Iterator[str]:
     from nextcloud_mcp_server.apps.record_viewer import tools as rv  # noqa: PLC0415
     from nextcloud_mcp_server.config import Settings  # noqa: PLC0415
     from nextcloud_mcp_server.errors import NextcloudMCPServer  # noqa: PLC0415
+    from nextcloud_mcp_server.server import deck  # noqa: PLC0415
     from nextcloud_mcp_server.vector.store.qdrant import (  # noqa: PLC0415
         QdrantVectorStore,
     )
@@ -210,6 +272,13 @@ def provider_url() -> Iterator[str]:
         # capability call.
         patch.object(rv, "get_client", AsyncMock(return_value=client)),
         patch.object(rv, "browser_base", return_value=None),
+        # deck_get_cards_by_due_date reads the fake board, and its rows get
+        # card links under a fixed browser base (doc_type needs none).
+        patch.object(deck, "get_client", AsyncMock(return_value=client)),
+        patch(
+            "nextcloud_mcp_server.astrolabe_links.get_settings",
+            return_value=MagicMock(nextcloud_browser_url=_BROWSER_BASE),
+        ),
         # Only the example plugin, enabled: an installed sar plugin is not
         # part of this contract.
         patch.object(plugins, "load_plugins", return_value=(example,)),
@@ -228,6 +297,7 @@ def provider_url() -> Iterator[str]:
                 MagicMock(spec=Settings, vector_sync_enabled=True)
             ),
         )
+        deck.configure_deck_tools(mcp)
         app = mcp.streamable_http_app(stateless_http=True, json_response=True)
         # Bound here and handed to uvicorn, so no other process can take the
         # port between picking it and serving on it.

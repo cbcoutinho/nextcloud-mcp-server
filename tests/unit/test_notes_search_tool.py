@@ -235,3 +235,22 @@ def test_note_id_from_url(url, expected):
 def test_note_id_from_url_never_raises(text):
     result = note_id_from_url(text)
     assert result is None or (isinstance(result, int) and result > 0)
+
+
+async def test_rows_carry_doc_type_and_url_with_a_browser_base(client, search_notes):
+    # Deck card #895: a client links each row by url and labels it by doc_type.
+    client.unified_search.search.return_value = THREE
+    base = "https://cloud.example.test"
+
+    with patch(
+        "nextcloud_mcp_server.astrolabe_links.get_settings",
+        return_value=SimpleNamespace(nextcloud_browser_url=base),
+    ):
+        result = await search_notes(query="alpha", ctx=CTX)
+
+    rows = result.model_dump()["results"]
+    assert [r["doc_type"] for r in rows] == ["note"] * 3
+    assert all(
+        r["url"] and r["url"].startswith(base) and r["url"].endswith(f"/{r['id']}")
+        for r in rows
+    )

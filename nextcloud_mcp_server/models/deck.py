@@ -1,8 +1,9 @@
 from datetime import datetime, timezone
-from typing import List
+from typing import List, Literal
 
 from nextcloud_client.models.deck import (
     CARD_URL_DESCRIPTION,
+    DOC_TYPE_DESCRIPTION,
     DeckAttachment,
     DeckBoard,
     DeckBoardSummary,
@@ -114,6 +115,9 @@ class CreateCardResponse(BaseResponse):
     title: str = Field(description="The created card title")
     stackId: int = Field(description="The stack ID the card belongs to")
     url: str | None = Field(default=None, description=CARD_URL_DESCRIPTION)
+    doc_type: Literal["deck_card"] = Field(
+        default="deck_card", description=DOC_TYPE_DESCRIPTION
+    )
 
 
 class CardOperationResponse(StatusResponse):
@@ -131,6 +135,9 @@ class CardOperationResponse(StatusResponse):
         ),
     )
     url: str | None = Field(default=None, description=CARD_URL_DESCRIPTION)
+    doc_type: Literal["deck_card"] = Field(
+        default="deck_card", description=DOC_TYPE_DESCRIPTION
+    )
 
 
 # Label Response Models
@@ -280,6 +287,9 @@ class DueCardRow(BaseModel):
     duedate: datetime = Field(description="Due date, ISO 8601 in UTC")
     overdue: bool = Field(description="Whether the due time has already passed")
     url: str | None = Field(default=None, description=CARD_URL_DESCRIPTION)
+    doc_type: Literal["deck_card"] = Field(
+        default="deck_card", description=DOC_TYPE_DESCRIPTION
+    )
 
     @field_serializer("duedate")
     def _serialize_duedate(self, value: datetime) -> str:

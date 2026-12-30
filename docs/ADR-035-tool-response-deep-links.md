@@ -145,6 +145,46 @@ configured. It is stamped onto the response after the read rather than passed
 into all five `ReadFileResponse(...)` sites, so a site that is added later
 cannot silently return `None`.
 
+### 5. Linkable rows name their type in `doc_type`
+
+**Amended (Deck card #895).** A `url` alone does not tell a client what the row
+is. Astrolabe builds its links from structured tool results, never from the
+model's text, and it needs a type word for the link's label and for its
+Sources list. Without one it either has to guess the type from each tool's row
+shape (a per-tool list that drifts with every new tool) or leave the row
+unlinked. Due-date card lists and file listings were left unlinked for exactly
+that reason.
+
+So every item model in `_URL_BUILDERS` that is a document of an indexed type
+also declares `doc_type`, with the word `nc_semantic_search` uses for it
+(`INDEXED_DOC_TYPES` in `vector/scanner.py`):
+
+| `doc_type` | Models |
+|---|---|
+| `note` | `Note`, `NoteSearchResult`, `CreateNoteResponse`, `UpdateNoteResponse`, `AppendContentResponse` |
+| `file` | `FileInfo` (files and folders alike) |
+| `deck_card` | `DeckCard`, `DeckCardSummary`, `DueCardRow`, `CreateCardResponse`, `CardOperationResponse` |
+| `collective_page` | `PageInfo`, `CreatePageResponse`, `UpdatePageContentResponse` |
+
+It is a `Literal` field with a constant default, not something `@with_links`
+stamps in. So it is in every serialisation, whether or not a browser base URL is
+configured, it appears in `outputSchema` (an additive change), and size budgets
+that measure serialised rows (`_fit_due_rows` in `server/deck.py`) count it
+without special handling. `url` keeps its meaning and its builders; the row is
+linkable when its `url` is set.
+
+Deck boards, stacks and attachments, and Collectives collectives, have a `url`
+but no word in `INDEXED_DOC_TYPES` (they are containers or attachments, not
+indexed documents), so they get no `doc_type`. `tests/unit/test_links_doc_type.py`
+fails when a model in `_URL_BUILDERS` neither declares a `doc_type` from
+`INDEXED_DOC_TYPES` nor is listed in its exempt dict with a reason.
+
+The `_meta` channel of decision 1 is unchanged by this: the server still emits
+no `com.astrolabecloud.mcp/links`, and Astrolabe does not read `_meta`. It reads
+only a tool result's text content, and a `_meta` list built before Astrolabe cuts
+an oversized result could name rows the model never saw. Adopting `_meta` stays
+with its own card on Deck board 12.
+
 ## Consequences
 
 - Adding an app means one registry entry plus one `url` field. A unit test
