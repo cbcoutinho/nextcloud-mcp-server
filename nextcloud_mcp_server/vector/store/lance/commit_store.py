@@ -24,7 +24,7 @@ import uuid
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from lance_namespace import LanceNamespace
 from lance_namespace_urllib3_client.models import (
@@ -79,6 +79,7 @@ def final_path(staging: str) -> str:
 
 
 Connect = Callable[[], Any]
+T = TypeVar("T")
 
 
 def psycopg_connect(dsn: str) -> Connect:
@@ -133,6 +134,56 @@ class _Pool:
             self._idle.put_nowait(conn)
         except queue.Full:
             conn.close()
+
+    def read(self, fn: Callable[[_Cursor], T]) -> T:
+        """Run a read in one transaction. When a pooled connection fails with
+        a connection error (it died while idle: a database or PgBouncer
+        restart, an idle timeout), the read is repeated once on a new one."""
+        try:
+            conn, pooled = self._idle.get_nowait(), True
+        except queue.Empty:
+            conn, pooled = self._connect(), False
+        try:
+            return self._once(conn, fn)
+        except Exception as exc:
+            if not (pooled and is_connection_error(exc)):
+                raise
+            logger.info(
+                "Lance commit store: a pooled connection failed (%s); "
+                "repeating the read on a new one",
+                type(exc).__name__,
+            )
+        return self._once(self._connect(), fn)
+
+    def _once(self, conn: Any, fn: Callable[[_Cursor], T]) -> T:
+        try:
+            result = fn(_Cursor(conn.cursor(), self.paramstyle))
+            conn.commit()
+        except BaseException:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001 -- the connection is dropped
+                pass
+            raise
+        try:
+            self._idle.put_nowait(conn)
+        except queue.Full:
+            conn.close()
+        return result
+
+
+def is_connection_error(exc: BaseException) -> bool:
+    """A connection that is closed or broken, not an error of the SQL."""
+    if type(exc).__name__ in ("OperationalError", "InterfaceError"):
+        return True
+    return "closed" in str(exc).lower()
+
+
+def is_undefined_table(exc: BaseException) -> bool:
+    if getattr(exc, "sqlstate", None) == "42P01":
+        return True
+    text = str(exc).lower()
+    return "no such table" in text or ("relation" in text and "does not exist" in text)
 
 
 class _Cursor:
@@ -206,8 +257,8 @@ class S3Storage(Storage):
     def _key(self, path: str) -> str:
         if "://" in path:
             path = path.split("://", 1)[1].split("/", 1)[1]
-        elif path.startswith(self.bucket + "/"):
-            path = path[len(self.bucket) + 1 :]
+        # Lance passes other paths without the bucket: a first folder named
+        # like the bucket is part of the key.
         return path.lstrip("/")
 
     def size(self, path: str) -> int | None:
@@ -280,6 +331,12 @@ class PostgresNamespace(LanceNamespace):
                 cur.execute(f"SELECT 1 FROM {TABLES} WHERE 1 = 0")
                 cur.execute(f"SELECT 1 FROM {VERSIONS} WHERE 1 = 0")
         except Exception as exc:
+            if not is_undefined_table(exc):
+                raise VersionStoreError(
+                    "The Lance commit store's database (LANCE_VERSION_STORE_DSN, "
+                    "or DATABASE_URL) cannot be reached: "
+                    f"{type(exc).__name__}"
+                ) from exc
             raise VersionStoreError(
                 "The Lance commit store's tables are missing in the database of "
                 "LANCE_VERSION_STORE_DSN: run `nextcloud-mcp-server db upgrade "
@@ -287,20 +344,22 @@ class PostgresNamespace(LanceNamespace):
             ) from exc
 
     def live_table_id(self) -> str | None:
-        with self._pool.transaction() as cur:
-            row = cur.execute(
+        row = self._pool.read(
+            lambda cur: cur.execute(
                 f"SELECT table_id FROM {TABLES} WHERE location = %s "
                 "AND retired_at IS NULL",
                 (self.location,),
             ).fetchone()
+        )
         return row[0] if row else None
 
     def has_versions(self, table_id: str) -> bool:
-        with self._pool.transaction() as cur:
-            row = cur.execute(
+        row = self._pool.read(
+            lambda cur: cur.execute(
                 f"SELECT 1 FROM {VERSIONS} WHERE table_id = %s LIMIT 1",
                 (table_id,),
             ).fetchone()
+        )
         return row is not None
 
     def register(self) -> str:
@@ -338,18 +397,9 @@ class PostgresNamespace(LanceNamespace):
             )
 
     def manifests_exist(self, table_id: str) -> bool:
-        """True when any manifest object is under ``<location>/_versions/``."""
-        if self.storage.any_under(f"{self.location}/_versions"):
-            return True
-        with self._pool.transaction() as cur:
-            rows = cur.execute(
-                f"SELECT manifest_path FROM {VERSIONS} WHERE table_id = %s",
-                (table_id,),
-            ).fetchall()
-        return any(
-            self.storage.size(p) is not None or self.storage.size(final_path(p))
-            for (p,) in rows
-        )
+        """True when any object is under ``<location>/_versions/``: every
+        row's final and staging manifest lies in that folder."""
+        return self.storage.any_under(f"{self.location}/_versions")
 
     # --- what Lance calls ---------------------------------------------------
 
@@ -367,12 +417,13 @@ class PostgresNamespace(LanceNamespace):
         return DescribeTableResponse(**self._describe())
 
     def _row(self, table_id: str, version: int) -> tuple[str, int | None] | None:
-        with self._pool.transaction() as cur:
-            row = cur.execute(
+        row = self._pool.read(
+            lambda cur: cur.execute(
                 f"SELECT manifest_path, manifest_size FROM {VERSIONS} "
                 "WHERE table_id = %s AND version = %s",
                 (table_id, version),
             ).fetchone()
+        )
         return (row[0], row[1]) if row else None
 
     def _insert(self, table_id: str, request: Any) -> None:
@@ -458,7 +509,17 @@ class PostgresNamespace(LanceNamespace):
         if final == staging:
             return final
         self.copy_manifest(staging, final)
-        self.repoint(table_id, version, staging)
+        try:
+            self.repoint(table_id, version, staging)
+        except Exception:
+            # The version is claimed and its final manifest exists: the
+            # commit is done. A reader (repair_latest) repairs the row later;
+            # raising would make Lance commit the write a second time.
+            logger.exception(
+                "Lance commit store: version %d committed, but its row still "
+                "names the staging manifest",
+                version,
+            )
         return final
 
     def repoint(self, table_id: str, version: int, staging: str) -> bool:
@@ -501,8 +562,9 @@ class PostgresNamespace(LanceNamespace):
         if limit is not None:
             sql += " LIMIT %s"
             params = (table_id, int(limit))
-        with self._pool.transaction() as cur:
-            return [tuple(r) for r in cur.execute(sql, params).fetchall()]  # type: ignore[misc]
+        return self._pool.read(
+            lambda cur: [tuple(r) for r in cur.execute(sql, params).fetchall()]  # type: ignore[misc]
+        )
 
     @staticmethod
     def _version(row: tuple[int, str, int | None, int]) -> TableVersion:
@@ -518,15 +580,17 @@ class PostgresNamespace(LanceNamespace):
         if _f(request, "version") is None:
             rows = self._versions(table_id, descending=True, limit=1)
         else:
-            with self._pool.transaction() as cur:
-                rows = [
+            version = int(_f(request, "version"))
+            rows = self._pool.read(
+                lambda cur: [
                     tuple(r)
                     for r in cur.execute(
                         f"SELECT version, manifest_path, manifest_size, created_at "
                         f"FROM {VERSIONS} WHERE table_id = %s AND version = %s",
-                        (table_id, int(_f(request, "version"))),
+                        (table_id, version),
                     ).fetchall()
                 ]
+            )
         if not rows:
             raise FileNotFoundError(
                 f"Lance table version {_f(request, 'version')} not found"

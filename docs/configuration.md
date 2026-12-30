@@ -651,6 +651,11 @@ statements and no session state are used.
   Every write the store makes can be repeated without duplicates (upserts on
   the primary key, deletes by predicate, metadata replacement), so a caller
   may simply retry.
+- **Back up and restore the database and the bucket together.** The version
+  rows and the table folder are one table. A database restored to an older
+  point than the bucket hands out version numbers again, and the commits that
+  follow overwrite the newer manifests. Restore both to the same point, or
+  build the index again.
 - **A removed table folder.** When the folder of a registered table holds no
   manifest any more, its registry row is retired (its rows are kept) and a
   new table with a new id is created. A folder whose recorded table id

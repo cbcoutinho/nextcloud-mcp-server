@@ -22,7 +22,7 @@ from nextcloud_mcp_server import config as config_mod
 from nextcloud_mcp_server import lance_settings as lance_options
 from nextcloud_mcp_server.config import Settings
 from nextcloud_mcp_server.migrations import downgrade_database, upgrade_database
-from nextcloud_mcp_server.vector.store import ChunkRecord, SparseVector
+from nextcloud_mcp_server.vector.store import ChunkRecord, SearchRequest, SparseVector
 from nextcloud_mcp_server.vector.store.lance import commit_store as cs
 from nextcloud_mcp_server.vector.store.lance import probe as probe_mod
 from nextcloud_mcp_server.vector.store.lance.keyword import Bm25Params
@@ -610,3 +610,107 @@ def _assert_tables(conn: sqlite3.Connection, *, present: bool) -> None:
     names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
     conn.close()
     assert ({cs.TABLES, cs.VERSIONS} <= names) is present
+
+
+# --- review round: idle connections, keys, repoint, startup checks --------------
+
+
+def test_a_search_after_the_idle_connections_died_succeeds(db, folder):
+    ns = _ns(db, folder)
+    store = _ready(_store(folder, ns))
+    asyncio.run(store.upsert_chunks([_chunk(1), _chunk(2)]))
+    # A database or PgBouncer restart: every pooled connection is dead.
+    idle = list(ns._pool._idle.queue)
+    assert idle
+    for conn in idle:
+        conn.close()
+    hits = asyncio.run(store.search_dense((1.0, 1.0, 0.0, 0.0), SearchRequest(limit=5)))
+    assert {h.id for h in hits.hits} == {1, 2}
+
+
+@pytest.mark.unit
+def test_a_read_on_a_new_connection_is_not_repeated():
+    calls = []
+
+    def connect():
+        calls.append(1)
+        raise ConnectionError("unreachable")
+
+    pool = cs._Pool(connect)
+    with pytest.raises(ConnectionError):
+        pool.read(lambda cur: cur.execute("SELECT 1").fetchone())
+    assert len(calls) == 1
+
+
+class _FakeS3:
+    def __init__(self) -> None:
+        self.keys: list[str] = []
+
+    def head_object(self, Bucket, Key):
+        self.keys.append(Key)
+        return {"ContentLength": 1}
+
+
+@pytest.mark.unit
+def test_a_key_whose_first_folder_is_named_like_the_bucket_is_kept():
+    client = _FakeS3()
+    storage = cs.S3Storage(client, "index")
+    storage.size("index/chunks.lance/_versions/1.manifest")
+    storage.size("s3://index/index/chunks.lance/_versions/2.manifest")
+    assert client.keys == [
+        "index/chunks.lance/_versions/1.manifest",
+        "index/chunks.lance/_versions/2.manifest",
+    ]
+
+
+class RepointFails(cs.PostgresNamespace):
+    failing = False
+
+    def repoint(self, table_id, version, staging):
+        if self.failing:
+            raise ConnectionError("row update failed")
+        return super().repoint(table_id, version, staging)
+
+
+def test_a_failed_row_update_after_the_copy_is_a_success(db, folder):
+    ns = _ns(db, folder, RepointFails)
+    store = _ready(_store(folder, ns))
+    before = len(_versions(db, store.table_id))
+    ns.failing = True
+    asyncio.run(store.upsert_chunks([_chunk(1)]))
+    ns.failing = False
+    assert len(_versions(db, store.table_id)) == before + 1
+    assert asyncio.run(store.count()) == 1
+
+
+@pytest.mark.unit
+def test_postgres_on_a_conditional_table_fails_startup(tmp_path, folder):
+    db = _sqlite_db(tmp_path)
+    conditional = _ready(_store(folder, None, commit_mode="conditional"))
+    asyncio.run(conditional.upsert_chunks([_chunk(1)]))
+    with pytest.raises(CommitMethodMismatch) as exc:
+        _ready(_store(folder, _ns(db, folder)))
+    assert "'conditional'" in str(exc.value) and "'postgres'" in str(exc.value)
+
+
+@pytest.mark.unit
+def test_an_unreachable_database_does_not_name_db_upgrade(tmp_path):
+    def connect():
+        raise ConnectionError("connection refused")
+
+    ns = cs.PostgresNamespace(connect, str(tmp_path / "chunks.lance"))
+    with pytest.raises(cs.VersionStoreError) as exc:
+        ns.check_tables()
+    assert "cannot be reached" in str(exc.value)
+    assert "db upgrade" not in str(exc.value)
+
+
+@pytest.mark.unit
+def test_an_empty_versions_folder_reads_no_version_row(tmp_path, folder):
+    db = _sqlite_db(tmp_path)
+    ns = _ns(db, folder)
+    store = _ready(_store(folder, ns))
+    asyncio.run(store.upsert_chunks([_chunk(1)]))
+    shutil.rmtree(folder / "chunks.lance")
+    ns._pool.read = None  # type: ignore[method-assign]  # no query is made
+    assert ns.manifests_exist(store.table_id) is False

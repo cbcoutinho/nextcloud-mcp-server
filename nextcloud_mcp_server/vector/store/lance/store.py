@@ -915,6 +915,15 @@ class LanceVectorStore:
                 # No live registry row (or another one) for this folder.
                 self.table_id = None
                 self._check_table_id(ds)
+        elif self.commit_mode == COMMIT_METHOD_POSTGRES:
+            # Opened by URI, without a table id: every read would fail later.
+            shown = "no commit method" if recorded is None else f"{recorded!r}"
+            raise CommitMethodMismatch(
+                f"Lance table {self.collection!r} records {shown} under "
+                f"{COMMIT_METHOD_KEY!r}, but this server resolves the commit "
+                f"method {COMMIT_METHOD_POSTGRES!r}; it uses only tables that "
+                f"record {COMMIT_METHOD_POSTGRES!r}. Startup is refused"
+            )
         if self.commit_mode == "auto" and recorded in (
             COMMIT_METHOD_CONDITIONAL,
             COMMIT_METHOD_POSTGRES,
