@@ -8,6 +8,7 @@ SQLite (marked ``unit``) and, when ``TEST_DATABASE_URL`` reaches the
 from __future__ import annotations
 
 import asyncio
+import logging
 import shutil
 import sqlite3
 import sys
@@ -22,7 +23,14 @@ from nextcloud_mcp_server import config as config_mod
 from nextcloud_mcp_server import lance_settings as lance_options
 from nextcloud_mcp_server.config import Settings
 from nextcloud_mcp_server.migrations import downgrade_database, upgrade_database
-from nextcloud_mcp_server.vector.store import ChunkRecord, SearchRequest, SparseVector
+from nextcloud_mcp_server.vector.store import (
+    ChunkRecord,
+    Eq,
+    Range,
+    SearchRequest,
+    SparseVector,
+    all_of,
+)
 from nextcloud_mcp_server.vector.store.lance import commit_store as cs
 from nextcloud_mcp_server.vector.store.lance import probe as probe_mod
 from nextcloud_mcp_server.vector.store.lance.keyword import Bm25Params
@@ -239,6 +247,7 @@ class _RecordingConn:
         self.inner.commit()
 
     def rollback(self):
+        self.sink.append("ROLLBACK")
         self.inner.rollback()
 
     def close(self):
@@ -260,7 +269,7 @@ def test_connections_use_no_prepared_statements_or_session_state(
     monkeypatch.setitem(sys.modules, "psycopg", FakePsycopg)
     cs.psycopg_connect("postgresql://u@db/mcp")()
     assert seen["prepare_threshold"] is None
-    assert seen["autocommit"] is False
+    assert seen["autocommit"] is True
 
     db = _sqlite_db(tmp_path)
     sql: list[str] = []
@@ -276,7 +285,9 @@ def test_connections_use_no_prepared_statements_or_session_state(
     statements = [s.strip().upper() for s in sql if s != "COMMIT"]
     assert statements
     for text in statements:
-        assert text.split()[0] in ("SELECT", "INSERT", "UPDATE", "DELETE"), text
+        assert text.split()[0] in ("BEGIN", "SELECT", "INSERT", "UPDATE", "DELETE"), (
+            text
+        )
         for banned in ("LISTEN", "PG_ADVISORY", "PREPARE", "SET SESSION"):
             assert banned not in text
 
@@ -555,9 +566,9 @@ class HeldWriter(Recording):
         self._hold("copy")
         super().copy_manifest(staging, final)
 
-    def repoint(self, table_id, version, staging):
+    def _point(self, table_id, version, staging, final):
         self._hold("repoint")
-        return super().repoint(table_id, version, staging)
+        return super()._point(table_id, version, staging, final)
 
 
 @pytest.mark.parametrize("hold_at", ["copy", "repoint"])
@@ -818,10 +829,10 @@ def test_a_key_whose_first_folder_is_named_like_the_bucket_is_kept():
 class RepointFails(cs.PostgresNamespace):
     failing = False
 
-    def repoint(self, table_id, version, staging):
+    def _point(self, table_id, version, staging, final):
         if self.failing:
             raise ConnectionError("row update failed")
-        return super().repoint(table_id, version, staging)
+        return super()._point(table_id, version, staging, final)
 
 
 def test_a_failed_row_update_after_the_copy_is_a_success(db, folder):
@@ -970,3 +981,197 @@ def test_build_index_on_a_postgres_table_needs_a_version_store(
     for mode in ("auto", "postgres"):
         with pytest.raises(ValueError, match="LANCE_VERSION_STORE_DSN"):
             lance_build.open_table(_build_settings(folder, lance_commit=mode))
+
+
+# --- round trips of one read and of one commit (Deck card #2822) ----------------
+
+
+class SpyStorage(cs.LocalStorage):
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def size(self, path):
+        self.calls.append("size")
+        return super().size(path)
+
+    def copy(self, src, dst):
+        self.calls.append("copy")
+        super().copy(src, dst)
+
+    def any_under(self, prefix):
+        self.calls.append("any_under")
+        return super().any_under(prefix)
+
+
+def _recording_ns(db: Db, folder: Path) -> tuple[cs.PostgresNamespace, list[str]]:
+    sql: list[str] = []
+    ns = cs.PostgresNamespace(
+        lambda: _RecordingConn(sql, db.connect()),
+        table_location(str(folder), "chunks"),
+        paramstyle=db.paramstyle,
+        storage=SpyStorage(),
+    )
+    return ns, sql
+
+
+@pytest.mark.unit
+def test_single_statement_reads_send_one_statement_and_no_transaction(tmp_path, folder):
+    db = _sqlite_db(tmp_path)
+    store = _ready(_store(folder, _ns(db, folder)))
+    asyncio.run(store.upsert_chunks([_chunk(1)]))
+    table_id = store.table_id
+    version, path = _versions(db, table_id)[-1]
+    assert path.endswith(".manifest")
+    ns, sql = _recording_ns(db, folder)
+    reads = {
+        "live_table_id": ns.live_table_id,
+        "has_versions": lambda: ns.has_versions(table_id),
+        "_row": lambda: ns._row(table_id, version),
+        "_versions": lambda: ns._versions(table_id, descending=True, limit=1),
+        "describe_table_version": lambda: ns.describe_table_version(
+            {"id": [table_id], "version": version}
+        ),
+    }
+    for name, read in reads.items():
+        sql.clear()
+        read()
+        assert len(sql) == 1, (name, sql)
+        assert sql[0].split()[0].upper() == "SELECT", (name, sql)
+    assert ns.storage.calls == []
+
+
+def test_batch_delete_is_atomic_when_a_later_range_fails(db, folder):
+    store = _ready(_store(folder, _ns(db, folder)))
+    asyncio.run(store.upsert_chunks([_chunk(1)]))
+    before = _versions(db, store.table_id)
+    assert before[0][0] == 1
+    with pytest.raises(ValueError):
+        store.commit_store.batch_delete_table_versions(
+            {
+                "id": [store.table_id],
+                "ranges": [
+                    {"start_version": 1, "end_version": 2},
+                    {"start_version": "not a version", "end_version": 3},
+                ],
+            }
+        )
+    assert _versions(db, store.table_id) == before
+
+
+def _staged(ns: cs.PostgresNamespace, table_id: str, version: int) -> str:
+    """A claimed row naming a staging manifest that exists in storage."""
+    staging = f"{ns.location}/_versions/{version}.manifest-{uuid.uuid4()}"
+    Path(cs._local(staging)).write_bytes(b"m" * 10)
+    request = {
+        "id": [table_id],
+        "version": version,
+        "manifest_path": staging,
+        "manifest_size": 10,
+        "naming_scheme": "V2",
+    }
+    assert ns.claim(table_id, request)
+    return staging
+
+
+def _sql_only(sql: list[str]) -> list[str]:
+    # ``commit()`` is a no-op on an autocommit connection; sqlite3 needs it.
+    return [s.split()[0].upper() for s in sql if s != "COMMIT"]
+
+
+@pytest.mark.unit
+def test_complete_sends_one_conditional_update_and_no_read_or_head(tmp_path, folder):
+    db = _sqlite_db(tmp_path)
+    store = _ready(_store(folder, _ns(db, folder)))
+    ns, sql = _recording_ns(db, folder)
+    staging = _staged(ns, store.table_id, 99)
+    sql.clear()
+    ns.storage.calls.clear()
+    final = ns.complete(store.table_id, 99, staging)
+    assert final == cs.final_path(staging) and final.endswith("99.manifest")
+    assert _sql_only(sql) == ["UPDATE"]
+    assert ns.storage.calls == ["copy"]
+    assert ns._row(store.table_id, 99)[0] == final
+
+
+@pytest.mark.unit
+def test_complete_after_a_reader_completed_the_commit_is_a_success(
+    tmp_path, folder, caplog
+):
+    db = _sqlite_db(tmp_path)
+    store = _ready(_store(folder, _ns(db, folder)))
+    ns, sql = _recording_ns(db, folder)
+    staging = _staged(ns, store.table_id, 99)
+    # A reader (#2823's read-side completion) copies and repoints first.
+    reader = _ns(db, folder)
+    reader.describe_table_version({"id": [store.table_id], "version": 99})
+    assert reader._row(store.table_id, 99)[0] == cs.final_path(staging)
+    sql.clear()
+    with caplog.at_level(logging.WARNING, logger=cs.logger.name):
+        final = ns.complete(store.table_id, 99, staging)
+    assert final == cs.final_path(staging)
+    assert _sql_only(sql) == ["UPDATE"]
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+
+
+@pytest.mark.unit
+def test_repair_latest_still_rereads_checks_the_size_and_copies(tmp_path, folder):
+    db = _sqlite_db(tmp_path)
+    store = _ready(_store(folder, _ns(db, folder)))
+    ns, sql = _recording_ns(db, folder)
+    staging = _staged(ns, store.table_id, 99)
+    assert not Path(cs._local(cs.final_path(staging))).exists()
+    sql.clear()
+    ns.storage.calls.clear()
+    ns.repair_latest(store.table_id)
+    assert ns.storage.calls == ["size", "copy", "size"]
+    assert _sql_only(sql) == ["SELECT", "SELECT", "UPDATE"]
+    assert Path(cs._local(cs.final_path(staging))).read_bytes() == b"m" * 10
+    assert ns._row(store.table_id, 99)[0] == cs.final_path(staging)
+
+
+# The commit-store work of indexing one document of 2 chunks with today's write
+# sequence (upsert, prune of later chunks, placeholder delete): ceilings at the
+# counts this change reaches, so a regression that adds round trips fails.
+STATEMENT_CEILING = 9  # 3 commits x (latest read, claim INSERT, repoint UPDATE)
+STORAGE_CEILING = 3  # 3 commits x one manifest copy
+
+
+@pytest.mark.unit
+def test_indexing_a_two_chunk_document_stays_within_its_commit_store_ceilings(
+    tmp_path, folder
+):
+    db = _sqlite_db(tmp_path)
+    ns, sql = _recording_ns(db, folder)
+    store = _ready(_store(folder, ns))
+    doc = "Garden plan - spring.md"
+    chunks = [
+        ChunkRecord(
+            id=100 + i,
+            payload={
+                "doc_id": doc,
+                "doc_type": "file",
+                "chunk_index": i,
+                "excerpt": f"Sow the beans in row {i}",
+                "file_path": f"/{doc}",
+            },
+            dense=(1.0, float(i), 0.0, 0.0),
+            sparse=SparseVector((i,), (1.0,)),
+        )
+        for i in range(2)
+    ]
+    sql.clear()
+    ns.storage.calls.clear()
+    asyncio.run(store.upsert_chunks(chunks))
+    asyncio.run(
+        store.delete_where(
+            all_of(
+                Eq("doc_id", doc), Eq("doc_type", "file"), Range("chunk_index", gte=2)
+            )
+        )
+    )
+    asyncio.run(store.delete_where(all_of(Eq("doc_id", doc), Eq("doc_type", "stub"))))
+    statements = [s for s in sql if s not in ("COMMIT", "ROLLBACK")]
+    counts = (len(statements), len(ns.storage.calls))
+    assert asyncio.run(store.count()) == 2
+    assert counts[0] <= STATEMENT_CEILING, (counts, statements)
+    assert counts[1] <= STORAGE_CEILING, (counts, ns.storage.calls)

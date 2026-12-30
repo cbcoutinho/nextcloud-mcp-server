@@ -30,7 +30,7 @@ import re
 import threading
 import time
 from collections.abc import Callable, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -451,6 +451,7 @@ class LanceVectorStore:
         write_batch_max_rows: int = 1000,
         write_conflict_rounds: int = 5,
         commit_store: Any = None,
+        write_retry_timeout_seconds: float = 120.0,
     ) -> None:
         # Each upsert call is at least one commit, which takes seconds on
         # object storage: the processor sends calls of this many rows.
@@ -501,6 +502,9 @@ class LanceVectorStore:
         self.write_batch_max_rows = write_batch_max_rows
         # Commits one read-derived update may make (ADR-047 §8).
         self.write_conflict_rounds = write_conflict_rounds
+        # Lance's own conflict retries stop after this long (ADR-047 §8,
+        # LANCE_WRITE_RETRY_TIMEOUT_SECONDS); Lance's default is 30 s.
+        self.write_retry_timeout = timedelta(seconds=write_retry_timeout_seconds)
         # The batching writer (ADR-047 §8): one batch commits at a time.
         self._writer = batching.Writer(
             self._commit_batch, lambda: self.write_batch_max_rows
@@ -1309,6 +1313,7 @@ class LanceVectorStore:
             ds.merge_insert("id")
             .when_matched_update_all()
             .when_not_matched_insert_all()
+            .retry_timeout(self.write_retry_timeout)
             .execute(table)
         )
 
@@ -1348,7 +1353,10 @@ class LanceVectorStore:
             parts.append("id IN (" + ", ".join(_quote(i) for i in ids) + ")")
         parts += [self._sql(op.args[1], ds) for op in ops if op.args[0] == "filter"]
         # Idempotent: a repeat matches nothing and removes nothing more.
-        ds.delete(" OR ".join(f"({p})" for p in parts))
+        ds.delete(
+            " OR ".join(f"({p})" for p in parts),
+            retry_timeout=self.write_retry_timeout,
+        )
 
     async def update_payloads(self, updates: Sequence[PayloadUpdate]) -> None:
         if not updates:
@@ -1533,6 +1541,8 @@ class LanceVectorStore:
         if loose_keys:
             # ``payload`` comes from a read: never replayed (_read_derived).
             builder = builder.conflict_retries(0)
+        else:
+            builder = builder.retry_timeout(self.write_retry_timeout)
         builder.execute(table)
 
     def _update_filters(
@@ -1610,7 +1620,11 @@ class LanceVectorStore:
         values, so it keeps Lance's own conflict retries."""
         assert update.filter is not None
         where = self._sql(update.filter, ds)
-        ds.update({k: _literal(k, v) for k, v in update.changes.items()}, where=where)
+        ds.update(
+            {k: _literal(k, v) for k, v in update.changes.items()},
+            where=where,
+            retry_timeout=self.write_retry_timeout,
+        )
 
     # --- reads -----------------------------------------------------------
 

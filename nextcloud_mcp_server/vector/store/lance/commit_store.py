@@ -7,9 +7,12 @@ class claims ``(table id, version)`` with a unique row, then copies only the
 recorded staging manifest to the final path. A writer whose claim lost never
 copies its own.
 
-PgBouncer in transaction mode: every statement runs in a short transaction,
-with no session state (no advisory lock, no ``LISTEN``, no ``SET`` outside a
-transaction) and no server-side prepared statements (``prepare_threshold=None``).
+PgBouncer in transaction mode: connections run in autocommit. A read of one
+statement is one round trip (no ``BEGIN``/``COMMIT``); a write of one
+statement is atomic on its own; work of several statements runs in an
+explicit ``BEGIN`` ... ``COMMIT``. There is no session state (no advisory
+lock, no ``LISTEN``, no ``SET`` outside a transaction) and no server-side
+prepared statements (``prepare_threshold=None``).
 """
 
 from __future__ import annotations
@@ -92,16 +95,23 @@ def psycopg_connect(dsn: str) -> Connect:
         ) from exc
 
     def connect() -> Any:
-        # No server-side prepared statements, no session settings.
+        # Autocommit: a single-statement read is one round trip. No
+        # server-side prepared statements, no session settings.
         return psycopg.connect(
-            dsn, autocommit=False, prepare_threshold=None, connect_timeout=10
+            dsn, autocommit=True, prepare_threshold=None, connect_timeout=10
         )
 
     return connect
 
 
 class _Pool:
-    """A small connection pool; a broken connection is dropped, not reused."""
+    """A small connection pool; a broken connection is dropped, not reused.
+
+    Connections are in autocommit (psycopg) or open no transaction for a
+    ``SELECT`` (sqlite3): :meth:`read` sends its statement alone,
+    :meth:`write` one statement that is atomic on its own, and
+    :meth:`transaction` wraps several in an explicit ``BEGIN``.
+    """
 
     def __init__(self, connect: Connect, size: int = 2, paramstyle: str = "%s"):
         self._connect = connect
@@ -110,15 +120,29 @@ class _Pool:
 
     @contextmanager
     def transaction(self) -> Generator[Any]:
-        """One short transaction: commit on success, roll back and drop the
-        connection on any error."""
+        """One short explicit transaction: commit on success, roll back and
+        drop the connection on any error."""
+        with self._conn(begin=True) as cur:
+            yield cur
+
+    def write(self, fn: Callable[[_Cursor], T]) -> T:
+        """One statement that is atomic on its own: no ``BEGIN``. The
+        ``commit`` is a no-op on an autocommit connection and ends sqlite3's
+        implicit transaction."""
+        with self._conn(begin=False) as cur:
+            return fn(cur)
+
+    @contextmanager
+    def _conn(self, *, begin: bool) -> Generator[Any]:
         try:
             conn = self._idle.get_nowait()
         except queue.Empty:
             conn = self._connect()
         try:
-            cur = conn.cursor()
-            yield _Cursor(cur, self.paramstyle)
+            cur = _Cursor(conn.cursor(), self.paramstyle)
+            if begin:
+                cur.execute("BEGIN")
+            yield cur
             conn.commit()
         except BaseException:
             try:
@@ -136,7 +160,8 @@ class _Pool:
             conn.close()
 
     def read(self, fn: Callable[[_Cursor], T]) -> T:
-        """Run a read in one transaction. When a pooled connection fails with
+        """Run a read of one statement, with no transaction around it: one
+        round trip on an autocommit connection. When a pooled connection fails with
         a connection error (it died while idle: a database or PgBouncer
         restart, an idle timeout), the read is repeated once on a new one."""
         try:
@@ -158,7 +183,6 @@ class _Pool:
     def _once(self, conn: Any, fn: Callable[[_Cursor], T]) -> T:
         try:
             result = fn(_Cursor(conn.cursor(), self.paramstyle))
-            conn.commit()
         except BaseException:
             try:
                 conn.close()
@@ -373,12 +397,13 @@ class PostgresNamespace(LanceNamespace):
             return existing
         new_id = uuid.uuid4().hex
         try:
-            with self._pool.transaction() as cur:
-                cur.execute(
+            self._pool.write(
+                lambda cur: cur.execute(
                     f"INSERT INTO {TABLES} (table_id, location, created_at) "
                     "VALUES (%s, %s, %s)",
                     (new_id, self.location, _now_ms()),
                 )
+            )
         except Exception:
             # Another server registered the location first.
             existing = self.live_table_id()
@@ -389,12 +414,13 @@ class PostgresNamespace(LanceNamespace):
 
     def retire(self, table_id: str) -> None:
         """Mark a removed table's row retired; its version rows stay."""
-        with self._pool.transaction() as cur:
-            cur.execute(
+        self._pool.write(
+            lambda cur: cur.execute(
                 f"UPDATE {TABLES} SET retired_at = %s WHERE table_id = %s "
                 "AND retired_at IS NULL",
                 (_now_ms(), table_id),
             )
+        )
 
     def manifests_exist(self, table_id: str) -> bool:
         """True when any object is under ``<location>/_versions/``: every
@@ -427,8 +453,8 @@ class PostgresNamespace(LanceNamespace):
         return (row[0], row[1]) if row else None
 
     def _insert(self, table_id: str, request: Any) -> None:
-        with self._pool.transaction() as cur:
-            cur.execute(
+        self._pool.write(
+            lambda cur: cur.execute(
                 f"INSERT INTO {VERSIONS} (table_id, version, manifest_path, "
                 "manifest_size, naming_scheme, created_at) "
                 "VALUES (%s, %s, %s, %s, %s, %s)",
@@ -441,6 +467,7 @@ class PostgresNamespace(LanceNamespace):
                     _now_ms(),
                 ),
             )
+        )
 
     def _is_unique_violation(self, exc: BaseException) -> bool:
         if getattr(exc, "sqlstate", None) == "23505":
@@ -504,13 +531,18 @@ class PostgresNamespace(LanceNamespace):
 
     def complete(self, table_id: str, version: int, staging: str) -> str:
         """Copy the recorded staging manifest to its final path and point the
-        row at it. Never deletes the staging manifest."""
+        row at it. Never deletes the staging manifest.
+
+        The copy was just made here, so the row is pointed at it with one
+        conditional ``UPDATE``: no re-read, no size check. When it matches
+        no row, a reader has completed the commit first (``_published``).
+        """
         final = final_path(staging)
         if final == staging:
             return final
         self.copy_manifest(staging, final)
         try:
-            self.repoint(table_id, version, staging)
+            self._point(table_id, version, staging, final)
         except Exception:
             # The version is claimed and its final manifest exists: the
             # commit is done. A reader (repair_latest) repairs the row later;
@@ -532,13 +564,24 @@ class PostgresNamespace(LanceNamespace):
         size = self.storage.size(final)
         if size is None or (row[1] is not None and size != row[1]):
             return False
-        with self._pool.transaction() as cur:
-            cur.execute(
-                f"UPDATE {VERSIONS} SET manifest_path = %s WHERE table_id = %s "
-                "AND version = %s AND manifest_path = %s",
-                (final, table_id, version, staging),
-            )
+        self._point(table_id, version, staging, final)
         return True
+
+    def _point(self, table_id: str, version: int, staging: str, final: str) -> bool:
+        """One conditional ``UPDATE``; False when the row no longer names
+        ``staging`` (another caller pointed it already): not an error."""
+        return (
+            self._pool.write(
+                lambda cur: (
+                    cur.execute(
+                        f"UPDATE {VERSIONS} SET manifest_path = %s WHERE table_id = %s "
+                        "AND version = %s AND manifest_path = %s",
+                        (final, table_id, version, staging),
+                    ).rowcount
+                )
+            )
+            > 0
+        )
 
     def repair_latest(self, table_id: str) -> None:
         """After an open: a latest row that still names a staging path is
