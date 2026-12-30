@@ -51,7 +51,7 @@ import sys
 import threading
 import time
 from collections.abc import Iterator
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -150,14 +150,16 @@ _PROVIDER_STATES = {
     "note 77 is indexed with a passage at offsets 0..43": _serve_note(_NOTE_43),
     "note 77 is indexed but no passage has offsets 1..43": _serve_note(_NOTE_42),
     # Deck card #895: deck_get_cards_by_due_date rows carry doc_type and url.
-    "a card with a due date": _no_setup,
+    "a deck card with a due date exists": _no_setup,
 }
 
-# The one Deck board behind "a card with a due date": card 314, due a day
-# before the provider starts, so the tool's default range (everything overdue)
-# lists it. Cards link through Deck's redirect route, which needs no
+# The one Deck board behind "a deck card with a due date exists": card 314,
+# due on a fixed past date, so both the consumer's call (``due_before``
+# 2027-03-01T00:00:00+01:00) and the tool's default range (everything overdue)
+# list it. Cards link through Deck's redirect route, which needs no
 # capability lookup, under the fixed browser base below.
 DUE_CARD_ID = 314
+_DUE_AT = datetime(2026, 12, 1, 9, 0, tzinfo=timezone.utc)
 _BROWSER_BASE = "https://cloud.example.test"
 
 
@@ -189,7 +191,7 @@ def _due_board() -> tuple[list[DeckBoard], list[DeckStack]]:
         order=0,
         archived=False,
         owner="pact",
-        duedate=datetime.now(timezone.utc) - timedelta(days=1),
+        duedate=_DUE_AT,
         deletedAt=0,
     )
     stack = DeckStack(
