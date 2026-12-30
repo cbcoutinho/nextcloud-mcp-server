@@ -2898,9 +2898,16 @@ the server, not the proxy's public address. Examples:
 | Kubernetes, nginx-ingress or Envoy Gateway | the cluster **pod** CIDR, e.g. `10.42.0.0/16` |
 | Proxy on the same host (`--net=host`, local dev) | `127.0.0.1` (already the default) |
 
-This affects more than log readability: rate limiting on OAuth dynamic client
-registration is keyed on the client address, so while the real address is unknown
-every client behind the proxy shares a single bucket.
+This affects more than log readability. While the real address is unknown, every
+client behind the proxy counts as one caller for these limits:
+
+- OAuth dynamic client registration, limited per client address.
+- Failed passwords on the app-password, access and scope routes under
+  `/api/v1/users/`, limited per client address and user. Without the real address,
+  a stranger's wrong guesses can lock a user out of these routes for an hour.
+
+If only the Astrolabe app uses `/api/v1/users/`, also allow that path only from your
+Nextcloud server's address at the proxy.
 
 ### Prefer a CIDR over `*`
 
