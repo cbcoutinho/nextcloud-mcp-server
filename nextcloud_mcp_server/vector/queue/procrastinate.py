@@ -573,8 +573,13 @@ def _build_ingest_blueprint() -> Blueprint:
     # not a tier queue -- otherwise an ocr-only deployment (fast scaled to zero)
     # would never fire the periodic and orphaned ``doing`` jobs would never be
     # reclaimed. The task itself sweeps ALL queues (get_stalled_jobs(queue=None)).
+    # Jobs are fetched by priority, then id: at the documents' priority (0) the
+    # reclaim would wait behind the whole backlog (Deck #2869).
     reclaim = bp.task(
-        name="reclaim_stalled_jobs", queue=INGEST_QUEUE_MAINTENANCE, pass_context=True
+        name="reclaim_stalled_jobs",
+        queue=INGEST_QUEUE_MAINTENANCE,
+        priority=1,
+        pass_context=True,
     )(reclaim_stalled_ingest_jobs)
     bp.periodic(cron="*/5 * * * *", periodic_id="reclaim_stalled_ingest")(reclaim)
     return bp
