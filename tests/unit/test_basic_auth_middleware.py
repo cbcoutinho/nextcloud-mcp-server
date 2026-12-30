@@ -12,7 +12,7 @@ from nextcloud_mcp_server.app import BasicAuthMiddleware
 def validate(mocker):
     """Stub the Nextcloud credential check; accept by default."""
     return mocker.patch(
-        "nextcloud_mcp_server.app._validate_nextcloud_credentials",
+        "nextcloud_mcp_server.app.validate_client_credentials",
         return_value=("uid", None),
     )
 

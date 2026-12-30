@@ -16,7 +16,9 @@ import logging
 import re
 import time
 from collections.abc import Callable
+from weakref import WeakValueDictionary
 
+import anyio
 import httpx2
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -50,35 +52,66 @@ _OCS_SUCCESS_STATUSCODES = frozenset({100, 200})
 RATE_LIMIT_MAX_ATTEMPTS = 5
 RATE_LIMIT_WINDOW_SECONDS = 3600  # 1 hour
 
+# Every credential check reaches Nextcloud from this server's one address, and
+# Nextcloud blocks an address for *all* users after more than 10 failed logins
+# in 30 minutes. One client may therefore add at most 9: 6 recorded failures
+# (the 7th closes the gate) plus 3 checks already in flight.
+ADDRESS_FAILURE_LIMIT = 7
+ADDRESS_FAILURE_WINDOW_SECONDS = 1800
+ADDRESS_MAX_CONCURRENT_CHECKS = 3
+_address_checks: WeakValueDictionary[str, anyio.Semaphore] = WeakValueDictionary()
+
 # Number of entries past which recording an attempt also drops expired ones.
 _RATE_LIMIT_SWEEP_AT = 1000
 
-# In-memory rate limiter storage: {(client network, user_id): [timestamp, ...]}
+# In-memory rate limiter storage: {(client network, user_id): [timestamp, ...]}.
+# An empty user_id holds the address's failures across all users.
 _rate_limit_attempts: dict[tuple[str, str], list[float]] = {}
+
+
+def _client_network(request: Request) -> str:
+    """The caller's address: the TCP peer, or the client a trusted proxy reports
+    (``FORWARDED_ALLOW_IPS``). IPv6 is grouped by /64, since one caller can use
+    every address in it.
+    """
+    host = request.client.host if request.client else "unknown"
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is None:
+            network = ipaddress.ip_network((int(address), 64), strict=False)
+            return str(network)
+        address = address.ipv4_mapped
+    return str(address)
 
 
 def _rate_limit_key(request: Request, user_id: str) -> tuple[str, str]:
     """Key failed attempts by who is asking as well as whom they ask about.
 
     A key of ``user_id`` alone let anyone who knew a username lock its owner out
-    (GHSA-x2cp-8fc4-m4x6). The address is the TCP peer, or the client a trusted
-    proxy reports (``FORWARDED_ALLOW_IPS``). IPv6 is grouped by /64, since one
-    caller can use every address in it.
+    (GHSA-x2cp-8fc4-m4x6).
     """
-    host = request.client.host if request.client else "unknown"
-    try:
-        address = ipaddress.ip_address(host)
-    except ValueError:
-        return host, user_id
-    if isinstance(address, ipaddress.IPv6Address):
-        if address.ipv4_mapped is None:
-            network = ipaddress.ip_network((int(address), 64), strict=False)
-            return str(network), user_id
-        address = address.ipv4_mapped
-    return str(address), user_id
+    return _client_network(request), user_id
 
 
-def _check_rate_limit(key: tuple[str, str]) -> tuple[bool, int]:
+def _too_many_attempts(retry_after: int) -> JSONResponse:
+    return JSONResponse(
+        {
+            "success": False,
+            "error": f"Rate limit exceeded. Try again in {retry_after} seconds.",
+        },
+        status_code=429,
+        headers={"Retry-After": str(retry_after)},
+    )
+
+
+def _check_rate_limit(
+    key: tuple[str, str],
+    limit: int = RATE_LIMIT_MAX_ATTEMPTS,
+    window: int = RATE_LIMIT_WINDOW_SECONDS,
+) -> tuple[bool, int]:
     """Check whether a caller is rate limited for app password operations.
 
     Implements a sliding window rate limiter to prevent brute-force attacks
@@ -91,6 +124,8 @@ def _check_rate_limit(key: tuple[str, str]) -> tuple[bool, int]:
 
     Args:
         key: Limiter key from ``_rate_limit_key``
+        limit: Attempts allowed within the window
+        window: Window in seconds, at most ``RATE_LIMIT_WINDOW_SECONDS``
 
     Returns:
         Tuple of (is_allowed, seconds_until_retry)
@@ -98,14 +133,10 @@ def _check_rate_limit(key: tuple[str, str]) -> tuple[bool, int]:
         - seconds_until_retry: Seconds to wait if rate limited (0 if allowed)
     """
     now = time.time()
-    recent = [
-        ts
-        for ts in _rate_limit_attempts.get(key, [])
-        if ts > now - RATE_LIMIT_WINDOW_SECONDS
-    ]
-    if len(recent) >= RATE_LIMIT_MAX_ATTEMPTS:
+    recent = [ts for ts in _rate_limit_attempts.get(key, []) if ts > now - window]
+    if len(recent) >= limit:
         # Allowed again when the oldest attempt in the window expires
-        return False, max(1, int(min(recent) + RATE_LIMIT_WINDOW_SECONDS - now))
+        return False, max(1, int(min(recent) + window - now))
     return True, 0
 
 
@@ -320,6 +351,46 @@ async def _validate_nextcloud_credentials(
     return ocs_user_id, None
 
 
+async def validate_client_credentials(
+    request: Request,
+    nextcloud_host: str,
+    login_name: str,
+    password: str,
+    *,
+    invalid_credential_error: str = "Invalid app password",
+) -> tuple[str | None, JSONResponse | None]:
+    """:func:`_validate_nextcloud_credentials` for a credential a client sent.
+
+    Stops one address from getting this server blocked by Nextcloud, whatever
+    usernames it tries. Returns a **429** once the address has used up its
+    failures. Only rejected credentials count, not Nextcloud outages.
+    """
+    network = _client_network(request)
+    key = (network, "")
+    # Without the bound, parallel guesses would all pass the check before the
+    # first failure is recorded. Extra callers wait; they are not refused.
+    checks = _address_checks.setdefault(
+        network, anyio.Semaphore(ADDRESS_MAX_CONCURRENT_CHECKS)
+    )
+    async with checks:
+        is_allowed, retry_after = _check_rate_limit(
+            key, ADDRESS_FAILURE_LIMIT, ADDRESS_FAILURE_WINDOW_SECONDS
+        )
+        if not is_allowed:
+            logger.warning("Too many failed credentials from %s", network)
+            return None, _too_many_attempts(retry_after)
+
+        uid, error = await _validate_nextcloud_credentials(
+            nextcloud_host,
+            login_name,
+            password,
+            invalid_credential_error=invalid_credential_error,
+        )
+        if error is not None and error.status_code == 401:
+            _record_rate_limit_attempt(key)
+        return uid, error
+
+
 def _check_app_password_format(app_password: str) -> JSONResponse | None:
     """Shape guard for a provisioned app password (see ``APP_PASSWORD_PATTERN``).
 
@@ -397,14 +468,7 @@ async def _authenticate_request(
         return (
             "",
             "",
-            JSONResponse(
-                {
-                    "success": False,
-                    "error": f"Rate limit exceeded. Try again in {retry_after} seconds.",
-                },
-                status_code=429,
-                headers={"Retry-After": str(retry_after)},
-            ),
+            _too_many_attempts(retry_after),
         )
 
     if validate_password is not None:
@@ -438,7 +502,8 @@ async def _authenticate_request(
             ),
         )
 
-    ocs_user_id, error_response = await _validate_nextcloud_credentials(
+    ocs_user_id, error_response = await validate_client_credentials(
+        request,
         nextcloud_host,
         login_name,
         password,
