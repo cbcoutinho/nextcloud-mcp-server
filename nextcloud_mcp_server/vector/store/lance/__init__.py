@@ -145,7 +145,7 @@ def _commit_store(settings, uri: str, storage: dict[str, str]):
     )
 
     dsn = settings.lance_version_store_url()
-    if dsn is None or settings.lance_commit == "conditional":
+    if dsn is None:
         return None
     try:
         connect = cs.psycopg_connect(dsn)

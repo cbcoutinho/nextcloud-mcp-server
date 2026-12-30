@@ -1,0 +1,612 @@
+"""The Postgres commit store of the Lance store (``LANCE_COMMIT=postgres``).
+
+Every store case runs on a local folder against the commit store's tables in
+SQLite (marked ``unit``) and, when ``TEST_DATABASE_URL`` reaches the
+``postgres-test`` service, in Postgres (marked ``postgres``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import shutil
+import sqlite3
+import sys
+import threading
+import uuid
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from nextcloud_mcp_server import config as config_mod
+from nextcloud_mcp_server import lance_settings as lance_options
+from nextcloud_mcp_server.config import Settings
+from nextcloud_mcp_server.migrations import downgrade_database, upgrade_database
+from nextcloud_mcp_server.vector.store import ChunkRecord, SparseVector
+from nextcloud_mcp_server.vector.store.lance import commit_store as cs
+from nextcloud_mcp_server.vector.store.lance import probe as probe_mod
+from nextcloud_mcp_server.vector.store.lance.keyword import Bm25Params
+from nextcloud_mcp_server.vector.store.lance.store import (
+    COMMIT_METHOD_KEY,
+    TABLE_ID_KEY,
+    CommitMethodMismatch,
+    LanceVectorStore,
+    table_location,
+)
+from tests.fixtures.storage_backend import _postgres_reachable, _postgres_url
+
+DIM = 4
+PARAMS = Bm25Params(k=1.2, b=0.75, avg_len=256.0)
+
+
+def _chunk(i: int) -> ChunkRecord:
+    return ChunkRecord(
+        id=i,
+        payload={"doc_id": str(i), "excerpt": f"text {i}", "file_path": f"/n{i}.md"},
+        dense=(1.0, float(i), 0.0, 0.0),
+        sparse=SparseVector((i,), (1.0,)),
+    )
+
+
+# --- the database behind the commit store ------------------------------------
+
+
+class Db:
+    """Connections to the commit store's tables, migrated to head."""
+
+    def __init__(self, url: str, connect, paramstyle: str) -> None:
+        self.url = url
+        self.connect = connect
+        self.paramstyle = paramstyle
+
+    def execute(self, sql: str, params: tuple = ()) -> None:
+        conn = self.connect()
+        try:
+            conn.cursor().execute(sql.replace("%s", self.paramstyle), params)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def rows(self, sql: str, params: tuple = ()) -> list[tuple]:
+        conn = self.connect()
+        try:
+            cur = conn.cursor()
+            cur.execute(sql.replace("%s", self.paramstyle), params)
+            out = [tuple(r) for r in cur.fetchall()]
+            conn.commit()
+            return out
+        finally:
+            conn.close()
+
+
+def _sqlite_db(tmp_path: Path) -> Db:
+    path = tmp_path / "versions.db"
+    upgrade_database(f"sqlite+aiosqlite:///{path}", "head")
+
+    def connect():
+        return sqlite3.connect(path, check_same_thread=False, timeout=30)
+
+    return Db(str(path), connect, "?")
+
+
+def _postgres_db() -> Db:
+    url = _postgres_url()
+    if url is None or not _postgres_reachable(url):
+        pytest.skip("postgres-test service not reachable (TEST_DATABASE_URL)")
+    upgrade_database(url, "head")
+    dsn = lance_options.version_store_dsn(None, url)
+    assert dsn is not None
+    return Db(url, cs.psycopg_connect(dsn), "%s")
+
+
+@pytest.fixture(
+    params=[
+        pytest.param("sqlite", marks=pytest.mark.unit),
+        pytest.param("postgres", marks=pytest.mark.postgres),
+    ]
+)
+def db(request, tmp_path) -> Db:
+    return _sqlite_db(tmp_path) if request.param == "sqlite" else _postgres_db()
+
+
+def _ns(db: Db, folder: Path, cls=cs.PostgresNamespace) -> cs.PostgresNamespace:
+    return cls(
+        db.connect, table_location(str(folder), "chunks"), paramstyle=db.paramstyle
+    )
+
+
+def _store(folder: Path, ns, **kwargs) -> LanceVectorStore:
+    kwargs.setdefault("bm25_params", PARAMS)
+    kwargs.setdefault("dense_dimension", DIM)
+    kwargs.setdefault("commit_mode", "postgres")
+    return LanceVectorStore(str(folder), "chunks", commit_store=ns, **kwargs)
+
+
+@pytest.fixture
+def folder(tmp_path) -> Path:
+    # A unique folder per test: Postgres rows outlive tmp_path.
+    path = tmp_path / uuid.uuid4().hex
+    path.mkdir()
+    return path
+
+
+def _ready(store: LanceVectorStore) -> LanceVectorStore:
+    asyncio.run(store.ensure_ready())
+    return store
+
+
+def _versions(db: Db, table_id: str) -> list[tuple[int, str]]:
+    return db.rows(
+        f"SELECT version, manifest_path FROM {cs.VERSIONS} WHERE table_id = %s "
+        "ORDER BY version",
+        (table_id,),
+    )
+
+
+# --- settings (requirement 1.7) -----------------------------------------------
+
+
+@pytest.mark.unit
+def test_dsn_defaults_to_a_postgres_database_url_without_driver_tag():
+    url = "postgresql+psycopg://u:p@db:5432/mcp?sslmode=require"
+    assert (
+        lance_options.version_store_dsn(None, url)
+        == "postgresql://u:p@db:5432/mcp?sslmode=require"
+    )
+    assert lance_options.version_store_dsn(None, "sqlite+aiosqlite:///x.db") is None
+    assert (
+        lance_options.version_store_dsn("postgresql://other/db", url)
+        == "postgresql://other/db"
+    )
+
+
+@pytest.mark.unit
+def test_a_sqlite_database_url_alone_fails_a_postgres_start(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        config_mod, "get_database_url", lambda: "sqlite+aiosqlite:///t.db"
+    )
+    with pytest.raises(ValueError) as exc:
+        Settings(
+            vector_backend="lance",
+            lance_table_uri=str(tmp_path),
+            lance_commit="postgres",
+        )
+    assert "LANCE_VERSION_STORE_DSN" in str(exc.value)
+    assert "DATABASE_URL" in str(exc.value).replace("LANCE_VERSION_STORE_DSN", "")
+
+
+@pytest.mark.unit
+def test_lance_commit_postgres_is_accepted_with_a_version_store(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        config_mod, "get_database_url", lambda: "postgresql+psycopg://u@db/mcp"
+    )
+    s = Settings(
+        vector_backend="lance", lance_table_uri=str(tmp_path), lance_commit="postgres"
+    )
+    assert s.lance_version_store_url() == "postgresql://u@db/mcp"
+
+
+@pytest.mark.unit
+def test_a_missing_psycopg_names_the_postgres_extra(monkeypatch):
+    monkeypatch.setitem(sys.modules, "psycopg", None)
+    with pytest.raises(cs.VersionStoreError, match="'postgres' extra"):
+        cs.psycopg_connect("postgresql://u@db/mcp")
+
+
+@pytest.mark.unit
+def test_missing_tables_name_db_upgrade(tmp_path):
+    path = tmp_path / "empty.db"
+    ns = cs.PostgresNamespace(
+        lambda: sqlite3.connect(path, check_same_thread=False),
+        str(tmp_path / "chunks.lance"),
+        paramstyle="?",
+    )
+    with pytest.raises(cs.VersionStoreError, match="db upgrade --database-url"):
+        ns.check_tables()
+
+
+# --- PgBouncer in transaction mode (AC-11) -------------------------------------
+
+
+class _RecordingConn:
+    def __init__(self, sink: list[str], inner) -> None:
+        self.sink, self.inner = sink, inner
+
+    def cursor(self):
+        cur = self.inner.cursor()
+        sink = self.sink
+
+        class C:
+            def execute(self, sql, params=()):
+                sink.append(sql)
+                cur.execute(sql, params)
+                return self
+
+            def fetchone(self):
+                return cur.fetchone()
+
+            def fetchall(self):
+                return cur.fetchall()
+
+            @property
+            def rowcount(self):
+                return cur.rowcount
+
+        return C()
+
+    def commit(self):
+        self.sink.append("COMMIT")
+        self.inner.commit()
+
+    def rollback(self):
+        self.inner.rollback()
+
+    def close(self):
+        self.inner.close()
+
+
+@pytest.mark.unit
+def test_connections_use_no_prepared_statements_or_session_state(
+    monkeypatch, tmp_path, folder
+):
+    seen: dict[str, Any] = {}
+
+    class FakePsycopg:
+        @staticmethod
+        def connect(dsn, **kwargs):
+            seen.update(kwargs)
+            return object()
+
+    monkeypatch.setitem(sys.modules, "psycopg", FakePsycopg)
+    cs.psycopg_connect("postgresql://u@db/mcp")()
+    assert seen["prepare_threshold"] is None
+    assert seen["autocommit"] is False
+
+    db = _sqlite_db(tmp_path)
+    sql: list[str] = []
+    ns = cs.PostgresNamespace(
+        lambda: _RecordingConn(sql, db.connect()),
+        table_location(str(folder), "chunks"),
+        paramstyle="?",
+    )
+    store = _ready(_store(folder, ns))
+    asyncio.run(store.upsert_chunks([_chunk(1), _chunk(2)]))
+    asyncio.run(store.delete_chunks([1]))
+    assert asyncio.run(store.count()) == 1
+    statements = [s.strip().upper() for s in sql if s != "COMMIT"]
+    assert statements
+    for text in statements:
+        assert text.split()[0] in ("SELECT", "INSERT", "UPDATE", "DELETE"), text
+        for banned in ("LISTEN", "PG_ADVISORY", "PREPARE", "SET SESSION"):
+            assert banned not in text
+
+
+# --- method and identity (AC-12, AC-26, AC-1) -----------------------------------
+
+
+def test_a_new_table_records_postgres_and_its_table_id(db, folder):
+    store = _ready(_store(folder, _ns(db, folder)))
+    meta = store._ds().schema.metadata
+    assert meta[COMMIT_METHOD_KEY.encode()] == b"postgres"
+    assert meta[TABLE_ID_KEY.encode()].decode() == store.table_id
+    asyncio.run(store.upsert_chunks([_chunk(1)]))
+    assert asyncio.run(store.count()) == 1
+    assert all(p.endswith(".manifest") for _v, p in _versions(db, store.table_id))
+
+
+def test_conditional_server_refuses_to_write_a_postgres_table(db, folder):
+    _ready(_store(folder, _ns(db, folder)))
+    other = _ready(_store(folder, _ns(db, folder), commit_mode="conditional"))
+    with pytest.raises(CommitMethodMismatch) as exc:
+        asyncio.run(other.upsert_chunks([_chunk(1)]))
+    assert "'postgres'" in str(exc.value) and "'conditional'" in str(exc.value)
+
+
+def test_auto_follows_the_recorded_method(db, folder):
+    first = _ready(_store(folder, _ns(db, folder)))
+    asyncio.run(first.upsert_chunks([_chunk(1)]))
+    auto = _ready(_store(folder, _ns(db, folder), commit_mode="auto"))
+    assert auto.method == "postgres"
+    asyncio.run(auto.upsert_chunks([_chunk(2)]))
+    assert asyncio.run(auto.count()) == 2
+
+
+@pytest.mark.unit
+def test_a_postgres_table_without_a_version_store_fails_startup(tmp_path, folder):
+    db = _sqlite_db(tmp_path)
+    _ready(_store(folder, _ns(db, folder)))
+    store = _store(folder, None, commit_mode="auto")
+    with pytest.raises(ValueError, match="LANCE_VERSION_STORE_DSN"):
+        _ready(store)
+    with pytest.raises(ValueError, match="LANCE_VERSION_STORE_DSN"):
+        _ready(_store(folder, None, commit_mode="postgres"))
+
+
+def _failing_probe(outcome):
+    def run():
+        raise probe_mod.ProbeFailed(outcome, "fake")
+
+    return run
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "outcome", [probe_mod.ProbeOutcome.IGNORES, probe_mod.ProbeOutcome.NOT_SUPPORTED]
+)
+def test_auto_picks_postgres_when_the_probe_finds_no_conditional_writes(
+    tmp_path, folder, outcome
+):
+    db = _sqlite_db(tmp_path)
+    store = _ready(
+        _store(
+            folder,
+            _ns(db, folder),
+            commit_mode="auto",
+            probe=_failing_probe(outcome),
+        )
+    )
+    assert store.method == "postgres"
+    assert store._ds().schema.metadata[COMMIT_METHOD_KEY.encode()] == b"postgres"
+
+
+@pytest.mark.unit
+def test_auto_without_a_version_store_names_the_setting(folder):
+    store = _store(
+        folder,
+        None,
+        commit_mode="auto",
+        probe=_failing_probe(probe_mod.ProbeOutcome.NOT_SUPPORTED),
+    )
+    with pytest.raises(ValueError, match="LANCE_VERSION_STORE_DSN"):
+        _ready(store)
+    assert not (folder / "chunks.lance").exists()
+
+
+@pytest.mark.unit
+def test_an_unclear_probe_chooses_nothing_and_creates_nothing(tmp_path, folder):
+    db = _sqlite_db(tmp_path)
+    store = _store(
+        folder,
+        _ns(db, folder),
+        commit_mode="auto",
+        probe=_failing_probe(probe_mod.ProbeOutcome.UNCLEAR),
+    )
+    with pytest.raises(probe_mod.ProbeFailed):
+        _ready(store)
+    assert not (folder / "chunks.lance").exists()
+    assert db.rows(f"SELECT * FROM {cs.TABLES}") == []
+
+
+# --- fault cases (AC-2, AC-21, AC-22, AC-24) -----------------------------------
+
+
+def test_two_writers_committing_at_once_lose_nothing(db, folder):
+    a = _ready(_store(folder, _ns(db, folder)))
+    b = _ready(_store(folder, _ns(db, folder)))
+    errors: list[BaseException] = []
+
+    def write(store, start):
+        try:
+            for i in range(start, start + 5):
+                asyncio.run(store.upsert_chunks([_chunk(i)]))
+        except BaseException as exc:  # noqa: BLE001 -- an error is allowed
+            errors.append(exc)
+
+    threads = [
+        threading.Thread(target=write, args=(a, 0)),
+        threading.Thread(target=write, args=(b, 100)),
+    ]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=120)
+    reader = _ready(_store(folder, _ns(db, folder)))
+    count = asyncio.run(reader.count())
+    # Every committed row present, or an error raised: never a silent loss.
+    assert count == 10 or errors
+
+
+class DropAfterClaim(cs.PostgresNamespace):
+    """The claim's INSERT commits, then the call reports a dropped connection."""
+
+    drops = 1
+
+    def _insert(self, table_id, request):
+        super()._insert(table_id, request)
+        if self.drops:
+            self.drops -= 1
+            raise ConnectionError("connection dropped after commit")
+
+
+def test_a_dropped_connection_after_the_claim_is_a_success(db, folder):
+    ns = _ns(db, folder, DropAfterClaim)
+    store = _ready(_store(folder, ns))
+    before = len(_versions(db, store.table_id))
+    ns.drops = 1
+    asyncio.run(store.upsert_chunks([_chunk(1), _chunk(2)]))
+    assert asyncio.run(store.count()) == 2
+    # One new version for the write: Lance did not commit it a second time.
+    assert len(_versions(db, store.table_id)) == before + 1
+
+
+class LookupFails(DropAfterClaim):
+    failing = True
+
+    def _row(self, table_id, version):
+        if self.failing:
+            raise ConnectionError("lookup failed")
+        return super()._row(table_id, version)
+
+
+def test_a_failing_lookup_raises_and_a_repeat_adds_no_duplicates(db, folder):
+    ns = _ns(db, folder, LookupFails)
+    ns.failing, ns.drops = False, 0
+    store = _ready(_store(folder, ns))
+    ns.failing, ns.drops = True, 1000
+    # Lance takes each failed lookup for a conflict and retries at a later
+    # version; its reader may then open a version this writer claimed. The
+    # call either raises or returns: both are allowed, a loss is not.
+    try:
+        asyncio.run(store.upsert_chunks([_chunk(1), _chunk(2)]))
+    except Exception:  # noqa: BLE001
+        pass
+    ns.failing, ns.drops = False, 0
+    asyncio.run(store.upsert_chunks([_chunk(1), _chunk(2)]))
+    assert asyncio.run(store.count()) == 2
+
+
+def test_a_stalled_writer_resumes_after_another_committed(db, folder):
+    a = _ready(_store(folder, _ns(db, folder)))
+    ds = a._ds()  # the stalled writer's view of the table
+    b = _ready(_store(folder, _ns(db, folder)))
+    asyncio.run(b.upsert_chunks([_chunk(1)]))
+    import pyarrow as pa  # noqa: PLC0415
+
+    row = b._ds().to_table(filter="id = 'i:00000000000000000001'").to_pylist()[0]
+    row["id"] = "i:00000000000000000002"
+    ds.merge_insert(
+        "id"
+    ).when_matched_update_all().when_not_matched_insert_all().execute(
+        pa.Table.from_pylist([row], schema=ds.schema)
+    )
+    assert asyncio.run(b.count()) == 2
+
+
+class CrashBeforeCopy(cs.PostgresNamespace):
+    crash = False
+
+    def copy_manifest(self, staging, final):
+        if self.crash:
+            self.crash = False
+            raise OSError("writer crashed between claim and copy")
+        super().copy_manifest(staging, final)
+
+
+def test_a_crash_between_claim_and_copy_is_read_by_another_server(db, folder):
+    ns = _ns(db, folder, CrashBeforeCopy)
+    store = _ready(_store(folder, ns))
+    ns.crash = True
+    try:
+        asyncio.run(store.upsert_chunks([_chunk(1), _chunk(2)]))
+    except Exception:  # noqa: BLE001 -- the writer may report an error
+        pass
+    latest = _versions(db, store.table_id)[-1]
+    other = _ready(_store(folder, _ns(db, folder)))
+    assert asyncio.run(other.count()) == 2
+    row = dict(_versions(db, store.table_id))[latest[0]]
+    assert row.endswith(".manifest")
+
+
+def test_two_stores_creating_one_table_end_on_one_table(db, folder):
+    stores = [_store(folder, _ns(db, folder)) for _ in range(2)]
+    errors: list[BaseException] = []
+
+    def ready(s):
+        try:
+            _ready(s)
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=ready, args=(s,)) for s in stores]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=120)
+    assert errors == []
+    assert stores[0].table_id == stores[1].table_id
+    asyncio.run(stores[0].upsert_chunks([_chunk(1)]))
+    asyncio.run(stores[1].upsert_chunks([_chunk(2)]))
+    assert asyncio.run(stores[0].count()) == 2
+
+
+# --- table identity (AC-23) ---------------------------------------------------
+
+
+def test_a_removed_folder_gets_a_new_table_id(db, folder):
+    first = _ready(_store(folder, _ns(db, folder)))
+    asyncio.run(first.upsert_chunks([_chunk(1)]))
+    old_id = first.table_id
+    old_rows = _versions(db, old_id)
+    shutil.rmtree(folder / "chunks.lance")
+    second = _ready(_store(folder, _ns(db, folder)))
+    assert second.table_id != old_id
+    assert asyncio.run(second.count()) == 0
+    assert _versions(db, old_id) == old_rows
+    retired = db.rows(
+        f"SELECT retired_at FROM {cs.TABLES} WHERE table_id = %s", (old_id,)
+    )
+    assert retired[0][0] is not None
+
+
+def test_a_folder_of_another_table_fails_startup(db, folder):
+    first = _ready(_store(folder, _ns(db, folder)))
+    # The registry now names another id than the folder's schema.
+    for table in (cs.TABLES, cs.VERSIONS):
+        db.execute(
+            f"UPDATE {table} SET table_id = %s WHERE table_id = %s",
+            ("f" * 32, first.table_id),
+        )
+    with pytest.raises(CommitMethodMismatch) as exc:
+        _ready(_store(folder, _ns(db, folder)))
+    assert first.table_id in str(exc.value) and "f" * 32 in str(exc.value)
+    assert "belongs to another table" in str(exc.value)
+
+
+def test_a_location_with_a_manifest_is_never_retired(db, folder):
+    first = _ready(_store(folder, _ns(db, folder)))
+    asyncio.run(first.upsert_chunks([_chunk(1)]))
+    ns = _ns(db, folder)
+    assert ns.manifests_exist(first.table_id)
+    _ready(_store(folder, ns))
+    rows = db.rows(
+        f"SELECT retired_at FROM {cs.TABLES} WHERE table_id = %s", (first.table_id,)
+    )
+    assert rows[0][0] is None
+
+
+# --- batch_delete_table_versions and the migration (AC-27) ----------------------
+
+
+def test_batch_delete_removes_version_rows(db, folder):
+    store = _ready(_store(folder, _ns(db, folder)))
+    asyncio.run(store.upsert_chunks([_chunk(1)]))
+    from lance_namespace_urllib3_client.models import (  # noqa: PLC0415
+        BatchDeleteTableVersionsRequest,
+        VersionRange,
+    )
+
+    out = store.commit_store.batch_delete_table_versions(
+        BatchDeleteTableVersionsRequest(
+            id=[store.table_id],
+            ranges=[VersionRange(start_version=1, end_version=2)],
+        )
+    )
+    assert out.deleted_count == 1
+    assert [v for v, _p in _versions(db, store.table_id)][0] >= 2
+
+
+@pytest.mark.unit
+def test_migration_up_and_down_on_sqlite(tmp_path):
+    url = f"sqlite+aiosqlite:///{tmp_path / 'm.db'}"
+    upgrade_database(url, "head")
+    _assert_tables(sqlite3.connect(tmp_path / "m.db"), present=True)
+    downgrade_database(url, "016")
+    _assert_tables(sqlite3.connect(tmp_path / "m.db"), present=False)
+
+
+@pytest.mark.postgres
+def test_migration_up_and_down_on_postgres():
+    db = _postgres_db()
+    db.rows(f"SELECT 1 FROM {cs.TABLES} WHERE 1 = 0")
+    downgrade_database(db.url, "016")
+    try:
+        with pytest.raises(Exception):  # noqa: B017 -- the table is gone
+            db.rows(f"SELECT 1 FROM {cs.TABLES} WHERE 1 = 0")
+    finally:
+        upgrade_database(db.url, "head")
+
+
+def _assert_tables(conn: sqlite3.Connection, *, present: bool) -> None:
+    names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master")}
+    conn.close()
+    assert ({cs.TABLES, cs.VERSIONS} <= names) is present

@@ -911,8 +911,10 @@ class LanceVectorStore:
                     "'postgres', and no version store is set: set "
                     "LANCE_VERSION_STORE_DSN (or a PostgreSQL DATABASE_URL)"
                 )
-            self.table_id = None
-            self._check_table_id(ds)
+            if self.commit_mode != COMMIT_METHOD_CONDITIONAL:
+                # No live registry row (or another one) for this folder.
+                self.table_id = None
+                self._check_table_id(ds)
         if self.commit_mode == "auto" and recorded is not None:
             self.method = recorded
         return ds
