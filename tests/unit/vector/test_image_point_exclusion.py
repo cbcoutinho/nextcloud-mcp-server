@@ -65,12 +65,9 @@ ALLOWED = {
         "query_filter is built by the caller with build_base_filter_conditions"
     ),
     "vector/dead_letter.py::is_dead_lettered": "document-scoped marker lookup",
-    "vector/metrics_publisher.py::count_dead_lettered": "dead-letter tombstones",
+    "vector/status_counts.py::count_dead_lettered": "dead-letter tombstones",
     "vector/status_counts.py::count_images._run": (
         "the image counts of the sync status target image points"
-    ),
-    "vector/metrics_publisher.py::count_images._count": (
-        "counts image points on purpose"
     ),
     "vector/metrics_publisher.py::compute_chunk_density_snapshot": (
         "matches chunk_index == 0, which an image point never carries"

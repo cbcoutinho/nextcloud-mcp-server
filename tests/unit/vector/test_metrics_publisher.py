@@ -69,9 +69,13 @@ class TestPublishVectorRamGauges:
         # count_indexed (2 calls) then count_hybrid_chunks (1 call).
         qc.count.side_effect = [_count_obj(1000), _count_obj(200), _count_obj(600)]
         qc.get_collection.return_value = SimpleNamespace(
-            vectors_count=700, points_count=1000
+            vectors_count=700,
+            points_count=1000,
+            indexed_vectors_count=None,
+            segments_count=1,
+            status="green",
         )
-        monkeypatch.setattr(mp, "get_vector_store", AsyncMock(return_value=qc))
+        monkeypatch.setattr(mp, "get_vector_store", AsyncMock(return_value=_store(qc)))
 
         await mp.publish_vector_sync_metrics(
             task_producer=None, document_receive_stream=object()
@@ -93,9 +97,13 @@ class TestPublishVectorRamGauges:
         qc = AsyncMock()
         qc.count.side_effect = [_count_obj(1000), _count_obj(200), _count_obj(600)]
         qc.get_collection.return_value = SimpleNamespace(
-            vectors_count=None, points_count=999
+            vectors_count=None,
+            points_count=999,
+            indexed_vectors_count=None,
+            segments_count=1,
+            status="green",
         )
-        monkeypatch.setattr(mp, "get_vector_store", AsyncMock(return_value=qc))
+        monkeypatch.setattr(mp, "get_vector_store", AsyncMock(return_value=_store(qc)))
 
         await mp.publish_vector_sync_metrics(
             task_producer=None, document_receive_stream=object()
@@ -108,7 +116,7 @@ class TestPublishVectorRamGauges:
         qc = AsyncMock()
         qc.count.side_effect = [_count_obj(1000), _count_obj(200), _count_obj(600)]
         qc.get_collection.side_effect = RuntimeError("qdrant down")
-        monkeypatch.setattr(mp, "get_vector_store", AsyncMock(return_value=qc))
+        monkeypatch.setattr(mp, "get_vector_store", AsyncMock(return_value=_store(qc)))
 
         await mp.publish_vector_sync_metrics(
             task_producer=None, document_receive_stream=object()
@@ -152,7 +160,7 @@ class TestPublishVectorSyncMetrics:
         )
         qc = AsyncMock()
         qc.count.side_effect = [_count_obj(16039), _count_obj(486)]
-        monkeypatch.setattr(mp, "get_vector_store", AsyncMock(return_value=qc))
+        monkeypatch.setattr(mp, "get_vector_store", AsyncMock(return_value=_store(qc)))
 
         await mp.publish_vector_sync_metrics(
             task_producer=None, document_receive_stream=object()
@@ -174,7 +182,7 @@ class TestPublishVectorSyncMetrics:
         )
         qc = AsyncMock()
         qc.count.side_effect = [_count_obj(10), _count_obj(3)]
-        monkeypatch.setattr(mp, "get_vector_store", AsyncMock(return_value=qc))
+        monkeypatch.setattr(mp, "get_vector_store", AsyncMock(return_value=_store(qc)))
 
         await mp.publish_vector_sync_metrics(
             task_producer=None, document_receive_stream=object()
