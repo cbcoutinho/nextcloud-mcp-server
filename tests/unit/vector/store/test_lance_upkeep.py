@@ -562,3 +562,57 @@ def test_import_keeps_fragments_and_unindexed_rows_bounded(tmp_path, db, clock):
     assert ds.count_rows() == written
     ids = set(ds.to_table(columns=["id"]).column("id").to_pylist())
     assert ids == {encode_id(i) for i in range(written)}
+
+
+# --- I/O buffer (AC-20) -----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("backend", "queue", "worker", "set_here"),
+    [
+        ("lance", "postgres", True, True),
+        ("lance", "", False, True),
+        ("lance", "postgres", False, False),
+        ("lance", "", True, False),
+        ("qdrant", "postgres", True, False),
+        ("qdrant", "", False, False),
+    ],
+)
+def test_io_buffer_default_where_the_upkeep_runs(
+    monkeypatch, backend, queue, worker, set_here
+):
+    from nextcloud_mcp_server.vector.store.lance import build
+
+    monkeypatch.delenv(build.IO_BUFFER_ENV, raising=False)
+    settings = SimpleNamespace(vector_backend=backend, ingest_queue=queue)
+    m.default_io_buffer_here(settings, worker=worker)  # type: ignore[arg-type]
+    import os
+
+    if set_here:
+        assert os.environ[build.IO_BUFFER_ENV] == str(256 * 1024 * 1024)
+    else:
+        assert build.IO_BUFFER_ENV not in os.environ
+
+
+def test_io_buffer_keeps_the_operators_value(monkeypatch):
+    import os
+
+    from nextcloud_mcp_server.vector.store.lance import build
+
+    monkeypatch.setenv(build.IO_BUFFER_ENV, "12345")
+    settings = SimpleNamespace(vector_backend="lance", ingest_queue="postgres")
+    m.default_io_buffer_here(settings, worker=True)  # type: ignore[arg-type]
+    assert os.environ[build.IO_BUFFER_ENV] == "12345"
+
+
+def test_worker_sets_the_buffer_before_it_opens_the_store():
+    """In ``cli.worker`` the buffer default comes before the store is opened."""
+    import inspect
+
+    from nextcloud_mcp_server import cli
+
+    source = inspect.getsource(cli.worker.callback)
+    assert "default_io_buffer_here(settings, worker=True)" in source
+    buffer_at = source.index("default_io_buffer_here")
+    assert "get_vector_store" not in source[:buffer_at]
+    assert "_lance_maintenance" not in source[:buffer_at]

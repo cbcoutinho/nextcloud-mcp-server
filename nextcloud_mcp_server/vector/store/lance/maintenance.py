@@ -1028,6 +1028,26 @@ def schedules_here(settings: Settings, *, worker: bool) -> bool:
     return postgres_queue if worker else not postgres_queue
 
 
+def default_io_buffer_here(settings: Settings, *, worker: bool) -> None:
+    """The 256 MiB I/O buffer default in the process that runs the upkeep.
+
+    Called at process start, before anything opens a Lance table. Elsewhere
+    (and with a Qdrant backend) the variable is left alone.
+    """
+    if not schedules_here(settings, worker=worker):
+        return
+    import os  # noqa: PLC0415
+
+    from nextcloud_mcp_server.vector.store.lance import build  # noqa: PLC0415
+
+    build.default_io_buffer()
+    logger.info(
+        "Lance I/O buffer: %s=%s bytes",
+        build.IO_BUFFER_ENV,
+        os.environ.get(build.IO_BUFFER_ENV),
+    )
+
+
 async def run_in_process(settings: Settings, *, worker: bool) -> None:
     """Start the schedule (when this process schedules) and the gauge export."""
     import anyio  # noqa: PLC0415
