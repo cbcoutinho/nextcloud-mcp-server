@@ -30,3 +30,30 @@ def test_measurement_script_runs_at_a_tiny_row_count(tmp_path):
     assert report["held_seconds"] > 0
     assert report["held_rows"] == 60
     assert report["held_max_source_rows"] == 200_000
+
+
+def test_vector_build_mode_reports_the_build(tmp_path):
+    spec = importlib.util.spec_from_file_location("measure_upkeep_memory", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    report = module.main(
+        [
+            "--vector-build",
+            "--rows",
+            "300",
+            "--fragment-rows",
+            "300",
+            "--dim",
+            "16",
+            "--dir",
+            str(tmp_path),
+        ]
+    )
+    assert report["mode"] == "vector-build"
+    assert report["vector_index"] is True
+    assert report["index_type"] == "IVF_PQ"
+    assert report["partitions"] == 16
+    assert report["dim"] == 16
+    assert report["build_seconds"] > 0
+    assert report["peak_rss_mb"] > 0
