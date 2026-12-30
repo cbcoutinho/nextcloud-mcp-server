@@ -792,3 +792,54 @@ async def test_shutdown_releases_the_claim_and_reopens_the_gate(
     other.release_claim(key, "x")
     assert m._take_claim_after_upkeep(other, KEY, "daily", waits.append)
     assert waits == []
+
+
+# --- two processes, one claim database (AC-4) -------------------------------
+
+
+def _upkeep_in_process(table: str, url: str, log: str, barrier) -> None:
+    """A child process: one upkeep whose steps take a while and are logged."""
+    import time as _time
+
+    def slow_steps(store: Any, **_kw: Any) -> None:
+        with open(log, "a") as fh:
+            fh.write(f"start {_time.monotonic()}\n")
+        _time.sleep(1.0)
+        with open(log, "a") as fh:
+            fh.write(f"end {_time.monotonic()}\n")
+
+    m.upkeep_steps = slow_steps  # this child's own module
+    store = LanceVectorStore(table, "chunks", bm25_params=PARAMS, dense_dimension=DIM)
+    db = m.MaintenanceDB(url)
+    barrier.wait(30)
+    result = m.upkeep(store, db, KEY, sleep=_no_sleep)
+    with open(log, "a") as fh:
+        fh.write(f"result {result.value}\n")
+
+
+def test_two_processes_one_upkeep(tmp_path, db):
+    import multiprocessing
+
+    store = _indexed_table(tmp_path / "t", [2, 2])
+    url = str(db.engine.url).replace("sqlite://", "sqlite+aiosqlite://", 1)
+    log = tmp_path / "log"
+    ctx = multiprocessing.get_context("spawn")
+    barrier = ctx.Barrier(2)
+    procs = [
+        ctx.Process(
+            target=_upkeep_in_process,
+            args=(str(tmp_path / "t"), url, str(log), barrier),
+        )
+        for _ in range(2)
+    ]
+    for p in procs:
+        p.start()
+    for p in procs:
+        p.join(60)
+        assert p.exitcode == 0
+    lines = log.read_text().splitlines()
+    results = sorted(line.split()[1] for line in lines if line.startswith("result"))
+    assert results == ["done", "skipped"]
+    starts = [line for line in lines if line.startswith("start")]
+    assert len(starts) == 1  # only one ran its steps: no overlap
+    assert store._ds().count_rows() == 4
