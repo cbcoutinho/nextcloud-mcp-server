@@ -5,6 +5,18 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## [0.311.0](https://github.com/cbcoutinho/nextcloud-mcp-server/compare/v0.310.0...v0.311.0) (2026-12-30)
+
+
+### Features
+
+* **lance:** hold this process's writes for the upkeep compaction's last attempt ([38ecfea](https://github.com/cbcoutinho/nextcloud-mcp-server/commit/38ecfea3efe06b5e1f8fa4bf3a11e25305e04ae6))
+
+
+### Bug Fixes
+
+* **lance:** one commit-conflict check for store, upkeep and build ([5071e71](https://github.com/cbcoutinho/nextcloud-mcp-server/commit/5071e7106c4380ab4d388797d200d70566154359))
+
 ## v0.310.0 (2026-12-30)
 
 ### Feat
