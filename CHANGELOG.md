@@ -5,6 +5,16 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.304.1 (2026-12-30)
+
+### Fix
+
+- **ingest**: run the stalled-job reclaim ahead of queued documents
+
+### Perf
+
+- **lance**: one-round-trip commit store reads, shorter commit path, longer write retry
+
 ## v0.304.0 (2026-12-30)
 
 ### Feat
