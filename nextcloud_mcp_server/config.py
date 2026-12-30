@@ -438,6 +438,11 @@ _DEFAULTS: dict[str, Any] = {
     # else it serves, is its business. Raise it if yours has headroom — a CPU
     # cross-encoder almost certainly does not.
     "search_rerank_max_concurrency": 1,
+    # Extra concurrent embedding requests per process on the indexing path, on
+    # top of each document's own request (providers/fanout.py). None = the
+    # provider default: 4 for OpenAI-compatible/gateway/Mistral, 0 for Ollama.
+    # 0 = one request at a time per document. Sized once; needs a restart.
+    "embedding_extra_concurrent_requests": None,
     # TEXT index (with phrase matching) on chunk text, for algorithm="exact"
     # searches: every document containing a phrase. Built in the background on
     # startup; it costs disk and RAM roughly proportional to the indexed text.
@@ -946,6 +951,11 @@ _dynaconf = Dynaconf(
         ),
         Validator("SEARCH_RERANK_POOL_SIZE", gte=1),
         Validator("SEARCH_RERANK_MAX_CONCURRENCY", gte=1),
+        Validator(
+            "EMBEDDING_EXTRA_CONCURRENT_REQUESTS",
+            condition=lambda v: v is None or v >= 0,
+            messages={"condition": "EMBEDDING_EXTRA_CONCURRENT_REQUESTS must be >= 0"},
+        ),
         Validator("SEARCH_RERANK_TIMEOUT_SECONDS", gt=0),
         Validator("SEARCH_EMBEDDING_TIMEOUT_SECONDS", gt=0),
         # Non-empty strings
@@ -1959,6 +1969,7 @@ class Settings:
     search_rerank_timeout_seconds: float = 30.0
     search_embedding_timeout_seconds: float = 10.0
     search_rerank_max_concurrency: int = 1
+    embedding_extra_concurrent_requests: int | None = None
     exact_match_index_enabled: bool = True
     # Greedy page-packing (Deck #636). When True, the page-aware chunker merges
     # consecutive sub-budget pages into one chunk (page-range citation via

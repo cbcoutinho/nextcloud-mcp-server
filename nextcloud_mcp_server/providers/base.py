@@ -71,6 +71,10 @@ class Provider(ABC):
     # width from the wire. Declared as class attributes so the helpers below can
     # be inherited without each subclass having to re-state them; subclasses
     # still assign the instance attributes in their own ``__init__``.
+    # Shared extra indexing requests when EMBEDDING_EXTRA_CONCURRENT_REQUESTS
+    # is unset (see providers/fanout.py). 0: one request at a time per document.
+    DEFAULT_EXTRA_CONCURRENT_REQUESTS: int = 0
+
     _dimension: int | None = None
     _requested_dimensions: int | None = None
     # Every embedding provider sets this in __init__; declared here so shared
@@ -186,6 +190,18 @@ class Provider(ABC):
         """
         embedding = await self.embed(text)
         return embedding, self._estimate_tokens([text])
+
+    async def embed_batch_for_indexing(
+        self, texts: list[str]
+    ) -> tuple[list[list[float]], int]:
+        """Embed a document's chunk texts on the indexing path.
+
+        Same result as :meth:`embed_batch_with_usage`. Providers that support it
+        run the document's batches concurrently through the shared extra slots
+        of :mod:`.fanout` (``EMBEDDING_EXTRA_CONCURRENT_REQUESTS``); this default
+        stays sequential. Search queries never call this.
+        """
+        return await self.embed_batch_with_usage(texts)
 
     async def embed_batch_with_usage(
         self, texts: list[str]

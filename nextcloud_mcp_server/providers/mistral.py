@@ -6,6 +6,8 @@ can be added later if needed; see ADR-015.
 
 import logging
 
+import anyio
+
 # mistralai 2.x ships no top-level __init__.py, so `from mistralai import …`
 # raises ImportError. The canonical public paths are `mistralai.client` (which
 # re-exports the SDK class via `client/__init__.py`) and `mistralai.client.errors`
@@ -15,6 +17,7 @@ from mistralai.client.errors import SDKError
 
 from ..retry import retry_on_transient
 from .base import Provider
+from .fanout import fan_out, get_extra_limiter
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +78,8 @@ class MistralProvider(Provider):
     time; unknown models get their dimension detected on the first ``embed()``
     call.
     """
+
+    DEFAULT_EXTRA_CONCURRENT_REQUESTS = 4
 
     def __init__(
         self,
@@ -172,14 +177,29 @@ class MistralProvider(Provider):
         if not self.supports_embeddings:
             raise NotImplementedError(_NO_EMBEDDING_MODEL_MSG)
 
+        return await self._embed_batches(texts, limiter=None)
+
+    async def embed_batch_for_indexing(
+        self, texts: list[str]
+    ) -> tuple[list[list[float]], int]:
+        """Indexing path: the document's batches fan out over the shared slots."""
+        if not self.supports_embeddings:
+            raise NotImplementedError(_NO_EMBEDDING_MODEL_MSG)
+        return await self._embed_batches(texts, limiter=get_extra_limiter(self))
+
+    async def _embed_batches(
+        self, texts: list[str], limiter: anyio.CapacityLimiter | None
+    ) -> tuple[list[list[float]], int]:
         if not texts:
             return [], 0
 
+        batches = [texts[i : i + BATCH_SIZE] for i in range(0, len(texts), BATCH_SIZE)]
+        results = await fan_out(batches, self._embed_batch_request, limiter)
+
         all_embeddings: list[list[float]] = []
         total_tokens = 0
-        for i in range(0, len(texts), BATCH_SIZE):
-            batch = texts[i : i + BATCH_SIZE]
-            batch_embeddings, batch_tokens = await self._embed_batch_request(batch)
+        # In input order, whatever order the batches finished in.
+        for batch_embeddings, batch_tokens in results:
             all_embeddings.extend(batch_embeddings)
             total_tokens += batch_tokens
 

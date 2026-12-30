@@ -8,10 +8,12 @@ Supports:
 
 import logging
 
+import anyio
 from openai import APIConnectionError, APIError, APIStatusError, AsyncOpenAI, Omit, omit
 
 from ..retry import retry_on_transient
 from .base import Provider
+from .fanout import fan_out, get_extra_limiter
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +63,8 @@ class OpenAIProvider(Provider):
     - GitHub Models API (models.github.ai)
     - Any OpenAI-compatible API (via base_url)
     """
+
+    DEFAULT_EXTRA_CONCURRENT_REQUESTS = 4
 
     def __init__(
         self,
@@ -211,19 +215,34 @@ class OpenAIProvider(Provider):
                 "Embedding not supported - no embedding_model configured"
             )
 
+        return await self._embed_batches(texts, limiter=None)
+
+    async def embed_batch_for_indexing(
+        self, texts: list[str]
+    ) -> tuple[list[list[float]], int]:
+        """Indexing path: the document's batches fan out over the shared slots."""
+        if not self.supports_embeddings:
+            raise NotImplementedError(
+                "Embedding not supported - no embedding_model configured"
+            )
+        return await self._embed_batches(texts, limiter=get_extra_limiter(self))
+
+    async def _embed_batches(
+        self, texts: list[str], limiter: anyio.CapacityLimiter | None
+    ) -> tuple[list[list[float]], int]:
         if not texts:
             return [], 0
 
         # OpenAI supports batches up to 2048, but use smaller batches for safety
         batch_size = 100
+        batches = [texts[i : i + batch_size] for i in range(0, len(texts), batch_size)]
+        # Each batch request carries its own retry (_retry_transient).
+        results = await fan_out(batches, self._embed_batch_request, limiter)
+
         all_embeddings: list[list[float]] = []
         total_tokens = 0
-
-        for i in range(0, len(texts), batch_size):
-            batch = texts[i : i + batch_size]
-
-            # Use helper method with retry logic for each batch
-            batch_embeddings, batch_tokens = await self._embed_batch_request(batch)
+        # In input order, whatever order the batches finished in.
+        for batch_embeddings, batch_tokens in results:
             all_embeddings.extend(batch_embeddings)
             total_tokens += batch_tokens
 
