@@ -310,8 +310,8 @@ async def test_density_snapshot_reads_through_list_chunks() -> None:
     }
     pages = [
         ChunkPage([ChunkRecord(id=1, payload=payload)] * 2, next_cursor="a"),
-        ChunkPage([ChunkRecord(id=3, payload=payload)], next_cursor="b"),
-        ChunkPage([], next_cursor=None),
+        # The last page ends exactly at the cap: still not truncated.
+        ChunkPage([ChunkRecord(id=3, payload=payload)], next_cursor=None),
     ]
 
     class _Store:
@@ -325,7 +325,7 @@ async def test_density_snapshot_reads_through_list_chunks() -> None:
     assert truncated is False
     assert uncovered == {}
     assert totals == {"file": 3_000_000}
-    assert [c[0] for c in calls] == [None, "a", "b"]
+    assert [c[0] for c in calls] == [None, "a"]
     for _, limit, kw in calls:
         assert limit == 1000
         assert kw == {

@@ -24,7 +24,7 @@ import pytest
 from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.models import PayloadSchemaType
 
-from nextcloud_mcp_server.vector import qdrant_client as qdrant_module
+from nextcloud_mcp_server.vector.store.qdrant import client as qdrant_module
 from nextcloud_mcp_server.vector.store.qdrant.client import (
     _DOC_ID_BACKFILL_SENTINEL_ID,
     _PAYLOAD_INDEX_FIELDS,

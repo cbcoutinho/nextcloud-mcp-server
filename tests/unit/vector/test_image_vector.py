@@ -11,7 +11,7 @@ from qdrant_client import AsyncQdrantClient, models
 
 from nextcloud_mcp_server.config import Settings
 from nextcloud_mcp_server.providers.simple import SIMPLE_IMAGE_MODEL, SimpleProvider
-from nextcloud_mcp_server.vector import qdrant_client as qc
+from nextcloud_mcp_server.vector.store.qdrant import client as qc
 
 pytestmark = pytest.mark.unit
 
