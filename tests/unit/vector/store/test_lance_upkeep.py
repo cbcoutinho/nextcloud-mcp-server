@@ -1,0 +1,343 @@
+"""Lance upkeep during imports (ADR-047 §11): the run, its claim, its metrics."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import random
+from typing import Any
+
+import lance
+import pytest
+from lance.commit import CommitConflictError
+
+from nextcloud_mcp_server.config import Settings
+from nextcloud_mcp_server.migrations import upgrade_database
+from nextcloud_mcp_server.observability.metrics import (
+    vector_store_fragments,
+    vector_store_unindexed_rows,
+    vector_store_upkeep_runs_total,
+)
+from nextcloud_mcp_server.vector.store import ChunkRecord, SparseVector
+from nextcloud_mcp_server.vector.store.lance import maintenance as m
+from nextcloud_mcp_server.vector.store.lance.keyword import Bm25Params
+from nextcloud_mcp_server.vector.store.lance.store import LanceVectorStore, _schema
+
+pytestmark = pytest.mark.unit
+
+DIM = 4
+PARAMS = Bm25Params(k=1.2, b=0.75, avg_len=256.0)
+KEY = "k"
+
+
+class Clock:
+    def __init__(self, now: float = 1_800_000_000.0) -> None:
+        self.now = now
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture
+def clock():
+    return Clock()
+
+
+@pytest.fixture
+def db(tmp_path, clock):
+    url = f"sqlite+aiosqlite:///{tmp_path / 'server.db'}"
+    upgrade_database(url, "head")
+    return m.MaintenanceDB(url, clock)
+
+
+def _settings(path, **kwargs: Any) -> Settings:
+    return Settings(
+        vector_backend="lance",
+        lance_table_uri=str(path),
+        qdrant_collection="chunks",
+        **kwargs,
+    )
+
+
+def _vector(i: int) -> tuple[float, ...]:
+    rng = random.Random(i)
+    v = [rng.uniform(-1, 1) for _ in range(DIM)]
+    norm = math.sqrt(sum(x * x for x in v)) or 1.0
+    return tuple(x / norm for x in v)
+
+
+def _chunk(i: int) -> ChunkRecord:
+    return ChunkRecord(
+        id=i,
+        payload={"doc_id": str(i), "excerpt": f"text {i}", "file_path": f"/n{i}.md"},
+        dense=_vector(i),
+        sparse=SparseVector((i,), (1.0,)),
+    )
+
+
+def _indexed_table(path, batches: list[int]) -> LanceVectorStore:
+    """A table whose scalar and full-text indexes were created empty, as the
+    store creates them, then one commit per entry of ``batches`` (its rows)."""
+    store = LanceVectorStore(
+        str(path), "chunks", bm25_params=PARAMS, dense_dimension=DIM
+    )
+    schema = _schema(DIM, None)
+    lance.write_dataset(schema.empty_table(), store.uri, schema=schema, mode="create")
+    store._ensure_indexes(store._ds())
+    next_id = 0
+    for rows in batches:
+        chunks = [_chunk(next_id + j) for j in range(rows)]
+        next_id += rows
+        asyncio.run(store.upsert_chunks(chunks))
+    return store
+
+
+def _counter(result: str) -> float:
+    return vector_store_upkeep_runs_total.labels(
+        store=m.STORE_LABEL, result=result
+    )._value.get()
+
+
+def _no_sleep(_seconds: float) -> None:
+    return None
+
+
+# --- settings (AC-11) -------------------------------------------------------
+
+
+def test_upkeep_setting_defaults(tmp_path):
+    s = _settings(tmp_path)
+    assert s.lance_upkeep_small_fragments_value() == 32
+    assert s.lance_upkeep_unindexed_rows_value() == 10_000
+    assert s.lance_upkeep_min_interval_seconds() == 600
+
+
+def test_upkeep_interval_zero_turns_it_off(tmp_path):
+    s = _settings(tmp_path, lance_upkeep_min_interval="0")
+    assert s.lance_upkeep_min_interval_seconds() == 0
+    s._validate_lance_settings()
+
+
+@pytest.mark.parametrize(
+    ("field", "name", "value"),
+    [
+        ("lance_upkeep_small_fragments", "LANCE_UPKEEP_SMALL_FRAGMENTS", -1),
+        ("lance_upkeep_small_fragments", "LANCE_UPKEEP_SMALL_FRAGMENTS", "many"),
+        ("lance_upkeep_unindexed_rows", "LANCE_UPKEEP_UNINDEXED_ROWS", "-5"),
+        ("lance_upkeep_unindexed_rows", "LANCE_UPKEEP_UNINDEXED_ROWS", True),
+        ("lance_upkeep_min_interval", "LANCE_UPKEEP_MIN_INTERVAL", "-1"),
+        ("lance_upkeep_min_interval", "LANCE_UPKEEP_MIN_INTERVAL", "soon"),
+    ],
+)
+def test_invalid_upkeep_setting_stops_startup(tmp_path, field, name, value):
+    kwargs = {field: value}
+    # Settings checks the Lance settings when it is built (startup).
+    with pytest.raises(ValueError, match=name):
+        _settings(tmp_path, **kwargs)
+
+
+# --- table state ------------------------------------------------------------
+
+
+def test_table_state_counts_small_fragments_and_unindexed_rows(tmp_path):
+    store = _indexed_table(tmp_path / "t", [3] * 5)
+    state = m.table_state(store._ds())
+    assert state.fragments == 5
+    assert state.small_fragments == 5
+    assert state.live_rows == 15
+    # The indexes were created on the empty table: no row is indexed yet.
+    assert state.unindexed_rows == 15
+
+
+def test_table_state_without_indexes_has_no_unindexed_rows(tmp_path):
+    store = LanceVectorStore(
+        str(tmp_path / "t"), "chunks", bm25_params=PARAMS, dense_dimension=DIM
+    )
+    schema = _schema(DIM, None)
+    lance.write_dataset(schema.empty_table(), store.uri, schema=schema, mode="create")
+    asyncio.run(store.upsert_chunks([_chunk(1), _chunk(2)]))
+    assert m.table_state(store._ds()).unindexed_rows == 0
+
+
+# --- the run (AC-7, AC-8) ---------------------------------------------------
+
+
+def test_upkeep_indexes_every_row_of_empty_created_indexes(tmp_path, db):
+    store = _indexed_table(tmp_path / "t", [4] * 12)
+    assert m.upkeep(store, db, KEY, sleep=_no_sleep) is m.UpkeepResult.DONE
+    ds = store._ds()
+    live = ds.count_rows()
+    assert live == 48
+    text_indexes = [i for i in ds.describe_indices() if m._is_text_index(i)]
+    assert text_indexes
+    for index in text_indexes:
+        assert index.num_rows_indexed == live, index.name
+    assert m.table_state(ds).fragments < 12
+
+
+def test_upkeep_keeps_versions_and_records_no_success(tmp_path, db):
+    store = _indexed_table(tmp_path / "t", [2] * 6)
+    before = [int(v["version"]) for v in store._ds().versions()]
+    assert m.upkeep(store, db, KEY, sleep=_no_sleep) is m.UpkeepResult.DONE
+    after = [int(v["version"]) for v in store._ds().versions()]
+    assert set(before) <= set(after)
+    assert len(after) > len(before)
+    lance.dataset(store.uri, version=min(before)).count_rows()
+    assert db.last_success(KEY) is None
+    assert db.claim_owner(KEY) is None
+
+
+def test_upkeep_leaves_large_fragments_alone(tmp_path, db, monkeypatch):
+    monkeypatch.setattr(m, "SMALL_FRAGMENT_ROWS", 10)
+    store = _indexed_table(tmp_path / "t", [20, 2, 2, 2, 2])
+    large = m.table_state(store._ds()).large_fragment_ids
+    assert len(large) == 1
+    rows_before = dict(m.table_state(store._ds()).rows_by_fragment)
+    assert m.upkeep(store, db, KEY, sleep=_no_sleep) is m.UpkeepResult.DONE
+    rows_after = dict(m.table_state(store._ds()).rows_by_fragment)
+    assert rows_after[large[0]] == rows_before[large[0]] == 20
+    assert store._ds().count_rows() == 28
+
+
+def test_upkeep_reads_no_more_rows_than_its_bound(tmp_path, db):
+    store = _indexed_table(tmp_path / "t", [3] * 10)
+    before = m.table_state(store._ds())
+    result = m.upkeep(store, db, KEY, sleep=_no_sleep, max_source_rows=9)
+    assert result is m.UpkeepResult.DONE
+    after = m.table_state(store._ds())
+    assert 0 < after.rows_gone_since(before) <= 9
+    assert after.fragments > 1
+    assert store._ds().count_rows() == 30
+
+
+# --- claim (AC-5) -----------------------------------------------------------
+
+
+def test_upkeep_is_skipped_on_a_maintain_claim(tmp_path, db):
+    store = _indexed_table(tmp_path / "t", [2, 2])
+    assert db.take_claim(KEY, "maintainrun")
+    skipped = _counter("skipped")
+    assert m.upkeep(store, db, KEY, sleep=_no_sleep) is m.UpkeepResult.SKIPPED
+    assert _counter("skipped") == skipped + 1
+    assert db.claim_owner(KEY) == "maintainrun"
+
+
+def test_upkeep_claim_owner_is_marked(tmp_path, db, monkeypatch):
+    store = _indexed_table(tmp_path / "t", [2, 2])
+    owners: list[str | None] = []
+
+    def steps(*_a: Any, **_k: Any) -> None:
+        owners.append(db.claim_owner(KEY))
+
+    monkeypatch.setattr(m, "upkeep_steps", steps)
+    m.upkeep(store, db, KEY, sleep=_no_sleep)
+    assert owners and owners[0] is not None
+    assert owners[0].startswith(m.UPKEEP_OWNER_PREFIX)
+
+
+def _stub_maintain(monkeypatch, tmp_path) -> Settings:
+    settings = _settings(tmp_path / "t")
+    monkeypatch.setattr(m, "run_steps", lambda *a, **k: None)
+    return settings
+
+
+def test_maintain_waits_for_an_upkeep_claim_then_runs(tmp_path, db, monkeypatch):
+    settings = _stub_maintain(monkeypatch, tmp_path)
+    key = m.table_key(m.location_of(settings))
+    owner = m.UPKEEP_OWNER_PREFIX + "abc"
+    assert db.take_claim(key, owner)
+    waits: list[float] = []
+
+    def sleep(seconds: float) -> None:
+        waits.append(seconds)
+        if len(waits) == 2:
+            db.release_claim(key, owner)
+
+    outcome = m.maintain(settings, db, open_store=lambda s: object(), sleep=sleep)
+    assert outcome is m.Outcome.DONE
+    assert waits == [m.CLAIM_POLL_SECONDS] * 2
+    assert db.last_success(key) is not None
+
+
+def test_maintain_gives_up_after_one_claim_length(tmp_path, db, monkeypatch):
+    settings = _stub_maintain(monkeypatch, tmp_path)
+    key = m.table_key(m.location_of(settings))
+    assert db.take_claim(key, m.UPKEEP_OWNER_PREFIX + "abc")
+    waits: list[float] = []
+    outcome = m.maintain(
+        settings, db, open_store=lambda s: object(), sleep=waits.append
+    )
+    assert outcome is m.Outcome.SKIPPED
+    assert sum(waits) == pytest.approx(m.CLAIM_SECONDS)
+
+
+def test_maintain_skips_another_maintain_claim_at_once(tmp_path, db, monkeypatch):
+    settings = _stub_maintain(monkeypatch, tmp_path)
+    key = m.table_key(m.location_of(settings))
+    assert db.take_claim(key, "othermaintainrun")
+    waits: list[float] = []
+    outcome = m.maintain(
+        settings, db, open_store=lambda s: object(), sleep=waits.append
+    )
+    assert outcome is m.Outcome.SKIPPED
+    assert waits == []
+
+
+# --- results and metrics (AC-10) --------------------------------------------
+
+
+def test_upkeep_counts_done_and_sets_the_gauges(tmp_path, db):
+    store = _indexed_table(tmp_path / "t", [2] * 4)
+    done = _counter("done")
+    assert m.upkeep(store, db, KEY, sleep=_no_sleep) is m.UpkeepResult.DONE
+    assert _counter("done") == done + 1
+    state = m.table_state(store._ds())
+    labels = {"store": m.STORE_LABEL}
+    assert vector_store_fragments.labels(**labels)._value.get() == state.fragments
+    assert vector_store_unindexed_rows.labels(**labels)._value.get() == 0
+
+
+def test_upkeep_that_still_conflicts_counts_conflict(tmp_path, db, monkeypatch):
+    store = _indexed_table(tmp_path / "t", [2, 2])
+    calls: list[int] = []
+
+    def compact(*_a: Any, **_k: Any) -> None:
+        calls.append(1)
+        raise CommitConflictError("conflict")
+
+    monkeypatch.setattr(
+        lance.dataset(store.uri).optimize.__class__, "compact_files", compact
+    )
+    conflict = _counter("conflict")
+    assert m.upkeep(store, db, KEY, sleep=_no_sleep) is m.UpkeepResult.CONFLICT
+    assert len(calls) == m.STEP_ATTEMPTS
+    assert _counter("conflict") == conflict + 1
+    assert db.claim_owner(KEY) is None
+
+
+def test_upkeep_error_counts_failed_and_releases(tmp_path, db, monkeypatch):
+    store = _indexed_table(tmp_path / "t", [2, 2])
+
+    def boom(*_a: Any, **_k: Any) -> None:
+        raise RuntimeError("disk gone")
+
+    monkeypatch.setattr(m, "upkeep_steps", boom)
+    failed = _counter("failed")
+    assert m.upkeep(store, db, KEY, sleep=_no_sleep) is m.UpkeepResult.FAILED
+    assert _counter("failed") == failed + 1
+    assert db.claim_owner(KEY) is None
+
+
+def test_daily_run_sets_the_gauges(tmp_path, db):
+    store = _indexed_table(tmp_path / "t", [2] * 3)
+    vector_store_fragments.labels(store=m.STORE_LABEL).set(-1)
+    vector_store_unindexed_rows.labels(store=m.STORE_LABEL).set(-1)
+    from datetime import timedelta
+
+    m.run_steps(store, timedelta(days=1), sleep=_no_sleep)
+    state = m.table_state(store._ds())
+    labels = {"store": m.STORE_LABEL}
+    assert vector_store_fragments.labels(**labels)._value.get() == state.fragments
+    assert vector_store_unindexed_rows.labels(**labels)._value.get() == (
+        state.unindexed_rows
+    )

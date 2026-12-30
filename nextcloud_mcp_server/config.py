@@ -296,6 +296,9 @@ _DEFAULTS: dict[str, Any] = {
     "lance_version_retention": "1d",
     "lance_maintenance_interval": "1d",
     "lance_index_build_max_rows": 1_000_000,
+    "lance_upkeep_small_fragments": 32,
+    "lance_upkeep_unindexed_rows": 10_000,
+    "lance_upkeep_min_interval": "10m",
     # Qdrant
     "qdrant_url": None,
     "qdrant_location": None,
@@ -1272,6 +1275,15 @@ def get_document_processor_config() -> dict[str, Any]:
     return config
 
 
+def _upkeep_count(name: str, value: object) -> int:
+    """``value`` as an integer of at least 0, or ``ValueError`` naming it."""
+    if isinstance(value, str) and value.strip().isdigit():
+        value = int(value.strip())
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be 0 or a positive integer; got {value!r}")
+    return value
+
+
 def _positive_number(name: str, value: object, *, integer: bool = False) -> float:
     """Return ``value`` as a positive number, or raise ``ValueError`` naming it."""
     kind = "a positive integer" if integer else "a positive number"
@@ -1578,6 +1590,9 @@ class Settings:
         self.lance_version_retention_seconds()
         self.lance_maintenance_interval_seconds()
         self.lance_index_build_max_rows_value()
+        self.lance_upkeep_small_fragments_value()
+        self.lance_upkeep_unindexed_rows_value()
+        self.lance_upkeep_min_interval_seconds()
         dsn = self.lance_version_store_url()
         if self.lance_commit == "postgres" and dsn is None:
             raise lance_options.no_version_store_error()
@@ -1649,6 +1664,24 @@ class Settings:
                 f"got {value!r}"
             )
         return value
+
+    def lance_upkeep_small_fragments_value(self) -> int:
+        """LANCE_UPKEEP_SMALL_FRAGMENTS; ValueError when invalid."""
+        return _upkeep_count(
+            "LANCE_UPKEEP_SMALL_FRAGMENTS", self.lance_upkeep_small_fragments
+        )
+
+    def lance_upkeep_unindexed_rows_value(self) -> int:
+        """LANCE_UPKEEP_UNINDEXED_ROWS; ValueError when invalid."""
+        return _upkeep_count(
+            "LANCE_UPKEEP_UNINDEXED_ROWS", self.lance_upkeep_unindexed_rows
+        )
+
+    def lance_upkeep_min_interval_seconds(self) -> int:
+        """LANCE_UPKEEP_MIN_INTERVAL in seconds (0 = off); ValueError when invalid."""
+        return lance_options.parse_duration(
+            "LANCE_UPKEEP_MIN_INTERVAL", self.lance_upkeep_min_interval
+        )
 
     def lance_version_store_url(self) -> str | None:
         """The libpq DSN of the Lance commit store, or None (no Postgres)."""
@@ -1747,6 +1780,12 @@ class Settings:
     # The ``vector-store maintain`` command builds no index on a table with
     # more rows than this (0 = it never builds); ``build-index`` has no limit.
     lance_index_build_max_rows: int | str = 1_000_000
+    # Upkeep during imports (ADR-047 §11): a bounded compaction and index
+    # update once the table has this many small fragments or unindexed rows,
+    # at most once per interval (0 = off).
+    lance_upkeep_small_fragments: int | str = 32
+    lance_upkeep_unindexed_rows: int | str = 10_000
+    lance_upkeep_min_interval: str | int = "10m"
 
     # Qdrant settings (mutually exclusive modes)
     qdrant_url: str | None = None  # Network mode: http://qdrant:6333

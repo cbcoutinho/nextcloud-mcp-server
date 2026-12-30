@@ -39,6 +39,7 @@ import time
 import uuid
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager, nullcontext
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
@@ -139,6 +140,18 @@ class MaintenanceDB:
                 sa.text(f"DELETE FROM {CLAIMS} WHERE table_key = :k AND owner = :o"),
                 {"k": key, "o": owner},
             )
+
+    def claim_owner(self, key: str) -> str | None:
+        """The owner of the table's unexpired claim, or None."""
+        with self.engine.begin() as conn:
+            row = conn.execute(
+                sa.text(
+                    f"SELECT owner FROM {CLAIMS} WHERE table_key = :k "
+                    "AND expires_at > :now"
+                ),
+                {"k": key, "now": self._ms()},
+            ).first()
+        return None if row is None else str(row[0])
 
     def last_success(self, key: str) -> float | None:
         with self.engine.begin() as conn:
@@ -287,6 +300,10 @@ def run_steps(
         int(getattr(stats, "old_versions", 0) or 0),
         int(getattr(stats, "bytes_removed", 0) or 0),
     )
+    try:
+        export_table_state(table_state(store._ds()))
+    except Exception:  # noqa: BLE001 -- a gauge never fails the run
+        logger.warning("Lance maintenance: table state unreadable", exc_info=True)
 
 
 class BuildPhaseError(RuntimeError):
@@ -474,6 +491,238 @@ class _Renewer:
         self._thread.join()
 
 
+def _take_claim_after_upkeep(
+    db: MaintenanceDB, key: str, owner: str, sleep: Callable[[float], None]
+) -> bool:
+    """Take the claim; wait (up to one claim length) while an upkeep holds it.
+
+    A claim held by another ``maintain()`` run still skips at once.
+    """
+    waited = 0.0
+    while True:
+        if db.take_claim(key, owner):
+            return True
+        try:
+            holder = db.claim_owner(key)
+        except Exception:  # noqa: BLE001 -- treated as another run's claim
+            logger.warning("Lance maintenance: claim owner unreadable", exc_info=True)
+            return False
+        if holder is None:
+            continue  # released or expired meanwhile: try again at once
+        if not holder.startswith(UPKEEP_OWNER_PREFIX) or waited >= CLAIM_SECONDS:
+            return False
+        if waited == 0:
+            logger.info("Lance maintenance: an upkeep holds the claim; waiting")
+        sleep(CLAIM_POLL_SECONDS)
+        waited += CLAIM_POLL_SECONDS
+
+
+# --- upkeep during imports (ADR-047 §11) ------------------------------------
+
+SMALL_FRAGMENT_ROWS = 50_000
+UPKEEP_MAX_SOURCE_ROWS = 200_000
+UPKEEP_INDEX_ROWS_PER_TASK = 200_000
+UPKEEP_OWNER_PREFIX = "upkeep:"
+CLAIM_POLL_SECONDS = 5.0
+
+
+class UpkeepResult(enum.Enum):
+    DONE = "done"
+    SKIPPED = "skipped"
+    BUSY = "busy"
+    CONFLICT = "conflict"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class TableState:
+    """What the trigger reads: one manifest, no data or index files."""
+
+    fragments: int
+    small_fragments: int
+    live_rows: int
+    unindexed_rows: int
+    large_fragment_ids: tuple[int, ...]
+    rows_by_fragment: tuple[tuple[int, int], ...] = ()
+
+    def rows_gone_since(self, before: TableState) -> int:
+        """Live rows of ``before``'s fragments that are no longer listed."""
+        now = {fid for fid, _rows in self.rows_by_fragment}
+        return sum(rows for fid, rows in before.rows_by_fragment if fid not in now)
+
+
+def _live_rows(fragment: Any) -> int:
+    md = fragment.metadata
+    deletion = getattr(md, "deletion_file", None)
+    deleted = int(getattr(deletion, "num_deleted_rows", 0) or 0) if deletion else 0
+    return int(md.physical_rows or 0) - deleted
+
+
+def _is_text_index(index: Any) -> bool:
+    """A scalar or full-text index (not a vector index)."""
+    return "vector" not in str(getattr(index, "type_url", "")).lower()
+
+
+def table_state(ds: Any, small_rows: int | None = None) -> TableState:
+    """Fragment and index counts from the manifest of the opened ``ds``.
+
+    Unindexed rows: live rows minus the lowest ``num_rows_indexed`` over the
+    scalar and full-text indexes (0 when the table has none).
+    """
+    if small_rows is None:
+        small_rows = SMALL_FRAGMENT_ROWS
+    small = 0
+    large: list[int] = []
+    live = 0
+    by_id: list[tuple[int, int]] = []
+    fragments = ds.get_fragments()
+    for fragment in fragments:
+        rows = _live_rows(fragment)
+        fid = int(fragment.metadata.id)
+        by_id.append((fid, rows))
+        live += rows
+        if rows < small_rows:
+            small += 1
+        else:
+            large.append(fid)
+    indexed = [
+        int(i.num_rows_indexed or 0) for i in ds.describe_indices() if _is_text_index(i)
+    ]
+    unindexed = max(0, live - min(indexed)) if indexed else 0
+    return TableState(
+        len(fragments), small, live, unindexed, tuple(large), tuple(by_id)
+    )
+
+
+def export_table_state(state: TableState) -> None:
+    """Set the fragment and unindexed-row gauges."""
+    from nextcloud_mcp_server.observability.metrics import (  # noqa: PLC0415
+        vector_store_fragments,
+        vector_store_unindexed_rows,
+    )
+
+    vector_store_fragments.labels(store=STORE_LABEL).set(state.fragments)
+    vector_store_unindexed_rows.labels(store=STORE_LABEL).set(state.unindexed_rows)
+
+
+def count_upkeep(result: UpkeepResult) -> None:
+    from nextcloud_mcp_server.observability.metrics import (  # noqa: PLC0415
+        vector_store_upkeep_runs_total,
+    )
+
+    vector_store_upkeep_runs_total.labels(store=STORE_LABEL, result=result.value).inc()
+
+
+def upkeep_steps(
+    store: Any,
+    *,
+    sleep: Callable[[float], None] = time.sleep,
+    max_source_rows: int = UPKEEP_MAX_SOURCE_ROWS,
+    small_rows: int | None = None,
+) -> None:
+    """A bounded compaction of the small fragments, then an index update.
+
+    Fragments of ``small_rows`` live rows or more are excluded; at most
+    ``max_source_rows`` rows are read (a hard budget); Lance's default
+    deletion threshold. No version is removed, no index is built.
+    """
+
+    def compact() -> Any:
+        ds = store._ds()
+        large = list(table_state(ds, small_rows).large_fragment_ids)
+        # The target is the bound too: with a hard budget, Lance drops a
+        # whole task whose rows exceed it, so a task may hold no more.
+        return ds.optimize.compact_files(
+            target_rows_per_fragment=max_source_rows,
+            max_source_rows=max_source_rows,
+            source_budget_mode="hard",
+            excluded_fragment_ids=large or None,
+        )
+
+    _repeat_on_conflict("upkeep compaction", compact, sleep)
+    if store._ds().describe_indices():
+        _repeat_on_conflict(
+            "upkeep index update",
+            lambda: store._ds().optimize.optimize_indices(
+                max_rows_per_task=UPKEEP_INDEX_ROWS_PER_TASK
+            ),
+            sleep,
+        )
+
+
+def upkeep(
+    store: Any,
+    db: MaintenanceDB,
+    key: str,
+    *,
+    sleep: Callable[[float], None] = time.sleep,
+    renew_every: float = RENEW_SECONDS,
+    gate_seconds: float = 0.0,
+    timer: Callable[[], float] = time.monotonic,
+    max_source_rows: int = UPKEEP_MAX_SOURCE_ROWS,
+    owner: str | None = None,
+) -> UpkeepResult:
+    """One upkeep under the table's claim (owner ``upkeep:…``); never raises.
+
+    A held claim gives ``SKIPPED``; a step that still conflicts after its
+    repeats gives ``CONFLICT``; any other error ``FAILED``. Records no
+    maintenance success.
+    """
+    owner = owner or UPKEEP_OWNER_PREFIX + uuid.uuid4().hex
+    started = timer()
+    try:
+        taken = db.take_claim(key, owner)
+    except Exception:  # noqa: BLE001 -- counted as failed
+        logger.warning("Lance upkeep: claim not taken", exc_info=True)
+        count_upkeep(UpkeepResult.FAILED)
+        return UpkeepResult.FAILED
+    if not taken:
+        logger.info("Lance upkeep skipped: another run holds the table's claim")
+        count_upkeep(UpkeepResult.SKIPPED)
+        return UpkeepResult.SKIPPED
+    before: TableState | None = None
+    after: TableState | None = None
+    compacted = 0
+    try:
+        with _Renewer(db, key, owner, renew_every):
+            before = table_state(store._ds())
+            upkeep_steps(store, sleep=sleep, max_source_rows=max_source_rows)
+            after = table_state(store._ds())
+            compacted = after.rows_gone_since(before)
+            export_table_state(after)
+        result = UpkeepResult.DONE
+    except Exception as exc:  # noqa: BLE001 -- the next request tries again
+        if is_commit_conflict(exc):
+            logger.warning(
+                "Lance upkeep: a step still conflicted after %d attempts; "
+                "the next request tries again",
+                STEP_ATTEMPTS,
+            )
+            result = UpkeepResult.CONFLICT
+        else:
+            logger.error("Lance upkeep failed", exc_info=True)
+            result = UpkeepResult.FAILED
+    finally:
+        try:
+            db.release_claim(key, owner)
+        except Exception:  # noqa: BLE001 -- the claim lapses on its own
+            logger.warning("Lance upkeep: claim release failed", exc_info=True)
+    count_upkeep(result)
+    logger.info(
+        "Lance upkeep %s: fragments=%s->%s rows_compacted=%d "
+        "unindexed_rows=%s->%s gate_wait_seconds=%.1f seconds=%.1f",
+        result.value,
+        before.fragments if before else "?",
+        after.fragments if after else "?",
+        compacted,
+        before.unindexed_rows if before else "?",
+        after.unindexed_rows if after else "?",
+        gate_seconds,
+        timer() - started,
+    )
+    return result
+
+
 def is_due(last: float | None, interval: float, now: float) -> bool:
     return last is None or now - last >= interval
 
@@ -502,7 +751,7 @@ def maintain(
     max_rows = settings.lance_index_build_max_rows_value() if build_indexes else 0
     key = table_key(location_of(settings))
     owner = uuid.uuid4().hex
-    if not db.take_claim(key, owner):
+    if not _take_claim_after_upkeep(db, key, owner, sleep):
         logger.info("Lance maintenance skipped: another run holds the table's claim")
         return Outcome.SKIPPED
     try:
