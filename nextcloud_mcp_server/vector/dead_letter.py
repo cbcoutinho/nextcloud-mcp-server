@@ -541,7 +541,9 @@ async def clear_failed_documents(
     Markers are deleted with a filter that re-checks ``dead_letter=True``;
     failed placeholders by id (``status`` has no index, so it cannot be
     re-checked at delete time; the worst case of a race is one more indexing
-    attempt). Repeating a call is harmless: a second run finds nothing.
+    attempt). ``delete_where`` reports no count, so ``cleared`` counts every
+    matched marker: a marker rewritten to soft in that race survives but is
+    still counted. Repeating a call is harmless: a second run finds nothing.
 
     NOT fail-open: a store error raises :class:`RedriveError` with the counts
     so far, so a partial run is never reported as complete.
