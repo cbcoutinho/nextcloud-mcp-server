@@ -24,6 +24,7 @@ from nextcloud_mcp_server.vector.collection_metadata import (
 from nextcloud_mcp_server.vector.store.qdrant.client import (
     DOC_ID_BACKFILL_SENTINEL_ID,
     _ensure_payload_indexes,
+    get_collection_or_none,
 )
 from nextcloud_mcp_server.vector.store.types import (
     And,
@@ -230,11 +231,17 @@ class QdrantVectorStore:
         Runs at every start, so an index dropped or added since the collection
         was created is repaired. Fields already indexed are skipped; a failed
         index is logged and the rest go on.
+
+        The existence probe is ``get_collection`` (not ``collection_exists``,
+        which a collection-scoped Qdrant Cloud key is refused), and its
+        ``payload_schema`` is reused so a start makes no extra request.
         """
-        if await self.client.collection_exists(self.collection):
+        info = await get_collection_or_none(self.client, self.collection)
+        if info is not None:
             await _ensure_payload_indexes(
                 self.client,
                 self.collection,
+                existing_schema=info.payload_schema or {},
                 exact_match_index=self.exact_match_index,
             )
             return

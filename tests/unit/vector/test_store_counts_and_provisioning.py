@@ -16,6 +16,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from qdrant_client import AsyncQdrantClient, models
+from qdrant_client.http.exceptions import UnexpectedResponse
 
 from nextcloud_mcp_server.vector import metrics_publisher as mp
 from nextcloud_mcp_server.vector import payload_keys
@@ -351,15 +352,23 @@ async def test_qdrant_count_forwards_exact() -> None:
 # --- ensure_ready repairs payload indexes -----------------------------------
 
 
-async def test_ensure_ready_recreates_a_missing_index() -> None:
-    present = {
+def _forbidden() -> UnexpectedResponse:
+    return UnexpectedResponse(403, "Forbidden", b"forbidden", None)
+
+
+def _schema_without_doc_id() -> dict:
+    return {
         field: SimpleNamespace(data_type=schema, params=None)
         for field, schema in qclient._PAYLOAD_INDEX_FIELDS.items()
         if field != "doc_id"
     }
+
+
+async def test_ensure_ready_recreates_a_missing_index() -> None:
     client = AsyncMock()
-    client.collection_exists.return_value = True
-    client.get_collection.return_value = SimpleNamespace(payload_schema=present)
+    client.get_collection.return_value = SimpleNamespace(
+        payload_schema=_schema_without_doc_id()
+    )
     store = QdrantVectorStore(client, "c", exact_match_index=False)
 
     await store.ensure_ready()
@@ -370,6 +379,54 @@ async def test_ensure_ready_recreates_a_missing_index() -> None:
     ]
     assert created == ["doc_id"]
     client.create_collection.assert_not_awaited()
+    # The existence probe's payload_schema is reused: one request, no more.
+    client.get_collection.assert_awaited_once_with("c")
+
+
+async def test_ensure_ready_works_when_collection_exists_is_forbidden() -> None:
+    """A collection-scoped Qdrant Cloud key gets 403 on ``collection_exists``
+    but may call ``get_collection``: ``ensure_ready`` must not need the
+    former."""
+    client = AsyncMock()
+    client.collection_exists.side_effect = _forbidden()
+    client.get_collection.return_value = SimpleNamespace(
+        payload_schema=_schema_without_doc_id()
+    )
+    store = QdrantVectorStore(client, "c", exact_match_index=False)
+
+    await store.ensure_ready()
+
+    created = [
+        call.kwargs["field_name"]
+        for call in client.create_payload_index.await_args_list
+    ]
+    assert created == ["doc_id"]
+    client.create_collection.assert_not_awaited()
+
+
+async def test_ensure_ready_raises_a_forbidden_get_collection() -> None:
+    client = AsyncMock()
+    client.get_collection.side_effect = _forbidden()
+    store = QdrantVectorStore(client, "c", dense_dimension=DIM)
+
+    with pytest.raises(UnexpectedResponse) as excinfo:
+        await store.ensure_ready()
+
+    assert excinfo.value.status_code == 403
+    client.create_collection.assert_not_awaited()
+    client.create_payload_index.assert_not_awaited()
+
+
+async def test_ensure_ready_creates_a_collection_on_404() -> None:
+    client = AsyncMock()
+    client.get_collection.side_effect = UnexpectedResponse(
+        404, "Not Found", b"not found", None
+    )
+    store = QdrantVectorStore(client, "c", dense_dimension=DIM)
+
+    await store.ensure_ready()
+
+    client.create_collection.assert_awaited_once()
 
 
 # --- doc_id backfill: one batched write per page ----------------------------

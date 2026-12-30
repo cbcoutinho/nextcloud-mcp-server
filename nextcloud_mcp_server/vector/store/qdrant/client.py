@@ -515,6 +515,35 @@ async def _create_one_payload_index(
         return False
 
 
+async def get_collection_or_none(
+    client: AsyncQdrantClient, collection_name: str
+) -> models.CollectionInfo | None:
+    """Return ``get_collection(collection_name)``, or ``None`` when it is missing.
+
+    ``get_collection`` (``GET /collections/{name}``) is the existence probe
+    because a Qdrant Cloud key or JWT scoped to one collection is refused
+    (403) on the cluster-level ``GET /collections`` and
+    ``GET /collections/{name}/exists`` (``collection_exists()``) endpoints.
+
+    "Missing" is a 404 ``UnexpectedResponse`` (network mode) or the local /
+    in-memory client's ``ValueError("Collection ... not found")`` (see
+    ``qdrant_client/local/async_qdrant_local.py``). Every other error,
+    a 403 included, is raised.
+    """
+    try:
+        return await client.get_collection(collection_name)
+    except UnexpectedResponse as exc:
+        if exc.status_code != 404:
+            raise
+        logger.debug("Collection '%s' not found (404).", collection_name)
+    except ValueError as exc:
+        # Match on the message so genuine programming bugs still propagate.
+        if "not found" not in str(exc):
+            raise
+        logger.debug("Collection '%s' not found (local mode).", collection_name)
+    return None
+
+
 async def _ensure_payload_indexes(
     client: AsyncQdrantClient,
     collection_name: str,
@@ -970,42 +999,11 @@ async def get_qdrant_client() -> AsyncQdrantClient:
 
             expected_dimension = provider.get_dimension()
 
-            # Existence check folded into the get_collection() call.
-            #
-            # In managed multi-tenant Qdrant Cloud setups, per-tenant JWTs are
-            # scoped to a single collection (`access: [{"collection": "...",
-            # "access": "rw"}]`) and Qdrant denies the cluster-level meta
-            # endpoints `GET /collections` (used by `get_collections()`) and
-            # `GET /collections/{name}/exists` (used by `collection_exists()`)
-            # with 403 Forbidden — by design, since listing or probing
-            # collections cluster-wide is a tenant-isolation boundary.
-            # `GET /collections/{name}` (the underlying call for
-            # `get_collection()`) is the only existence-probe permitted on a
-            # collection-scoped JWT — it returns 200 with the collection
-            # detail on hit and 404 on miss.
+            # Existence check folded into the get_collection() call; see
+            # ``get_collection_or_none`` for why ``collection_exists()`` is
+            # not used.
             logger.debug("Fetching collection '%s' details...", collection_name)
-            collection_info = None
-            try:
-                collection_info = await provisional.get_collection(collection_name)
-            except UnexpectedResponse as exc:
-                if exc.status_code != 404:
-                    raise
-                logger.debug("Collection '%s' not found (404).", collection_name)
-            except ValueError as exc:
-                # Local/in-memory qdrant_client raises ValueError(f"Collection
-                # {name} not found") instead of UnexpectedResponse — see
-                # qdrant_client/local/async_qdrant_local.py. Match on the
-                # message rather than catching every ValueError so genuine
-                # programming bugs (bad collection_name validation, etc.)
-                # still propagate. PR #779 introduced this regression by
-                # switching the existence probe from `collection_exists()`
-                # (which returned a bool in both modes) to `get_collection`
-                # without accounting for the local-mode signalling
-                # convention; the failing single-user / login-flow /
-                # multi-user-basic CI jobs all exercise this path.
-                if "not found" not in str(exc):
-                    raise
-                logger.debug("Collection '%s' not found (local mode).", collection_name)
+            collection_info = await get_collection_or_none(provisional, collection_name)
 
             if collection_info is not None:
                 # Collection exists - validate dimensions
@@ -1043,16 +1041,10 @@ async def get_qdrant_client() -> AsyncQdrantClient:
                 )
 
                 # Existing collections may pre-date the doc_id normalization /
-                # payload-index work. Backfill before creating the index so the
-                # index covers every point. Pass the already-fetched
-                # collection_info.payload_schema through to avoid a redundant
-                # get_collection round-trip on every restart — safe because
-                # _backfill_doc_id_to_string only rewrites payload *values*,
-                # never schema or indexes, so the snapshot remains accurate
-                # across the backfill call.
-                # The payload indexes are repaired afterwards by
-                # ``QdrantVectorStore.ensure_ready`` (called at every start), so
-                # they are built over the string values written here.
+                # payload-index work. Backfill here, before
+                # ``QdrantVectorStore.ensure_ready`` repairs the payload indexes
+                # (called at every start), so the indexes are built over the
+                # string values written here.
                 await _backfill_doc_id_to_string(
                     provisional, collection_name, expected_dimension
                 )
@@ -1108,8 +1100,10 @@ async def get_qdrant_client() -> AsyncQdrantClient:
 
             # Publish only after the migration awaits completed. From this
             # point on, fast-path callers may short-circuit the lock and
-            # use the client; every payload index they could filter on now
-            # exists.
+            # use the client. The payload indexes are not created here:
+            # ``QdrantVectorStore.ensure_ready`` creates the missing ones
+            # afterwards, at every start, so a caller outside the app startup
+            # must call it before relying on them.
             _qdrant_client = provisional
 
     # Lock released. ``_qdrant_client`` is guaranteed non-None here:
