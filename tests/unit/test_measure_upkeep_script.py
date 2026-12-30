@@ -1,0 +1,28 @@
+"""The upkeep measurement script (ADR-047 §11) still runs, at a tiny size."""
+
+from __future__ import annotations
+
+import importlib.util
+from pathlib import Path
+
+import pytest
+
+pytestmark = pytest.mark.unit
+
+SCRIPT = Path(__file__).resolve().parents[2] / "scripts" / "measure_upkeep_memory.py"
+
+
+def test_measurement_script_runs_at_a_tiny_row_count(tmp_path):
+    spec = importlib.util.spec_from_file_location("measure_upkeep_memory", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    report = module.main(
+        ["--rows", "60", "--fragment-rows", "10", "--dir", str(tmp_path)]
+    )
+    assert report["rows"] == 60
+    assert report["fragments_before"] == 6
+    assert report["fragments_after"] < 6
+    assert report["unindexed_after"] == 0
+    assert report["peak_rss_mb"] > 0
+    assert report["seconds"] > 0

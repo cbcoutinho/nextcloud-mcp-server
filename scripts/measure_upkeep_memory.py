@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Peak memory and run time of one Lance upkeep (ADR-047 §11).
+
+Builds a synthetic local table with the store's own schema and its scalar
+and full-text indexes, all created empty as the store creates them. It then
+appends ``--rows`` rows in fragments of ``--fragment-rows`` rows and runs one
+upkeep (``maintenance.upkeep_steps``) in a child process with
+``LANCE_DEFAULT_IO_BUFFER_SIZE`` at 256 MiB. It prints one JSON line with the
+child's peak RSS, its run time, the row count and the Lance version.
+
+Not collected by pytest and not run in CI (a unit test runs it at a tiny row
+count). Usage::
+
+    uv run python scripts/measure_upkeep_memory.py --rows 200000
+"""
+
+# Lance and the server package load lazily: importing the script stays cheap.
+# ruff: noqa: PLC0415
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import random
+import resource
+import subprocess
+import sys
+import tempfile
+import time
+
+DIM = 384
+WORDS = (
+    "alpha beta gamma delta invoice report contract meeting budget project "
+    "summary review draft plan quarter figure table chapter appendix note"
+).split()
+BUFFER_BYTES = 256 * 1024 * 1024
+
+
+def _store(path: str):
+    from nextcloud_mcp_server.vector.store.lance.keyword import Bm25Params
+    from nextcloud_mcp_server.vector.store.lance.store import LanceVectorStore
+
+    return LanceVectorStore(
+        path,
+        "chunks",
+        bm25_params=Bm25Params(k=1.2, b=0.75, avg_len=256.0),
+        dense_dimension=DIM,
+    )
+
+
+def build(path: str, rows: int, fragment_rows: int, seed: int = 1) -> None:
+    import lance
+    import pyarrow as pa
+
+    from nextcloud_mcp_server.vector.store import ChunkRecord, SparseVector
+    from nextcloud_mcp_server.vector.store.lance.store import (
+        _schema,
+        _without_meta,
+    )
+
+    store = _store(path)
+    schema = _schema(DIM, None)
+    lance.write_dataset(schema.empty_table(), store.uri, schema=schema, mode="create")
+    store._ensure_indexes(store._ds())
+    rng = random.Random(seed)
+    ds = store._ds()
+    columns = store._columns(ds)
+    arrow_schema = _without_meta(ds.schema)
+    for start in range(0, rows, fragment_rows):
+        batch = []
+        for i in range(start, min(rows, start + fragment_rows)):
+            text = " ".join(rng.choice(WORDS) for _ in range(60))
+            chunk = ChunkRecord(
+                id=i,
+                payload={
+                    "doc_id": str(i // 10),
+                    "excerpt": text,
+                    "file_path": f"/docs/{i // 10}.pdf",
+                },
+                dense=tuple(rng.uniform(-1, 1) for _ in range(DIM)),
+                sparse=SparseVector((i % 1000,), (1.0,)),
+            )
+            batch.append(store._row(chunk, columns))
+        table = pa.Table.from_pylist(batch, schema=arrow_schema)
+        lance.write_dataset(table, store.uri, mode="append")
+
+
+def child(path: str) -> None:
+    """Runs in the measured process: one upkeep's steps, no claim."""
+    from nextcloud_mcp_server.vector.store.lance import maintenance as m
+
+    store = _store(path)
+    before = m.table_state(store._ds())
+    m.upkeep_steps(store)
+    after = m.table_state(store._ds())
+    print(
+        json.dumps(
+            {
+                "fragments_before": before.fragments,
+                "fragments_after": after.fragments,
+                "rows_compacted": after.rows_gone_since(before),
+                "unindexed_before": before.unindexed_rows,
+                "unindexed_after": after.unindexed_rows,
+            }
+        )
+    )
+
+
+def measure(path: str) -> dict:
+    env = {**os.environ, "LANCE_DEFAULT_IO_BUFFER_SIZE": str(BUFFER_BYTES)}
+    started = time.monotonic()
+    out = subprocess.run(
+        [sys.executable, os.path.abspath(__file__), "--child", path],
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    seconds = time.monotonic() - started
+    peak_kib = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+    result = json.loads(out.stdout.strip().splitlines()[-1])
+    return {**result, "peak_rss_mb": round(peak_kib / 1024, 1), "seconds": seconds}
+
+
+def main(argv: list[str] | None = None) -> dict | None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--rows", type=int, default=200_000)
+    parser.add_argument("--fragment-rows", type=int, default=1_000)
+    parser.add_argument("--dir", default=None, help="where to build the table")
+    parser.add_argument("--child", default=None, help=argparse.SUPPRESS)
+    args = parser.parse_args(argv)
+    if args.child:
+        child(args.child)
+        return None
+    import lance
+
+    folder = args.dir or tempfile.mkdtemp(prefix="upkeep-measure-")
+    path = os.path.join(folder, "table")
+    build(path, args.rows, args.fragment_rows)
+    report = {
+        "rows": args.rows,
+        "fragment_rows": args.fragment_rows,
+        "lance": lance.__version__,
+        **measure(path),
+    }
+    print(json.dumps(report))
+    return report
+
+
+if __name__ == "__main__":
+    main()
