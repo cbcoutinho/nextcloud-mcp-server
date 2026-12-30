@@ -595,11 +595,11 @@ setting. The store protocol behind it is described in
 #### Lance — `VECTOR_BACKEND=lance`
 
 Lance keeps the index in a folder on the server's local disk or on
-S3-compatible object storage **with conditional writes** (AWS S3, MinIO). It
+S3-compatible object storage. Storage with conditional writes commits
+directly; storage that ignores or does not support them commits through the
+Postgres commit store (`LANCE_COMMIT=postgres`, below). It
 needs the `lance` extra (`pip install "nextcloud-mcp-server[lance]"`);
-without it, startup fails with a message naming the extra. **Storage without
-conditional writes is not available yet**: startup stops when the probe
-(below) shows that the storage ignores or does not support them. Lance stores
+without it, startup fails with a message naming the extra. Lance stores
 image vectors but does not search them, and does not offer DBSF fusion (such a
 search answers 422 `unsupported_by_store`).
 
@@ -618,7 +618,61 @@ search answers 422 `unsupported_by_store`).
 | `LANCE_INDEX_CACHE_SIZE_BYTES` | `536870912` (512 MiB) | Index cache of the store's shared Lance session. Lance's own default is 6 GiB. After the preload the store logs the cap and the cache's size at INFO, and a WARNING naming this setting when the size reaches 90% of the cap. |
 | `LANCE_METADATA_CACHE_SIZE_BYTES` | `67108864` (64 MiB) | Metadata cache of the shared session. Lance's own default is 1 GiB. |
 | `LANCE_PRELOAD_TIMEOUT_SECONDS` | `120` | At start the API server's store loads its indexes into its session cache, in the background, in a fixed order: `keyword` (used by every hybrid search), the vector index (when one exists), `excerpt` and `file_path`. Each index is loaded on its own: a failure is logged and the next index is still loaded, and one log line names the loaded and missing indexes. `checks.lance_preload` ends `done` (every index loaded), `partial` (some failed), `failed` (none loaded) or `timed_out`, and each of them is ready. Meanwhile the server already answers requests (with a cold cache), and `/health/ready` answers 503 (`checks.lance_preload: pending`) until the load is done. When the load fails or reaches this limit, the store logs it and becomes ready with a cold cache. The ingest `worker` opens the store at start (its checks still stop it) but does not preload: it only writes. |
-| `LANCE_COMMIT` | `auto` | `auto` or `conditional`; see *Commit method and probe*. `postgres` stops startup: storage without conditional writes is not available yet. |
+| `LANCE_COMMIT` | `auto` | `auto`, `conditional` or `postgres`; see *Commit method and probe* and *Postgres commit store*. |
+| `LANCE_VERSION_STORE_DSN` | `DATABASE_URL` when it is a PostgreSQL URL | The PostgreSQL database of the commit store. A SQLAlchemy driver tag (`postgresql+psycopg://`) is removed. Needs the `postgres` extra. |
+
+##### Postgres commit store — `LANCE_COMMIT=postgres`
+
+Lance commits a version by creating its manifest only if it does not exist.
+Storage that ignores that condition (or answers 501) can lose a commit when
+two writers race. With `LANCE_COMMIT=postgres` each version is claimed with a
+unique row in PostgreSQL instead, and only the claimed manifest is copied
+into place. It works on any storage (a local folder, MinIO, AWS S3 or any
+S3-compatible service) and through PgBouncer in transaction mode: no prepared
+statements and no session state are used.
+
+- **Database.** `LANCE_VERSION_STORE_DSN`, or `DATABASE_URL` when that is a
+  PostgreSQL URL. When neither is, a `postgres` start fails naming both.
+  Without psycopg it fails naming the `postgres` extra
+  (`pip install "nextcloud-mcp-server[lance,postgres]"`).
+- **Tables.** The startup migrations create them in `DATABASE_URL`. When
+  `LANCE_VERSION_STORE_DSN` names another database, run
+  `nextcloud-mcp-server db upgrade --database-url <that URL>` first; startup
+  fails naming that command when the tables are missing.
+- **`auto`.** A new table on storage the probe finds *ignores* or *not
+  supported* gets `postgres` when a version store is set; without one,
+  startup fails naming `LANCE_VERSION_STORE_DSN`. An *unclear* probe still
+  chooses nothing. An existing table follows the method it records
+  (`nextcloud_mcp.commit_method`); a server resolving another method refuses
+  to write to it, and a `postgres` table is never opened without a version
+  store. With `postgres` set, no probe runs.
+- **Writes must be safe to repeat.** When the database connection drops after
+  a claim, a write can be committed although its call reported an error.
+  Every write the store makes can be repeated without duplicates (upserts on
+  the primary key, deletes by predicate, metadata replacement), so a caller
+  may simply retry.
+- **Back up and restore the database and the bucket together.** The version
+  rows and the table folder are one table. A database restored to an older
+  point than the bucket hands out version numbers again, and the commits that
+  follow overwrite the newer manifests. Restore both to the same point, or
+  build the index again.
+- **A removed table folder.** When the folder of a registered table holds no
+  manifest any more, its registry row is retired (its rows are kept) and a
+  new table with a new id is created. A folder whose recorded table id
+  differs from the registry's stops startup.
+
+Example for S3-compatible storage without conditional writes:
+
+```bash
+VECTOR_BACKEND=lance
+LANCE_TABLE_URI=s3://my-bucket/index
+LANCE_ENDPOINT=https://s3.example.com
+LANCE_ACCESS_KEY_ID=...
+LANCE_SECRET_ACCESS_KEY=...
+LANCE_COMMIT=auto            # or postgres, to skip the probe
+DATABASE_URL=postgresql+psycopg://mcp:secret@pgbouncer:6432/mcp
+# LANCE_VERSION_STORE_DSN=postgresql://lance:secret@pg:5432/lance  # optional
+```
 
 Used only with an `s3://` table:
 
@@ -687,7 +741,11 @@ runs as a separate, short-lived job (for example a one-off or scheduled job
 with its own memory limit), never inside the API server or the worker. It
 reads the same `LANCE_*` settings and `VECTOR_BACKEND=lance`, opens the
 existing table directly, and needs neither the embedding provider nor the
-BM25 service. It never creates a table.
+BM25 service. It resolves the commit method as the server does
+(`LANCE_COMMIT`, the method the table records, the version store's registry
+row and `LANCE_VERSION_STORE_DSN`), so a `postgres` table is opened and
+committed to through the commit store. It never creates a table, and never
+declares, registers or retires a table id in the version store.
 
 ```bash
 nextcloud-mcp-server vector-store build-index                # missing text indexes, then the vector index
@@ -709,7 +767,9 @@ nextcloud-mcp-server vector-store build-index --only vector  # only the dense ve
   `--only vector` it exits 1.
 - **Exit codes:** `0` every requested index was built (or the vector index
   was skipped as too small, without `--only`); `1` a failure (no table, a
-  table whose commit method is not `conditional`, `--only vector` on a table
+  table that records another commit method than the settings resolve, a
+  `postgres` table without a version store (the message names
+  `LANCE_VERSION_STORE_DSN`), `--only vector` on a table
   too small, a build error, or a commit conflict that outlasted the
   retries); `2` invalid usage or settings (an unknown `--only` value, an
   invalid `LANCE_*` setting, `VECTOR_BACKEND` not `lance`, or the `lance`

@@ -48,10 +48,18 @@ def is_commit_conflict(exc: BaseException) -> bool:
 def open_table(settings: Settings) -> LanceVectorStore:
     """The store over the existing configured table, checked for a build.
 
-    The dense width comes from the table's ``dense`` column. Raises
-    ``BuildError`` when there is no table, and ``CommitMethodMismatch`` or
-    ``PrimaryKeyMissing`` from the store's own checks.
+    The commit method is resolved as the server resolves it (``LANCE_COMMIT``,
+    the recorded method, the registry row and ``LANCE_VERSION_STORE_DSN``), so
+    a ``postgres`` table opens through its commit store. Nothing is created:
+    no table, and no registry row declared or retired. The dense width comes
+    from the table's ``dense`` column. Raises ``BuildError`` when there is no
+    table, and ``CommitMethodMismatch``, ``PrimaryKeyMissing`` or the
+    missing-version-store ``ValueError`` from the store's own checks.
     """
+    from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415
+        _commit_store,
+    )
+
     uri = settings.lance_table_uri or ""
     storage: dict[str, str] = {}
     if lance_options.is_s3(uri):
@@ -70,8 +78,9 @@ def open_table(settings: Settings) -> LanceVectorStore:
         index_cache_size_bytes=settings.lance_index_cache_size_bytes,
         metadata_cache_size_bytes=settings.lance_metadata_cache_size_bytes,
         commit_mode=settings.lance_commit,
+        commit_store=_commit_store(settings, uri, storage),
     )
-    ds = store._open_existing()
+    ds = store._resolve_existing(retire=False)
     if ds is None:
         raise BuildError(
             f"Lance table {store.collection!r} does not exist under "

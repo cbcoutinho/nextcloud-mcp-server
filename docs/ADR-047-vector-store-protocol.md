@@ -134,8 +134,8 @@ setting keeps working unchanged. The `LANCE_*` settings are listed in
 `vector/store/lance/` implements the protocol on [Lance](https://lancedb.github.io/lance/)
 (`pylance>=15.0.0,<16`, the `lance` extra, imported only by the factory when
 `VECTOR_BACKEND=lance`). This part covers a local folder only:
-`LANCE_TABLE_URI` is a local path or a `file://` URI, and any other scheme
-fails at startup because object storage is not available yet.
+`LANCE_TABLE_URI` is a local path or a `file://` URI; `s3://` follows below
+(conditional writes, or the Postgres commit store without them).
 
 **Table and schema.** One table per collection at
 `<LANCE_TABLE_URI>/<collection>.lance`. Columns:
@@ -429,7 +429,10 @@ short-lived process of its own: a vector index build at one million rows
 peaked at 3.2 GB, more than the server has. It opens the existing table
 directly (no `ensure_ready`, no embedding provider, no BM25 service, no
 preload, never creating a table), reads the dense width from the table,
-checks the primary key and the commit method, builds the missing scalar and
+checks the primary key and the commit method (resolved as the server
+resolves it, so a `postgres` table opens through the commit store; it never
+declares, registers or retires a table id, and a `postgres` table without a
+version store fails naming `LANCE_VERSION_STORE_DSN`), builds the missing scalar and
 full-text indexes, then rebuilds the vector index through
 `LanceVectorStore.build_vector_index` from the `LANCE_VECTOR_INDEX_*`
 settings (default `IVF_PQ`). Exit codes: 0 built, 1 failed, 2 invalid usage
@@ -516,8 +519,50 @@ other answer (409, other 4xx/5xx, timeout, network or login error) →
 choosing a method or creating a table. `LANCE_COMMIT=conditional` always
 probes, `auto` probes only before creating a table; an existing table follows
 its recorded method (`_check_writable`). The probe deletes only its own random
-key. `LANCE_COMMIT=postgres` is refused until a commit store for storage
-without conditional writes exists.
+key. *Ignores* and *not supported* select `postgres` under `auto` when a
+version store is set (below).
+
+**Postgres commit store** (`LANCE_COMMIT=postgres`, `commit_store.py`). A
+Lance namespace with `managed_versioning=True`; on a `postgres` table `_ds()`
+and the creation open the table through it (`namespace_client`, `table_id`,
+the shared session), so every read, search and commit of the batching writer
+goes through it, with no change to the writer.
+
+- *Claim and copy.* pylance 15.0.0 stages the manifest at
+  `<final>-<uuid>` and calls `create_table_version`. The namespace inserts
+  `(table id, version)` with that path and size (`lance_table_versions`,
+  unique), then copies only the recorded staging manifest to the final path
+  and points the row at it. A writer whose claim lost raises; Lance takes any
+  error as a conflict and retries at a later version. Staging manifests are
+  never deleted here (cleanup belongs to maintenance).
+- *Unknown outcome.* An error during or after the claim's commit is resolved
+  by reading the row again (bounded tries): our path → success; another path
+  → conflict; no row → claim again; lookups keep failing → raise. A write
+  reported as failed may thus be committed: every store write is repeatable
+  (`merge_insert` on the primary key, deletes by predicate, metadata
+  replacement).
+- *Reader repair.* `describe_table_version`/`list_table_versions` return the
+  recorded path as is, so Lance's reader copies a staging manifest left by a
+  writer that crashed between claim and copy. After an open the store checks
+  the final manifest exists with the recorded size and updates the row, only
+  where it still names that staging path.
+- *Table identity.* `lance_tables` holds one unretired random table id per
+  location, written into the schema metadata (`nextcloud_mcp.table_id`);
+  version rows are keyed by it, never by location (Lance assumes one
+  incarnation owns a prefix). A mismatch between schema and registry stops
+  startup. A registered location with no manifest object left is retired
+  (rows kept) and gets a new id; one with any manifest is never retired.
+- *PgBouncer.* psycopg, a small pool, every statement in a short
+  transaction, `prepare_threshold=None`, no advisory lock, `LISTEN` or `SET`:
+  it works through PgBouncer in transaction mode.
+- *Evidence.* The gate spike ran this design on pylance 15.0.0 and
+  PostgreSQL 18.7, on a local folder and on S3-compatible storage without
+  conditional writes through PgBouncer in transaction mode: competing
+  writers, a lost connection after the claim, a crash between claim and copy
+  and a stalled writer lost no commit and made no duplicate; a control
+  without the unique claim lost commits.
+- *Upgrade blocker.* The pylance 17.0.0 betas refuse `cleanup_old_versions`
+  on a namespace-managed table, so the pin stays `pylance>=15.0.0,<16`.
 
 **Missing table.** A table is missing only when Lance reports
 `DatasetNotFound`, which it raises only for an object-store `NotFound` on the

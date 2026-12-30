@@ -33,6 +33,7 @@ from nextcloud_mcp_server.vector.store.lance.store import (
     LanceVectorStore,
     PayloadFormatMismatch,
     PrimaryKeyMissing,
+    table_location,
 )
 
 logger = logging.getLogger(__name__)
@@ -99,6 +100,7 @@ async def _create_store(*, preload: bool = True) -> LanceVectorStore:
         def run_probe() -> object:
             return probe.probe(table_uri, probe.make_client(s3))
 
+    commit_store = _commit_store(settings, uri, storage)
     store = LanceVectorStore(
         settings.lance_table_uri or "",
         settings.get_collection_name(),
@@ -119,6 +121,7 @@ async def _create_store(*, preload: bool = True) -> LanceVectorStore:
         probe=run_probe,
         write_batch_max_rows=settings.lance_write_batch_max_rows,
         write_conflict_rounds=settings.lance_write_conflict_rounds,
+        commit_store=commit_store,
     )
     await store.ensure_ready()
     # In the background: the server answers while the indexes load, and
@@ -129,6 +132,36 @@ async def _create_store(*, preload: bool = True) -> LanceVectorStore:
     _image_vector_ready = width is not None
     _store = store
     return store
+
+
+def _commit_store(settings, uri: str, storage: dict[str, str]):
+    """The Postgres commit store when a version store is set, else None.
+
+    With ``LANCE_COMMIT=postgres`` a missing psycopg stops startup naming
+    the ``postgres`` extra; with ``auto`` the store then has no commit store.
+    """
+    from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415
+        commit_store as cs,
+    )
+
+    dsn = settings.lance_version_store_url()
+    if dsn is None:
+        return None
+    try:
+        connect = cs.psycopg_connect(dsn)
+    except cs.VersionStoreError:
+        if settings.lance_commit == "postgres":
+            raise
+        logger.warning("psycopg is not installed: Lance has no commit store")
+        return None
+    location = table_location(uri, settings.get_collection_name())
+    s3 = settings.lance_s3_settings() if lance_options.is_s3(uri) else None
+    return cs.PostgresNamespace(
+        connect,
+        location,
+        storage_options=storage,
+        storage=cs.storage_for(location, s3),
+    )
 
 
 def preload_state() -> str | None:

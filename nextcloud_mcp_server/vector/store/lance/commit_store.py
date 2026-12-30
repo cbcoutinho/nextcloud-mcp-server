@@ -1,0 +1,630 @@
+"""The Postgres commit store of a Lance table (``LANCE_COMMIT=postgres``, ADR-047).
+
+Lance commits to storage without conditional writes through a namespace
+with ``managed_versioning=True``: the writer stages its manifest at
+``<final manifest path>-<uuid>`` and calls ``create_table_version``. This
+class claims ``(table id, version)`` with a unique row, then copies only the
+recorded staging manifest to the final path. A writer whose claim lost never
+copies its own.
+
+PgBouncer in transaction mode: every statement runs in a short transaction,
+with no session state (no advisory lock, no ``LISTEN``, no ``SET`` outside a
+transaction) and no server-side prepared statements (``prepare_threshold=None``).
+"""
+
+from __future__ import annotations
+
+import logging
+import os
+import queue
+import shutil
+import threading
+import time
+import uuid
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, TypeVar
+
+from lance_namespace import LanceNamespace
+from lance_namespace_urllib3_client.models import (
+    BatchDeleteTableVersionsResponse,
+    CreateTableVersionResponse,
+    DeclareTableResponse,
+    DescribeTableResponse,
+    DescribeTableVersionResponse,
+    ListTableVersionsResponse,
+    TableVersion,
+)
+
+from nextcloud_mcp_server import lance_settings as lance_options
+
+logger = logging.getLogger(__name__)
+
+TABLES = "lance_tables"
+VERSIONS = "lance_table_versions"
+
+# Tries of the claim and of the lookup after an unknown claim outcome.
+CLAIM_TRIES = 3
+_STAGING_SUFFIX_LEN = 37  # "-" + a 36-character uuid
+
+
+class VersionStoreError(RuntimeError):
+    """The commit store cannot be used (missing driver, tables or id)."""
+
+
+class ClaimLost(RuntimeError):
+    """Another writer holds the version: Lance retries at a later one."""
+
+
+def _f(obj: Any, name: str) -> Any:
+    """A request field: Lance passes dicts, tests may pass models."""
+    if isinstance(obj, dict):
+        return obj.get(name)
+    return getattr(obj, name, None)
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def final_path(staging: str) -> str:
+    """``<final>-<uuid>`` -> ``<final>``; a final path is returned as is."""
+    if staging.endswith(".manifest"):
+        return staging
+    return staging[:-_STAGING_SUFFIX_LEN]
+
+
+# --- database -------------------------------------------------------------
+
+
+Connect = Callable[[], Any]
+T = TypeVar("T")
+
+
+def psycopg_connect(dsn: str) -> Connect:
+    """A connection factory for PgBouncer in transaction mode."""
+    try:
+        import psycopg  # noqa: PLC0415 -- the postgres extra only
+    except ImportError as exc:
+        raise VersionStoreError(
+            "LANCE_COMMIT=postgres needs psycopg: install the 'postgres' extra"
+        ) from exc
+
+    def connect() -> Any:
+        # No server-side prepared statements, no session settings.
+        return psycopg.connect(
+            dsn, autocommit=False, prepare_threshold=None, connect_timeout=10
+        )
+
+    return connect
+
+
+class _Pool:
+    """A small connection pool; a broken connection is dropped, not reused."""
+
+    def __init__(self, connect: Connect, size: int = 2, paramstyle: str = "%s"):
+        self._connect = connect
+        self._idle: queue.LifoQueue[Any] = queue.LifoQueue(maxsize=size)
+        self.paramstyle = paramstyle
+
+    @contextmanager
+    def transaction(self) -> Generator[Any]:
+        """One short transaction: commit on success, roll back and drop the
+        connection on any error."""
+        try:
+            conn = self._idle.get_nowait()
+        except queue.Empty:
+            conn = self._connect()
+        try:
+            cur = conn.cursor()
+            yield _Cursor(cur, self.paramstyle)
+            conn.commit()
+        except BaseException:
+            try:
+                conn.rollback()
+            except Exception:  # noqa: BLE001 -- the connection is dropped
+                pass
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            raise
+        try:
+            self._idle.put_nowait(conn)
+        except queue.Full:
+            conn.close()
+
+    def read(self, fn: Callable[[_Cursor], T]) -> T:
+        """Run a read in one transaction. When a pooled connection fails with
+        a connection error (it died while idle: a database or PgBouncer
+        restart, an idle timeout), the read is repeated once on a new one."""
+        try:
+            conn, pooled = self._idle.get_nowait(), True
+        except queue.Empty:
+            conn, pooled = self._connect(), False
+        try:
+            return self._once(conn, fn)
+        except Exception as exc:
+            if not (pooled and is_connection_error(exc)):
+                raise
+            logger.info(
+                "Lance commit store: a pooled connection failed (%s); "
+                "repeating the read on a new one",
+                type(exc).__name__,
+            )
+        return self._once(self._connect(), fn)
+
+    def _once(self, conn: Any, fn: Callable[[_Cursor], T]) -> T:
+        try:
+            result = fn(_Cursor(conn.cursor(), self.paramstyle))
+            conn.commit()
+        except BaseException:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001 -- the connection is dropped
+                pass
+            raise
+        try:
+            self._idle.put_nowait(conn)
+        except queue.Full:
+            conn.close()
+        return result
+
+
+def is_connection_error(exc: BaseException) -> bool:
+    """A connection that is closed or broken, not an error of the SQL."""
+    if type(exc).__name__ in ("OperationalError", "InterfaceError"):
+        return True
+    return "closed" in str(exc).lower()
+
+
+def is_undefined_table(exc: BaseException) -> bool:
+    if getattr(exc, "sqlstate", None) == "42P01":
+        return True
+    text = str(exc).lower()
+    return "no such table" in text or ("relation" in text and "does not exist" in text)
+
+
+class _Cursor:
+    def __init__(self, cur: Any, paramstyle: str) -> None:
+        self._cur = cur
+        self._style = paramstyle
+
+    def execute(self, sql: str, params: tuple = ()) -> _Cursor:
+        if self._style != "%s":
+            sql = sql.replace("%s", self._style)
+        self._cur.execute(sql, params)
+        return self
+
+    def fetchone(self) -> Any:
+        return self._cur.fetchone()
+
+    def fetchall(self) -> list[Any]:
+        return list(self._cur.fetchall())
+
+    @property
+    def rowcount(self) -> int:
+        return self._cur.rowcount
+
+
+# --- storage --------------------------------------------------------------
+
+
+class Storage:
+    """The few object operations the commit store makes itself."""
+
+    def size(self, path: str) -> int | None:  # pragma: no cover - interface
+        raise NotImplementedError
+
+    def copy(self, src: str, dst: str) -> None:  # pragma: no cover
+        raise NotImplementedError
+
+    def any_under(self, prefix: str) -> bool:  # pragma: no cover
+        raise NotImplementedError
+
+
+def _local(path: str) -> str:
+    path = path.removeprefix("file://")
+    return path if path.startswith("/") else "/" + path
+
+
+class LocalStorage(Storage):
+    def size(self, path: str) -> int | None:
+        try:
+            return os.stat(_local(path)).st_size
+        except FileNotFoundError:
+            return None
+
+    def copy(self, src: str, dst: str) -> None:
+        # Copy to a temporary name, then rename: a reader never sees half a
+        # manifest. The content is the same for every copier of one version.
+        dst_local = _local(dst)
+        tmp = f"{dst_local}.{uuid.uuid4().hex}.tmp"
+        shutil.copyfile(_local(src), tmp)
+        os.replace(tmp, dst_local)
+
+    def any_under(self, prefix: str) -> bool:
+        folder = Path(_local(prefix))
+        return folder.is_dir() and any(folder.iterdir())
+
+
+class S3Storage(Storage):
+    def __init__(self, client: Any, bucket: str) -> None:
+        self.client = client
+        self.bucket = bucket
+
+    def _key(self, path: str) -> str:
+        if "://" in path:
+            path = path.split("://", 1)[1].split("/", 1)[1]
+        # Lance passes other paths without the bucket: a first folder named
+        # like the bucket is part of the key.
+        return path.lstrip("/")
+
+    def size(self, path: str) -> int | None:
+        try:
+            head = self.client.head_object(Bucket=self.bucket, Key=self._key(path))
+        except Exception as exc:  # noqa: BLE001 -- 404 means missing
+            status = getattr(exc, "response", {}).get("ResponseMetadata", {})
+            if status.get("HTTPStatusCode") == 404:
+                return None
+            raise
+        return int(head["ContentLength"])
+
+    def copy(self, src: str, dst: str) -> None:
+        self.client.copy_object(
+            Bucket=self.bucket,
+            Key=self._key(dst),
+            CopySource={"Bucket": self.bucket, "Key": self._key(src)},
+        )
+
+    def any_under(self, prefix: str) -> bool:
+        key = self._key(prefix).rstrip("/") + "/"
+        listed = self.client.list_objects_v2(Bucket=self.bucket, Prefix=key, MaxKeys=1)
+        return bool(listed.get("KeyCount") or listed.get("Contents"))
+
+
+def storage_for(location: str, s3: lance_options.S3Settings | None) -> Storage:
+    if lance_options.is_s3(location):
+        from nextcloud_mcp_server.vector.store.lance import probe  # noqa: PLC0415
+
+        bucket, _prefix = probe.split_uri(location)
+        return S3Storage(probe.make_client(s3 or lance_options.S3Settings()), bucket)
+    return LocalStorage()
+
+
+# --- the namespace --------------------------------------------------------
+
+
+class PostgresNamespace(LanceNamespace):
+    """A Lance namespace over one table location, versions kept in Postgres.
+
+    ``table_id`` (the id Lance passes as ``_f(request, "id")[-1]``) is the random id
+    of the table's registry row; version rows are keyed by it, never by the
+    location.
+    """
+
+    def __init__(
+        self,
+        connect: Connect,
+        location: str,
+        *,
+        storage_options: dict[str, str] | None = None,
+        storage: Storage | None = None,
+        paramstyle: str = "%s",
+    ) -> None:
+        self._pool = _Pool(connect, paramstyle=paramstyle)
+        self.location = location
+        self.storage_options = dict(storage_options or {})
+        self.storage = storage or LocalStorage()
+        self._lock = threading.Lock()
+
+    def namespace_id(self) -> str:
+        return f"PostgresNamespace({self.location})"
+
+    # --- registry ----------------------------------------------------------
+
+    def check_tables(self) -> None:
+        """Fail with the command to run when the migration has not run."""
+        try:
+            with self._pool.transaction() as cur:
+                cur.execute(f"SELECT 1 FROM {TABLES} WHERE 1 = 0")
+                cur.execute(f"SELECT 1 FROM {VERSIONS} WHERE 1 = 0")
+        except Exception as exc:
+            if not is_undefined_table(exc):
+                raise VersionStoreError(
+                    "The Lance commit store's database (LANCE_VERSION_STORE_DSN, "
+                    "or DATABASE_URL) cannot be reached: "
+                    f"{type(exc).__name__}"
+                ) from exc
+            raise VersionStoreError(
+                "The Lance commit store's tables are missing in the database of "
+                "LANCE_VERSION_STORE_DSN: run `nextcloud-mcp-server db upgrade "
+                "--database-url <that URL>` first"
+            ) from exc
+
+    def live_table_id(self) -> str | None:
+        row = self._pool.read(
+            lambda cur: cur.execute(
+                f"SELECT table_id FROM {TABLES} WHERE location = %s "
+                "AND retired_at IS NULL",
+                (self.location,),
+            ).fetchone()
+        )
+        return row[0] if row else None
+
+    def has_versions(self, table_id: str) -> bool:
+        row = self._pool.read(
+            lambda cur: cur.execute(
+                f"SELECT 1 FROM {VERSIONS} WHERE table_id = %s LIMIT 1",
+                (table_id,),
+            ).fetchone()
+        )
+        return row is not None
+
+    def register(self) -> str:
+        """The live table id of the location, a new one when it has none.
+
+        Reuses the live row while it has no version row yet (a creation that
+        never committed, or another server's creation in progress).
+        """
+        existing = self.live_table_id()
+        if existing is not None:
+            return existing
+        new_id = uuid.uuid4().hex
+        try:
+            with self._pool.transaction() as cur:
+                cur.execute(
+                    f"INSERT INTO {TABLES} (table_id, location, created_at) "
+                    "VALUES (%s, %s, %s)",
+                    (new_id, self.location, _now_ms()),
+                )
+        except Exception:
+            # Another server registered the location first.
+            existing = self.live_table_id()
+            if existing is None:
+                raise
+            return existing
+        return new_id
+
+    def retire(self, table_id: str) -> None:
+        """Mark a removed table's row retired; its version rows stay."""
+        with self._pool.transaction() as cur:
+            cur.execute(
+                f"UPDATE {TABLES} SET retired_at = %s WHERE table_id = %s "
+                "AND retired_at IS NULL",
+                (_now_ms(), table_id),
+            )
+
+    def manifests_exist(self, table_id: str) -> bool:
+        """True when any object is under ``<location>/_versions/``: every
+        row's final and staging manifest lies in that folder."""
+        return self.storage.any_under(f"{self.location}/_versions")
+
+    # --- what Lance calls ---------------------------------------------------
+
+    def _describe(self) -> dict[str, Any]:
+        return {
+            "location": self.location,
+            "storage_options": self.storage_options or None,
+            "managed_versioning": True,
+        }
+
+    def declare_table(self, request: Any) -> DeclareTableResponse:
+        return DeclareTableResponse(**self._describe())
+
+    def describe_table(self, request: Any) -> DescribeTableResponse:
+        return DescribeTableResponse(**self._describe())
+
+    def _row(self, table_id: str, version: int) -> tuple[str, int | None] | None:
+        row = self._pool.read(
+            lambda cur: cur.execute(
+                f"SELECT manifest_path, manifest_size FROM {VERSIONS} "
+                "WHERE table_id = %s AND version = %s",
+                (table_id, version),
+            ).fetchone()
+        )
+        return (row[0], row[1]) if row else None
+
+    def _insert(self, table_id: str, request: Any) -> None:
+        with self._pool.transaction() as cur:
+            cur.execute(
+                f"INSERT INTO {VERSIONS} (table_id, version, manifest_path, "
+                "manifest_size, naming_scheme, created_at) "
+                "VALUES (%s, %s, %s, %s, %s, %s)",
+                (
+                    table_id,
+                    int(_f(request, "version")),
+                    _f(request, "manifest_path"),
+                    _f(request, "manifest_size"),
+                    _f(request, "naming_scheme"),
+                    _now_ms(),
+                ),
+            )
+
+    def _is_unique_violation(self, exc: BaseException) -> bool:
+        if getattr(exc, "sqlstate", None) == "23505":
+            return True
+        return "unique" in str(exc).lower() or "primary key" in str(exc).lower()
+
+    def claim(self, table_id: str, request: Any) -> bool:
+        """Claim the version; True when this call's staging path holds it.
+
+        An error during or after the INSERT's commit leaves the outcome
+        unknown: the row is read again, a bounded number of times.
+        """
+        staging = _f(request, "manifest_path")
+        for _attempt in range(CLAIM_TRIES):
+            try:
+                self._insert(table_id, request)
+                return True
+            except Exception as exc:  # noqa: BLE001 -- resolved below
+                if self._is_unique_violation(exc):
+                    row = self._row(table_id, int(_f(request, "version")))
+                    return row is not None and row[0] == staging
+                logger.warning(
+                    "Lance commit store: claim outcome unknown (%s); looking it up",
+                    type(exc).__name__,
+                )
+            row = self._lookup(table_id, int(_f(request, "version")))
+            if row is not None:
+                return row[0] == staging
+        raise ClaimLost(f"version {_f(request, 'version')}: claim not confirmed")
+
+    def _lookup(self, table_id: str, version: int) -> tuple[str, int | None] | None:
+        last: Exception | None = None
+        for _ in range(CLAIM_TRIES):
+            try:
+                return self._row(table_id, version)
+            except Exception as exc:  # noqa: BLE001 -- retried, then raised
+                last = exc
+        raise ClaimLost(f"version {version}: claim outcome unknown") from last
+
+    def create_table_version(self, request: Any) -> CreateTableVersionResponse:
+        table_id = _f(request, "id")[-1]
+        if not self.claim(table_id, request):
+            raise ClaimLost(
+                f"version {_f(request, 'version')} is held by another writer"
+            )
+        final = self.complete(
+            table_id, int(_f(request, "version")), _f(request, "manifest_path")
+        )
+        return CreateTableVersionResponse(
+            version=TableVersion(
+                version=int(_f(request, "version")),
+                manifest_path=final,
+                manifest_size=_f(request, "manifest_size"),
+            )
+        )
+
+    def copy_manifest(self, staging: str, final: str) -> None:
+        """Copy the recorded staging manifest (tests fail it to simulate a
+        crash between claim and copy)."""
+        self.storage.copy(staging, final)
+
+    def complete(self, table_id: str, version: int, staging: str) -> str:
+        """Copy the recorded staging manifest to its final path and point the
+        row at it. Never deletes the staging manifest."""
+        final = final_path(staging)
+        if final == staging:
+            return final
+        self.copy_manifest(staging, final)
+        try:
+            self.repoint(table_id, version, staging)
+        except Exception:
+            # The version is claimed and its final manifest exists: the
+            # commit is done. A reader (repair_latest) repairs the row later;
+            # raising would make Lance commit the write a second time.
+            logger.exception(
+                "Lance commit store: version %d committed, but its row still "
+                "names the staging manifest",
+                version,
+            )
+        return final
+
+    def repoint(self, table_id: str, version: int, staging: str) -> bool:
+        """Point the row at the final manifest once it exists with the
+        recorded size; only where the row still names ``staging``."""
+        row = self._row(table_id, version)
+        if row is None or row[0] != staging:
+            return False
+        final = final_path(staging)
+        size = self.storage.size(final)
+        if size is None or (row[1] is not None and size != row[1]):
+            return False
+        with self._pool.transaction() as cur:
+            cur.execute(
+                f"UPDATE {VERSIONS} SET manifest_path = %s WHERE table_id = %s "
+                "AND version = %s AND manifest_path = %s",
+                (final, table_id, version, staging),
+            )
+        return True
+
+    def repair_latest(self, table_id: str) -> None:
+        """After an open: a latest row that still names a staging path is
+        pointed at the final manifest the reader copied."""
+        latest = self._versions(table_id, descending=True, limit=1)
+        if latest and not latest[0][1].endswith(".manifest"):
+            version, path = latest[0][0], latest[0][1]
+            if self.storage.size(final_path(path)) is None:
+                self.copy_manifest(path, final_path(path))
+            self.repoint(table_id, version, path)
+
+    def _versions(
+        self, table_id: str, *, descending: bool, limit: int | None
+    ) -> list[tuple[int, str, int | None, int]]:
+        order = "DESC" if descending else "ASC"
+        sql = (
+            f"SELECT version, manifest_path, manifest_size, created_at "
+            f"FROM {VERSIONS} WHERE table_id = %s ORDER BY version {order}"
+        )
+        params: tuple = (table_id,)
+        if limit is not None:
+            sql += " LIMIT %s"
+            params = (table_id, int(limit))
+        return self._pool.read(
+            lambda cur: [tuple(r) for r in cur.execute(sql, params).fetchall()]  # type: ignore[misc]
+        )
+
+    @staticmethod
+    def _version(row: tuple[int, str, int | None, int]) -> TableVersion:
+        return TableVersion(
+            version=int(row[0]),
+            manifest_path=row[1],
+            manifest_size=row[2],
+            timestamp_millis=int(row[3]),
+        )
+
+    def describe_table_version(self, request: Any) -> DescribeTableVersionResponse:
+        table_id = _f(request, "id")[-1]
+        if _f(request, "version") is None:
+            rows = self._versions(table_id, descending=True, limit=1)
+        else:
+            version = int(_f(request, "version"))
+            rows = self._pool.read(
+                lambda cur: [
+                    tuple(r)
+                    for r in cur.execute(
+                        f"SELECT version, manifest_path, manifest_size, created_at "
+                        f"FROM {VERSIONS} WHERE table_id = %s AND version = %s",
+                        (table_id, version),
+                    ).fetchall()
+                ]
+            )
+        if not rows:
+            raise FileNotFoundError(
+                f"Lance table version {_f(request, 'version')} not found"
+            )
+        return DescribeTableVersionResponse(version=self._version(rows[0]))  # type: ignore[arg-type]
+
+    def list_table_versions(self, request: Any) -> ListTableVersionsResponse:
+        rows = self._versions(
+            _f(request, "id")[-1],
+            descending=bool(_f(request, "descending")),
+            limit=_f(request, "limit"),
+        )
+        return ListTableVersionsResponse(versions=[self._version(r) for r in rows])
+
+    def batch_delete_table_versions(
+        self, request: Any
+    ) -> BatchDeleteTableVersionsResponse:
+        """Remove version rows in the given ranges (start inclusive, end
+        exclusive, as Lance defines them); the manifests
+        are left to Lance's cleanup."""
+        table_id = _f(request, "id")[-1]
+        deleted = 0
+        with self._pool.transaction() as cur:
+            for r in _f(request, "ranges") or []:
+                deleted += max(
+                    0,
+                    cur.execute(
+                        f"DELETE FROM {VERSIONS} WHERE table_id = %s "
+                        "AND version >= %s AND version < %s",
+                        (
+                            table_id,
+                            int(_f(r, "start_version")),
+                            int(_f(r, "end_version")),
+                        ),
+                    ).rowcount,
+                )
+        return BatchDeleteTableVersionsResponse(deleted_count=deleted)
