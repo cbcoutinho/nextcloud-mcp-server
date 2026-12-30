@@ -730,6 +730,7 @@ async def record_indexing_usage(
     bytes_ingested: int,
     bytes_stored: int,
     pipeline_tier: str | None = None,
+    vector_backend: str,
 ) -> None:
     """Record the billable usage events for one indexed document.
 
@@ -806,6 +807,10 @@ async def record_indexing_usage(
         # the tier that incurred it (paid OCR vs CPU-cheap fast). None for text
         # doc types, which are never parsed.
         "pipeline_tier": pipeline_tier,
+        # The store the chunks went to (Deck #2699): "qdrant" or "lance". A label
+        # only, on every event of the document; rows written before it mean
+        # "qdrant".
+        "vector_backend": vector_backend,
     }
     # Build the document's events in the historical order (tokens -> pages ->
     # pages_ocr -> bytes_*), then write them in ONE transaction. Each event used
@@ -2594,6 +2599,7 @@ async def _index_document_inner(
         pipeline_tier=(
             _meter_pipeline_tier if isinstance(_meter_pipeline_tier, str) else None
         ),
+        vector_backend=settings.vector_backend,
     )
 
     # Raw source size at ingestion (raw WebDAV binary for files, UTF-8 text size

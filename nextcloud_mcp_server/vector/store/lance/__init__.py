@@ -58,6 +58,14 @@ async def _image_width() -> int | None:
     return None
 
 
+def opened_lance_store() -> LanceVectorStore | None:
+    """The store this process has already opened, else None.
+
+    Takes no lock and builds nothing, like :func:`preload_state`.
+    """
+    return _store
+
+
 async def get_lance_store(*, preload: bool = True) -> LanceVectorStore:
     """The store over the configured collection, created on first use.
 
@@ -198,6 +206,7 @@ __all__ = [
     "PrimaryKeyMissing",
     "bm25_params_of",
     "get_lance_store",
+    "opened_lance_store",
     "image_vector_ready",
     "preload_state",
     "keyword_tokens",

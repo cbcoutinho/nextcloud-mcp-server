@@ -92,6 +92,7 @@ def test_ingested_byte_size_mail_message_uses_utf8():
 async def test_parsed_file_records_pages_and_tokens(store_spy):
     """A parsed PDF fires all events: pages_embedded = real page count."""
     await processor.record_indexing_usage(
+        vector_backend="qdrant",
         enabled=True,
         provider="mistral",
         model="mistral-embed",
@@ -139,6 +140,7 @@ async def test_parsed_file_records_pages_and_tokens(store_spy):
 async def test_text_doc_records_tokens_and_bytes_no_pages(store_spy):
     """Unparsed text content (no page_count) meters tokens + bytes, never pages."""
     await processor.record_indexing_usage(
+        vector_backend="qdrant",
         enabled=True,
         provider="mistral",
         model="mistral-embed",
@@ -168,6 +170,7 @@ async def test_text_doc_records_tokens_and_bytes_no_pages(store_spy):
 async def test_zero_pages_skips_pages(store_spy):
     """page_count=0 (e.g. an empty/corrupt PDF) records tokens+bytes but no pages."""
     await processor.record_indexing_usage(
+        vector_backend="qdrant",
         enabled=True,
         provider="mistral",
         model="mistral-embed",
@@ -195,6 +198,7 @@ async def test_zero_pages_skips_pages(store_spy):
 async def test_negative_pages_skips_pages(store_spy):
     """A malformed negative page_count meters as 'no pages' (tokens+bytes only)."""
     await processor.record_indexing_usage(
+        vector_backend="qdrant",
         enabled=True,
         provider="mistral",
         model="mistral-embed",
@@ -222,6 +226,7 @@ async def test_negative_pages_skips_pages(store_spy):
 async def test_nonpositive_bytes_skip_byte_rows(store_spy):
     """Zero/negative byte counts are skipped (no zero-value billing rows)."""
     await processor.record_indexing_usage(
+        vector_backend="qdrant",
         enabled=True,
         provider="mistral",
         model="mistral-embed",
@@ -245,6 +250,7 @@ async def test_nonpositive_bytes_skip_byte_rows(store_spy):
 async def test_disabled_is_noop(store_spy):
     """Flag off → no store access, no events."""
     await processor.record_indexing_usage(
+        vector_backend="qdrant",
         enabled=False,
         provider="mistral",
         model="mistral-embed",
@@ -265,6 +271,7 @@ async def test_disabled_is_noop(store_spy):
 async def test_zero_chunks_is_noop(store_spy):
     """A document with no chunks records nothing (no zero-value rows)."""
     await processor.record_indexing_usage(
+        vector_backend="qdrant",
         enabled=True,
         provider="mistral",
         model="mistral-embed",
@@ -292,6 +299,7 @@ async def test_store_failure_is_swallowed(monkeypatch):
 
     # Must not raise.
     await processor.record_indexing_usage(
+        vector_backend="qdrant",
         enabled=True,
         provider="mistral",
         model="mistral-embed",
@@ -311,6 +319,7 @@ async def test_store_failure_is_swallowed(monkeypatch):
 async def test_ocr_tier_records_pages_ocr(store_spy):
     """OCR-tier pages are metered as a separate pages_ocr line (Deck #323)."""
     await processor.record_indexing_usage(
+        vector_backend="qdrant",
         enabled=True,
         provider="mistral",
         model="mistral-embed",
@@ -345,6 +354,7 @@ async def test_ocr_tier_records_pages_ocr(store_spy):
 async def test_fast_tier_does_not_record_pages_ocr(store_spy):
     """A CPU-cheap fast-tier parse must NOT incur the paid pages_ocr line."""
     await processor.record_indexing_usage(
+        vector_backend="qdrant",
         enabled=True,
         provider="mistral",
         model="mistral-embed",
@@ -376,6 +386,7 @@ async def test_keyword_mode_meters_bytes_not_tokens(store_spy):
     dimensions tagged index_mode='keyword' but emits NO tokens_embedded row —
     keyword docs never embed, so there is no embedding-token cost (card #609)."""
     await processor.record_indexing_usage(
+        vector_backend="qdrant",
         enabled=True,
         provider="mistral",
         model="mistral-embed",
@@ -411,6 +422,7 @@ async def test_hybrid_zero_tokens_still_skips_tokens_row(store_spy):
     tokens_embedded row even for a hybrid doc (defensive — a real hybrid embed
     always reports > 0, but a zero must not emit a bogus billing row)."""
     await processor.record_indexing_usage(
+        vector_backend="qdrant",
         enabled=True,
         provider="mistral",
         model="mistral-embed",

@@ -3144,6 +3144,14 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
             "polling scanner. Set WEBHOOK_SECRET to enable webhook-driven sync."
         )
 
+    # Which vector store the server uses (Deck #2699): only with vector sync
+    # and VECTOR_STORE_STATUS_TOKEN set; bearer-protected; no probe calls it.
+    from nextcloud_mcp_server.api.vector_store_status import (  # noqa: PLC0415
+        vector_store_status_routes,
+    )
+
+    routes.extend(vector_store_status_routes(settings))
+
     # Add management API endpoints for Nextcloud PHP app
     # Tier 1: Public endpoints (no auth required)
     # These let Astrolabe show basic server status even in single-user BasicAuth mode
