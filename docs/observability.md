@@ -289,6 +289,16 @@ The event id is derived from `(metric, mode, UTC date)` and the insert is
 `ON CONFLICT DO NOTHING`, so pod restarts cannot inflate the total; shortening
 `USAGE_STOCK_SNAPSHOT_INTERVAL` does not bill more.
 
+**`metadata.vector_backend`** (Deck #2699) names the store the chunks are in:
+exactly `qdrant` or `lance`, from `VECTOR_BACKEND`. It is on every
+`chunks_stored` reading (next to `index_mode`) and on the per-document events,
+`chunks_ingested` and the others that share its metadata (`tokens_embedded`,
+`pages_embedded`, `pages_ocr`, `bytes_ingested`, `bytes_stored`). A missing
+value means `qdrant`: rows written before this label existed. It is a label
+only and changes no price. The `chunks_stored` event id stays
+`(metric, mode, UTC date)` for both backends, so on a day the backend changes
+the backend that reads first is the one recorded.
+
 > Adding a metric here is a cross-repo change: the control-plane rollup silently
 > ignores a metric its catalog does not know, so it bills nothing until the CP
 > catalog and Stripe meter learn it too.

@@ -919,6 +919,49 @@ AWS_ROLE_ARN=arn:aws:iam::123456789012:role/search-index
 AWS_WEB_IDENTITY_TOKEN_FILE=/var/run/secrets/tokens/aws
 ```
 
+### Which store the server uses — `GET /internal/vector-store/status`
+
+An internal endpoint for an operator or a control plane to ask which vector
+store the server uses and whether it answers.
+
+- **Access.** Set `VECTOR_STORE_STATUS_TOKEN` (a secret). The route is
+  registered only when `VECTOR_SYNC_ENABLED=true` **and** the token is set;
+  otherwise it does not exist and answers **404**. A request must carry
+  `Authorization: Bearer <token>` (compared with `hmac.compare_digest`); a
+  missing or wrong bearer gets **401** with an empty body.
+- **No store is built.** The endpoint reads only through a store the process
+  has already opened. It never creates a client, collection or table, runs no
+  setup (`ensure_ready`, provisioning, backfills), takes no store lock and
+  never starts a Lance preload. Before the store is opened (startup failed, or
+  nothing has used it yet) it answers `read: "error"`, `error: "StoreNotOpen"`.
+- **One bounded read.** With an opened store it makes one
+  `get_collection_metadata()` read, and the whole request stays within 5 s,
+  also when a Lance read blocks in a worker thread (the thread is abandoned,
+  not waited for, and the read is not retried).
+- **No probe calls it.** No Kubernetes probe, compose healthcheck or chart uses
+  it; `/health/ready` and `/health/live` still make no store call.
+
+The answer is always HTTP 200 with this JSON body:
+
+| Field | Value |
+| --- | --- |
+| `backend` | `"qdrant"` or `"lance"` (from `VECTOR_BACKEND`) |
+| `location` | Lance: `LANCE_TABLE_URI`; Qdrant: `QDRANT_URL` or `QDRANT_LOCATION`. URI userinfo, query string and fragment are stripped, so no key or secret appears. |
+| `collection` | The Qdrant collection name; `null` on Lance |
+| `read` | `"ok"`, `"error"` or `"timeout"` |
+| `error` | With `read: "error"`: the exception's class name, or `StoreNotOpen`. Otherwise `null`. Never an exception message. |
+| `elapsed_ms` | Duration of the store read in milliseconds (`0` when no store was open) |
+
+A table or collection removed after the store was opened gives
+`read: "error"` with the exception's class name; the endpoint does not
+recreate it.
+
+```bash
+VECTOR_STORE_STATUS_TOKEN=<a long random secret>
+curl -H "Authorization: Bearer $VECTOR_STORE_STATUS_TOKEN" \
+  http://localhost:8000/internal/vector-store/status
+```
+
 ### Qdrant Vector Database Modes
 
 The server supports three Qdrant deployment modes:
