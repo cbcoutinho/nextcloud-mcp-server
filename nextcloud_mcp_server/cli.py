@@ -983,6 +983,7 @@ def build_index(only: str | None):
         logging.basicConfig(
             level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
         )
+    lance_build.default_io_buffer()  # before the first Lance read
     try:
         store = lance_build.open_table(settings)
         lance_build.run(store, only)
@@ -1000,14 +1001,19 @@ def maintain():
     """Maintain the Lance table: compaction, index updates, version cleanup.
 
     Runs whenever it is called (no due check) but takes the table's claim:
-    a run that finds another run's claim is skipped. Exit codes: 0 maintained
-    or skipped, 1 failed (deletes still failing included), 2 invalid usage or
-    settings (for example a store other than Lance).
+    a run that finds another run's claim is skipped. After the recorded
+    success it builds a missing (or outgrown) vector index and missing
+    scalar and full-text indexes, up to LANCE_INDEX_BUILD_MAX_ROWS rows.
+    Exit codes: 0 maintained (a build skipped above the limit included) or
+    skipped, 1 failed (deletes still failing, or a failed build after a
+    recorded maintenance, included), 2 invalid usage or settings (for example
+    a store other than Lance).
     """
     try:
         settings = get_settings()
         settings.lance_version_retention_seconds()
         settings.lance_maintenance_interval_seconds()
+        settings.lance_index_build_max_rows_value()
     except ValueError as exc:
         raise click.UsageError(f"Invalid settings: {exc}") from exc
     if settings.vector_backend != "lance":
@@ -1016,6 +1022,9 @@ def maintain():
             f"(VECTOR_BACKEND=lance); got VECTOR_BACKEND={settings.vector_backend!r}"
         )
     try:
+        from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415
+            build as lance_build,
+        )
         from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415
             maintenance as lance_maintenance,
         )
@@ -1028,9 +1037,12 @@ def maintain():
         logging.basicConfig(
             level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
         )
+    lance_build.default_io_buffer()  # before the first Lance read
     try:
         db = lance_maintenance.MaintenanceDB(get_database_url())
-        outcome = lance_maintenance.maintain(settings, db)
+        outcome = lance_maintenance.maintain(settings, db, build_indexes=True)
+    except lance_maintenance.BuildPhaseError as exc:
+        raise click.ClickException(str(exc)) from exc
     except Exception as exc:  # noqa: BLE001 -- one clear line, exit 1
         first = (str(exc).splitlines() or [""])[0]
         raise click.ClickException(

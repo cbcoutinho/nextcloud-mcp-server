@@ -289,6 +289,143 @@ def run_steps(
     )
 
 
+class BuildPhaseError(RuntimeError):
+    """Maintenance succeeded (and is recorded), but an index build failed."""
+
+
+GROWTH_FACTOR = 2
+MISSING = "missing"
+GROWTH = "growth"
+
+
+def _first_line(exc: BaseException) -> str:
+    return (str(exc).splitlines() or [""])[0]
+
+
+def vector_build_reason(store: Any, ds: Any, rows: int) -> str | None:
+    """``missing``, ``growth`` (auto partitions at 2x the built ones) or None."""
+    from nextcloud_mcp_server import lance_settings  # noqa: PLC0415
+
+    index = store._vector_index(ds, "dense")
+    if index is None:
+        return MISSING
+    if not lance_settings.is_auto(store.vector_index_partitions):
+        return None
+    built = store._index_partitions(ds, index)
+    if lance_settings.auto_partitions(rows) >= GROWTH_FACTOR * built:
+        return GROWTH
+    return None
+
+
+def _partitions_for(store: Any, rows: int) -> int:
+    from nextcloud_mcp_server import lance_settings  # noqa: PLC0415
+
+    partitions = store.vector_index_partitions
+    if lance_settings.is_auto(partitions):
+        return lance_settings.auto_partitions(rows)
+    return int(partitions)
+
+
+def build_phase(
+    store: Any, max_rows: int, *, timer: Callable[[], float] = time.monotonic
+) -> list[str]:
+    """The command's index builds, after the recorded success; failed kinds.
+
+    The vector index is built when it is missing or the table outgrew it;
+    then the missing scalar and full-text indexes. A table above
+    ``max_rows`` gets no build, only one warning; 0 turns the phase off.
+    """
+    from nextcloud_mcp_server.vector.store.lance import build  # noqa: PLC0415
+
+    if max_rows == 0:
+        logger.debug("Lance index build off (LANCE_INDEX_BUILD_MAX_ROWS=0)")
+        return []
+    ds = store._ds()
+    rows = ds.count_rows()
+    vector_reason = None
+    if rows > store.exact_scan_max_rows:
+        vector_reason = vector_build_reason(store, ds, rows)
+    else:
+        logger.debug(
+            "Lance index build: %d rows, at most LANCE_EXACT_SCAN_MAX_ROWS; "
+            "no vector index needed",
+            rows,
+        )
+    missing = store.missing_indexes(ds)
+    if vector_reason is None and not missing:
+        logger.debug("Lance index build: nothing to build")
+        return []
+    if rows > max_rows:
+        wanted = []
+        if vector_reason is not None:
+            wanted.append(f"vector index ({vector_reason})")
+        if missing:
+            wanted.append(f"indexes on {', '.join(missing)} ({MISSING})")
+        logger.warning(
+            "Lance index build skipped: the table has %d rows, above "
+            "LANCE_INDEX_BUILD_MAX_ROWS=%d; wanted: %s. This job's memory may "
+            "not hold the build: run `nextcloud-mcp-server vector-store "
+            "build-index` as a job with more memory, or raise "
+            "LANCE_INDEX_BUILD_MAX_ROWS",
+            rows,
+            max_rows,
+            "; ".join(wanted),
+        )
+        return []
+    failed: list[str] = []
+    if vector_reason is not None:
+        shortfall = build.vector_shortfall(store)
+        if shortfall is not None:
+            logger.info(shortfall)
+        else:
+            partitions = _partitions_for(store, rows)
+            started = timer()
+            try:
+                build.build_vector(store)
+            except Exception as exc:  # noqa: BLE001 -- logged; the text step goes on
+                failed.append(build.VECTOR)
+                logger.error(
+                    "Lance index build failed: kind=vector reason=%s %s: %s "
+                    "seconds=%.1f",
+                    vector_reason,
+                    type(exc).__name__,
+                    _first_line(exc),
+                    timer() - started,
+                )
+            else:
+                logger.info(
+                    "Lance index build done: kind=vector reason=%s rows=%d "
+                    "partitions=%d seconds=%.1f",
+                    vector_reason,
+                    rows,
+                    partitions,
+                    timer() - started,
+                )
+    if missing:
+        started = timer()
+        try:
+            build.build_text(store)
+        except Exception as exc:  # noqa: BLE001 -- logged; reported by the caller
+            failed.append(build.TEXT)
+            logger.error(
+                "Lance index build failed: kind=text reason=%s %s: %s seconds=%.1f",
+                MISSING,
+                type(exc).__name__,
+                _first_line(exc),
+                timer() - started,
+            )
+        else:
+            logger.info(
+                "Lance index build done: kind=text reason=%s rows=%d columns=%s "
+                "seconds=%.1f",
+                MISSING,
+                rows,
+                ",".join(missing),
+                timer() - started,
+            )
+    return failed
+
+
 def open_table(settings: Settings) -> Any:
     """Step 0: the existing table, opened as ``build-index`` opens it."""
     from nextcloud_mcp_server.vector.store.lance import build  # noqa: PLC0415
@@ -347,13 +484,20 @@ def maintain(
     open_store: Callable[[Settings], Any] = open_table,
     sleep: Callable[[float], None] = time.sleep,
     renew_every: float = RENEW_SECONDS,
+    build_indexes: bool = False,
 ) -> Outcome:
-    """One run: claim, (scheduled: due again?), steps, success, release.
+    """One run: claim, (scheduled: due again?), steps, success, builds, release.
 
     Returns ``SKIPPED`` when another run holds the claim, or (scheduled only)
     when the table is no longer due after the claim was taken. Raises
     ``MaintenanceError`` or the step's error on a failure.
+
+    ``build_indexes`` (only the ``vector-store maintain`` command) adds the
+    build phase after the recorded success, still under the claim: a build
+    that fails or is stopped leaves the maintenance done. A failed build
+    raises ``BuildPhaseError`` after the claim is released.
     """
+    max_rows = settings.lance_index_build_max_rows_value() if build_indexes else 0
     key = table_key(location_of(settings))
     owner = uuid.uuid4().hex
     if not db.take_claim(key, owner):
@@ -369,8 +513,15 @@ def maintain(
         with _Renewer(db, key, owner, renew_every):
             store = open_store(settings)
             run_steps(store, retention, sleep=sleep, clock=db.clock)
-        db.record_success(key)
-        logger.info("Lance maintenance finished")
+            db.record_success(key)
+            logger.info("Lance maintenance finished")
+            failed = build_phase(store, max_rows) if build_indexes else []
+        if failed:
+            raise BuildPhaseError(
+                f"Lance maintenance succeeded, but the {' and '.join(failed)} "
+                "index build failed; repeat it with `nextcloud-mcp-server "
+                "vector-store build-index`"
+            )
         return Outcome.DONE
     finally:
         try:

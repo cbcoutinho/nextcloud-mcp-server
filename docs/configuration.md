@@ -756,8 +756,9 @@ runs these steps, in this order:
 | --- | --- | --- |
 | `LANCE_VERSION_RETENTION` | `1d` | Versions older than this are removed; the latest never is. |
 | `LANCE_MAINTENANCE_INTERVAL` | `1d` | How often the in-process schedule runs; `0` turns it off. |
+| `LANCE_INDEX_BUILD_MAX_ROWS` | `1000000` | The largest table `vector-store maintain` builds indexes on; `0` turns its builds off. See *Index builds of the command* below. |
 
-Both take a number of seconds or a number with `s`, `m`, `h` or `d`
+The two durations take a number of seconds or a number with `s`, `m`, `h` or `d`
 (`90s`, `30m`, `12h`, `1d`). An invalid value stops the server at startup
 (and makes the command exit 2).
 
@@ -785,11 +786,70 @@ nextcloud-mcp-server vector-store maintain
 ```
 
 The command runs whenever it is called (it does not check whether the table
-is due), but takes the same claim. Exit codes: `0` the table was maintained,
-or the run was skipped because another run holds the claim; `1` the run
-failed (deletes still failing after 3 tries included); `2` invalid usage or
+is due), but takes the same claim. Exit codes: `0` the table was maintained
+(a build skipped above `LANCE_INDEX_BUILD_MAX_ROWS` included), or the run was
+skipped because another run holds the claim; `1` the run failed (deletes
+still failing after 3 tries included), or maintenance succeeded and was
+recorded but an index build failed (the message says so and names
+`vector-store build-index` to repeat the build); `2` invalid usage or
 settings, for example a store other than Lance or an invalid
-`LANCE_VERSION_RETENTION`.
+`LANCE_VERSION_RETENTION` or `LANCE_INDEX_BUILD_MAX_ROWS`.
+
+*Index builds of the command.* Only `vector-store maintain` builds indexes;
+the in-process schedule of the API server and the worker never does. After
+steps 1–4 and the recorded success, still under the claim, the command:
+
+1. leaves a table of at most `LANCE_EXACT_SCAN_MAX_ROWS` rows without a
+   vector index (searches scan it anyway);
+2. otherwise builds the vector index when it is **missing**, or on
+   **growth**: with `LANCE_VECTOR_INDEX_PARTITIONS=auto`, when the partition
+   count `auto` gives for the current row count is at least **2×** the
+   partition count of the built index (one power-of-two step, so about one
+   rebuild per doubling of the table). With a fixed partition count growth
+   never triggers a rebuild, and at the 4096 cap of `auto` no further growth
+   rebuild happens. Between rebuilds new rows join the index through the
+   index update of step 2;
+3. builds the scalar and full-text indexes the table lacks, after the vector
+   step, also when the vector step failed.
+
+A table too small to train the vector index (see `build-index` below) is
+skipped with an INFO line. **`LANCE_INDEX_BUILD_MAX_ROWS`** (default
+`1000000`; `0` turns the command's builds off) caps the row count the command
+builds on: above it, nothing is built and one WARNING line gives the row
+count, the limit and the indexes wanted, says that the job's memory may not
+hold the build, and names `nextcloud-mcp-server vector-store build-index`
+(run as a job with more memory) and `LANCE_INDEX_BUILD_MAX_ROWS`; the run
+still exits 0. Because the builds run after the success is recorded, a build
+that fails, or a job killed for memory or stopped at its deadline during
+the build, still leaves the maintenance done; Lance commits an index
+atomically, so the previous index stays, and files of a build that never
+committed go by the 7-day rule of the cleanup.
+
+Each build logs one line: `Lance index build done: kind=vector reason=missing
+rows=… partitions=… seconds=…` (or `kind=text` with the columns, or
+`reason=growth`) on success, and `Lance index build failed: kind=…
+reason=… <error type>: <first line> seconds=…` at ERROR on a failure.
+Skips above the limit start with `Lance index build skipped`. The job
+exposes no metrics endpoint, so count these lines in your log store, for
+example with Loki, selecting the job's pods by their labels (Kubernetes sets
+`job-name` on a Job's pods; use the label name your log collector maps it to):
+
+```logql
+sum by (job_name) (
+  count_over_time({namespace="<namespace>", job_name=~"<cronjob-name>-.*"} |= "Lance index build done" [1d])
+)
+```
+
+Replace the filter text with `Lance index build failed` or `Lance index
+build skipped` to count failures or skips.
+
+*I/O buffer of the commands.* `vector-store maintain` and `vector-store
+build-index` set `LANCE_DEFAULT_IO_BUFFER_SIZE=268435456` (256 MiB) in their
+own process when it is unset, instead of Lance's default of 2 GiB that its
+scans and compaction use. Lance reads the variable once per process, at its
+first read, so the commands set it before they open the table. Set
+`LANCE_DEFAULT_IO_BUFFER_SIZE` in the job's environment to use another value;
+it is kept as given. The API server and the worker never set it.
 
 The gauge `mcp_vector_store_maintenance_last_success_timestamp_seconds`
 (label `store`) exports the last success recorded in the database, from
@@ -857,7 +917,9 @@ indexes only on a table that holds no rows (a new table, or one left empty by
 a server that stopped before indexing it). On a table that holds rows and
 lacks any of them, the server builds nothing, logs one warning naming
 `vector-store build-index` and the missing index columns, and serves without
-them (searches scan). The server never builds the vector index. Run the
+them (searches scan). The server never builds the vector index; the daily
+`vector-store maintain` job builds missing indexes up to
+`LANCE_INDEX_BUILD_MAX_ROWS` rows (see above). For a larger table, run the
 command after the first bulk load, and again after many writes: rows written
 after a build are still found, by a scan beside the index, which gets slower
 as they accumulate.
@@ -871,12 +933,17 @@ the command reopens the latest version and builds the vector index again, up
 to 3 attempts in all, then exits 1 with a message saying it can be run again.
 A failed build leaves the previous index in place.
 
-**Memory of the job.** Measured at one million rows: the vector index build
-peaked at 3.2 GB with `LANCE_VECTOR_INDEX_SAMPLE_RATE=64` (Lance's own
-default sample rate went past 4 GB), and the text index build at 0.8 GB.
-These figures were measured with an explicit partition count, before the
-`auto` default; the peak at other settings, `auto` partitions included, was
-not measured. Size the job's memory limit from them with headroom.
+**Memory of the job.** Measured on a table of one million rows holding only
+ids and 1024-dimension dense vectors, with `IVF_PQ` (cosine, 8 bits, 128
+sub-vectors), `LANCE_VECTOR_INDEX_SAMPLE_RATE=64`, `auto` partitions and the
+commands' 256 MiB I/O buffer: the vector index build peaked at about 0.9 GB
+of resident memory under a 1536Mi memory and 1-core limit, in about 11
+minutes. With Lance's default 2 GiB I/O buffer, a build at 300,000 rows was
+killed for memory at the same 1536Mi limit. With the 256 MiB buffer,
+compaction and the index update also used about a third less memory. Not
+measured: tables with text, sparse vectors and scalar indexes; more than one
+million rows; a rebuild over an existing index; compaction of a large
+backlog. Size the job's memory limit with headroom.
 
 Qdrant (the default; no `LANCE_*` setting):
 
