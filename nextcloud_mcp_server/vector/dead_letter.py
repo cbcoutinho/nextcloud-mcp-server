@@ -55,12 +55,14 @@ tracked as a follow-up, not done here.
 import logging
 import time
 import uuid
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.providers import get_provider
 from nextcloud_mcp_server.vector import payload_keys
 from nextcloud_mcp_server.vector.store import (
+    AnyOf,
     ChunkRecord,
     Eq,
     Filter,
@@ -422,14 +424,28 @@ def _stale_parse_rev(payload: dict[str, Any]) -> bool:
 REDRIVE_BATCH_SIZE = 256
 REDRIVE_SAMPLE_SIZE = 20
 
+# Synthetic reason a failed placeholder is counted under: it carries no
+# ``reason`` of its own (Deck card #2826).
+PLACEHOLDER_FAILED_REASON = "placeholder_failed"
+
 
 class RedriveError(Exception):
-    """A Qdrant error interrupted a re-drive; ``deleted`` markers were removed."""
+    """A store error interrupted a clear; the counts are what it did before."""
 
-    def __init__(self, message: str, *, matched: int, deleted: int) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        matched: int,
+        deleted: int,
+        by_reason: dict[str, dict[str, int]] | None = None,
+        dry_run: bool = True,
+    ) -> None:
         super().__init__(message)
         self.matched = matched
         self.deleted = deleted
+        self.by_reason = by_reason or {}
+        self.dry_run = dry_run
 
 
 def _redrive_matches(
@@ -458,46 +474,93 @@ def _redrive_matches(
     return True
 
 
-async def redrive_dead_letters(
+def _failure_reason(payload: dict[str, Any]) -> str | None:
+    """The reason a placeholder-flagged point counts under, or None to skip it.
+
+    A terminal marker counts under its own ``reason``; a failed placeholder
+    (``status == "failed"`` and no ``dead_letter`` key) under
+    :data:`PLACEHOLDER_FAILED_REASON`. A soft marker and a pending or
+    processing placeholder are not failure state and return None.
+    """
+    if DEAD_LETTER_KEY in payload:
+        if payload.get(DEAD_LETTER_KEY) is not True:
+            return None
+        return str(payload.get("reason") or "unknown")
+    if payload.get("status") == "failed":
+        return PLACEHOLDER_FAILED_REASON
+    return None
+
+
+async def _delete_terminal_markers(store: Any, markers: dict[str, list[Any]]) -> None:
+    """Delete terminal markers by doc_id, re-checking ``dead_letter`` at delete.
+
+    Grouped by ``doc_type``. Every field in the filter is indexed, so a marker a
+    concurrent failure rewrote to soft after the scroll is left in place.
+    """
+    for doc_type, doc_ids in markers.items():
+        await store.delete_where(
+            all_of(
+                AnyOf("doc_id", tuple(doc_ids)),
+                Eq("doc_type", doc_type),
+                Eq("is_placeholder", True),
+                Eq(DEAD_LETTER_KEY, True),
+            )
+        )
+
+
+async def clear_failed_documents(
     *,
     dry_run: bool = True,
-    reason: str | None = None,
+    reasons: Sequence[str] | None = None,
     failed_after: int | None = None,
     failed_before: int | None = None,
     doc_type: str | None = None,
     path_prefix: str | None = None,
     batch_size: int = REDRIVE_BATCH_SIZE,
 ) -> dict[str, Any]:
-    """Delete the TERMINAL dead-letter markers matching every given filter.
+    """Clear the failure state matching every given filter (Deck #523, #2826).
 
-    The operator re-drive (Deck card #523): with its marker gone, a document is
-    no longer ``is_dead_lettered`` and the next scan re-queues it through the
-    normal freshness gate. Nothing is enqueued here, so the ingest rate stays
-    bounded by the scanner.
+    Failure state is two kinds of points, both with ``is_placeholder=True``:
 
-    Only ``dead_letter=True`` markers are touched; a soft marker is still
-    counting consecutive failures and is left alone. Filters are ANDed:
-    ``reason`` and ``doc_type`` exact, ``failed_after``/``failed_before``
-    inclusive bounds on ``failed_at`` (unix seconds), ``path_prefix`` a prefix
-    of ``file_path``. Only the indexed fields (``is_placeholder``,
-    ``dead_letter``, ``doc_type``) go to Qdrant (strict mode needs an index for
-    every filter field); the rest are applied to each scrolled page.
+    * a TERMINAL dead-letter marker (``dead_letter=True``), counted under its
+      ``reason``. A soft marker is still counting failures and is never touched;
+    * a failed placeholder (``status == "failed"``, no ``dead_letter`` key),
+      counted under :data:`PLACEHOLDER_FAILED_REASON`. It has no ``failed_at``,
+      so a time-window filter never matches one.
 
-    Pages through the collection ``batch_size`` points at a time and deletes
-    each page's matches by point ID. Unlike the rest of this module this is
-    NOT fail-open: a Qdrant error raises :class:`RedriveError` carrying the
-    count deleted so far, so a partial run is never reported as complete.
+    With its failure state gone, the next scan re-queues the document through
+    the normal freshness gate. Nothing is enqueued here, and indexed chunks
+    (``is_placeholder=False``) are never selected.
+
+    ``reasons`` keeps only failure state whose reason is in the list (None:
+    every reason). ``doc_type`` is exact, ``failed_after``/``failed_before``
+    inclusive bounds on ``failed_at`` and ``path_prefix`` a prefix of
+    ``file_path``. Only indexed fields go to the store filter; ``status`` and
+    ``reason`` are checked on each scrolled page.
+
+    Markers are deleted with a filter that re-checks ``dead_letter=True``;
+    failed placeholders by id (``status`` has no index, so it cannot be
+    re-checked at delete time; the worst case of a race is one more indexing
+    attempt). ``delete_where`` reports no count, so ``cleared`` counts every
+    matched marker: a marker rewritten to soft in that race survives but is
+    still counted. Repeating a call is harmless: a second run finds nothing.
+
+    NOT fail-open: a store error raises :class:`RedriveError` with the counts
+    so far, so a partial run is never reported as complete.
     """
-    conditions = [
-        Eq("is_placeholder", True),
-        Eq(DEAD_LETTER_KEY, True),
-    ]
+    reason_set = frozenset(reasons) if reasons is not None else None
+    want_placeholders = reason_set is None or PLACEHOLDER_FAILED_REASON in reason_set
+    conditions = [Eq("is_placeholder", True)]
+    if not want_placeholders:
+        # Only markers can match: let the store narrow to terminal ones.
+        conditions.append(Eq(DEAD_LETTER_KEY, True))
     if doc_type is not None:
         conditions.append(Eq("doc_type", doc_type))
     scroll_filter = all_of(*conditions)
 
+    by_reason: dict[str, dict[str, int]] = {}
     matched = 0
-    deleted = 0
+    cleared = 0
     sample: list[dict[str, str]] = []
     cursor: Any = None
     try:
@@ -507,23 +570,43 @@ async def redrive_dead_letters(
                 scroll_filter, cursor=cursor, limit=batch_size
             )
             cursor = page.next_cursor
-            ids: list[Any] = []
+            markers: dict[str, list[Any]] = {}
+            placeholder_ids: list[Any] = []
+            page_reasons: list[str] = []
             for point in page.chunks:
                 payload = dict(point.payload or {})
-                # Re-check the terminal flag: a soft marker must never match,
-                # even if a backend ignores part of the filter.
-                if payload.get(DEAD_LETTER_KEY) is not True:
+                if payload.get("is_placeholder") is not True:
+                    continue
+                reason = _failure_reason(payload)
+                if reason is None:
+                    continue
+                if reason_set is not None and reason not in reason_set:
                     continue
                 if not _redrive_matches(
                     payload,
-                    reason=reason,
+                    reason=None,
                     failed_after=failed_after,
                     failed_before=failed_before,
                     path_prefix=path_prefix,
                 ):
                     continue
+                if (
+                    reason != PLACEHOLDER_FAILED_REASON
+                    and payload.get("doc_id") is None
+                ):
+                    # A marker always carries a doc_id; skip a malformed one
+                    # rather than put None into the AnyOf delete filter.
+                    continue
+                if reason == PLACEHOLDER_FAILED_REASON:
+                    placeholder_ids.append(point.id)
+                else:
+                    markers.setdefault(str(payload.get("doc_type", "")), []).append(
+                        payload.get("doc_id")
+                    )
+                page_reasons.append(reason)
+                counts = by_reason.setdefault(reason, {"matched": 0, "cleared": 0})
+                counts["matched"] += 1
                 matched += 1
-                ids.append(point.id)
                 if len(sample) < REDRIVE_SAMPLE_SIZE:
                     sample.append(
                         {
@@ -534,23 +617,65 @@ async def redrive_dead_letters(
             # Deleting this page's points before the next page is safe: the
             # cursor is a point ID in a stable id order, not a position, so
             # removing already-read points does not skip any unread ones.
-            if ids and not dry_run:
-                await store.delete_chunks(ids)
-                deleted += len(ids)
+            if not dry_run and page_reasons:
+                if markers:
+                    await _delete_terminal_markers(store, markers)
+                if placeholder_ids:
+                    await store.delete_chunks(placeholder_ids)
+                for reason in page_reasons:
+                    by_reason[reason]["cleared"] += 1
+                cleared += len(page_reasons)
             if cursor is None:
                 break
     except Exception as e:
         raise RedriveError(
-            f"dead-letter re-drive interrupted after deleting {deleted} marker(s): {e}",
+            f"failure-state clear interrupted after clearing {cleared} record(s): {e}",
             matched=matched,
-            deleted=deleted,
+            deleted=cleared,
+            by_reason=by_reason,
+            dry_run=dry_run,
         ) from e
 
     return {
         "dry_run": dry_run,
         "matched": matched,
-        "deleted": deleted,
+        "cleared": cleared,
+        "by_reason": by_reason,
         "sample": sample,
+    }
+
+
+async def redrive_dead_letters(
+    *,
+    dry_run: bool = True,
+    reason: str | None = None,
+    failed_after: int | None = None,
+    failed_before: int | None = None,
+    doc_type: str | None = None,
+    path_prefix: str | None = None,
+    batch_size: int = REDRIVE_BATCH_SIZE,
+) -> dict[str, Any]:
+    """The admin re-drive (Deck #523) on top of :func:`clear_failed_documents`.
+
+    ``reason`` is one reason (None: every reason, failed placeholders
+    included; ``placeholder_failed`` selects them). The result keeps #523's
+    keys ``{dry_run, matched, deleted, sample}`` and adds ``by_reason``.
+    """
+    result = await clear_failed_documents(
+        dry_run=dry_run,
+        reasons=[reason] if reason is not None else None,
+        failed_after=failed_after,
+        failed_before=failed_before,
+        doc_type=doc_type,
+        path_prefix=path_prefix,
+        batch_size=batch_size,
+    )
+    return {
+        "dry_run": result["dry_run"],
+        "matched": result["matched"],
+        "deleted": result["cleared"],
+        "sample": result["sample"],
+        "by_reason": result["by_reason"],
     }
 
 

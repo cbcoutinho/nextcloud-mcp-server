@@ -224,6 +224,34 @@ def _state_status_token_configured() -> None:
         raise RuntimeError(f"Vector store status route: HTTP {resp.status_code}")
 
 
+_FAILURES_TOKEN = os.environ.get("PACT_VECTOR_STORE_FAILURES_TOKEN") or _WEBHOOK_SECRET
+_FAILURES_PATH = "/internal/vector-store/failed-documents/clear"
+
+
+def _state_failures_token_configured() -> None:
+    """Provider state for ``POST /internal/vector-store/failed-documents/clear``
+    (Deck #2826): the route is mounted and accepts the replayed bearer, and a
+    dry run answers 200.
+
+    The compose provider keeps its vector store inside the ``mcp`` container,
+    so this process cannot seed failure records there: the store holds none.
+    A consumer interaction must therefore match ``matched``/``cleared`` by
+    type and ``by_reason`` as an object with no required keys."""
+    if _FAILURES_TOKEN != _WEBHOOK_SECRET:
+        raise RuntimeError(
+            "PACT_VECTOR_STORE_FAILURES_TOKEN must equal the replayed bearer "
+            "(PACT_WEBHOOK_SECRET)"
+        )
+    resp = httpx2.post(
+        f"{_PROVIDER_URL}{_FAILURES_PATH}",
+        headers={"Authorization": f"Bearer {_FAILURES_TOKEN}"},
+        json={"dry_run": True},
+        timeout=10.0,
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f"Failed-documents clear route: HTTP {resp.status_code}")
+
+
 def _state_vector_store_opened() -> None:
     """Provider state: the server has opened its vector store and the status
     read answers ``read: "ok"``. Retries while vector sync starts up."""
@@ -242,6 +270,7 @@ def _state_vector_store_opened() -> None:
 _PROVIDER_STATES: dict[str, Callable[[], None]] = {
     "the vector store status token is configured": _state_status_token_configured,
     "the vector store is opened and reachable": _state_vector_store_opened,
+    "the failed-documents clear token is configured": _state_failures_token_configured,
     "the webhook ingress is configured": _state_webhook_ingress_configured,
     "the requested search folder does not exist": _state_missing_search_folder,
     "the calling user has no stored app password": _state_no_app_password,

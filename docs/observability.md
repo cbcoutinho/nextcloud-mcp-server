@@ -245,11 +245,17 @@ normal freshness gate, at the scanner's own pace.
 | `doc_type` | string | Exact match (`file`, `note`, …) |
 | `path_prefix` | string | Prefix of the marker's `file_path` |
 
-Filters are ANDed and at least one is required (an empty body is a 400). Only
-terminal markers (`dead_letter=true`) are matched; soft markers that are still
-counting consecutive failures are left alone. The response is
-`{"dry_run", "matched", "deleted", "sample"}`, with up to 20
-`{"doc_type", "doc_id"}` sample entries. If Qdrant fails partway through, the
+Filters are ANDed and at least one is required (an empty body is a 400). Two
+kinds of failure state are matched: terminal markers (`dead_letter=true`), by
+their `reason`, and failed placeholders (a placeholder left at
+`status=failed` when a parse failure could not write a marker), under the
+synthetic reason `placeholder_failed`. A failed placeholder has no `failed_at`,
+so a time window never matches one; it is cleared when `reason` is absent or
+`placeholder_failed`. Soft markers that are still counting consecutive failures
+are left alone, and so are indexed chunks. The response is
+`{"dry_run", "matched", "deleted", "sample", "by_reason"}`, with up to 20
+`{"doc_type", "doc_id"}` sample entries and `by_reason` mapping each reason to
+`{"matched", "cleared"}`. If Qdrant fails partway through, the
 endpoint answers 503 and reports how many markers it had already deleted.
 Only `doc_type` is filtered in Qdrant; `reason`, the `failed_at` window and
 `path_prefix` are checked page by page, so every call scrolls all terminal
@@ -276,6 +282,22 @@ Procedure:
    `mcp_vector_sync_queue_size` while the next scan re-queues the documents. A
    genuinely broken file inside the window is retried once and dead-letters
    again, which is expected.
+
+**Tenant-wide clear by reason (control plane).** On a platform deployment, the
+control plane uses `POST /internal/vector-store/failed-documents/clear` with
+its own bearer (`VECTOR_STORE_FAILURES_TOKEN`, see
+[configuration](configuration.md#clear-failed-documents--post-internalvector-storefailed-documentsclear)).
+It takes `{"dry_run": true, "reasons": [...]}` (no `reasons`: every reason,
+`placeholder_failed` included) and answers with `matched`, `cleared` and the
+per-reason counts in `by_reason`, plus `"complete": false` and a 503 if the
+store fails partway. Use it the same way:
+
+1. **Preview first** with `"dry_run": true` and check `by_reason`.
+2. **Run for real** with `"dry_run": false` and the same `reasons`.
+3. **Watch** `mcp_vector_sync_dead_lettered_documents` fall by the cleared
+   marker count (failed placeholders are not in that gauge) while the next
+   scan queues the documents again. A document that fails again is parked
+   again, and a repeated call simply finds nothing.
 
 This is the targeted alternative to changing `DOCUMENT_MAX_PDF_SIZE_MB` (see
 [configuration](configuration.md#document-parsing-robustness-pdf)), which re-drives *every*

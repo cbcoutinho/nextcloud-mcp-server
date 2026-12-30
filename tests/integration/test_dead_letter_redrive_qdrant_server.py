@@ -132,3 +132,64 @@ async def test_redrive_on_a_strict_mode_server(server_collection, mocker):
     assert not await dead_letter.is_dead_lettered("2", "file", ETAG, SIG)
     for doc_id, doc_type in (("3", "file"), ("4", "file"), ("5", "note")):
         assert await dead_letter.is_dead_lettered(doc_id, doc_type, ETAG, SIG)
+
+
+async def test_clear_failed_documents_on_a_strict_mode_server(
+    server_collection, mocker
+):
+    """Deck #2826: the clear deletes terminal markers with an indexed-only
+    ``delete_where`` and failed placeholders by id; a strict-mode server
+    accepts both, and soft markers and pending placeholders stay."""
+    client, name = server_collection
+    await _terminal(mocker, "11", "error", OUTAGE_AT, "/Invented/a.pdf")
+    await _terminal(mocker, "12", "timeout", OUTAGE_AT, "/Invented/b.pdf")
+    mocker.patch.object(dead_letter.time, "time", return_value=OUTAGE_AT)
+    parked = await dead_letter.record_index_failure(
+        "13", "file", ETAG, SIG, "error", file_path="/Invented/c.pdf"
+    )
+    assert parked is False
+    await client.upsert(
+        name,
+        points=[
+            m.PointStruct(
+                id=str(uuid.uuid4()),
+                vector={"dense": [0.0] * _DIM},
+                payload={
+                    "doc_id": doc_id,
+                    "doc_type": "file",
+                    "user_id": "invented-user",
+                    "is_placeholder": True,
+                    "status": status,
+                    "file_path": f"/Invented/{doc_id}.pdf",
+                },
+            )
+            for doc_id, status in (("14", "failed"), ("15", "pending"))
+        ],
+        wait=True,
+    )
+    assert await _count(client, name) == 5
+
+    dry = await dead_letter.clear_failed_documents(batch_size=2)
+    assert (dry["matched"], dry["cleared"]) == (3, 0)
+    assert dry["by_reason"] == {
+        "error": {"matched": 1, "cleared": 0},
+        "timeout": {"matched": 1, "cleared": 0},
+        dead_letter.PLACEHOLDER_FAILED_REASON: {"matched": 1, "cleared": 0},
+    }
+    assert await _count(client, name) == 5
+
+    only_timeout = await dead_letter.clear_failed_documents(
+        dry_run=False, reasons=["timeout"], batch_size=2
+    )
+    assert only_timeout["by_reason"] == {"timeout": {"matched": 1, "cleared": 1}}
+    assert await _count(client, name) == 4
+
+    real = await dead_letter.clear_failed_documents(dry_run=False, batch_size=2)
+    assert (real["matched"], real["cleared"]) == (2, 2)
+    # Left: the soft marker of 13 and the pending placeholder of 15.
+    assert await _count(client, name) == 2
+    for doc_id in ("11", "12"):
+        assert not await dead_letter.is_dead_lettered(doc_id, "file", ETAG, SIG)
+
+    again = await dead_letter.clear_failed_documents(dry_run=False, batch_size=2)
+    assert (again["matched"], again["cleared"], again["by_reason"]) == (0, 0, {})

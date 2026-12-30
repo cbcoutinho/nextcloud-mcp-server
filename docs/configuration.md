@@ -1029,6 +1029,41 @@ curl -H "Authorization: Bearer $VECTOR_STORE_STATUS_TOKEN" \
   http://localhost:8000/internal/vector-store/status
 ```
 
+### Clear failed documents — `POST /internal/vector-store/failed-documents/clear`
+
+The control plane calls this route, inside the cluster, to retry a tenant's
+failed documents. It clears terminal dead-letter markers and failed
+placeholders, so the next scan queues those documents again through its normal
+gate. It queues nothing itself, and it never touches indexed chunks or soft
+markers that are still counting failures. See the recovery procedure in
+[observability](observability.md#recovering-documents-dead-lettered-by-an-outage).
+
+- **Access.** Set `VECTOR_STORE_FAILURES_TOKEN` (a secret). The route is
+  mounted only when vector sync is enabled and this token is set; otherwise
+  the path answers 404. A request must send `Authorization: Bearer <token>`.
+- **Why a separate token.** The status route only reads, but this one deletes
+  failure state. With a shared secret, anyone holding the read token could
+  also clear failures. Two secrets can each be issued, rotated or withdrawn on
+  their own. The status token is **not** accepted here.
+- **Request body.** `{"dry_run": true, "reasons": ["timeout", "placeholder_failed"]}`.
+  `dry_run` defaults to `true` (count only). Without `reasons`, every reason is
+  cleared. `placeholder_failed` selects failed placeholders, which carry no
+  reason of their own. An unknown reason is accepted and matches nothing.
+- **Response.** `{"dry_run", "complete", "matched", "cleared", "by_reason"}`,
+  where `by_reason` maps each reason that matched something to
+  `{"matched", "cleared"}`. The response holds no document ids.
+- **Status codes.** 200 on success. 400 for an unknown key, a body that is not
+  an object, a non-boolean `dry_run`, an empty `reasons` list or a reason that
+  is not a non-empty string. 401 (empty body) for a missing or wrong bearer.
+  404 when the route is not mounted. 503 when the store fails partway; the
+  body then carries the counts cleared so far and `"complete": false`.
+
+```bash
+curl -X POST -H "Authorization: Bearer $VECTOR_STORE_FAILURES_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"dry_run": true}' \
+  http://localhost:8000/internal/vector-store/failed-documents/clear
+```
+
 ### Qdrant Vector Database Modes
 
 The server supports three Qdrant deployment modes:

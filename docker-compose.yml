@@ -281,6 +281,9 @@ services:
       # the same as the webhook default because the pact provider job replays
       # every request with that one bearer.
       - VECTOR_STORE_STATUS_TOKEN=${VECTOR_STORE_STATUS_TOKEN:-dev-webhook-secret-change-me}
+      # Mounts POST /internal/vector-store/failed-documents/clear (Deck #2826).
+      # Dev-only, and the webhook default for the same pact-replay reason.
+      - VECTOR_STORE_FAILURES_TOKEN=${VECTOR_STORE_FAILURES_TOKEN:-dev-webhook-secret-change-me}
 
       #- LOG_FORMAT=json
 

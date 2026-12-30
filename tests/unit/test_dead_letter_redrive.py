@@ -9,7 +9,7 @@ from nextcloud_mcp_server.admin import dead_letter_redrive as handler_mod
 from nextcloud_mcp_server.api.management import AdminScopeRequired
 from nextcloud_mcp_server.config import Settings
 from nextcloud_mcp_server.vector import dead_letter
-from nextcloud_mcp_server.vector.store import ChunkPage, ChunkRecord, Eq, factory
+from nextcloud_mcp_server.vector.store import AnyOf, ChunkPage, ChunkRecord, Eq, factory
 
 ETAG = "etag-1"
 SIG = "sig-1"
@@ -29,6 +29,10 @@ class FakeQdrant:
     @staticmethod
     def _matches(payload: dict[str, Any], flt: Any) -> bool:
         for cond in (flt.children if flt is not None else None) or []:
+            if isinstance(cond, AnyOf):
+                if payload.get(cond.field) not in cond.values:
+                    return False
+                continue
             assert isinstance(cond, Eq)
             if payload.get(cond.field) != cond.value:
                 return False
@@ -51,6 +55,14 @@ class FakeQdrant:
         self.delete_batches.append(batch)
         for pid in batch:
             self.points.pop(pid, None)
+
+    async def delete_where(self, flt):
+        if self.fail_delete_on_call == len(self.delete_batches) + 1:
+            raise RuntimeError("qdrant unavailable")
+        batch = sorted(pid for pid, p in self.points.items() if self._matches(p, flt))
+        self.delete_batches.append(batch)
+        for pid in batch:
+            del self.points[pid]
 
 
 def _marker(
@@ -277,6 +289,7 @@ async def test_handler_defaults_to_dry_run(mocker, admin, fake_qdrant):
         "matched": 1,
         "deleted": 0,
         "sample": [{"doc_type": "file", "doc_id": "doc-a"}],
+        "by_reason": {"error": {"matched": 1, "cleared": 0}},
     }
     assert len(fake.points) == 1
 
@@ -322,3 +335,42 @@ async def test_handler_log_line_omits_path_prefix(mocker, admin, fake_qdrant, ca
 
     assert "Dead-letter re-drive" in caplog.text
     assert "/Archive/Scans/" not in caplog.text
+
+
+def _failed_placeholder(doc_id: str) -> tuple[str, dict[str, Any]]:
+    payload = {
+        "doc_id": doc_id,
+        "doc_type": "file",
+        "user_id": "alice",
+        "is_placeholder": True,
+        "status": "failed",
+        "file_path": "/Archive/Scans/c.pdf",
+    }
+    return f"ph-{doc_id}", payload
+
+
+@pytest.mark.parametrize(
+    "body", [{"doc_type": "file"}, {"reason": "placeholder_failed"}]
+)
+async def test_handler_clears_failed_placeholders_without_a_reason(
+    mocker, admin, fake_qdrant, body
+):
+    """AC-11 (Deck #2826): same core clear, failed placeholders included."""
+    pending = {
+        "doc_id": "doc-q",
+        "doc_type": "file",
+        "is_placeholder": True,
+        "status": "pending",
+    }
+    fake = fake_qdrant(_failed_placeholder("doc-p"), ("pending", pending))
+
+    resp = await handler_mod.handle_dead_letter_redrive(
+        _request(mocker, {"dry_run": False, **body})
+    )
+
+    assert resp.status_code == 200
+    result = json.loads(resp.body)
+    assert {"dry_run", "matched", "deleted", "sample", "by_reason"} <= set(result)
+    assert result["deleted"] == 1
+    assert result["by_reason"] == {"placeholder_failed": {"matched": 1, "cleared": 1}}
+    assert _remaining_doc_ids(fake) == {"doc-q"}
