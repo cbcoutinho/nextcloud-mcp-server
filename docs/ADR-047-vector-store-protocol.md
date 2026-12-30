@@ -253,8 +253,51 @@ follow. A group of upserts is one `merge_insert`, a group of deletes one
 documents never need a commit per operation. Indexing alternates each
 document's placeholder delete with its upsert, so documents indexed at the
 same time share two commits: all the deletes, then all the upserts. Payload
-updates keep their grouping inside the writer for now (below): one commit per
-id-selected group of one field set and one per filter-selected update.
+updates commit once per id-selected group of one field set and once per group
+of filter-selected updates.
+
+**Filter-selected updates in groups.** Adjacent filter-selected updates, in
+the order the writer applies them, form a group. The fields a filter reads
+are the `field`s of all its nodes, through `And`, `Or` and `Not`. An update
+starts a new group when its filter reads a field an earlier update of the
+group changes, or when it changes a field a filter of the group reads; an
+update that changes a field its own filter reads is alone in its group. A
+group is read at one version with one scan, whatever the number of its
+filters: the scan's filter is the `OR` of the group's filters, and each
+filter is also a boolean column of the same scan (a NULL there means no
+match), next to `id`, `payload` and the typed columns the group changes.
+`TextMatch` and `Phrase` still run their own full-text query first. It applies the updates in order per row in memory (a row gets an update
+only when it matches that update's filter), and writes them with one
+matched-only `merge_insert("id")`. The boundaries make one group equal to
+applying its updates one by one. Example, with invented values: update 1
+sets `colour` to `blue` where `colour` is `red`, update 2 sets `colour` to
+`red` where `colour` is `green`. Applied one by one, a `green` row ends
+`red`; a pass that matched both filters at once and was repeated would turn
+it `blue`, so the two updates go in different groups. A single typed-only
+update stays one `update(where=...)`. An id-selected update never joins a
+group across a filter group.
+
+**Race check.** A concurrent commit that does not conflict (for example a
+new chunk of a matching document) is rebased by Lance, and the group would
+miss its rows. After a group's commit the dataset handle holds the new
+version; when that is not the read version + 1, another commit landed in
+between. The group then runs again on the latest version: it computes its
+filters again and writes only the rows that do not hold its values yet
+(typed columns and JSON keys equal), with `conflict_retries(0)`. It repeats
+until a commit lands directly on its read version or no row is left. The
+group boundaries make a repeated round give the same rows as one pass.
+Conflict rounds and race rounds of one group count against the one limit
+`LANCE_WRITE_CONFLICT_ROUNDS`; past it the group's callers get an error.
+
+**Tests with several writers.** `tests/unit/vector/store/test_lance_multiprocess.py`
+starts writer processes of a `multiprocessing` spawn context, each with its
+own store on one table, on a local folder and on moto's S3 server run in the
+test process. moto 5.2.x checks `If-None-Match: *` and then writes with no
+lock in between, so two interleaved requests could both create the same
+manifest; the test wraps moto's WSGI app in a lock that handles one request
+at a time and checks that no two requests overlapped. One scenario writes
+each process's own documents and its own JSON key on shared chunks; the
+other inserts the same new ids from every process at once.
 
 **Acknowledgement.** A caller returns only after every commit that holds its
 operation has succeeded. A failed commit raises its error to every caller of
@@ -269,6 +312,25 @@ the writer: a committing or queued operation is committed all the same, in
 its place: a caller that drives the queue hands it over only to a caller
 still waiting for a queued operation, and otherwise commits until the queue
 is empty.
+
+**Commit conflicts.** The writer's lock serialises the writes of one process
+only; other processes commit to the same table. pylance's
+`conflict_retries(n)` keeps a call's source rows and replays them on the
+latest version after a retryable conflict, so a value computed from an
+earlier read would overwrite another process's newer one. Every Lance call
+that writes values computed from an earlier read therefore runs with
+`conflict_retries(0)`: the `payload` JSON merge of an id-selected update and
+the matched-only `merge_insert` of a filter-selected update that sets a JSON
+key (its rows and their `payload` come from a read). After a conflict the
+store opens the latest version, reads the rows again, computes the values
+and the filter's SQL again (including the id lists of `TextMatch` and
+`Phrase`) and commits anew. One update step makes at most
+`LANCE_WRITE_CONFLICT_ROUNDS` commits (default 5); the last conflict is then
+raised to the step's callers as a failed commit (the acknowledgement rule
+above), and no later commit applies it. Calls that write no read-derived
+values keep Lance's own retries: upserts on the primary key, deletes, an
+id-selected update of typed columns only, and a filter-selected update of
+typed columns only, which stays one `update(where=...)`.
 
 **Latency bound.** With the defaults, an operation waits at most for the
 commit in flight plus its own batch's commits. A document of N chunks needs
@@ -464,8 +526,11 @@ readiness is unchanged.
 
 **Metrics** (`observability/metrics.py`, no tenant, user, collection or
 document labels): `mcp_vector_store_commits_total{store, result}` per Lance
-commit, not per store call (`success` or `failed`; `conflict` is reserved, because pylance 15.0.0
-retries a commit conflict inside the call and does not report it),
+commit attempt, not per store call: `success`, `failed`, or `conflict`
+for an attempt of a read-derived write (§8 "Commit conflicts") that failed
+with a commit conflict, once per attempt, retried rounds included. Calls
+that keep Lance's own retries report no conflict: pylance 15.0.0 retries
+those inside the call, so such a commit that returns counts as `success`;
 `mcp_vector_store_commit_duration_seconds{store}` per Lance commit,
 `mcp_vector_store_commit_operations{store}` (the number of store operations
 in each Lance commit; buckets from 1 to 2000), and
