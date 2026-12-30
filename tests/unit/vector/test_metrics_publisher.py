@@ -518,9 +518,18 @@ class TestRecordStorageStock:
         monkeypatch.setattr(mp.UsageEventStore, "shared", AsyncMock(return_value=store))
         return store
 
-    def _stub(self, monkeypatch, *, total: int, hybrid: int, enabled: bool = True):
+    def _stub(
+        self,
+        monkeypatch,
+        *,
+        total: int,
+        hybrid: int,
+        enabled: bool = True,
+        vector_backend: str = "qdrant",
+    ):
         settings = SimpleNamespace(
             usage_metering_enabled=enabled,
+            vector_backend=vector_backend,
             get_collection_name=lambda: _COLLECTION,
         )
         monkeypatch.setattr(mp, "get_settings", lambda: settings)
@@ -541,6 +550,28 @@ class TestRecordStorageStock:
             # 1000 - 400: derived, never counted separately, so the parts always
             # sum to the total.
             ("chunks_stored", "keyword", 600),
+        ]
+
+    @pytest.mark.parametrize("backend", ["qdrant", "lance"])
+    async def test_events_carry_the_vector_backend_label(
+        self, monkeypatch, store, backend
+    ) -> None:
+        """Deck #2699: a label next to index_mode; the event id is the same
+        for both backends (one reading per mode per day)."""
+        from uuid import NAMESPACE_DNS, uuid5  # noqa: PLC0415
+
+        self._stub(monkeypatch, total=10, hybrid=4, vector_backend=backend)
+
+        await mp.record_storage_stock(on_date=date(2026, 8, 9))
+
+        events = store.record_usage_events.await_args.args[0]
+        assert [e.metadata for e in events] == [
+            {"index_mode": "hybrid", "vector_backend": backend},
+            {"index_mode": "keyword", "vector_backend": backend},
+        ]
+        assert [e.event_id for e in events] == [
+            str(uuid5(NAMESPACE_DNS, f"chunks_stored:{mode}:2026-08-09"))
+            for mode in ("hybrid", "keyword")
         ]
 
     async def test_counts_are_exact_not_approximate(self, monkeypatch, store) -> None:

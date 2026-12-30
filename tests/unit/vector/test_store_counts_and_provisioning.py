@@ -94,6 +94,11 @@ CONTENT = [
 class _UsageStore:
     def __init__(self) -> None:
         self.events: list = []
+        # The real settings always carry ``vector_backend``; a test that reads
+        # from Lance sets ``settings.vector_backend = "lance"``.
+        self.settings = SimpleNamespace(
+            usage_metering_enabled=True, vector_backend="qdrant"
+        )
 
     async def record_usage_events(self, events, *, enabled: bool) -> None:
         assert enabled is True
@@ -104,9 +109,7 @@ class _UsageStore:
 def usage(monkeypatch) -> _UsageStore:
     recorder = _UsageStore()
     monkeypatch.setattr(mp.UsageEventStore, "shared", AsyncMock(return_value=recorder))
-    monkeypatch.setattr(
-        mp, "get_settings", lambda: SimpleNamespace(usage_metering_enabled=True)
-    )
+    monkeypatch.setattr(mp, "get_settings", lambda: recorder.settings)
     return recorder
 
 
@@ -155,6 +158,7 @@ async def test_storage_stock_events_on_qdrant(usage, override) -> None:
     finally:
         await client.close()
     assert _as_tuples(usage.events) == EXPECTED_EVENTS
+    assert {e.metadata["vector_backend"] for e in usage.events} == {"qdrant"}
 
 
 async def test_storage_stock_events_on_lance(usage, override, tmp_path) -> None:
@@ -171,9 +175,11 @@ async def test_storage_stock_events_on_lance(usage, override, tmp_path) -> None:
         image_dimension=DIM,
     )
     await _fill(store)
+    usage.settings.vector_backend = "lance"
     override(store)
     await mp.record_storage_stock(on_date=READING_DATE)
     assert _as_tuples(usage.events) == EXPECTED_EVENTS
+    assert {e.metadata["vector_backend"] for e in usage.events} == {"lance"}
 
 
 # --- billing rules with a fake store ----------------------------------------

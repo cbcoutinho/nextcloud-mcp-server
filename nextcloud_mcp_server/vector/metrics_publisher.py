@@ -445,7 +445,10 @@ async def record_storage_stock(on_date: date | None = None) -> None:
             UsageEvent(
                 metric=CHUNKS_STORED_METRIC,
                 value=count,
-                metadata={"index_mode": mode},
+                metadata={
+                    "index_mode": mode,
+                    "vector_backend": settings.vector_backend,
+                },
                 occurred_at=occurred_at,
                 event_id=_stock_event_id(mode, reading_date),
             )

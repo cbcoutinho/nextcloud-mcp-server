@@ -277,6 +277,10 @@ services:
       # Required to enable the /webhooks/nextcloud receiver (GHSA-8vh3-g2qg-2h2c).
       # Without it the route is not mounted and vector sync relies on polling.
       - WEBHOOK_SECRET=${WEBHOOK_SECRET:-dev-webhook-secret-change-me}
+      # Mounts GET /internal/vector-store/status (Deck #2699). A dev-only value;
+      # the same as the webhook default because the pact provider job replays
+      # every request with that one bearer.
+      - VECTOR_STORE_STATUS_TOKEN=${VECTOR_STORE_STATUS_TOKEN:-dev-webhook-secret-change-me}
 
       #- LOG_FORMAT=json
 

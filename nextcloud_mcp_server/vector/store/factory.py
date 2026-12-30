@@ -42,6 +42,36 @@ async def get_vector_store() -> VectorStore:
     raise ValueError(f"Unknown VECTOR_BACKEND: {backend!r}")
 
 
+def opened_vector_store() -> VectorStore | None:
+    """The store this process has already opened, without building one.
+
+    Returns the :func:`set_vector_store_override` store when set, else the
+    configured backend's opened store, else None. Takes no store or init lock
+    and does no I/O, so a status read never creates a client, collection or
+    table (Deck #2699).
+    """
+    if _override is not None:
+        return _override
+    from nextcloud_mcp_server.config import get_settings  # noqa: PLC0415
+
+    backend = get_settings().vector_backend
+    if backend == "qdrant":
+        from nextcloud_mcp_server.vector.store.qdrant import (  # noqa: PLC0415 -- lazy: no store library on import
+            opened_qdrant_store,
+        )
+
+        return opened_qdrant_store()
+    if backend == "lance":
+        try:
+            from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415 -- lazy: no store library on import
+                opened_lance_store,
+            )
+        except ImportError:
+            return None
+        return opened_lance_store()
+    return None
+
+
 def image_vector_ready() -> bool:
     """True when the configured store can store image embeddings (ingest).
 
@@ -96,5 +126,6 @@ __all__ = [
     "get_vector_store",
     "image_search_ready",
     "image_vector_ready",
+    "opened_vector_store",
     "set_vector_store_override",
 ]

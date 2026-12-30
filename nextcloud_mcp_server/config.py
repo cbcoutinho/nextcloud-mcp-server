@@ -197,6 +197,9 @@ _DEFAULTS: dict[str, Any] = {
     # Internal URL override for webhook registration; wins over
     # NEXTCLOUD_MCP_SERVER_URL when set (e.g. split internal/external URLs).
     "webhook_internal_url": None,
+    # Bearer token for GET /internal/vector-store/status; unset (the default)
+    # leaves the route unregistered (404).
+    "vector_store_status_token": None,
     # Vector sync
     "vector_sync_scan_interval": 300,
     # The scanner writes placeholders in groups: at this many documents, or
@@ -1423,6 +1426,9 @@ class Settings:
     # let any caller delete/re-index other users' embeddings. Vector sync still
     # works via the polling scanner when this is unset.
     webhook_secret: str | None = None
+    # Bearer token for GET /internal/vector-store/status (Deck #2699). The
+    # route is registered only when vector sync is enabled and this is set.
+    vector_store_status_token: str | None = None
     # Internal URL override for webhook registration. Highest-priority
     # source for the URL we register with NC (above
     # nextcloud_mcp_server_url and the docker-detection fallback).

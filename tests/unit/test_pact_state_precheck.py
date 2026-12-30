@@ -73,3 +73,23 @@ def test_reads_a_single_pact_file_and_a_v2_state(tmp_path: Path) -> None:
     )
 
     assert unhandled_states(path, PROVIDER, {}) == ["a teapot is brewing"]
+
+
+def test_vector_store_status_states_have_handlers(tmp_path: Path) -> None:
+    """Deck #2699: an invented consumer pact for GET
+    /internal/vector-store/status uses the two states the provider verifier
+    registers, so the pre-check finds nothing unhandled."""
+    from tests.contract.test_mcp_provider_verification import (  # noqa: PLC0415
+        _PROVIDER_STATES,
+        PROVIDER_NAME,
+    )
+
+    _write_pact(
+        tmp_path,
+        [
+            "the vector store status token is configured",
+            "the vector store is opened and reachable",
+        ],
+        provider=PROVIDER_NAME,
+    )
+    assert unhandled_states(tmp_path, PROVIDER_NAME, _PROVIDER_STATES) == []

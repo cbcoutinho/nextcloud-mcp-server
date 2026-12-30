@@ -882,6 +882,12 @@ async def _backfill_doc_id_to_string(
         )
 
 
+def opened_qdrant_client() -> AsyncQdrantClient | None:
+    """The shared client once :func:`get_qdrant_client` has assigned it, else
+    None. Takes no lock, builds nothing and does no I/O."""
+    return _qdrant_client
+
+
 async def get_qdrant_client() -> AsyncQdrantClient:
     """
     Get singleton Qdrant client instance.

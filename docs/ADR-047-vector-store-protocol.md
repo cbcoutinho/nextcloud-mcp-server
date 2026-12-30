@@ -21,9 +21,11 @@ The work is split in dependency order:
 - **Part 2**: a Lance store (tables on S3-compatible storage or a local
   folder), its settings, commit method and maintenance. This ADR is updated
   with the results of the gate spike (#2690).
-- **Part 3**: the server reports which store it uses, in a status endpoint and
-  in its usage events. Moving an index between the stores is not part of this
-  server (§10).
+- **Part 3** (#2699): the server reports which store it uses, in the status
+  endpoint `GET /internal/vector-store/status` (behind
+  `VECTOR_STORE_STATUS_TOKEN`) and in its usage events, as
+  `metadata.vector_backend` on `chunks_stored` and `chunks_ingested`. Moving an
+  index between the stores is not part of this server (§10).
 
 ## Context
 

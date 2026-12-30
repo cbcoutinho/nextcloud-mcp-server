@@ -92,6 +92,7 @@ def test_ingested_byte_size_mail_message_uses_utf8():
 async def test_parsed_file_records_pages_and_tokens(store_spy):
     """A parsed PDF fires all events: pages_embedded = real page count."""
     await processor.record_indexing_usage(
+        vector_backend="qdrant",
         enabled=True,
         provider="mistral",
         model="mistral-embed",
@@ -139,6 +140,7 @@ async def test_parsed_file_records_pages_and_tokens(store_spy):
 async def test_text_doc_records_tokens_and_bytes_no_pages(store_spy):
     """Unparsed text content (no page_count) meters tokens + bytes, never pages."""
     await processor.record_indexing_usage(
+        vector_backend="qdrant",
         enabled=True,
         provider="mistral",
         model="mistral-embed",
@@ -168,6 +170,7 @@ async def test_text_doc_records_tokens_and_bytes_no_pages(store_spy):
 async def test_zero_pages_skips_pages(store_spy):
     """page_count=0 (e.g. an empty/corrupt PDF) records tokens+bytes but no pages."""
     await processor.record_indexing_usage(
+        vector_backend="qdrant",
         enabled=True,
         provider="mistral",
         model="mistral-embed",
@@ -195,6 +198,7 @@ async def test_zero_pages_skips_pages(store_spy):
 async def test_negative_pages_skips_pages(store_spy):
     """A malformed negative page_count meters as 'no pages' (tokens+bytes only)."""
     await processor.record_indexing_usage(
+        vector_backend="qdrant",
         enabled=True,
         provider="mistral",
         model="mistral-embed",
@@ -222,6 +226,7 @@ async def test_negative_pages_skips_pages(store_spy):
 async def test_nonpositive_bytes_skip_byte_rows(store_spy):
     """Zero/negative byte counts are skipped (no zero-value billing rows)."""
     await processor.record_indexing_usage(
+        vector_backend="qdrant",
         enabled=True,
         provider="mistral",
         model="mistral-embed",
@@ -245,6 +250,7 @@ async def test_nonpositive_bytes_skip_byte_rows(store_spy):
 async def test_disabled_is_noop(store_spy):
     """Flag off → no store access, no events."""
     await processor.record_indexing_usage(
+        vector_backend="qdrant",
         enabled=False,
         provider="mistral",
         model="mistral-embed",
@@ -265,6 +271,7 @@ async def test_disabled_is_noop(store_spy):
 async def test_zero_chunks_is_noop(store_spy):
     """A document with no chunks records nothing (no zero-value rows)."""
     await processor.record_indexing_usage(
+        vector_backend="qdrant",
         enabled=True,
         provider="mistral",
         model="mistral-embed",
@@ -292,6 +299,7 @@ async def test_store_failure_is_swallowed(monkeypatch):
 
     # Must not raise.
     await processor.record_indexing_usage(
+        vector_backend="qdrant",
         enabled=True,
         provider="mistral",
         model="mistral-embed",
@@ -311,6 +319,7 @@ async def test_store_failure_is_swallowed(monkeypatch):
 async def test_ocr_tier_records_pages_ocr(store_spy):
     """OCR-tier pages are metered as a separate pages_ocr line (Deck #323)."""
     await processor.record_indexing_usage(
+        vector_backend="qdrant",
         enabled=True,
         provider="mistral",
         model="mistral-embed",
@@ -345,6 +354,7 @@ async def test_ocr_tier_records_pages_ocr(store_spy):
 async def test_fast_tier_does_not_record_pages_ocr(store_spy):
     """A CPU-cheap fast-tier parse must NOT incur the paid pages_ocr line."""
     await processor.record_indexing_usage(
+        vector_backend="qdrant",
         enabled=True,
         provider="mistral",
         model="mistral-embed",
@@ -376,6 +386,7 @@ async def test_keyword_mode_meters_bytes_not_tokens(store_spy):
     dimensions tagged index_mode='keyword' but emits NO tokens_embedded row —
     keyword docs never embed, so there is no embedding-token cost (card #609)."""
     await processor.record_indexing_usage(
+        vector_backend="qdrant",
         enabled=True,
         provider="mistral",
         model="mistral-embed",
@@ -411,6 +422,7 @@ async def test_hybrid_zero_tokens_still_skips_tokens_row(store_spy):
     tokens_embedded row even for a hybrid doc (defensive — a real hybrid embed
     always reports > 0, but a zero must not emit a bogus billing row)."""
     await processor.record_indexing_usage(
+        vector_backend="qdrant",
         enabled=True,
         provider="mistral",
         model="mistral-embed",
@@ -451,3 +463,119 @@ def test_chunk_record_maps_the_point_vector_onto_the_store_record():
     )
     assert keyword.dense is None
     assert keyword.sparse == processor.SparseVector((3, 9), (0.5, 1.5))
+
+
+_METERING_ARGS = dict(
+    enabled=True,
+    provider="mistral",
+    model="mistral-embed",
+    doc_type="file",
+    user_id="alice",
+    index_mode="hybrid",
+    chunk_count=7,
+    token_count=300,
+    total_chars=2100,
+    page_count=2,
+    bytes_ingested=4096,
+    bytes_stored=2300,
+    pipeline_tier="fast",
+)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("backend", ["qdrant", "lance"])
+async def test_chunks_ingested_carries_the_vector_backend(store_spy, backend):
+    """Deck #2699: the label is on chunks_ingested (and the document's other
+    events, which share its metadata); nothing else changes with it."""
+    await processor.record_indexing_usage(**_METERING_ARGS, vector_backend=backend)
+    events = _events(store_spy)
+    store_spy.record_usage_events.reset_mock()
+    other = "lance" if backend == "qdrant" else "qdrant"
+    await processor.record_indexing_usage(**_METERING_ARGS, vector_backend=other)
+    baseline = _events(store_spy)
+
+    chunks = next(e for e in events if e.metric == "chunks_ingested")
+    assert chunks.metadata["vector_backend"] == backend
+    assert chunks.value == 7
+    assert all(e.metadata["vector_backend"] == backend for e in events)
+    assert [(e.metric, e.value) for e in events] == [
+        (e.metric, e.value) for e in baseline
+    ]
+    for got, ref in zip(events, baseline, strict=True):
+        assert {k: v for k, v in got.metadata.items() if k != "vector_backend"} == {
+            k: v for k, v in ref.metadata.items() if k != "vector_backend"
+        }
+    assert set(chunks.metadata) == {
+        "provider",
+        "model",
+        "doc_type",
+        "user_id",
+        "index_mode",
+        "total_chars",
+        "pipeline_tier",
+        "vector_backend",
+    }
+
+
+@pytest.mark.unit
+async def test_vector_backend_is_required(store_spy):
+    with pytest.raises(TypeError, match="vector_backend"):
+        await processor.record_indexing_usage(**_METERING_ARGS)  # type: ignore[call-arg]  # ty: ignore[missing-argument]
+    store_spy.record_usage_events.assert_not_awaited()
+
+
+class _StopAfterMetering(Exception):
+    """Ends the pipeline at the metering call: nothing after it is under test."""
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("backend", ["qdrant", "lance"])
+async def test_document_pipeline_passes_the_configured_vector_backend(
+    monkeypatch, tmp_path, backend
+):
+    """process_document runs the real per-document path for an invented note and
+    hands ``record_indexing_usage`` the configured ``settings.vector_backend``."""
+    import dataclasses  # noqa: PLC0415
+
+    from nextcloud_mcp_server.vector.scanner import DocumentTask  # noqa: PLC0415
+
+    lance = {"lance_table_uri": str(tmp_path)} if backend == "lance" else {}
+    settings = dataclasses.replace(
+        processor.get_settings(), vector_backend=backend, **lance
+    )
+    monkeypatch.setattr(processor, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        processor, "get_vector_store", AsyncMock(return_value=MagicMock())
+    )
+    monkeypatch.setattr(processor, "allowed_doc_types", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        processor, "record_index_failure", AsyncMock(return_value=False)
+    )
+    provider = MagicMock()
+    provider.embed_batch_with_usage = AsyncMock(
+        side_effect=lambda texts: ([[0.1, 0.2] for _ in texts], 11)
+    )
+    monkeypatch.setattr(processor, "get_provider", lambda: provider)
+    bm25 = MagicMock()
+    bm25.encode_batch = AsyncMock(side_effect=lambda texts: [{} for _ in texts])
+    monkeypatch.setattr(processor, "get_bm25_service", AsyncMock(return_value=bm25))
+    metering = AsyncMock(side_effect=_StopAfterMetering)
+    monkeypatch.setattr(processor, "record_indexing_usage", metering)
+
+    nc_client = MagicMock()
+    nc_client.notes.get_note = AsyncMock(
+        return_value={"title": "Invented note", "content": "Some words.", "etag": "e1"}
+    )
+    task = DocumentTask(
+        user_id="alice",
+        doc_id="42",
+        doc_type="note",
+        operation="index",
+        modified_at=0,
+    )
+
+    with pytest.raises(_StopAfterMetering):
+        await processor.process_document(task, nc_client, max_retries=1)
+
+    metering.assert_awaited_once()
+    assert metering.await_args.kwargs["vector_backend"] == backend

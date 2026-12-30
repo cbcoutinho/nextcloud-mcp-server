@@ -194,7 +194,54 @@ def _state_webhook_ingress_configured() -> None:
         time.sleep(2)
 
 
+#: The provider's VECTOR_STORE_STATUS_TOKEN. Every replayed request carries
+#: ``Bearer <webhook secret>`` (``add_custom_header`` below), so the compose
+#: ``mcp`` service defaults the token to the same value.
+_STATUS_TOKEN = os.environ.get("PACT_VECTOR_STORE_STATUS_TOKEN") or _WEBHOOK_SECRET
+_STATUS_PATH = "/internal/vector-store/status"
+_STATUS_READY_TIMEOUT_SECONDS = 60.0
+
+
+def _get_store_status() -> httpx2.Response:
+    return httpx2.get(
+        f"{_PROVIDER_URL}{_STATUS_PATH}",
+        headers={"Authorization": f"Bearer {_STATUS_TOKEN}"},
+        timeout=10.0,
+    )
+
+
+def _state_status_token_configured() -> None:
+    """Provider state for ``GET /internal/vector-store/status`` (Deck #2699):
+    the route is mounted and accepts the bearer the replayed request carries.
+    404 (no token or vector sync off) or 401 (another token) fails the state."""
+    if _STATUS_TOKEN != _WEBHOOK_SECRET:
+        raise RuntimeError(
+            "PACT_VECTOR_STORE_STATUS_TOKEN must equal the replayed bearer "
+            "(PACT_WEBHOOK_SECRET)"
+        )
+    resp = _get_store_status()
+    if resp.status_code != 200:
+        raise RuntimeError(f"Vector store status route: HTTP {resp.status_code}")
+
+
+def _state_vector_store_opened() -> None:
+    """Provider state: the server has opened its vector store and the status
+    read answers ``read: "ok"``. Retries while vector sync starts up."""
+    deadline = time.monotonic() + _STATUS_READY_TIMEOUT_SECONDS
+    while True:
+        resp = _get_store_status()
+        if resp.status_code == 200 and resp.json().get("read") == "ok":
+            return
+        if time.monotonic() > deadline:
+            raise RuntimeError(
+                f"Vector store not opened: HTTP {resp.status_code} {resp.text}"
+            )
+        time.sleep(2)
+
+
 _PROVIDER_STATES: dict[str, Callable[[], None]] = {
+    "the vector store status token is configured": _state_status_token_configured,
+    "the vector store is opened and reachable": _state_vector_store_opened,
     "the webhook ingress is configured": _state_webhook_ingress_configured,
     "the requested search folder does not exist": _state_missing_search_folder,
     "the calling user has no stored app password": _state_no_app_password,

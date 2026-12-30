@@ -1957,6 +1957,12 @@ class LanceVectorStore:
     async def get_collection_metadata(self) -> dict[str, Any] | None:
         return await self._run(self._get_metadata)
 
+    def blocking_metadata_read(self) -> dict[str, Any] | None:
+        """The blocking read behind :meth:`get_collection_metadata`, for a
+        caller that runs it in a thread it can abandon (the status endpoint:
+        ``_run`` waits for its thread, so a cancel scope cannot bound it)."""
+        return self._get_metadata()
+
     def _get_metadata(self) -> dict[str, Any] | None:
         raw = (self._ds().schema.metadata or {}).get(_METADATA_KEY.encode())
         return json.loads(raw) if raw else None
