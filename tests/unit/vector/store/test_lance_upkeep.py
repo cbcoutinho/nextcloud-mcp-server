@@ -729,7 +729,11 @@ async def test_busy_then_no_starvation(
     parses: list[Any] = []
     async with anyio.create_task_group() as tg:
         tg.start_soon(lambda: _collect(parses, _parse(_fake_parse(release), 30)))
-        await anyio.sleep(0.05)
+        # Wait until the parse holds the gate: a fixed short sleep raced the
+        # parse thread's start on a loaded runner.
+        with anyio.fail_after(5):
+            while iso.parse_gate().live == 0:
+                await anyio.sleep(0.01)
         for attempt in range(m.BUSY_STREAK):
             clock.now += 3600
             runner.request()
