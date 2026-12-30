@@ -253,3 +253,17 @@ async def test_lance_without_the_extra_fails_naming_it(monkeypatch, tmp_path):
 
 def test_write_conflict_rounds_default_to_five(tmp_path):
     assert _lance(lance_table_uri=str(tmp_path)).lance_write_conflict_rounds == 5
+
+
+@pytest.mark.parametrize("queue", ["", "postgres"])
+def test_upkeep_vector_build_cap_default_and_explicit(tmp_path, monkeypatch, queue):
+    """One default of 200,000 rows in every process; an explicit value wins."""
+    monkeypatch.setenv("DATABASE_URL", "postgresql://u:p@db/app")
+    base = {
+        "vector_backend": "lance",
+        "lance_table_uri": str(tmp_path),
+        "ingest_queue": queue,
+    }
+    assert Settings(**base).lance_upkeep_vector_build_max_rows_value() == 200_000
+    explicit = Settings(**base, lance_upkeep_vector_build_max_rows="50000")
+    assert explicit.lance_upkeep_vector_build_max_rows_value() == 50_000
