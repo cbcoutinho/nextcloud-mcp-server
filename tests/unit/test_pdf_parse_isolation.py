@@ -286,6 +286,12 @@ def test_isolation_imports_on_windows_without_resource(monkeypatch):
     """
     import importlib
 
+    from nextcloud_mcp_server import document_processors
+    from nextcloud_mcp_server.document_processors import _isolation
+
+    # The import below also rebinds the package attribute; restore it, or later
+    # tests in this process see two copies of the module (two parse gates).
+    monkeypatch.setattr(document_processors, "_isolation", _isolation)
     monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.delitem(
         sys.modules,
