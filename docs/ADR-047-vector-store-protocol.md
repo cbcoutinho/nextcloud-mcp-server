@@ -157,7 +157,35 @@ fails at startup because object storage is not available yet.
   type round-trips), list fields a list of JSON texts, `excerpt` and
   `file_path` plain text. A filter on any other field raises
   `UnsupportedByStore` naming it;
-- `keyword` (below) and `payload`: every other key as canonical JSON.
+- `keyword` (below) and `payload`: the whole payload as canonical JSON,
+  typed keys included with the JSON value the caller wrote, except `excerpt`,
+  which lives only in its own column. The typed columns stay for filters and
+  indexes, and every write that sets a typed field other than `excerpt` sets
+  the same value in `payload` in the same commit, so the two always agree. A
+  typed key set to `None` is null in its column and absent from `payload`.
+
+**Why this layout.** A hit, `get_chunks` and `list_chunks` read only `id`,
+`payload` and `excerpt` (about two dozen typed columns before), and a reader
+asking for `fields` without `excerpt` skips that column. Keeping the text out
+of `payload` means a change of access rights rewrites `payload` and
+`acl_principals`, never the text.
+
+**Payload format.** The creation commit also writes
+`nextcloud_mcp.payload_format=json-without-excerpt-v1` in the schema metadata.
+`ensure_ready` refuses an existing table whose key is missing or holds
+another value, with a message naming the table, the key and the expected
+value and asking to recreate the table; there is no migration. The metadata
+write of `set_collection_metadata` copies every existing key, so the marker
+survives it.
+
+**Hits by row id.** The dense and keyword rankings return `id`, Lance's
+`_rowid` and a score; hybrid search fuses by `id` and carries the row id
+along. A row id is valid for one table version only, so the ranking and the
+hit fetch run on the same opened dataset: one
+`to_table(columns=["id", "payload", "excerpt"], filter="_rowid IN (...)")`
+per ranking round (a grouped search fetches once per depth round). That scan
+does not keep the order of the row ids, so the store puts the rows back in
+rank order and drops a ranked row that is missing or whose `id` differs.
 
 The collection metadata lives in the table's schema metadata, not in a marker
 row, so no marker can appear in a read, a count, a search or `stats().chunks`.
@@ -273,9 +301,20 @@ applying its updates one by one. Example, with invented values: update 1
 sets `colour` to `blue` where `colour` is `red`, update 2 sets `colour` to
 `red` where `colour` is `green`. Applied one by one, a `green` row ends
 `red`; a pass that matched both filters at once and was repeated would turn
-it `blue`, so the two updates go in different groups. A single typed-only
-update stays one `update(where=...)`. An id-selected update never joins a
-group across a filter group.
+it `blue`, so the two updates go in different groups. Since `payload` holds
+the typed keys, a change of any key other than `excerpt`, typed or not, is a
+read-modify-write of `payload` under these rules (`conflict_retries(0)`, a
+new read after a conflict, the race check), id-selected or filter-selected.
+The read takes `id`, `payload` and the typed columns the group's filters read
+or it changes, never `excerpt` or a vector; the write is a matched-only
+`merge_insert("id")` of `id`, `payload` and the changed typed columns. For
+rows the `id` index covers, Lance patches those columns into the existing
+fragments and leaves the `excerpt` and vector files as they are; rows added
+since the index was last updated are rewritten whole (pylance 15.0.0). Only a change
+of `excerpt` alone writes no read-derived value: by ids it is a
+`merge_insert` of `id` and `excerpt`, by filter a single `update(where=...)`,
+both with Lance's own retries. An id-selected update never joins a group
+across a filter group.
 
 **Race check.** A concurrent commit that does not conflict (for example a
 new chunk of a matching document) is rebased by Lance, and the group would

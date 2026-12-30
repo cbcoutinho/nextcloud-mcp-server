@@ -9,8 +9,10 @@ Columns: ``id`` (an encoded string that keeps int and string ids apart and
 in Qdrant's order), ``dense`` (nullable fixed-size), ``sparse_indices`` /
 ``sparse_values``, ``image`` (nullable, when the image model is confirmed),
 one column per field in :data:`TYPED_FIELDS`, ``excerpt``, ``file_path``,
-``keyword`` (see :mod:`.keyword`) and ``payload`` (the remaining keys as
-canonical JSON). Typed scalar fields hold the JSON text of their value, so
+``keyword`` (see :mod:`.keyword`) and ``payload`` (the whole payload except
+``excerpt`` as canonical JSON, ``PAYLOAD_FORMAT``; reads rebuild a payload
+from ``payload`` and ``excerpt`` only, and the typed columns, kept for
+filters and indexes, always equal it). Typed scalar fields hold the JSON text of their value, so
 ints, strings and bools round-trip with their type; list fields hold a list
 of JSON texts.
 
@@ -90,6 +92,14 @@ COMMIT_METHOD = (COMMIT_METHOD_KEY, COMMIT_METHOD_CONDITIONAL)
 
 _METADATA_KEY = "nextcloud_mcp.collection_metadata"
 
+# The layout of the ``payload`` column, recorded at creation (ADR-047 §8):
+# the whole payload as canonical JSON except ``excerpt``, which lives only in
+# its own column. A table that records no format, or another one, is refused.
+PAYLOAD_FORMAT_KEY = "nextcloud_mcp.payload_format"
+PAYLOAD_FORMAT = "json-without-excerpt-v1"
+# The one typed field ``payload`` never holds.
+EXCERPT = "excerpt"
+
 # Lance's primary-key marker on the ``id`` field. Without it, two writers that
 # ``merge_insert`` the same new id at once both insert it, and the id is
 # stored twice with no error. With it, the second commit conflicts, Lance
@@ -147,6 +157,23 @@ _RESERVED = {"id", "dense", "sparse_indices", "sparse_values", "image", "keyword
 
 class CommitMethodMismatch(RuntimeError):
     """The table does not record the commit method this store writes with."""
+
+
+class PayloadFormatMismatch(RuntimeError):
+    """The table does not record the payload format this store reads."""
+
+
+def check_payload_format(ds: lance.LanceDataset, collection: str) -> None:
+    """Refuse a table whose ``PAYLOAD_FORMAT_KEY`` is missing or differs."""
+    recorded = (ds.schema.metadata or {}).get(PAYLOAD_FORMAT_KEY.encode())
+    value = recorded.decode() if recorded is not None else None
+    if value != PAYLOAD_FORMAT:
+        shown = "no payload format" if value is None else f"{value!r}"
+        raise PayloadFormatMismatch(
+            f"Lance table {collection!r} records {shown} under "
+            f"{PAYLOAD_FORMAT_KEY!r}; this store reads only tables that record "
+            f"{PAYLOAD_FORMAT!r}. Refusing to use it: recreate the table"
+        )
 
 
 class PrimaryKeyMissing(RuntimeError):
@@ -266,7 +293,26 @@ def _schema(dense_dimension: int, image_dimension: int | None) -> pa.Schema:
     fields += [pa.field(f, pa.list_(pa.utf8())) for f in LIST_FIELDS]
     fields += [pa.field(f, pa.utf8()) for f in TEXT_FIELDS]
     fields += [pa.field("keyword", pa.utf8()), pa.field("payload", pa.utf8())]
-    return pa.schema(fields, metadata={COMMIT_METHOD_KEY: COMMIT_METHOD_CONDITIONAL})
+    return pa.schema(
+        fields,
+        metadata={
+            COMMIT_METHOD_KEY: COMMIT_METHOD_CONDITIONAL,
+            PAYLOAD_FORMAT_KEY: PAYLOAD_FORMAT,
+        },
+    )
+
+
+def _apply(payload: dict[str, Any], changes: dict[str, Any]) -> None:
+    """Apply ``changes`` to a ``payload`` column value in place: ``excerpt``
+    is skipped (own column only) and a typed key set to None is removed, as
+    its column turns null."""
+    for key, value in changes.items():
+        if key == EXCERPT:
+            continue
+        if value is None and key in TYPED_FIELDS:
+            payload.pop(key, None)
+        else:
+            payload[key] = value
 
 
 def _typed_value(field: str, value: Any) -> Any:
@@ -277,14 +323,6 @@ def _typed_value(field: str, value: Any) -> Any:
     if field in LIST_FIELDS:
         return [_json(v) for v in value]
     return _json(value)
-
-
-def _untyped_value(field: str, value: Any) -> Any:
-    if field in TEXT_FIELDS:
-        return value
-    if field in LIST_FIELDS:
-        return [json.loads(v) for v in value]
-    return json.loads(value)
 
 
 _FTS_TEXT = {
@@ -647,18 +685,20 @@ class LanceVectorStore:
                 "the image model is not confirmed for it"
             )
         for field in TYPED_FIELDS:
-            row[field] = _typed_value(field, payload.pop(field, None))
-        row["payload"] = _json(payload)
+            row[field] = _typed_value(field, payload.get(field))
+        # The whole payload except ``excerpt`` (PAYLOAD_FORMAT); a typed key
+        # set to None is absent, as its column is null.
+        stored: dict[str, Any] = {}
+        _apply(stored, payload)
+        row["payload"] = _json(stored)
         return row
 
     def _record(
         self, row: dict[str, Any], *, with_vectors: bool, fields: Sequence[str] | None
     ) -> ChunkRecord:
         payload = json.loads(row["payload"]) if row.get("payload") else {}
-        for field in TYPED_FIELDS:
-            value = row.get(field)
-            if value is not None:
-                payload[field] = _untyped_value(field, value)
+        if row.get(EXCERPT) is not None:
+            payload[EXCERPT] = row[EXCERPT]
         if fields is not None:
             payload = {k: payload[k] for k in fields if k in payload}
         sparse = None
@@ -689,12 +729,12 @@ class LanceVectorStore:
     ) -> list[str]:
         names = self._columns(ds)
         cols = ["id"]
-        if fields is None:
-            cols += [*TYPED_FIELDS, "payload"]
-        else:
-            cols += [f for f in fields if f in TYPED_FIELDS]
-            if any(f not in TYPED_FIELDS for f in fields):
-                cols.append("payload")
+        # ``payload`` holds every key but ``excerpt`` (PAYLOAD_FORMAT); the
+        # ``excerpt`` column is read only when ``fields`` asks for it (Q-1 A).
+        if fields is None or any(f != EXCERPT for f in fields):
+            cols.append("payload")
+        if fields is None or EXCERPT in fields:
+            cols.append(EXCERPT)
         if with_vectors:
             cols += [
                 c
@@ -748,6 +788,7 @@ class LanceVectorStore:
             self._run_probe()
         if ds is not None:
             check_primary_key(ds, self.collection)
+            check_payload_format(ds, self.collection)
             self._check_widths(ds)
             self._indexes_at_start(ds)
             if self.image_dimension is not None and "image" not in ds.schema.names:
@@ -789,6 +830,7 @@ class LanceVectorStore:
             self._check_writable(existing)
             ds = existing
         check_primary_key(ds, self.collection)
+        check_payload_format(ds, self.collection)
         self._check_widths(ds)
         self._indexes_at_start(ds)
 
@@ -1213,19 +1255,15 @@ class LanceVectorStore:
                     "(LANCE_WRITE_CONFLICT_ROUNDS)"
                 )
 
-    def _split(self, changes: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
-        typed = {k: v for k, v in changes.items() if k in TYPED_FIELDS}
-        loose = {k: v for k, v in changes.items() if k not in TYPED_FIELDS}
-        return typed, loose
-
     def _merged_payloads(
         self,
         ds: lance.LanceDataset,
         where: str,
         loose: dict[str, dict[str, Any]],
     ) -> dict[str, str]:
-        """JSON-column keys: read and rewrite ``payload`` under the store's
-        lock, so no write of this process is lost in between."""
+        """Read ``id`` and ``payload`` (never ``excerpt`` or a vector) and
+        apply each row's changes (``_apply``): typed keys too, as ``payload``
+        holds them (PAYLOAD_FORMAT)."""
         table = ds.to_table(columns=["id", "payload"], filter=where)
         out: dict[str, str] = {}
         for row_id, text in zip(
@@ -1234,7 +1272,7 @@ class LanceVectorStore:
             strict=True,
         ):
             payload = json.loads(text) if text else {}
-            payload.update(loose[row_id])
+            _apply(payload, loose[row_id])
             out[row_id] = _json(payload)
         return out
 
@@ -1245,7 +1283,8 @@ class LanceVectorStore:
         rows: dict[str, dict[str, Any]],
     ) -> None:
         typed_keys = sorted(k for k in fieldset if k in TYPED_FIELDS)
-        loose_keys = sorted(k for k in fieldset if k not in TYPED_FIELDS)
+        # Every key but ``excerpt`` is in ``payload``: a read-modify-write.
+        loose_keys = sorted(k for k in fieldset if k != EXCERPT)
         source: dict[str, list[Any]] = {"id": list(rows)}
         schema_fields = [ds.schema.field("id")]
         for key in typed_keys:
@@ -1286,14 +1325,15 @@ class LanceVectorStore:
         version are its matches when its turn comes. Only rows whose values
         change are written. Returns whether another commit landed between
         the read and the commit (the race check of ``_read_derived``)."""
-        if len(updates) == 1 and not self._split(updates[0].changes)[1]:
-            # A single typed-only update stays one update(where=...).
+        if len(updates) == 1 and set(updates[0].changes) == {EXCERPT}:
+            # Only ``excerpt``, which ``payload`` does not hold: no read-derived
+            # value, so it stays one update(where=...).
             self._update_where(ds, updates[0])
             return False
         read_version = ds.version
         changed = {k for u in updates for k in u.changes}
         typed_keys = sorted(k for k in changed if k in TYPED_FIELDS)
-        loose = any(k not in TYPED_FIELDS for k in changed)
+        loose = any(k != EXCERPT for k in changed)
         columns = ["id", *typed_keys] + (["payload"] if loose else [])
         # One scan for the whole group: each filter is a boolean column of
         # it, so the number of scans does not grow with the group. NULL in
@@ -1324,8 +1364,7 @@ class LanceVectorStore:
                 for key, value in update.changes.items():
                     if key in TYPED_FIELDS:
                         row[key] = _typed_value(key, value)
-                    else:
-                        payload[key] = value
+                _apply(payload, update.changes)
             if payload == stored and all(row[k] == before[k] for k in typed_keys):
                 continue  # already holds the group's values
             if loose:
@@ -1347,8 +1386,8 @@ class LanceVectorStore:
         return ds.version != read_version + 1
 
     def _update_where(self, ds: lance.LanceDataset, update: PayloadUpdate) -> None:
-        """A single typed-only filter update: no read-derived values, so it
-        keeps Lance's own conflict retries."""
+        """A single filter update of ``excerpt`` alone: no read-derived
+        values, so it keeps Lance's own conflict retries."""
         assert update.filter is not None
         where = self._sql(update.filter, ds)
         ds.update({k: _literal(k, v) for k, v in update.changes.items()}, where=where)
@@ -1443,7 +1482,7 @@ class LanceVectorStore:
         vector: Sequence[float],
         where: str | None,
         k: int,
-    ) -> list[tuple[str, float]]:
+    ) -> list[tuple[str, int, float]]:
         # No ``<column> IS NOT NULL``: it would read the whole vector column.
         # A row without a vector never matches: the flat KNN skips null
         # distances and the index holds no such row. ``allowed`` may count
@@ -1475,11 +1514,13 @@ class LanceVectorStore:
             nearest=nearest,
             filter=where,
             prefilter=True,
+            with_row_id=True,
         )
         return [
-            (i, 1.0 - float(d))
-            for i, d in zip(
+            (i, r, 1.0 - float(d))
+            for i, r, d in zip(
                 table.column("id").to_pylist(),
+                table.column("_rowid").to_pylist(),
                 table.column("_distance").to_pylist(),
                 strict=True,
             )
@@ -1509,7 +1550,7 @@ class LanceVectorStore:
 
     def _keyword_ranking(
         self, ds: lance.LanceDataset, sparse: SparseVector, where: str | None, k: int
-    ) -> list[tuple[str, float]]:
+    ) -> list[tuple[str, int, float]]:
         text = keyword_tokens(sparse, self._params())
         if not text:
             return []
@@ -1519,39 +1560,49 @@ class LanceVectorStore:
             filter=where,
             prefilter=True,
             limit=k,
+            with_row_id=True,
         )
         return list(
             zip(
                 table.column("id").to_pylist(),
+                table.column("_rowid").to_pylist(),
                 (float(s) for s in table.column("_score").to_pylist()),
                 strict=True,
             )
         )
 
     def _hits(
-        self, ds: lance.LanceDataset, ranked: list[tuple[str, float]]
+        self, ds: lance.LanceDataset, ranked: list[tuple[str, int, float]]
     ) -> list[SearchHit]:
+        """Fetch ranked rows by row id on the ``ds`` that ranked them (a row
+        id is valid for that version only), reading ``id``, ``payload`` and
+        ``excerpt``. The scan does not keep the order of the row ids, so the
+        rows are put back in rank order here; a row that is missing or whose
+        ``id`` is not the ranked one is dropped."""
         if not ranked:
             return []
-        where = "id IN (" + ", ".join(_quote(i) for i, _ in ranked) + ")"
-        table = ds.to_table(columns=["id", *TYPED_FIELDS, "payload"], filter=where)
-        rows = {r["id"]: r for r in table.to_pylist()}
-        return [
-            SearchHit(
-                id=decode_id(i),
-                score=s,
-                payload=self._record(rows[i], with_vectors=False, fields=None).payload,
-            )
-            for i, s in ranked
-            if i in rows
-        ]
+        where = "_rowid IN (" + ", ".join(str(int(r)) for _, r, _ in ranked) + ")"
+        table = ds.to_table(
+            columns=["id", "payload", EXCERPT], filter=where, with_row_id=True
+        )
+        rows = {r["_rowid"]: r for r in table.to_pylist()}
+        hits = []
+        for i, r, s in ranked:
+            row = rows.get(r)
+            if row is None or row["id"] != i:
+                continue
+            record = self._record(row, with_vectors=False, fields=None)
+            hits.append(SearchHit(id=decode_id(i), score=s, payload=record.payload))
+        return hits
 
     def _finish(self, ds, request: SearchRequest, rank, depth: int) -> SearchResult:
         """Threshold, limit and client-side grouping of a ranking function."""
         while True:
             ranked = rank(depth)
             if request.score_threshold is not None:
-                ranked = [(i, s) for i, s in ranked if s >= request.score_threshold]
+                ranked = [
+                    (i, r, s) for i, r, s in ranked if s >= request.score_threshold
+                ]
             if not request.group_by_document:
                 return SearchResult(hits=self._hits(ds, ranked[: request.limit]))
             hits = self._hits(ds, ranked)
@@ -1639,17 +1690,23 @@ class LanceVectorStore:
         ds = self._ds()
         where = self._where(request.filter, ds)
 
-        def fused(depth: int) -> list[tuple[str, float]]:
+        def fused(depth: int) -> list[tuple[str, int, float]]:
             rankings = [self._keyword_ranking(ds, sparse, where, depth)]
             if dense is not None:
                 rankings.insert(
                     0, self._dense_ranking(ds, "dense", dense, where, depth)
                 )
+            # Both rankings ran on the same ``ds``: an id has one row id.
             scores: dict[str, float] = {}
+            row_ids: dict[str, int] = {}
             for ranking in rankings:
-                for rank, (chunk_id, _score) in enumerate(ranking):
+                for rank, (chunk_id, row_id, _score) in enumerate(ranking):
                     scores[chunk_id] = scores.get(chunk_id, 0.0) + 1.0 / (k + rank + 1)
-            return sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
+                    row_ids[chunk_id] = row_id
+            return [
+                (i, row_ids[i], s)
+                for i, s in sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
+            ]
 
         depth = prefetch_limit or request.limit * 2
         if request.group_by_document:
@@ -1805,6 +1862,10 @@ __all__ = [
     "VECTOR_INDEX_TYPES",
     "CommitMethodMismatch",
     "LanceVectorStore",
+    "PAYLOAD_FORMAT",
+    "PAYLOAD_FORMAT_KEY",
+    "PayloadFormatMismatch",
+    "check_payload_format",
     "PrimaryKeyMissing",
     "check_primary_key",
     "decode_id",
