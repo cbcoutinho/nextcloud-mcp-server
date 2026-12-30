@@ -164,14 +164,16 @@ def test_planted_import_inside_the_store_passes(tmp_path):
 @pytest.mark.parametrize(
     "source",
     [
-        "from .qdrant_client import get_qdrant_client\n",
-        "from ..vector import qdrant_client\n",
+        "from .store.qdrant.client import get_qdrant_client\n",
+        "from ..vector.store.qdrant import client\n",
         "from nextcloud_mcp_server.vector.store.qdrant.client import get_qdrant_client\n",
     ],
 )
 def test_client_factory_import_fails(tmp_path, source):
+    """The client factory now lives in the store: importing it from outside
+    ``vector/store/`` is a direct Qdrant store import."""
     (tmp_path / "m.py").write_text(source)
-    assert len(violations(scan(tmp_path), frozenset())) == 1
+    assert len(store_import_violations(tmp_path)) == 1
 
 
 @pytest.mark.parametrize(

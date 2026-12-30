@@ -507,7 +507,7 @@ async def test_ensure_payload_indexes_logs_and_returns_when_get_collection_raise
 
 @pytest.mark.unit
 async def test_backfill_clean_collection_makes_no_writes(mocker, caplog):
-    """A collection with only str doc_ids triggers zero set_payload calls.
+    """A collection with only str doc_ids triggers no payload write.
 
     Verifies the no-write path: scroll runs, no payloads need rewriting,
     and a sentinel is written so subsequent restarts can short-circuit.
@@ -526,7 +526,7 @@ async def test_backfill_clean_collection_makes_no_writes(mocker, caplog):
             client, "test-collection", _backfill_dimension()
         )
 
-    client.set_payload.assert_not_awaited()
+    client.batch_update_points.assert_not_awaited()
     completion_logs = [
         r.getMessage() for r in caplog.records if "backfill complete" in r.getMessage()
     ]
@@ -555,7 +555,7 @@ async def test_backfill_skips_when_sentinel_present(mocker, caplog):
         )
 
     client.scroll.assert_not_awaited()
-    client.set_payload.assert_not_awaited()
+    client.batch_update_points.assert_not_awaited()
     client.upsert.assert_not_awaited()
     debug_msgs = [r.getMessage() for r in caplog.records if r.levelname == "DEBUG"]
     assert any("sentinel" in m and "skipping" in m for m in debug_msgs), debug_msgs
@@ -581,6 +581,18 @@ async def test_backfill_writes_sentinel_after_successful_scroll(mocker):
     assert points[0].payload == {"_migration_marker": "doc_id_v1"}
 
 
+def _payload_writes(client) -> list[tuple[dict, list]]:
+    """(payload, points) of every set-payload operation the backfill sent,
+    across its ``batch_update_points`` calls (one per scroll page)."""
+    writes = []
+    for awaited in client.batch_update_points.await_args_list:
+        assert awaited.kwargs["collection_name"] == "test-collection"
+        assert awaited.kwargs["wait"] is True
+        for op in awaited.kwargs["update_operations"]:
+            writes.append((op.set_payload.payload, list(op.set_payload.points)))
+    return writes
+
+
 @pytest.mark.unit
 async def test_backfill_rewrites_int_doc_ids_to_str(mocker):
     """Mixed int/str payload across two scroll pages: only ints get rewritten.
@@ -603,34 +615,23 @@ async def test_backfill_rewrites_int_doc_ids_to_str(mocker):
 
     await _backfill_doc_id_to_string(client, "test-collection", _backfill_dimension())
 
-    # One set_payload per *unique* int value across all batches: 100, 0, 200.
-    assert client.set_payload.await_count == 3
-    client.set_payload.assert_any_await(
-        collection_name="test-collection",
-        payload={"doc_id": "100"},
-        points=[1],
-        wait=True,
-    )
-    client.set_payload.assert_any_await(
-        collection_name="test-collection",
-        payload={"doc_id": "0"},
-        points=[5],
-        wait=True,
-    )
-    client.set_payload.assert_any_await(
-        collection_name="test-collection",
-        payload={"doc_id": "200"},
-        points=[3],
-        wait=True,
-    )
+    # One batched write per page with legacy values, one operation per
+    # unique int value: 100 and 0 on page 1, 200 on page 2.
+    assert client.batch_update_points.await_count == 2
+    assert _payload_writes(client) == [
+        ({"doc_id": "100"}, [1]),
+        ({"doc_id": "0"}, [5]),
+        ({"doc_id": "200"}, [3]),
+    ]
+    client.set_payload.assert_not_awaited()
 
 
 @pytest.mark.unit
 async def test_backfill_batches_points_with_same_doc_id(mocker):
-    """Multiple points sharing the same int doc_id collapse to one set_payload.
+    """Multiple points sharing the same int doc_id collapse to one set-payload operation.
 
     A single document indexed as multiple chunks all share its doc_id; the
-    backfill should issue one set_payload call covering the chunk batch.
+    backfill should issue one operation covering the chunk batch.
     """
     client = mocker.AsyncMock()
     client.retrieve.return_value = []
@@ -649,13 +650,8 @@ async def test_backfill_batches_points_with_same_doc_id(mocker):
     await _backfill_doc_id_to_string(client, "test-collection", _backfill_dimension())
 
     # All three int-payload points share doc_id=42, so a single call covers them.
-    assert client.set_payload.await_count == 1
-    client.set_payload.assert_awaited_with(
-        collection_name="test-collection",
-        payload={"doc_id": "42"},
-        points=[10, 11, 12],
-        wait=True,
-    )
+    assert client.batch_update_points.await_count == 1
+    assert _payload_writes(client) == [({"doc_id": "42"}, [10, 11, 12])]
 
 
 @pytest.mark.unit
@@ -694,13 +690,8 @@ async def test_backfill_handles_none_payload(mocker):
     await _backfill_doc_id_to_string(client, "test-collection", _backfill_dimension())
 
     # Only the int doc_id at point 2 was rewritten; the None-payload point was skipped.
-    assert client.set_payload.await_count == 1
-    client.set_payload.assert_awaited_with(
-        collection_name="test-collection",
-        payload={"doc_id": "99"},
-        points=[2],
-        wait=True,
-    )
+    assert client.batch_update_points.await_count == 1
+    assert _payload_writes(client) == [({"doc_id": "99"}, [2])]
 
 
 @pytest.mark.unit
@@ -719,13 +710,8 @@ async def test_backfill_handles_payload_with_explicit_none_doc_id(mocker):
     await _backfill_doc_id_to_string(client, "test-collection", _backfill_dimension())
 
     # Only the int doc_id at point 2 was rewritten; the explicit-None payload was skipped.
-    assert client.set_payload.await_count == 1
-    client.set_payload.assert_awaited_with(
-        collection_name="test-collection",
-        payload={"doc_id": "99"},
-        points=[2],
-        wait=True,
-    )
+    assert client.batch_update_points.await_count == 1
+    assert _payload_writes(client) == [({"doc_id": "99"}, [2])]
 
 
 @pytest.mark.unit
@@ -762,7 +748,7 @@ async def test_backfill_logs_and_returns_when_scroll_raises(mocker, caplog):
 
     # No sentinel written — next process restart will retry from scratch.
     client.upsert.assert_not_awaited()
-    client.set_payload.assert_not_awaited()
+    client.batch_update_points.assert_not_awaited()
     errors = [r for r in caplog.records if r.levelname == "ERROR"]
     assert len(errors) == 1
     assert "doc_id backfill scroll failed" in errors[0].getMessage()
