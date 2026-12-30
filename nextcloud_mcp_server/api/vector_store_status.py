@@ -23,7 +23,6 @@ from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
 from nextcloud_mcp_server.config import get_settings
-from nextcloud_mcp_server.vector.store.factory import opened_vector_store
 
 logger = logging.getLogger(__name__)
 
@@ -78,6 +77,12 @@ async def _read(store) -> None:
 
 async def read_status() -> dict[str, object]:
     """The status body; never raises for a store failure."""
+    # Lazy: building the app must not import the vector store package
+    # (tests/unit/test_core_import_boundary.py).
+    from nextcloud_mcp_server.vector.store.factory import (  # noqa: PLC0415
+        opened_vector_store,
+    )
+
     body: dict[str, object] = {**_configured(get_settings())}
     store = opened_vector_store()
     if store is None:
