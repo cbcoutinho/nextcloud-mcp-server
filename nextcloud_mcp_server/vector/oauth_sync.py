@@ -96,7 +96,7 @@ class ProvisionSignal:
 # proxy, surfacing as ``KeyError: 'script'``. Cache one initialized instance,
 # guarded by a lock so the one-time migration runs exactly once. The lock is
 # created lazily inside an async context (anyio primitives must not be built at
-# import time — trio compatibility), mirroring vector/qdrant_client.py.
+# import time — trio compatibility), mirroring vector/store/qdrant/client.py.
 _basic_auth_storage: "RefreshTokenStorage | None" = None
 _basic_auth_storage_lock: anyio.Lock | None = None
 

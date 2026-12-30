@@ -43,7 +43,7 @@ def test_health_ready_makes_no_store_call(monkeypatch, mocker, vector_sync):
             for name in _PROTOCOL_METHODS
         }
         factory = mocker.patch(
-            "nextcloud_mcp_server.vector.qdrant_client.get_qdrant_client",
+            "nextcloud_mcp_server.vector.store.qdrant.client.get_qdrant_client",
             side_effect=AssertionError("get_qdrant_client"),
         )
         store_factory = mocker.patch(

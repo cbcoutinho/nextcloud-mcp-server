@@ -1,8 +1,8 @@
-"""The Qdrant vector store (ADR-047). The only home of ``qdrant_client``
-imports once the not-yet-migrated modules have moved (Parts 1b and 1c)."""
+"""The Qdrant vector store (ADR-047), the only home of ``qdrant_client``
+imports. ``client`` provisions the shared client; ``store`` maps the protocol."""
 
 from nextcloud_mcp_server.config import get_settings
-from nextcloud_mcp_server.vector.qdrant_client import (
+from nextcloud_mcp_server.vector.store.qdrant.client import (
     get_qdrant_client,
     image_vector_ready,
 )
@@ -16,7 +16,7 @@ from nextcloud_mcp_server.vector.store.qdrant.store import (
 
 async def get_qdrant_store() -> QdrantVectorStore:
     """The store over the configured collection, built on the server's
-    shared, provisioned client (``vector.qdrant_client.get_qdrant_client``)."""
+    shared, provisioned client (``client.get_qdrant_client``)."""
     settings = get_settings()
     return QdrantVectorStore(
         await get_qdrant_client(),

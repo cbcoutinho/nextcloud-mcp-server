@@ -53,7 +53,7 @@ async def seeded_collection(monkeypatch):
     collection = get_settings().get_collection_name()
 
     # The production collection uses a named "dense" vector (see
-    # vector/qdrant_client.py); the semantic algorithm queries using="dense".
+    # vector/store/qdrant/client.py); the semantic algorithm queries using="dense".
     await client.create_collection(
         collection_name=collection,
         vectors_config={"dense": VectorParams(size=384, distance=Distance.COSINE)},

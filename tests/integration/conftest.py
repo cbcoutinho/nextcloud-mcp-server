@@ -40,7 +40,7 @@ async def reset_all_singletons():
     import nextcloud_mcp_server.observability.tracing as tracing_module
     import nextcloud_mcp_server.providers.bm25 as bm25_module
     import nextcloud_mcp_server.providers.registry as registry_module
-    import nextcloud_mcp_server.vector.qdrant_client as qdrant_module
+    import nextcloud_mcp_server.vector.store.qdrant.client as qdrant_module
 
     # Store originals for restoration after test
     originals = {

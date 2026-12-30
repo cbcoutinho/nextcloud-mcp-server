@@ -125,7 +125,7 @@ INDEXED_DOC_TYPES: frozenset[str] = frozenset(
 # cap, so anything indexed beyond the first 10 k was never reconciled.
 #
 # Intentionally larger than the ``batch_size = 256`` used by
-# ``_backfill_doc_id_to_string`` in ``vector/qdrant_client.py``: this is a
+# ``_backfill_doc_id_to_string`` in ``vector/store/qdrant/client.py``: this is a
 # read-only scroll that just collects payloads (no write round-trip per
 # point), so the per-page memory budget is the only relevant constraint.
 # The 256 there is sized for read-write upsert batches where Qdrant
@@ -242,7 +242,7 @@ class DocumentTask:
     """Document task for processing queue."""
 
     user_id: str
-    doc_id: str  # Always str — see vector/qdrant_client.py keyword index
+    doc_id: str  # Always str — see vector/store/qdrant/client.py keyword index
     doc_type: str  # "note", "file", "calendar"
     operation: str  # "index" or "delete"
     modified_at: int

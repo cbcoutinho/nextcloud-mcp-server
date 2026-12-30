@@ -18,7 +18,13 @@ from qdrant_client import AsyncQdrantClient, models
 
 from nextcloud_mcp_server.search.access_filter import build_base_filter_conditions
 from nextcloud_mcp_server.vector import payload_keys
-from nextcloud_mcp_server.vector.metrics_publisher import exclude_image_points
+from nextcloud_mcp_server.vector.store.qdrant.store import to_qdrant_condition
+
+
+def exclude_image_points():
+    """The Qdrant form of the store-neutral image exclusion."""
+    return to_qdrant_condition(payload_keys.exclude_image_points())
+
 
 pytestmark = pytest.mark.unit
 
@@ -77,7 +83,7 @@ ALLOWED = {
     ),
     "vector/placeholder.py::sweep_orphan_placeholders": "placeholders only",
     "vector/purge.py::purge_doc_types": "document-scoped purge",
-    "vector/qdrant_client.py::_backfill_doc_id_to_string": "migration of every point",
+    "vector/store/qdrant/client.py::_backfill_doc_id_to_string": "migration of every point",
     "vector/scanner.py::_iter_all_points": (
         "the scanner must see a document whose only point is its image"
     ),

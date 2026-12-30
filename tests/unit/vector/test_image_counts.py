@@ -25,7 +25,7 @@ from nextcloud_mcp_server.vector import (
     status_counts,
 )
 from nextcloud_mcp_server.vector.dead_letter import DEAD_LETTER_KEY
-from nextcloud_mcp_server.vector.metrics_publisher import ImageCounts, count_images
+from nextcloud_mcp_server.vector.status_counts import ImageCounts, count_images
 from nextcloud_mcp_server.vector.store import factory
 
 pytestmark = pytest.mark.unit

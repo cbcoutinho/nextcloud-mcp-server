@@ -335,7 +335,7 @@ def _drive_local_coroutine(coro: Coroutine[Any, Any, Any]) -> Any:
                 raise RuntimeError(
                     "embedded Qdrant coroutine suspended unexpectedly "
                     f"(yielded {yielded!r}); the thread-offload shim in "
-                    "vector/qdrant_client.py assumes the local backend is "
+                    "vector/store/qdrant/client.py assumes the local backend is "
                     "synchronous"
                 )
     except StopIteration as exc:
@@ -519,8 +519,14 @@ async def _ensure_payload_indexes(
     client: AsyncQdrantClient,
     collection_name: str,
     existing_schema: dict[str, Any] | None = None,
+    *,
+    exact_match_index: bool | None = None,
 ) -> None:
     """Create payload indexes for fields used in exact-match filters.
+
+    Called by ``QdrantVectorStore.ensure_ready`` on every start. The
+    ``excerpt`` text index is added when ``exact_match_index`` is true (the
+    setting ``EXACT_MATCH_INDEX_ENABLED`` when None).
 
     Each entry in ``_PAYLOAD_INDEX_FIELDS`` is created with its declared
     schema type (KEYWORD for string fields, BOOL for ``is_placeholder``,
@@ -560,7 +566,9 @@ async def _ensure_payload_indexes(
         existing_schema = collection_info.payload_schema or {}
 
     fields: dict[str, PayloadSchemaType | TextIndexParams] = dict(_PAYLOAD_INDEX_FIELDS)
-    if get_settings().exact_match_index_enabled:
+    if exact_match_index is None:
+        exact_match_index = get_settings().exact_match_index_enabled
+    if exact_match_index:
         fields["excerpt"] = _EXCERPT_INDEX
     failed_fields: list[str] = []
     for field, schema_type in fields.items():
@@ -639,7 +647,7 @@ async def _apply_backfill_writes(
     collection_name: str,
     by_value: dict[str, list[Any]],
 ) -> int:
-    """Apply one ``set_payload`` per stringified doc_id; return rewritten count.
+    """Apply one batched write for a page of stringified doc_ids; return rewritten count.
 
     ``wait=True`` is load-bearing for two reasons:
 
@@ -656,16 +664,24 @@ async def _apply_backfill_writes(
        payloads are still int values in flight to disk, leaving them
        silently invisible to ``FieldCondition`` filters.
     """
-    rewritten = 0
-    for str_val, point_ids in by_value.items():
-        await client.set_payload(
-            collection_name=collection_name,
-            payload={"doc_id": str_val},
-            points=point_ids,
-            wait=True,
-        )
-        rewritten += len(point_ids)
-    return rewritten
+    if not by_value:
+        return 0
+    # One round trip per page: a batch of set-payload operations, one per
+    # distinct value. Each only turns an int into the same value as a string,
+    # so a repeated or overlapping run writes the same result.
+    await client.batch_update_points(
+        collection_name=collection_name,
+        update_operations=[
+            models.SetPayloadOperation(
+                set_payload=models.SetPayload(
+                    payload={"doc_id": str_val}, points=point_ids
+                )
+            )
+            for str_val, point_ids in by_value.items()
+        ],
+        wait=True,
+    )
+    return sum(len(point_ids) for point_ids in by_value.values())
 
 
 async def _backfill_doc_id_to_string(
@@ -683,8 +699,8 @@ async def _backfill_doc_id_to_string(
     second pass with the sentinel manually deleted is the same zero-write
     scroll the first pass would do on an already-clean collection).
 
-    Within each scroll batch, points sharing the same int doc_id are batched
-    into a single ``set_payload`` call to minimize Qdrant round-trips.
+    Each scroll page with legacy values makes one ``batch_update_points``
+    call, one set-payload operation per distinct value.
 
     Only called for **existing** collections (see the
     ``if collection_name in collection_names`` branch in
@@ -1034,13 +1050,11 @@ async def get_qdrant_client() -> AsyncQdrantClient:
                 # _backfill_doc_id_to_string only rewrites payload *values*,
                 # never schema or indexes, so the snapshot remains accurate
                 # across the backfill call.
+                # The payload indexes are repaired afterwards by
+                # ``QdrantVectorStore.ensure_ready`` (called at every start), so
+                # they are built over the string values written here.
                 await _backfill_doc_id_to_string(
                     provisional, collection_name, expected_dimension
-                )
-                await _ensure_payload_indexes(
-                    provisional,
-                    collection_name,
-                    existing_schema=collection_info.payload_schema or {},
                 )
 
             else:
@@ -1074,19 +1088,7 @@ async def get_qdrant_client() -> AsyncQdrantClient:
                     expected_dimension,
                     embedding_model,
                 )
-                # Freshly created collection has no payload schema yet; pass
-                # {} explicitly to skip the otherwise-redundant
-                # get_collection call. Every field in _PAYLOAD_INDEX_FIELDS
-                # then goes through create_payload_index; on a brand-new
-                # collection none of them exist yet, so the WARNING in the
-                # 400-handler should *never* fire on this path. If it does
-                # on Qdrant Cloud first-start, that points at a
-                # deployment-level issue (race with a concurrent creator,
-                # implicit auto-indexes, etc.) worth investigating before
-                # suppressing.
-                await _ensure_payload_indexes(
-                    provisional, collection_name, existing_schema={}
-                )
+                # Payload indexes: created by ``QdrantVectorStore.ensure_ready``.
 
             # ADR-042 step 3: decided before publishing, so no caller can see
             # the client with the flag still unset. A new collection takes the

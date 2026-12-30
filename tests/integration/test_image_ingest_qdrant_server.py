@@ -95,7 +95,7 @@ async def test_prune_spares_the_image_point_on_a_server():
 async def test_count_images_on_a_server():
     """Step 4c's counts, incl. ``must_not is_empty`` + ``should``, on a server."""
     from nextcloud_mcp_server.vector.metrics_publisher import count_images
-    from nextcloud_mcp_server.vector.qdrant_client import _PAYLOAD_INDEX_FIELDS
+    from nextcloud_mcp_server.vector.store.qdrant.client import _PAYLOAD_INDEX_FIELDS
     from tests.unit.vector.test_image_counts import image_count_points
 
     client = AsyncQdrantClient(url=_URL, api_key=_API_KEY, https=False)

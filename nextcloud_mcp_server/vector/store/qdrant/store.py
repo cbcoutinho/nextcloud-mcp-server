@@ -21,7 +21,10 @@ from nextcloud_mcp_server.vector.collection_metadata import (
     IS_SENTINEL,
     SENTINEL_POINT_ID,
 )
-from nextcloud_mcp_server.vector.qdrant_client import DOC_ID_BACKFILL_SENTINEL_ID
+from nextcloud_mcp_server.vector.store.qdrant.client import (
+    DOC_ID_BACKFILL_SENTINEL_ID,
+    _ensure_payload_indexes,
+)
 from nextcloud_mcp_server.vector.store.types import (
     And,
     AnyOf,
@@ -57,7 +60,7 @@ SPARSE = "sparse"
 IMAGE = "image"
 DOC_ID = "doc_id"
 
-# The chunk-text index exact search needs (same as vector/qdrant_client.py).
+# The chunk-text index exact search needs (same as vector/store/qdrant/client.py).
 _EXCERPT_INDEX = models.TextIndexParams(
     type=models.TextIndexType.TEXT,
     tokenizer=models.TokenizerType.WORD,
@@ -222,7 +225,18 @@ class QdrantVectorStore:
     # --- lifecycle -------------------------------------------------------
 
     async def ensure_ready(self) -> None:
+        """Create the collection when missing, then every missing payload index.
+
+        Runs at every start, so an index dropped or added since the collection
+        was created is repaired. Fields already indexed are skipped; a failed
+        index is logged and the rest go on.
+        """
         if await self.client.collection_exists(self.collection):
+            await _ensure_payload_indexes(
+                self.client,
+                self.collection,
+                exact_match_index=self.exact_match_index,
+            )
             return
         if self.dense_dimension is None:
             raise ValueError(
@@ -247,17 +261,11 @@ class QdrantVectorStore:
                 )
             },
         )
-        if self.exact_match_index:
-            await self.client.create_payload_index(
-                collection_name=self.collection,
-                field_name="excerpt",
-                field_schema=_EXCERPT_INDEX,
-                wait=False,
-            )
-        await self.client.create_payload_index(
-            collection_name=self.collection,
-            field_name=DOC_ID,
-            field_schema=models.PayloadSchemaType.KEYWORD,
+        await _ensure_payload_indexes(
+            self.client,
+            self.collection,
+            existing_schema={},
+            exact_match_index=self.exact_match_index,
         )
 
     # --- writes ----------------------------------------------------------
@@ -356,11 +364,11 @@ class QdrantVectorStore:
             ),
         )
 
-    async def count(self, filter: Filter | None = None) -> int:
+    async def count(self, filter: Filter | None = None, *, exact: bool = True) -> int:
         result = await self.client.count(
             collection_name=self.collection,
             count_filter=_chunk_filter(filter),
-            exact=True,
+            exact=exact,
         )
         return result.count
 
@@ -536,6 +544,10 @@ class QdrantVectorStore:
         return StoreStats(
             chunks=max((info.points_count or 0) - len(markers), 0),
             extra={
+                # Raw figures, marker points included, for the "Qdrant
+                # vectors" drift gauges (``vectors_count`` is often None).
+                "points_count": info.points_count or 0,
+                "vectors_count": getattr(info, "vectors_count", None),
                 "indexed_vectors_count": info.indexed_vectors_count,
                 "segments_count": info.segments_count,
                 "status": str(info.status),

@@ -1,6 +1,6 @@
 """Unit tests for Qdrant payload-index helpers and doc_id backfill.
 
-These cover the startup-time migrations added to ``vector/qdrant_client.py``
+These cover the startup-time migrations added to ``vector/store/qdrant/client.py``
 after production HTTP 400 errors revealed that:
 
 1. The collection had no payload index for ``doc_id``, so any
@@ -25,7 +25,7 @@ from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.models import PayloadSchemaType
 
 from nextcloud_mcp_server.vector import qdrant_client as qdrant_module
-from nextcloud_mcp_server.vector.qdrant_client import (
+from nextcloud_mcp_server.vector.store.qdrant.client import (
     _DOC_ID_BACKFILL_SENTINEL_ID,
     _PAYLOAD_INDEX_FIELDS,
     _backfill_doc_id_to_string,
@@ -238,7 +238,9 @@ async def test_ensure_payload_indexes_skips_fields_already_indexed(mocker, caplo
         payload_schema={"doc_id": object()}
     )
 
-    with caplog.at_level("INFO", logger="nextcloud_mcp_server.vector.qdrant_client"):
+    with caplog.at_level(
+        "INFO", logger="nextcloud_mcp_server.vector.store.qdrant.client"
+    ):
         await _ensure_payload_indexes(client, "test-collection")
 
     # Only the missing fields are created — every entry in the registry
@@ -275,7 +277,9 @@ async def test_excerpt_index_without_phrase_matching_is_reported(
         payload_schema={"excerpt": existing}
     )
 
-    with caplog.at_level("WARNING", logger="nextcloud_mcp_server.vector.qdrant_client"):
+    with caplog.at_level(
+        "WARNING", logger="nextcloud_mcp_server.vector.store.qdrant.client"
+    ):
         await _ensure_payload_indexes(client, "test-collection")
 
     created = {
@@ -306,7 +310,9 @@ async def test_ensure_payload_indexes_warns_on_wrong_schema_type(mocker, caplog)
         payload_schema={"doc_id": wrong}
     )
 
-    with caplog.at_level("WARNING", logger="nextcloud_mcp_server.vector.qdrant_client"):
+    with caplog.at_level(
+        "WARNING", logger="nextcloud_mcp_server.vector.store.qdrant.client"
+    ):
         await _ensure_payload_indexes(client, "test-collection")
 
     # No create attempt for the mismatched field.
@@ -355,7 +361,9 @@ async def test_ensure_payload_indexes_logs_400_as_warning(mocker, caplog):
         *([None] * (len(_PAYLOAD_INDEX_FIELDS) - 1)),
     ]
 
-    with caplog.at_level("WARNING", logger="nextcloud_mcp_server.vector.qdrant_client"):
+    with caplog.at_level(
+        "WARNING", logger="nextcloud_mcp_server.vector.store.qdrant.client"
+    ):
         await _ensure_payload_indexes(client, "test-collection")
 
     # Loop continued past the failing field; every field was attempted.
@@ -393,7 +401,9 @@ async def test_ensure_payload_indexes_logs_non_400_as_error(mocker, caplog):
         *([None] * (len(_PAYLOAD_INDEX_FIELDS) - 1)),
     ]
 
-    with caplog.at_level("ERROR", logger="nextcloud_mcp_server.vector.qdrant_client"):
+    with caplog.at_level(
+        "ERROR", logger="nextcloud_mcp_server.vector.store.qdrant.client"
+    ):
         await _ensure_payload_indexes(client, "test-collection")
 
     assert client.create_payload_index.await_count == len(_PAYLOAD_INDEX_FIELDS)
@@ -424,7 +434,9 @@ async def test_ensure_payload_indexes_continues_past_raw_network_error(mocker, c
         *([None] * (len(_PAYLOAD_INDEX_FIELDS) - 1)),
     ]
 
-    with caplog.at_level("WARNING", logger="nextcloud_mcp_server.vector.qdrant_client"):
+    with caplog.at_level(
+        "WARNING", logger="nextcloud_mcp_server.vector.store.qdrant.client"
+    ):
         await _ensure_payload_indexes(client, "test-collection")
 
     # Loop continued past the failing field; every field was attempted.
@@ -471,7 +483,9 @@ async def test_ensure_payload_indexes_logs_and_returns_when_get_collection_raise
 
     client.get_collection.side_effect = _get_collection_raises
 
-    with caplog.at_level("ERROR", logger="nextcloud_mcp_server.vector.qdrant_client"):
+    with caplog.at_level(
+        "ERROR", logger="nextcloud_mcp_server.vector.store.qdrant.client"
+    ):
         await _ensure_payload_indexes(client, "test-collection")
 
     # No index creation was attempted — the function returned early.
@@ -505,7 +519,9 @@ async def test_backfill_clean_collection_makes_no_writes(mocker, caplog):
         None,
     )
 
-    with caplog.at_level("INFO", logger="nextcloud_mcp_server.vector.qdrant_client"):
+    with caplog.at_level(
+        "INFO", logger="nextcloud_mcp_server.vector.store.qdrant.client"
+    ):
         await _backfill_doc_id_to_string(
             client, "test-collection", _backfill_dimension()
         )
@@ -531,7 +547,9 @@ async def test_backfill_skips_when_sentinel_present(mocker, caplog):
     client = mocker.AsyncMock()
     client.retrieve.return_value = [SimpleNamespace(id=_DOC_ID_BACKFILL_SENTINEL_ID)]
 
-    with caplog.at_level("DEBUG", logger="nextcloud_mcp_server.vector.qdrant_client"):
+    with caplog.at_level(
+        "DEBUG", logger="nextcloud_mcp_server.vector.store.qdrant.client"
+    ):
         await _backfill_doc_id_to_string(
             client, "test-collection", _backfill_dimension()
         )
@@ -649,7 +667,9 @@ async def test_backfill_emits_completion_log(mocker, caplog):
         ([_record(1, 7), _record(2, "x")], None),
     ]
 
-    with caplog.at_level("INFO", logger="nextcloud_mcp_server.vector.qdrant_client"):
+    with caplog.at_level(
+        "INFO", logger="nextcloud_mcp_server.vector.store.qdrant.client"
+    ):
         await _backfill_doc_id_to_string(
             client, "test-collection", _backfill_dimension()
         )
@@ -733,7 +753,9 @@ async def test_backfill_logs_and_returns_when_scroll_raises(mocker, caplog):
 
     client.scroll.side_effect = _scroll_raises
 
-    with caplog.at_level("ERROR", logger="nextcloud_mcp_server.vector.qdrant_client"):
+    with caplog.at_level(
+        "ERROR", logger="nextcloud_mcp_server.vector.store.qdrant.client"
+    ):
         await _backfill_doc_id_to_string(
             client, "test-collection", _backfill_dimension()
         )
@@ -773,7 +795,9 @@ async def test_backfill_logs_warning_when_sentinel_upsert_fails(mocker, caplog):
 
     client.upsert.side_effect = _upsert_raises
 
-    with caplog.at_level("WARNING", logger="nextcloud_mcp_server.vector.qdrant_client"):
+    with caplog.at_level(
+        "WARNING", logger="nextcloud_mcp_server.vector.store.qdrant.client"
+    ):
         await _backfill_doc_id_to_string(
             client, "test-collection", _backfill_dimension()
         )
@@ -815,7 +839,9 @@ async def test_backfill_emits_progress_log_every_20_batches(mocker, caplog):
     ] + [([], None)]
     client.scroll.side_effect = batches
 
-    with caplog.at_level("INFO", logger="nextcloud_mcp_server.vector.qdrant_client"):
+    with caplog.at_level(
+        "INFO", logger="nextcloud_mcp_server.vector.store.qdrant.client"
+    ):
         await _backfill_doc_id_to_string(
             client, "test-collection", _backfill_dimension()
         )
@@ -848,7 +874,9 @@ def test_group_int_doc_ids_skips_float_and_warns(caplog):
     float_point = SimpleNamespace(id=99, payload={"doc_id": 3.0})
     int_point = SimpleNamespace(id=42, payload={"doc_id": 7})
 
-    with caplog.at_level("WARNING", logger="nextcloud_mcp_server.vector.qdrant_client"):
+    with caplog.at_level(
+        "WARNING", logger="nextcloud_mcp_server.vector.store.qdrant.client"
+    ):
         by_value, scanned = _group_int_doc_ids([float_point, int_point])
 
     # Only the int point made it into by_value; float was dropped.
@@ -878,7 +906,9 @@ def test_group_int_doc_ids_skips_bool_and_warns(caplog):
     bool_point = SimpleNamespace(id=33, payload={"doc_id": True})
     int_point = SimpleNamespace(id=42, payload={"doc_id": 7})
 
-    with caplog.at_level("WARNING", logger="nextcloud_mcp_server.vector.qdrant_client"):
+    with caplog.at_level(
+        "WARNING", logger="nextcloud_mcp_server.vector.store.qdrant.client"
+    ):
         by_value, scanned = _group_int_doc_ids([bool_point, int_point])
 
     # Only the int point made it into by_value — "True" is *not* a key.
@@ -907,7 +937,9 @@ def test_group_int_doc_ids_handles_str_and_missing_silently(caplog):
     missing_key_point = SimpleNamespace(id=3, payload={"other": "value"})
     explicit_none_point = SimpleNamespace(id=4, payload={"doc_id": None})
 
-    with caplog.at_level("WARNING", logger="nextcloud_mcp_server.vector.qdrant_client"):
+    with caplog.at_level(
+        "WARNING", logger="nextcloud_mcp_server.vector.store.qdrant.client"
+    ):
         by_value, scanned = _group_int_doc_ids(
             [str_point, none_payload_point, missing_key_point, explicit_none_point]
         )
@@ -965,7 +997,9 @@ async def test_ensure_payload_indexes_summarises_failed_fields(mocker, caplog):
 
     client.create_payload_index.side_effect = _create_index
 
-    with caplog.at_level("WARNING", logger="nextcloud_mcp_server.vector.qdrant_client"):
+    with caplog.at_level(
+        "WARNING", logger="nextcloud_mcp_server.vector.store.qdrant.client"
+    ):
         await _ensure_payload_indexes(client, "test-collection")
 
     summary = [
@@ -1044,7 +1078,7 @@ def _stub_settings_and_embedding(mocker, monkeypatch):
         vector_sync_enabled=False,
     )
     monkeypatch.setattr(
-        "nextcloud_mcp_server.vector.qdrant_client.get_settings", lambda: settings
+        "nextcloud_mcp_server.vector.store.qdrant.client.get_settings", lambda: settings
     )
 
     # spec_set omits _detect_dimension, so the dynamic-detection branch is
@@ -1053,7 +1087,7 @@ def _stub_settings_and_embedding(mocker, monkeypatch):
     provider = mocker.Mock(spec_set=["get_dimension"])
     provider.get_dimension = lambda: 4
     monkeypatch.setattr(
-        "nextcloud_mcp_server.vector.qdrant_client.get_provider",
+        "nextcloud_mcp_server.vector.store.qdrant.client.get_provider",
         lambda: provider,
     )
     return settings
@@ -1081,7 +1115,7 @@ async def test_get_qdrant_client_creates_collection_on_local_mode_value_error(
         mocker, ValueError(f"Collection {collection_name} not found")
     )
     monkeypatch.setattr(
-        "nextcloud_mcp_server.vector.qdrant_client.AsyncQdrantClient",
+        "nextcloud_mcp_server.vector.store.qdrant.client.AsyncQdrantClient",
         lambda *a, **kw: provisional,
     )
 
@@ -1117,7 +1151,7 @@ async def test_get_qdrant_client_propagates_unrelated_value_error(
     _stub_settings_and_embedding(mocker, monkeypatch)
     provisional = _stub_provisional(mocker, ValueError("Bad collection_name"))
     monkeypatch.setattr(
-        "nextcloud_mcp_server.vector.qdrant_client.AsyncQdrantClient",
+        "nextcloud_mcp_server.vector.store.qdrant.client.AsyncQdrantClient",
         lambda *a, **kw: provisional,
     )
 
@@ -1247,12 +1281,12 @@ async def test_get_qdrant_client_does_not_wrap_network_mode(
         vector_sync_enabled=False,
     )
     monkeypatch.setattr(
-        "nextcloud_mcp_server.vector.qdrant_client.get_settings", lambda: settings
+        "nextcloud_mcp_server.vector.store.qdrant.client.get_settings", lambda: settings
     )
     provider = mocker.Mock(spec_set=["get_dimension"])
     provider.get_dimension = lambda: 4
     monkeypatch.setattr(
-        "nextcloud_mcp_server.vector.qdrant_client.get_provider",
+        "nextcloud_mcp_server.vector.store.qdrant.client.get_provider",
         lambda: provider,
     )
 
@@ -1264,7 +1298,7 @@ async def test_get_qdrant_client_does_not_wrap_network_mode(
         mocker, _make_unexpected(404, b'{"status":{"error":"Not found"}}')
     )
     monkeypatch.setattr(
-        "nextcloud_mcp_server.vector.qdrant_client.AsyncQdrantClient",
+        "nextcloud_mcp_server.vector.store.qdrant.client.AsyncQdrantClient",
         lambda *a, **kw: provisional,
     )
 

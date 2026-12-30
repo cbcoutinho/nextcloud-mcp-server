@@ -172,6 +172,13 @@ async def test_store_satisfies_protocol(store):
     assert await store.count() == len(_ROWS)
 
 
+async def test_count_without_exact_still_gives_the_exact_figure(store):
+    """``exact=False`` may estimate on a large index; on a small one both
+    stores give the exact figure."""
+    assert await store.count(TEXT_ONLY, exact=False) == await store.count(TEXT_ONLY)
+    assert await store.count(exact=False) == len(_ROWS)
+
+
 # --- reads ------------------------------------------------------------------
 
 

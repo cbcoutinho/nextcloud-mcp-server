@@ -17,7 +17,7 @@ pytestmark = pytest.mark.unit
 
 COLLECTION = "c"
 WIDTH = 8
-LOGGER = "nextcloud_mcp_server.vector.qdrant_client"
+LOGGER = "nextcloud_mcp_server.vector.store.qdrant.client"
 
 
 @pytest.fixture

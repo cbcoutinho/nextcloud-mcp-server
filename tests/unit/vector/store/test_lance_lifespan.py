@@ -39,7 +39,7 @@ def lance_env(hybrid_env, monkeypatch, tmp_path, mocker):  # noqa: F811
     qdrant_init = mocker.AsyncMock()
     monkeypatch.setattr(app_module, "_init_qdrant_collection_with_retry", qdrant_init)
     qdrant_client = mocker.patch(
-        "nextcloud_mcp_server.vector.qdrant_client.get_qdrant_client",
+        "nextcloud_mcp_server.vector.store.qdrant.client.get_qdrant_client",
         side_effect=AssertionError("get_qdrant_client"),
     )
     yield qdrant_init, qdrant_client

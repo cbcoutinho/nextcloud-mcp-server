@@ -11,7 +11,7 @@ this person", which ranked retrieval cannot promise at any page size.
 
 Results are one row per document (its first matching chunk), all with score
 1.0. The phrase match needs the ``excerpt`` TEXT index with phrase matching
-(``vector/qdrant_client.py``); Qdrant without it scans, which is slower but
+(``vector/store/qdrant/client.py``); Qdrant without it scans, which is slower but
 still correct, except in strict mode, where the filter is refused.
 """
 
@@ -29,11 +29,8 @@ from nextcloud_mcp_server.vector.store.factory import get_vector_store
 from nextcloud_mcp_server.vector.store.types import (
     ChunkId,
     ChunkRecord,
-    Or,
-    Phrase,
     SearchHit,
     SearchRequest,
-    TextMatch,
     all_of,
 )
 
@@ -66,14 +63,6 @@ _PAYLOAD = [
     "page_end",
     "page_count",
 ]
-
-
-def phrase_filter(query: str) -> Or:
-    """The query as a phrase in the chunk text, or its words in the file path.
-
-    The store's ``search_exact`` applies this match itself; it is kept here as
-    the documented contract of exact search."""
-    return Or((Phrase("excerpt", query), TextMatch("file_path", query)))
 
 
 class ExactMatchAlgorithm(SearchAlgorithm):
