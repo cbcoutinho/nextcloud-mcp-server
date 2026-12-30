@@ -1045,6 +1045,9 @@ def upkeep(
                 after = table_state(store._ds())
                 compacted = after.rows_gone_since(before)
                 export_table_state(after)
+                exact = getattr(store, "exact_scan_max_rows", None)
+                if build_vector and exact is not None:
+                    export_vector_index_missing(after.vector_index_missing(exact))
         result = UpkeepResult.DONE
     except Exception as exc:  # noqa: BLE001 -- the next request tries again
         if isinstance(exc, _BuildLost):
