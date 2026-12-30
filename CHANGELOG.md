@@ -5,6 +5,17 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.301.0 (2026-12-30)
+
+### Feat
+
+- **vector**: build missing and outgrown indexes from vector-store maintain
+
+### Fix
+
+- **vector**: log index build failures with their traceback
+- **vector**: report a failed build check after recorded maintenance as a build failure
+
 ## v0.300.1 (2026-12-30)
 
 ### Fix
