@@ -979,10 +979,11 @@ def build_index(only: str | None):
             "VECTOR_BACKEND=lance needs the 'lance' extra (pylance), which is "
             f"not installed: {exc}"
         ) from exc
-    if not logging.getLogger().handlers:
-        logging.basicConfig(
-            level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
-        )
+    setup_logging(
+        log_format=settings.log_format,
+        log_level=settings.log_level,
+        include_trace_context=settings.log_include_trace_context,
+    )
     lance_build.default_io_buffer()  # before the first Lance read
     try:
         store = lance_build.open_table(settings)
@@ -1033,10 +1034,11 @@ def maintain():
             "VECTOR_BACKEND=lance needs the 'lance' extra (pylance), which is "
             f"not installed: {exc}"
         ) from exc
-    if not logging.getLogger().handlers:
-        logging.basicConfig(
-            level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
-        )
+    setup_logging(
+        log_format=settings.log_format,
+        log_level=settings.log_level,
+        include_trace_context=settings.log_include_trace_context,
+    )
     lance_build.default_io_buffer()  # before the first Lance read
     try:
         db = lance_maintenance.MaintenanceDB(get_database_url())
