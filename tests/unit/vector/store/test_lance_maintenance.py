@@ -631,3 +631,103 @@ def test_second_removed_file_error_is_raised(tmp_path):
     with pytest.raises(ValueError, match="Not found"):
         anyio.run(store._run, read)
     assert calls == [1, 1]
+
+
+# --- writes and overlapping runs during maintenance -------------------------
+
+
+def _every_version_opens(uri: str) -> None:
+    for v in lance.dataset(uri).versions():
+        lance.dataset(uri, version=v["version"]).count_rows()
+
+
+def test_writes_during_maintenance_are_kept_or_raised(tmp_path, db, monkeypatch):
+    from nextcloud_mcp_server.vector.store import PayloadUpdate
+    from nextcloud_mcp_server.vector.store.lance import writer as batching
+
+    store = _table(tmp_path, 12)
+    held = []
+    real_exclusive = batching.Writer.exclusive
+
+    async def exclusive(self, fn, *args):
+        held.append(threading.current_thread().name)
+        return await real_exclusive(self, fn, *args)
+
+    monkeypatch.setattr(batching.Writer, "exclusive", exclusive)
+    settings = _settings(tmp_path, lance_version_retention="0")
+    outcome: dict[str, Any] = {}
+    confirmed: dict[str, list] = {"upsert": [], "delete": [], "update": []}
+    failed: list[BaseException] = []
+
+    async def main():
+        async def maintain():
+            outcome["run"] = await anyio.to_thread.run_sync(
+                lambda: m.maintain(
+                    settings, db, open_store=lambda s: store, sleep=lambda _s: None
+                )
+            )
+
+        async def writes():
+            for i in range(6):
+                for kind, call in (
+                    ("upsert", lambda i=i: store.upsert_chunks([_chunk(200 + i)])),
+                    ("delete", lambda i=i: store.delete_documents([str(i)])),
+                    (
+                        "update",
+                        lambda i=i: store.update_payloads(
+                            [PayloadUpdate({"file_path": f"/u{i}.md"}, ids=(6 + i,))]
+                        ),
+                    ),
+                ):
+                    try:
+                        await call()
+                        confirmed[kind].append(i)
+                    except Exception as exc:  # noqa: BLE001 -- recorded
+                        failed.append(exc)
+
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(maintain)
+            tg.start_soon(writes)
+
+    anyio.run(main)
+    assert outcome["run"] is m.Outcome.DONE
+    assert held == []  # maintenance never took the writer's lock
+    ds = lance.dataset(store.uri)
+    ids = set(ds.to_table(columns=["id"]).column("id").to_pylist())
+    from nextcloud_mcp_server.vector.store.lance.store import encode_id
+
+    for i in confirmed["upsert"]:
+        assert encode_id(200 + i) in ids
+    for i in confirmed["delete"]:
+        assert encode_id(i) not in ids
+    for i in confirmed["update"]:
+        row = anyio.run(store.get_chunks, [6 + i])
+        assert row[0].payload["file_path"] == f"/u{i}.md"
+    assert len(confirmed["upsert"]) + len(failed) >= 6
+    _every_version_opens(store.uri)
+
+
+def test_overlapping_runs_after_an_early_expiry_are_harmless(tmp_path, db):
+    store = _table(tmp_path, 10)
+    asyncio.run(store.delete_documents(["3"]))
+    rows = lance.dataset(store.uri).count_rows()
+    db.take_claim = lambda key, owner: True  # the claim expired: both run
+    settings = _settings(tmp_path, lance_version_retention="0")
+    results: list[Any] = []
+
+    def run():
+        try:
+            results.append(m.maintain(settings, db, sleep=lambda _s: None))
+        except Exception as exc:  # noqa: BLE001 -- a clear error is allowed
+            results.append(exc)
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert len(results) == 2
+    for r in results:
+        assert r is m.Outcome.DONE or str(r)
+    assert lance.dataset(store.uri).count_rows() == rows
+    _every_version_opens(store.uri)
