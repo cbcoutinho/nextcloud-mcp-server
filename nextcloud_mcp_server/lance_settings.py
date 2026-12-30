@@ -8,6 +8,7 @@ This module imports neither ``lance`` nor ``boto3``: ``config`` validates the
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -21,7 +22,7 @@ VECTOR_INDEX_TYPES: tuple[str, ...] = (
     "IVF_HNSW_SQ",
 )
 
-COMMIT_MODES: tuple[str, ...] = ("auto", "conditional")
+COMMIT_MODES: tuple[str, ...] = ("auto", "conditional", "postgres")
 
 # Session cache defaults: they fit a 1 GiB pod together with the rest of the
 # server (pylance's own defaults are 6 GiB and 1 GiB). 512 MiB keeps every
@@ -39,8 +40,6 @@ DEFAULT_VECTOR_INDEX_PARTITIONS = AUTO
 _ROWS_PER_PARTITION = 3072
 _MIN_PARTITIONS = 16
 _MAX_PARTITIONS = 4096
-
-_NO_CONDITIONAL = "storage without conditional writes is not available yet"
 
 
 @dataclass(frozen=True)
@@ -70,8 +69,6 @@ def check_table_uri(uri: str) -> None:
 
 
 def check_commit_mode(value: str) -> None:
-    if value == "postgres":
-        raise ValueError(f"LANCE_COMMIT=postgres: {_NO_CONDITIONAL}")
     if value not in COMMIT_MODES:
         raise ValueError(
             f"LANCE_COMMIT must be one of: {', '.join(COMMIT_MODES)}; got {value!r}"
@@ -156,3 +153,38 @@ def storage_options(s3: S3Settings) -> dict[str, str]:
     if s3.unsigned_payload:
         opts["aws_unsigned_payload"] = "true"
     return opts
+
+
+def _is_postgres(url: str | None) -> bool:
+    return bool(url) and url.strip().lower().startswith("postgres")  # type: ignore[union-attr]
+
+
+def version_store_dsn(explicit: str | None, database_url: str | None) -> str | None:
+    """The libpq DSN of the Lance commit store, or None when there is none.
+
+    ``LANCE_VERSION_STORE_DSN`` when set, else ``DATABASE_URL`` when that is a
+    Postgres URL (ADR-026). A SQLAlchemy driver tag (``+psycopg``) is removed:
+    psycopg wants a plain libpq URL. A non-Postgres ``LANCE_VERSION_STORE_DSN``
+    stops startup.
+    """
+    if explicit and explicit.strip():
+        if not _is_postgres(explicit):
+            scheme = explicit.split("://", 1)[0]
+            raise ValueError(
+                "LANCE_VERSION_STORE_DSN must be a PostgreSQL URL; got a "
+                f"{scheme!r} URL"
+            )
+        url = explicit.strip()
+    elif _is_postgres(database_url):
+        url = (database_url or "").strip()
+    else:
+        return None
+    return re.sub(r"^(postgres(?:ql)?)\+\w+://", r"\1://", url, count=1, flags=re.I)
+
+
+def no_version_store_error() -> ValueError:
+    return ValueError(
+        "The Lance commit store needs PostgreSQL: set LANCE_VERSION_STORE_DSN, "
+        "or a PostgreSQL DATABASE_URL (neither LANCE_VERSION_STORE_DSN nor "
+        "DATABASE_URL is a PostgreSQL URL)"
+    )

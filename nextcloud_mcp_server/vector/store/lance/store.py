@@ -49,6 +49,7 @@ from lance.query import (
 
 from nextcloud_mcp_server import lance_settings as lance_options
 from nextcloud_mcp_server.observability import metrics
+from nextcloud_mcp_server.vector.store.lance import probe as probe_mod
 from nextcloud_mcp_server.vector.store.lance import writer as batching
 from nextcloud_mcp_server.vector.store.lance.keyword import (
     Bm25Params,
@@ -88,7 +89,10 @@ logger = logging.getLogger(__name__)
 # Writes to a table that records no method, or another one, are refused.
 COMMIT_METHOD_KEY = "nextcloud_mcp.commit_method"
 COMMIT_METHOD_CONDITIONAL = "conditional"
+COMMIT_METHOD_POSTGRES = "postgres"
 COMMIT_METHOD = (COMMIT_METHOD_KEY, COMMIT_METHOD_CONDITIONAL)
+# The random id of a ``postgres`` table's registry row (commit_store).
+TABLE_ID_KEY = "nextcloud_mcp.table_id"
 
 _METADATA_KEY = "nextcloud_mcp.collection_metadata"
 
@@ -278,7 +282,12 @@ def _bound(field: str, value: float | datetime) -> tuple[str, str]:
 # --- arrow --------------------------------------------------------------------
 
 
-def _schema(dense_dimension: int, image_dimension: int | None) -> pa.Schema:
+def _schema(
+    dense_dimension: int,
+    image_dimension: int | None,
+    method: str = COMMIT_METHOD_CONDITIONAL,
+    table_id: str | None = None,
+) -> pa.Schema:
     fields = [
         pa.field("id", pa.utf8(), nullable=False, metadata=_PRIMARY_KEY),
         pa.field("dense", pa.list_(pa.float32(), dense_dimension), nullable=True),
@@ -293,13 +302,10 @@ def _schema(dense_dimension: int, image_dimension: int | None) -> pa.Schema:
     fields += [pa.field(f, pa.list_(pa.utf8())) for f in LIST_FIELDS]
     fields += [pa.field(f, pa.utf8()) for f in TEXT_FIELDS]
     fields += [pa.field("keyword", pa.utf8()), pa.field("payload", pa.utf8())]
-    return pa.schema(
-        fields,
-        metadata={
-            COMMIT_METHOD_KEY: COMMIT_METHOD_CONDITIONAL,
-            PAYLOAD_FORMAT_KEY: PAYLOAD_FORMAT,
-        },
-    )
+    metadata = {COMMIT_METHOD_KEY: method, PAYLOAD_FORMAT_KEY: PAYLOAD_FORMAT}
+    if table_id is not None:
+        metadata[TABLE_ID_KEY] = table_id
+    return pa.schema(fields, metadata=metadata)
 
 
 def _apply(payload: dict[str, Any], changes: dict[str, Any]) -> None:
@@ -391,6 +397,14 @@ def _full_text_query(node: Filter) -> Any:
     )
 
 
+def table_location(table_uri: str, collection: str) -> str:
+    """The table folder: ``<LANCE_TABLE_URI>/<collection>.lance``."""
+    if lance_options.is_s3(table_uri):
+        return f"{table_uri.strip().rstrip('/')}/{collection}.lance"
+    base = table_uri.removeprefix("file://")
+    return str(Path(base) / f"{collection}.lance")
+
+
 class LanceVectorStore:
     """``VectorStore`` over one Lance table in a local folder."""
 
@@ -423,6 +437,7 @@ class LanceVectorStore:
         probe: Callable[[], object] | None = None,
         write_batch_max_rows: int = 1000,
         write_conflict_rounds: int = 5,
+        commit_store: Any = None,
     ) -> None:
         # Each upsert call is at least one commit, which takes seconds on
         # object storage: the processor sends calls of this many rows.
@@ -432,16 +447,22 @@ class LanceVectorStore:
         # ``probe`` checks that an s3:// storage honours conditional writes
         # (``probe.probe``); None for a local folder, which never probes.
         self.commit_mode = commit_mode
+        # The Postgres commit store (``commit_store.PostgresNamespace``) when a
+        # version store is set; ``method`` is the commit method the table
+        # records, resolved by ``ensure_ready``.
+        self.commit_store = commit_store
+        self.method: str = (
+            COMMIT_METHOD_POSTGRES
+            if commit_mode == COMMIT_METHOD_POSTGRES
+            else COMMIT_METHOD_CONDITIONAL
+        )
+        self.table_id: str | None = None
         self._probe = probe
         self.probe_outcome: str | None = None
         # "pending" until the index preload ends: "done" (every index loaded),
         # "partial", "failed" (none loaded) or "timed_out".
         self.preload_state = "pending"
-        if lance_options.is_s3(table_uri):
-            self.uri = f"{table_uri.strip().rstrip('/')}/{collection}.lance"
-        else:
-            base = table_uri.removeprefix("file://")
-            self.uri = str(Path(base) / f"{collection}.lance")
+        self.uri = table_location(table_uri, collection)
         self.storage_options = dict(storage_options or {})
         self.search_candidates = search_candidates
         # One session for the store's lifetime: index and metadata caches
@@ -485,11 +506,30 @@ class LanceVectorStore:
     def _ds(self) -> lance.LanceDataset:
         # Opened per call through the shared session: every read and search
         # sees the latest version, while the session's caches are reused.
+        # A ``postgres`` table opens through its commit store, so every
+        # read, search and commit goes through it.
+        if self.method == COMMIT_METHOD_POSTGRES:
+            return lance.dataset(
+                namespace_client=self._namespace(),
+                table_id=[self._table_id()],
+                session=self.session,
+                storage_options=self.storage_options or None,
+            )
         return lance.dataset(
             self.uri,
             session=self.session,
             storage_options=self.storage_options or None,
         )
+
+    def _namespace(self) -> Any:
+        if self.commit_store is None:
+            raise lance_options.no_version_store_error()
+        return self.commit_store
+
+    def _table_id(self) -> str:
+        if self.table_id is None:
+            raise RuntimeError(f"Lance table {self.collection!r} has no table id")
+        return self.table_id
 
     async def _run(self, fn, *args):
         """A read or search: no lock. Each call opens the latest table
@@ -580,12 +620,13 @@ class LanceVectorStore:
             return
         recorded = (ds.schema.metadata or {}).get(COMMIT_METHOD_KEY.encode())
         value = recorded.decode() if recorded is not None else None
-        if value != COMMIT_METHOD_CONDITIONAL:
+        if value != self.method:
             shown = "no commit method" if value is None else f"{value!r}"
             raise CommitMethodMismatch(
                 f"Lance table {self.collection!r} records {shown} under "
-                f"{COMMIT_METHOD_KEY!r}; this store writes only to tables that "
-                f"record {COMMIT_METHOD_CONDITIONAL!r}. Writes are refused"
+                f"{COMMIT_METHOD_KEY!r}, but this server resolves the commit "
+                f"method {self.method!r}; it writes only to tables that record "
+                f"{self.method!r}. Writes are refused"
             )
         self._write_checked = True
 
@@ -777,14 +818,112 @@ class LanceVectorStore:
                 )
 
     def _run_probe(self) -> None:
-        if self._probe is not None:
+        """Probe an s3:// storage. With ``auto``, storage that ignores or does
+        not support conditional writes selects ``postgres`` when a version
+        store is set; an unclear answer still chooses nothing."""
+        if self._probe is None:
+            return
+        try:
             self.probe_outcome = str(getattr(self._probe(), "value", "honours"))
+        except probe_mod.ProbeFailed as exc:
+            self.probe_outcome = exc.outcome.value
+            if (
+                self.commit_mode != "auto"
+                or exc.outcome is probe_mod.ProbeOutcome.UNCLEAR
+            ):
+                raise
+            if self.commit_store is None:
+                raise ValueError(
+                    f"{exc}. No version store is set: set LANCE_VERSION_STORE_DSN "
+                    "(or a PostgreSQL DATABASE_URL)"
+                ) from exc
+            self.method = COMMIT_METHOD_POSTGRES
+
+    def _recorded(self, ds: lance.LanceDataset, key: str) -> str | None:
+        value = (ds.schema.metadata or {}).get(key.encode())
+        return value.decode() if value is not None else None
+
+    def _open_postgres(self) -> lance.LanceDataset | None:
+        """Open the location's live ``postgres`` table, or None when there is
+        none (no registry row, a row that never committed, or a removed
+        folder, whose row is then retired)."""
+        ns = self._namespace()
+        live = ns.live_table_id()
+        if live is None:
+            return None
+        self.table_id = live
+        if not ns.has_versions(live):
+            return None
+        if not ns.manifests_exist(live):
+            # The folder was removed: a new table goes into the empty prefix,
+            # the old rows stay under the retired id.
+            logger.warning(
+                "Lance table %r: no manifest under its location; its table id "
+                "is retired and a new table is created",
+                self.collection,
+            )
+            ns.retire(live)
+            self.table_id = None
+            return None
+        ds = self._ds()
+        ns.repair_latest(live)
+        self._check_table_id(ds)
+        return ds
+
+    def _check_table_id(self, ds: lance.LanceDataset) -> None:
+        recorded = self._recorded(ds, TABLE_ID_KEY)
+        if recorded != self.table_id:
+            raise CommitMethodMismatch(
+                f"Lance table {self.collection!r} records table id {recorded!r} "
+                f"under {TABLE_ID_KEY!r}, but the version store registers "
+                f"{self.table_id!r} for its location: the folder belongs to "
+                "another table"
+            )
+
+    def _resolve_existing(self) -> lance.LanceDataset | None:
+        """The existing table and its method; None when there is none."""
+        if self.commit_store is not None:
+            self.commit_store.check_tables()
+            if self.commit_store.live_table_id() is not None:
+                # A registry row for the location means ``postgres``.
+                if self.commit_mode == "auto":
+                    self.method = COMMIT_METHOD_POSTGRES
+                if self.method == COMMIT_METHOD_POSTGRES:
+                    ds = self._open_postgres()
+                    if ds is not None or self.table_id is not None:
+                        return ds
+        elif self.commit_mode == COMMIT_METHOD_POSTGRES:
+            raise lance_options.no_version_store_error()
+        method = self.method
+        self.method = COMMIT_METHOD_CONDITIONAL
+        try:
+            ds = self._open_existing()
+        finally:
+            self.method = method
+        if ds is None:
+            return None
+        recorded = self._recorded(ds, COMMIT_METHOD_KEY)
+        if recorded == COMMIT_METHOD_POSTGRES:
+            # Never used by URI: that could miss claimed versions.
+            if self.commit_store is None:
+                raise ValueError(
+                    f"Lance table {self.collection!r} records the commit method "
+                    "'postgres', and no version store is set: set "
+                    "LANCE_VERSION_STORE_DSN (or a PostgreSQL DATABASE_URL)"
+                )
+            self.table_id = None
+            self._check_table_id(ds)
+        if self.commit_mode == "auto" and recorded is not None:
+            self.method = recorded
+        return ds
 
     def _ensure_ready(self) -> None:
-        ds = self._open_existing()
+        ds = self._resolve_existing()
         # LANCE_COMMIT=conditional always probes an s3:// table; auto only
         # before creating one. An existing table follows its recorded method.
-        if self.commit_mode == "conditional" or ds is None:
+        if self.commit_mode == "conditional" or (
+            ds is None and self.commit_mode == "auto"
+        ):
             self._run_probe()
         if ds is not None:
             check_primary_key(ds, self.collection)
@@ -810,12 +949,50 @@ class LanceVectorStore:
                 f"Lance table {self.collection!r} does not exist and no dense "
                 "dimension was given to create it"
             )
-        schema = _schema(self.dense_dimension, self.image_dimension)
+        if self.method == COMMIT_METHOD_POSTGRES:
+            ds = self._create_postgres()
+        else:
+            ds = self._create_conditional()
+        check_primary_key(ds, self.collection)
+        check_payload_format(ds, self.collection)
+        self._check_widths(ds)
+        self._indexes_at_start(ds)
+
+    def _create_postgres(self) -> lance.LanceDataset:
+        """Create the table through the commit store. When another server
+        claimed version 1 first, its table is opened instead."""
+        ns = self._namespace()
+        self.table_id = self.table_id or ns.register()
+        schema = _schema(
+            self.dense_dimension or 0,
+            self.image_dimension,
+            COMMIT_METHOD_POSTGRES,
+            self.table_id,
+        )
+        try:
+            return lance.write_dataset(
+                schema.empty_table(),
+                namespace_client=ns,
+                table_id=[self.table_id],
+                schema=schema,
+                mode="create",
+                session=self.session,
+                storage_options=self.storage_options or None,
+            )
+        except (OSError, ValueError):
+            existing = self._open_postgres() if ns.has_versions(self.table_id) else None
+            if existing is None:
+                raise
+            self._check_writable(existing)
+            return existing
+
+    def _create_conditional(self) -> lance.LanceDataset:
+        schema = _schema(self.dense_dimension or 0, self.image_dimension)
         # The commit method is in the schema metadata of the creation commit.
         # mode="create" never overwrites: when another server created the
         # table first, its version 1 wins and this one opens it instead.
         try:
-            ds = lance.write_dataset(
+            return lance.write_dataset(
                 schema.empty_table(),
                 self.uri,
                 schema=schema,
@@ -828,11 +1005,7 @@ class LanceVectorStore:
             if existing is None:
                 raise
             self._check_writable(existing)
-            ds = existing
-        check_primary_key(ds, self.collection)
-        check_payload_format(ds, self.collection)
-        self._check_widths(ds)
-        self._indexes_at_start(ds)
+            return existing
 
     def missing_indexes(self, ds: lance.LanceDataset) -> list[str]:
         """The columns of ``_SCALAR_INDEXES`` that have no index yet."""
