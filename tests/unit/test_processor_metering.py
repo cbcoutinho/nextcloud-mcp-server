@@ -524,32 +524,58 @@ async def test_vector_backend_is_required(store_spy):
     store_spy.record_usage_events.assert_not_awaited()
 
 
-@pytest.mark.unit
-def test_document_pipeline_passes_the_configured_vector_backend():
-    """The one call site (in the per-document indexing path that
-    process_document runs) passes ``settings.vector_backend``, where
-    ``settings`` is that function's ``get_settings()``."""
-    import ast  # noqa: PLC0415
-    import inspect  # noqa: PLC0415
+class _StopAfterMetering(Exception):
+    """Ends the pipeline at the metering call: nothing after it is under test."""
 
-    tree = ast.parse(inspect.getsource(processor))
-    calls = [
-        (fn, node)
-        for fn in ast.walk(tree)
-        if isinstance(fn, ast.AsyncFunctionDef | ast.FunctionDef)
-        for node in ast.walk(fn)
-        if isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Name)
-        and node.func.id == "record_indexing_usage"
-    ]
-    assert [fn.name for fn, _ in calls] == ["_index_document_inner"]
-    fn, call = calls[0]
-    passed = {kw.arg: ast.unparse(kw.value) for kw in call.keywords}
-    assert passed["vector_backend"] == "settings.vector_backend"
-    assigned = [
-        ast.unparse(n.value)
-        for n in ast.walk(fn)
-        if isinstance(n, ast.Assign)
-        and any(isinstance(t, ast.Name) and t.id == "settings" for t in n.targets)
-    ]
-    assert assigned == ["get_settings()"]
+
+@pytest.mark.unit
+@pytest.mark.parametrize("backend", ["qdrant", "lance"])
+async def test_document_pipeline_passes_the_configured_vector_backend(
+    monkeypatch, tmp_path, backend
+):
+    """process_document runs the real per-document path for an invented note and
+    hands ``record_indexing_usage`` the configured ``settings.vector_backend``."""
+    import dataclasses  # noqa: PLC0415
+
+    from nextcloud_mcp_server.vector.scanner import DocumentTask  # noqa: PLC0415
+
+    lance = {"lance_table_uri": str(tmp_path)} if backend == "lance" else {}
+    settings = dataclasses.replace(
+        processor.get_settings(), vector_backend=backend, **lance
+    )
+    monkeypatch.setattr(processor, "get_settings", lambda: settings)
+    monkeypatch.setattr(
+        processor, "get_vector_store", AsyncMock(return_value=MagicMock())
+    )
+    monkeypatch.setattr(processor, "allowed_doc_types", AsyncMock(return_value=None))
+    monkeypatch.setattr(
+        processor, "record_index_failure", AsyncMock(return_value=False)
+    )
+    provider = MagicMock()
+    provider.embed_batch_with_usage = AsyncMock(
+        side_effect=lambda texts: ([[0.1, 0.2] for _ in texts], 11)
+    )
+    monkeypatch.setattr(processor, "get_provider", lambda: provider)
+    bm25 = MagicMock()
+    bm25.encode_batch = AsyncMock(side_effect=lambda texts: [{} for _ in texts])
+    monkeypatch.setattr(processor, "get_bm25_service", AsyncMock(return_value=bm25))
+    metering = AsyncMock(side_effect=_StopAfterMetering)
+    monkeypatch.setattr(processor, "record_indexing_usage", metering)
+
+    nc_client = MagicMock()
+    nc_client.notes.get_note = AsyncMock(
+        return_value={"title": "Invented note", "content": "Some words.", "etag": "e1"}
+    )
+    task = DocumentTask(
+        user_id="alice",
+        doc_id="42",
+        doc_type="note",
+        operation="index",
+        modified_at=0,
+    )
+
+    with pytest.raises(_StopAfterMetering):
+        await processor.process_document(task, nc_client, max_retries=1)
+
+    metering.assert_awaited_once()
+    assert metering.await_args.kwargs["vector_backend"] == backend
