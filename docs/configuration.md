@@ -2401,6 +2401,28 @@ Notes:
   `DROP TABLE IF EXISTS procrastinate_jobs, procrastinate_events,
   procrastinate_periodic_defers, procrastinate_workers CASCADE;` (plus the
   `procrastinate_*` types/functions if removing the extension entirely).
+- **Prepare slots.** `INGEST_PREPARE_SLOTS` (a positive integer, unset by
+  default) limits the documents of one worker process that fetch, parse,
+  chunk and embed at once; unset means no limit beyond the job concurrency.
+  The slot is taken before a job's first fetch and released before its store
+  writes, so an operator can raise the worker's job concurrency (more
+  documents waiting for a shared commit, see `LANCE_WRITE_MAX_WAIT`) while
+  preparation stays as limited as before. PDF parses stay limited by
+  `DOCUMENT_PARSE_PROCESS_SLOTS`, and waiting for a slot counts against no
+  parse timeout. A job that gets no slot within
+  `INGEST_PREPARE_WAIT_SECONDS` (a positive number, default `600`; it has an
+  effect only with `INGEST_PREPARE_SLOTS`) is deferred on its own queue for
+  30 s plus up to 30 s of jitter, logged as `outcome=deferred` and counted in
+  `mcp_ingest_prepare_deferrals_total`. It leaves `doing`, so the stalled-job
+  sweep never re-queues it. Each deferral is a procrastinate retry and
+  advances the job's attempt count, which the transient-retry cap
+  (`INGEST_TRANSIENT_MAX_ATTEMPTS`) also reads; with the default wait
+  deferrals are rare.
+- **Bound on time in `doing`.** Startup refuses settings where
+  `INGEST_PREPARE_WAIT_SECONDS` (counted only with `INGEST_PREPARE_SLOTS`)
+  plus 2 × `LANCE_WRITE_MAX_WAIT` (Lance only) exceeds half of
+  `INGEST_DOING_MAX_SECONDS`; the other half is left for preparation and
+  commits.
 
 ---
 

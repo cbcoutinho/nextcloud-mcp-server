@@ -304,6 +304,31 @@ returns only after every one of its writes returned, so nothing is marked
 indexed while its rows wait; a crash while rows wait leaves the job in
 `doing`, and the re-run's `merge_insert` on `id` writes each row once.
 
+**Time in `doing`.** Writes that may wait lengthen an ingest job's time in
+`doing`, which the time-in-`doing` backstop (`INGEST_DOING_MAX_SECONDS`)
+counts, waiting included. A live job's time in `doing` has three parts: its
+preparation (bounded by the parse and OCR timeouts, plus fetch and
+embedding); at most one wait for room in the writer's queue; and two commits
+(upsert and combined delete), each after at most one wait of
+`LANCE_WRITE_MAX_WAIT` and at most `LANCE_WRITE_RETRY_TIMEOUT_SECONDS` of
+conflict retries. `INGEST_PREPARE_SLOTS` limits the documents of a process
+that prepare at once; the slot is taken before a job's first fetch and store
+write and released before its store writes, and a job waiting for it does not
+count as in flight. A job that gets no slot within
+`INGEST_PREPARE_WAIT_SECONDS` raises `PrepareBusy`, which the retry strategy
+turns into a retry on the job's own queue after 30 s plus up to 30 s of
+jitter, as for a pending batch OCR job: the job leaves `doing` and is logged
+as deferred. So the prepare wait is part of the time in `doing` only up to
+`INGEST_PREPARE_WAIT_SECONDS`, and startup refuses settings where that wait
+(with `INGEST_PREPARE_SLOTS` set) plus 2 × `LANCE_WRITE_MAX_WAIT` exceeds half
+of `INGEST_DOING_MAX_SECONDS`. The worker heartbeat continues while a job
+waits, so the heartbeat sweep does not fire, and the backstop and its query
+are unchanged: a job really stuck under a live worker is still reclaimed.
+Procrastinate 3.11's `RetryDecision` cannot change a job's arguments, so a
+deferral cannot be counted in the task: each deferral advances the job's
+attempt count, which the transient-retry cap also reads. That is accepted,
+because the default wait makes deferrals rare.
+
 **Failures.** A failed commit group fails its operations and every operation
 of the later groups, without replaying any of them, when the error concerns
 the store (`is_store_error` in `store.py`): any `OSError` (storage, network
