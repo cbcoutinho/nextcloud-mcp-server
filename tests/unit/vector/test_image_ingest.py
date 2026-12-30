@@ -430,7 +430,7 @@ class TestIndexDocument:
             processor,
             "get_provider",
             lambda: SimpleNamespace(
-                embed_batch_with_usage=AsyncMock(return_value=([[0.1, 0.2]], 3))
+                embed_batch_for_indexing=AsyncMock(return_value=([[0.1, 0.2]], 3))
             ),
         )
         mocker.patch.object(
@@ -488,7 +488,7 @@ class TestIndexDocument:
             processor,
             "get_provider",
             lambda: SimpleNamespace(
-                embed_batch_with_usage=AsyncMock(return_value=([[0.1, 0.2]] * n, 3))
+                embed_batch_for_indexing=AsyncMock(return_value=([[0.1, 0.2]] * n, 3))
             ),
         )
         mocker.patch.object(

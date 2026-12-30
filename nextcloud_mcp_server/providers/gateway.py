@@ -532,6 +532,14 @@ class GatewayProvider(OpenAIProvider):
         await self._ensure_bearer()
         return await super().embed_batch_with_usage(texts)
 
+    async def embed_batch_for_indexing(
+        self, texts: list[str]
+    ) -> tuple[list[list[float]], int]:
+        # Once, before the fan-out: the parent goes straight to _embed_batches,
+        # not through embed_batch_with_usage, so this is not repeated.
+        await self._ensure_bearer()
+        return await super().embed_batch_for_indexing(texts)
+
 
 def _raise_for_image_rejection(resp: httpx2.Response) -> None:
     """Turn a dict-shaped image 422 into :class:`ImageInputRejected`.

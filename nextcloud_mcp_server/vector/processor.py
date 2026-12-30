@@ -2508,7 +2508,7 @@ async def _index_document_inner(
                 (
                     dense_embeddings,
                     embed_tokens,
-                ) = await embedding_provider.embed_batch_with_usage(chunk_texts)
+                ) = await embedding_provider.embed_batch_for_indexing(chunk_texts)
             except Exception:
                 record_embedding(
                     "dense", provider, time.time() - embed_start, status="error"

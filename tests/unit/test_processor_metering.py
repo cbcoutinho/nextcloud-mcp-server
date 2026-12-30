@@ -552,7 +552,7 @@ async def test_document_pipeline_passes_the_configured_vector_backend(
         processor, "record_index_failure", AsyncMock(return_value=False)
     )
     provider = MagicMock()
-    provider.embed_batch_with_usage = AsyncMock(
+    provider.embed_batch_for_indexing = AsyncMock(
         side_effect=lambda texts: ([[0.1, 0.2] for _ in texts], 11)
     )
     monkeypatch.setattr(processor, "get_provider", lambda: provider)

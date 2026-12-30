@@ -1326,6 +1326,7 @@ VECTOR_SYNC_FAST_CONCURRENCY=         # Fast-tier worker concurrency (default: u
 VECTOR_SYNC_STRUCTURED_CONCURRENCY=   # Structured-tier worker concurrency (default: unset)
 VECTOR_SYNC_QUEUE_MAX_SIZE=10000      # Max queued documents (default: 10000)
 VECTOR_SYNC_WEBHOOK_COALESCE_SECONDS=5 # Quiet period before a webhook Collectives page is queued (default: 5, 0 = off)
+EMBEDDING_EXTRA_CONCURRENT_REQUESTS=  # Extra embedding requests per process, shared by all documents (default: unset = 4, Ollama 0)
 
 # Document chunking settings (for vector embeddings)
 DOCUMENT_CHUNK_SIZE=2048              # Characters per chunk (default: 2048)
@@ -1333,6 +1334,56 @@ DOCUMENT_CHUNK_OVERLAP=200            # Overlapping characters between chunks (d
 DOCUMENT_CHUNK_PAGE_PACK=false        # Merge consecutive sub-budget PDF pages into one chunk (default: false)
 CHUNKING_CONFIG_VERSION=1             # Chunker config generation; bump on any chunker behaviour change (default: 1)
 ```
+
+#### Concurrent embedding requests per document
+
+A document's chunk texts are embedded in batches (100 texts for OpenAI-compatible
+endpoints and the gateway, 64 for Mistral, Ollama's character-bounded batches).
+On the indexing path, each document always has **one request of its own**: it
+takes no slot and never waits. `EMBEDDING_EXTRA_CONCURRENT_REQUESTS` counts the
+**extra** requests a process may run on top of those, shared by every document
+the process indexes:
+
+- A document takes a free slot only without waiting, when it starts and each
+  time one of its requests finishes while it still has unstarted batches. It
+  never holds more slots than it has unstarted batches. When no slot is free it
+  simply goes on with its own request, so a document never waits for a slot.
+- Each request (the document's own and each slot's) sends the next unstarted
+  batch until none is left; vectors come back in input order and the token
+  count is the sum of the batches, as before.
+- Defaults when unset: **4** for the OpenAI-compatible, gateway and Mistral
+  providers, **0** for Ollama (it embeds serially, and large batches already
+  approach the read timeout). An explicit value applies to all of them. **0**
+  means one request at a time per document, the behaviour before this setting.
+  Bedrock is not affected. Negative values are rejected at startup.
+- **Upper bound:** the most embedding requests one process has in flight is the
+  number of documents embedding at the same time (at most the worker
+  concurrency) **plus** this setting.
+- Search queries (`embed()` / `embed_with_usage()`) never count toward the limit
+  and never wait for it. The upstream embedding service is still shared, so a
+  query can still queue *there* behind indexing work.
+- The limit is per process: each worker process and each replica has its own,
+  and they add up. An organisation-wide budget can only be enforced by the
+  embedding service itself. The limiter is sized once, so a change needs a
+  restart.
+
+**Memory.** For a process with D documents embedding at once, the setting at E,
+1,024-dimension vectors and batches of 100:
+
+- Results: each document's result list is held today already, about 33 MB per
+  1,000 chunks (1,000 × 1,024 floats at about 32 bytes per Python float in a
+  list). It does not grow: batches that finish early hold the same vectors that
+  end up in the final list.
+- Responses: what grows is the response being read and parsed, about
+  100 × 1,024 floats per request: about 2 MB of JSON text plus about 3 MB of
+  parsed lists while decoding, so about 5 MB per request in flight.
+- The peak is D × 5 MB without extra requests and at most (D + E) × 5 MB with
+  them, so the extra is at most E × 5 MB: about 20 MB with E = 4 (about 60 MB
+  with 3,072-dimension vectors). It depends only on E, not on the number or size
+  of documents, because the slots are shared by the whole process. With D = 8
+  and E = 4: about 40 MB before, at most about 60 MB after.
+- Request bodies are chunk texts that are already in memory (well under 1 MB per
+  batch).
 
 `VECTOR_SYNC_WEBHOOK_COALESCE_SECONDS` applies to `collective_page` tasks that
 arrive on the change webhook (Astrolabe's `collectives_sync` preset). The
@@ -2235,6 +2286,7 @@ equivalent.** Operators who need a runtime toggle should open an issue.
 | `VECTOR_SYNC_MAX_INDEX_FAILURES` | ⚠️ Optional | `5` | Consecutive failed **index** attempts before a document is dead-lettered instead of re-queued by the next scan (GH #1345). A hard *parse* failure at the deepest tier is terminal on its first attempt; an embedding / Qdrant / transport failure is treated as transient at first, so parking it takes this many rounds — otherwise a backend outage would drop every in-flight document. The count is per content-version (`etag` + escalation-tier signature) and is cleared by a successful index, so it bounds only *persistent* failure. Each attempt already costs the in-process retries, so the default spans roughly 5 scan cycles. Must be `>= 1`; `1` parks on the first exhausted-retry round. |
 | `VECTOR_SYNC_FAST_CONCURRENCY` | ⚠️ Optional | unset | Per-tier override for the **fast** ingest worker's concurrency. Unset inherits `VECTOR_SYNC_PROCESSOR_WORKERS`. Must be `>= 1` when set. Resolution precedence: the worker `--concurrency` flag > this tier override > `VECTOR_SYNC_PROCESSOR_WORKERS`. |
 | `VECTOR_SYNC_STRUCTURED_CONCURRENCY` | ⚠️ Optional | unset | Per-tier override for the **structured** ingest worker's concurrency. Unset inherits `VECTOR_SYNC_PROCESSOR_WORKERS`. Must be `>= 1` when set. Same precedence as `VECTOR_SYNC_FAST_CONCURRENCY`. |
+| `EMBEDDING_EXTRA_CONCURRENT_REQUESTS` | ⚠️ Optional | unset (4; Ollama 0) | Extra concurrent embedding requests per process on the indexing path, on top of each document's own request, shared by all documents. A document never waits for a slot. Unset: 4 for OpenAI-compatible, gateway and Mistral, 0 for Ollama; an explicit value applies to all of them; 0 = one request at a time per document. Upper bound per process: documents embedding at once + this value. Search queries do not count toward it. Per process and replica; needs a restart. Must be `>= 0`. Memory: see [Concurrent embedding requests per document](#concurrent-embedding-requests-per-document). |
 | `VECTOR_SYNC_QUEUE_MAX_SIZE` | ⚠️ Optional | `10000` | Max queued documents |
 | `OLLAMA_BASE_URL` | ⚠️ Optional | - | Ollama API endpoint for embeddings |
 | `OLLAMA_EMBED_MAX_BATCH_CHARS` | ⚠️ Optional | `16000` | Character budget for one `/api/embed` request. Ollama embeds a batch serially, so a request's wall clock tracks the batch's **total text**, not its item count — a fixed 32-item batch carried up to ~65k chars at the default `DOCUMENT_CHUNK_SIZE` and could not complete inside the read timeout on a CPU-only instance (GH #1345). Lower it if large documents still time out; raise it on a GPU instance to cut request overhead. The 32-item cap still applies as a second bound (Ollama issue #6262 reports quality degradation above it). A single chunk larger than this budget is sent on its own rather than split. |

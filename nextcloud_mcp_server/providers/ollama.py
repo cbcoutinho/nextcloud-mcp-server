@@ -4,12 +4,14 @@ import logging
 from collections.abc import Iterator
 from typing import Any
 
+import anyio
 import httpx2
 
 from nextcloud_mcp_server.user_agent import service_httpx_client
 
 from ..retry import retry_on_transient
 from .base import Provider
+from .fanout import fan_out, get_extra_limiter
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +84,10 @@ class OllamaProvider(Provider):
 
     Supports TLS, SSL verification, and automatic model loading.
     """
+
+    # Ollama embeds serially and large batches already approach the read
+    # timeout (Deck #1057), so no extra concurrent requests unless configured.
+    DEFAULT_EXTRA_CONCURRENT_REQUESTS = 0
 
     def __init__(
         self,
@@ -262,19 +268,43 @@ class OllamaProvider(Provider):
                 "Embedding not supported - no embedding_model configured"
             )
 
+        return await self._embed_batches(texts, batch_size, limiter=None)
+
+    async def embed_batch_for_indexing(
+        self, texts: list[str]
+    ) -> tuple[list[list[float]], int]:
+        """Indexing path: the document's batches fan out over the shared slots."""
+        if not self.supports_embeddings:
+            raise NotImplementedError(
+                "Embedding not supported - no embedding_model configured"
+            )
+        return await self._embed_batches(texts, 32, limiter=get_extra_limiter(self))
+
+    async def _request_logged(self, batch: list[str]) -> dict[str, Any]:
+        try:
+            return await self._embed_batch_request(batch)
+        except httpx2.HTTPError as exc:
+            # Once per exhausted batch, not once per attempt — see
+            # _log_batch_failure.
+            self._log_batch_failure(batch, exc)
+            raise
+
+    async def _embed_batches(
+        self,
+        texts: list[str],
+        batch_size: int,
+        limiter: anyio.CapacityLimiter | None,
+    ) -> tuple[list[list[float]], int]:
         if not texts:
             return [], 0
 
+        batches = list(self._iter_batches(texts, batch_size))
+        results = await fan_out(batches, self._request_logged, limiter)
+
         all_embeddings: list[list[float]] = []
         total_tokens = 0
-        for batch in self._iter_batches(texts, batch_size):
-            try:
-                data = await self._embed_batch_request(batch)
-            except httpx2.HTTPError as exc:
-                # Once per exhausted batch, not once per attempt — see
-                # _log_batch_failure.
-                self._log_batch_failure(batch, exc)
-                raise
+        # In input order, whatever order the batches finished in.
+        for batch, data in zip(batches, results, strict=True):
             all_embeddings.extend(data["embeddings"])
 
             # Cache the dimension inline (mirrors OpenAI) so it is set via any
