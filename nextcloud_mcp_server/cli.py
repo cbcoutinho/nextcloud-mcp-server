@@ -670,6 +670,14 @@ def worker(concurrency: int | None, tier: str | None):
 
     _sweep_spools_at_startup(settings)
 
+    if settings.vector_backend == "lance":
+        from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415
+            maintenance,
+        )
+
+        # Before the store is opened: Lance reads it once per process.
+        maintenance.default_io_buffer_here(settings, worker=True)
+
     from nextcloud_mcp_server.vector.queue.procrastinate import (  # noqa: PLC0415
         ALL_INGEST_QUEUES,
         INGEST_QUEUE_MAINTENANCE,

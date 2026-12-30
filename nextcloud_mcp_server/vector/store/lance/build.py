@@ -37,9 +37,12 @@ def default_io_buffer() -> None:
     first read (a lazily initialised static), and its default of 2 GiB is
     used by scans and compaction. So this must run before the command opens
     the table; a later change has no effect in the same process. A value the
-    operator set is kept. Only the ``vector-store maintain`` and
-    ``build-index`` commands call it: the API server, the ingest worker and
-    the in-process schedule keep Lance's default.
+    operator set is kept. The ``vector-store maintain`` and ``build-index``
+    commands call it, and so does the one process that runs the upkeep and
+    the in-process schedule (``maintenance.default_io_buffer_here``: the
+    worker with ``INGEST_QUEUE=postgres``, else the API server), where it
+    also applies to that process's searches. Other processes keep Lance's
+    default.
     """
     os.environ.setdefault(IO_BUFFER_ENV, str(COMMAND_IO_BUFFER_BYTES))
 

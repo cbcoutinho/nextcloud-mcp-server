@@ -917,7 +917,88 @@ answers from the target.
   its 2 GiB default is what scans and compaction use. With the 2 GiB default
   a vector build at 300,000 rows was killed at a 1536Mi limit; with 256 MiB a
   build at one million rows (a vector-only table) peaked at about 0.9 GB.
-  The server and the worker keep Lance's default.
+  The one process that runs the in-process schedule and the upkeep (the
+  worker with `INGEST_QUEUE=postgres`, otherwise the API server) sets the
+  same default at its start, before it opens a Lance table, and logs the
+  value in effect. The variable is process-wide, so that process's searches
+  and its in-process daily run use the smaller buffer too. Other processes
+  keep Lance's default.
+- **Upkeep during imports.** A large first import commits many small
+  batches, and until the daily run every new row stays out of the scalar and
+  full-text indexes, so each commit and search reads more fragments. The
+  upkeep (`maintenance.upkeep`) keeps this bounded:
+  - *Trigger.* After a batch commits, the writer only sets a flag. A runner
+    task, started by `maintenance.in_background` in the process that runs the
+    schedule (never in the `vector-store` commands, never with Qdrant), reads
+    the table state at most once a minute: the number of fragments with fewer
+    than 50,000 live rows, and the unindexed rows (live rows minus the lowest
+    `num_rows_indexed` over the scalar and full-text indexes). This is one
+    manifest read (fragment metadata and `describe_indices()`), with no data or
+    index file read. An upkeep starts when either value reaches its threshold
+    (`LANCE_UPKEEP_SMALL_FRAGMENTS`, `LANCE_UPKEEP_UNINDEXED_ROWS`) and none
+    started in this process within `LANCE_UPKEEP_MIN_INTERVAL` (`0` turns the
+    upkeep off). The upkeep's own commits do not go through the writer, so
+    they never trigger it. Requests while an upkeep runs are dropped.
+  - *Bounds.* A compaction of the small fragments only (larger ones are
+    excluded), reading at most 200,000 source rows under a hard budget with
+    Lance's default deletion threshold. The target fragment size is the same
+    bound, because with a hard budget Lance drops a whole task whose rows
+    exceed it. Then `optimize_indices()` without retraining, with
+    `max_rows_per_task` bounded. The upkeep never removes a version or a
+    version row, never builds an index and records no maintenance success;
+    the next daily run removes the versions it committed and materialises
+    the deletions.
+  - *Claim.* The upkeep takes the table's maintenance claim with an owner
+    starting `upkeep:`. A held claim skips it (`skipped`), and the next
+    request after the minimum interval tries again. `maintain()` (the command
+    and the schedule) waits for an upkeep's claim, polling every 5 seconds for
+    up to one claim length, instead of skipping. It still skips at once on
+    another `maintain()` run's claim.
+  - *Conflicts.* The steps run in a worker thread, never under the writer's
+    lock, so writes never wait for them. A step that loses a commit conflict
+    to a write is repeated up to 3 times; when it still conflicts, the upkeep
+    ends with a WARNING (`conflict`) and nothing is half-applied. Writes keep
+    their own conflict handling, so a write that races the upkeep succeeds.
+  - *Parse gate.* No upkeep runs while a PDF is parsed in the same process.
+    The runner closes the parse gate (`document_processors/_isolation.py`),
+    so new parses and page slices wait before they ask for a slot. It then
+    takes every token of the event loop's parse limiter and waits until no
+    parse thread is live. The count is kept in the thread that owns the parse
+    subprocess, so a parse whose caller was cancelled still counts. Only then
+    does it take the claim. A parse waits at the gate and the limiter before
+    its timeout starts, so waiting never fails it with `timeout`. When the
+    gate cannot be held within 60 seconds, the runner gives the tokens back,
+    reopens the gate, takes no claim and counts `busy`. After 3 `busy`
+    results in a row, the next attempt waits without that bound. The gate
+    stops new parses, so only the running and queued ones, each ending within
+    the parse timeout, can delay it. The gate and the tokens are released as
+    soon as the upkeep ends. Documents that wait meanwhile stay in `doing`,
+    so an upkeep must stay well below `INGEST_DOING_MAX_SECONDS`; one that
+    holds the gate longer than 10 minutes logs a WARNING.
+  - *Shutdown.* When `in_background` exits, the runner starts no further
+    step, releases its own `upkeep:` claim, reopens the gate and returns,
+    without waiting for a Lance step still running in its thread. The daily
+    run of another process can take the claim at once. A step still running
+    in the exiting process may overlap that run's first step, and Lance's
+    retryable commit conflict then fails one of them, which is repeated. A
+    process killed without a shutdown leaves its claim until it expires.
+  - *Measured memory and length.* `scripts/measure_upkeep_memory.py` builds
+    a synthetic local table with the store's schema, a text column and its
+    scalar and full-text indexes created empty. It appends 200,000 rows in
+    200 fragments of 1,000 rows, then runs one upkeep in a child process with
+    the 256 MiB buffer. With pylance 15.0.0 on a local disk, the child peaked
+    at about 1.0 GB RSS (999 MB) and took about 5 s, process start included.
+    The same child at 300 rows peaked at about 0.64 GB, which is the
+    interpreter and its imports. So the upkeep at its 200,000-row bound adds
+    about 0.36 GB, below the 1 GB the bound allows, and the bound stays at
+    200,000. On object storage the run takes longer, and it adds the same
+    memory.
+  - *Metrics.* `mcp_vector_store_fragments` and
+    `mcp_vector_store_unindexed_rows` (set at each check and after the daily
+    run), and `mcp_vector_store_upkeep_runs_total{result}` with `done`,
+    `skipped`, `busy`, `conflict` or `failed`. Each upkeep logs one INFO line
+    with the fragments, rows compacted and unindexed rows before and after,
+    and its duration.
 
 ### 12. Lance's own log lines
 

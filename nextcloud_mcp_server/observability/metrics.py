@@ -409,6 +409,21 @@ vector_store_maintenance_last_success = Gauge(
     "Unix time of the last successful Lance maintenance run of the vector store",
     ["store"],
 )
+vector_store_fragments = Gauge(
+    "mcp_vector_store_fragments",
+    "Fragments of the Lance table of the vector store",
+    ["store"],
+)
+vector_store_unindexed_rows = Gauge(
+    "mcp_vector_store_unindexed_rows",
+    "Live rows of the Lance table not yet in its least current text index",
+    ["store"],
+)
+vector_store_upkeep_runs_total = Counter(
+    "mcp_vector_store_upkeep_runs_total",
+    "Lance upkeep runs of the vector store during imports",
+    ["store", "result"],  # result: done | skipped | busy | conflict | failed
+)
 vector_store_search_duration_seconds = Histogram(
     "mcp_vector_store_search_duration_seconds",
     "Duration of one vector store search",

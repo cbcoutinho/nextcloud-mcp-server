@@ -435,6 +435,18 @@ def notify_user_provisioned() -> None:
         signal.ring()
 
 
+def _lance_io_buffer() -> None:
+    """The upkeep process's 256 MiB Lance I/O buffer default (ADR-047 §11)."""
+    settings = get_settings()
+    if settings.vector_backend != "lance":
+        return
+    from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415
+        maintenance,
+    )
+
+    maintenance.default_io_buffer_here(settings, worker=False)
+
+
 def _lance_maintenance() -> Any:
     """The API server's Lance maintenance schedule (ADR-047 §10).
 
@@ -2878,6 +2890,7 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
 
     @asynccontextmanager
     async def starlette_lifespan(app: Starlette):
+        _lance_io_buffer()  # before the lifespan opens a Lance table
         # Set OAuth context for OAuth login routes (ADR-004)
         if oauth_enabled:
             if oidc_setup is not None and oidc_setup.ready:

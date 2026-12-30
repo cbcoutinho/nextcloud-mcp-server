@@ -39,6 +39,7 @@ import time
 import uuid
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager, nullcontext
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
 
@@ -139,6 +140,18 @@ class MaintenanceDB:
                 sa.text(f"DELETE FROM {CLAIMS} WHERE table_key = :k AND owner = :o"),
                 {"k": key, "o": owner},
             )
+
+    def claim_owner(self, key: str) -> str | None:
+        """The owner of the table's unexpired claim, or None."""
+        with self.engine.begin() as conn:
+            row = conn.execute(
+                sa.text(
+                    f"SELECT owner FROM {CLAIMS} WHERE table_key = :k "
+                    "AND expires_at > :now"
+                ),
+                {"k": key, "now": self._ms()},
+            ).first()
+        return None if row is None else str(row[0])
 
     def last_success(self, key: str) -> float | None:
         with self.engine.begin() as conn:
@@ -287,6 +300,10 @@ def run_steps(
         int(getattr(stats, "old_versions", 0) or 0),
         int(getattr(stats, "bytes_removed", 0) or 0),
     )
+    try:
+        export_table_state(table_state(store._ds()))
+    except Exception:  # noqa: BLE001 -- a gauge never fails the run
+        logger.warning("Lance maintenance: table state unreadable", exc_info=True)
 
 
 class BuildPhaseError(RuntimeError):
@@ -474,6 +491,452 @@ class _Renewer:
         self._thread.join()
 
 
+def _take_claim_after_upkeep(
+    db: MaintenanceDB, key: str, owner: str, sleep: Callable[[float], None]
+) -> bool:
+    """Take the claim; wait (up to one claim length) while an upkeep holds it.
+
+    A claim held by another ``maintain()`` run still skips at once.
+    """
+    waited = 0.0
+    while True:
+        if db.take_claim(key, owner):
+            return True
+        try:
+            holder = db.claim_owner(key)
+        except Exception:  # noqa: BLE001 -- treated as another run's claim
+            logger.warning("Lance maintenance: claim owner unreadable", exc_info=True)
+            return False
+        if holder is None:
+            continue  # released or expired meanwhile: try again at once
+        if not holder.startswith(UPKEEP_OWNER_PREFIX) or waited >= CLAIM_SECONDS:
+            return False
+        if waited == 0:
+            logger.info("Lance maintenance: an upkeep holds the claim; waiting")
+        sleep(CLAIM_POLL_SECONDS)
+        waited += CLAIM_POLL_SECONDS
+
+
+# --- upkeep during imports (ADR-047 §11) ------------------------------------
+
+SMALL_FRAGMENT_ROWS = 50_000
+UPKEEP_MAX_SOURCE_ROWS = 200_000
+UPKEEP_INDEX_ROWS_PER_TASK = 200_000
+UPKEEP_OWNER_PREFIX = "upkeep:"
+CLAIM_POLL_SECONDS = 5.0
+
+
+class UpkeepResult(enum.Enum):
+    DONE = "done"
+    SKIPPED = "skipped"
+    BUSY = "busy"
+    CONFLICT = "conflict"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True)
+class TableState:
+    """What the trigger reads: one manifest, no data or index files."""
+
+    fragments: int
+    small_fragments: int
+    live_rows: int
+    unindexed_rows: int
+    large_fragment_ids: tuple[int, ...]
+    rows_by_fragment: tuple[tuple[int, int], ...] = ()
+
+    def rows_gone_since(self, before: TableState) -> int:
+        """Live rows of ``before``'s fragments that are no longer listed."""
+        now = {fid for fid, _rows in self.rows_by_fragment}
+        return sum(rows for fid, rows in before.rows_by_fragment if fid not in now)
+
+
+def _live_rows(fragment: Any) -> int:
+    md = fragment.metadata
+    deletion = getattr(md, "deletion_file", None)
+    deleted = int(getattr(deletion, "num_deleted_rows", 0) or 0) if deletion else 0
+    return int(md.physical_rows or 0) - deleted
+
+
+def _is_text_index(index: Any) -> bool:
+    """A scalar or full-text index (not a vector index)."""
+    return "vector" not in str(getattr(index, "type_url", "")).lower()
+
+
+def table_state(ds: Any, small_rows: int | None = None) -> TableState:
+    """Fragment and index counts from the manifest of the opened ``ds``.
+
+    Unindexed rows: live rows minus the lowest ``num_rows_indexed`` over the
+    scalar and full-text indexes (0 when the table has none).
+    """
+    if small_rows is None:
+        small_rows = SMALL_FRAGMENT_ROWS
+    small = 0
+    large: list[int] = []
+    live = 0
+    by_id: list[tuple[int, int]] = []
+    fragments = ds.get_fragments()
+    for fragment in fragments:
+        rows = _live_rows(fragment)
+        fid = int(fragment.metadata.id)
+        by_id.append((fid, rows))
+        live += rows
+        if rows < small_rows:
+            small += 1
+        else:
+            large.append(fid)
+    indexed = [
+        int(i.num_rows_indexed or 0) for i in ds.describe_indices() if _is_text_index(i)
+    ]
+    unindexed = max(0, live - min(indexed)) if indexed else 0
+    return TableState(
+        len(fragments), small, live, unindexed, tuple(large), tuple(by_id)
+    )
+
+
+def export_table_state(state: TableState) -> None:
+    """Set the fragment and unindexed-row gauges."""
+    from nextcloud_mcp_server.observability.metrics import (  # noqa: PLC0415
+        vector_store_fragments,
+        vector_store_unindexed_rows,
+    )
+
+    vector_store_fragments.labels(store=STORE_LABEL).set(state.fragments)
+    vector_store_unindexed_rows.labels(store=STORE_LABEL).set(state.unindexed_rows)
+
+
+def count_upkeep(result: UpkeepResult) -> None:
+    from nextcloud_mcp_server.observability.metrics import (  # noqa: PLC0415
+        vector_store_upkeep_runs_total,
+    )
+
+    vector_store_upkeep_runs_total.labels(store=STORE_LABEL, result=result.value).inc()
+
+
+def upkeep_steps(
+    store: Any,
+    *,
+    sleep: Callable[[float], None] = time.sleep,
+    max_source_rows: int = UPKEEP_MAX_SOURCE_ROWS,
+    small_rows: int | None = None,
+    stop: threading.Event | None = None,
+) -> None:
+    """A bounded compaction of the small fragments, then an index update.
+
+    Fragments of ``small_rows`` live rows or more are excluded; at most
+    ``max_source_rows`` rows are read (a hard budget); Lance's default
+    deletion threshold. No version is removed, no index is built.
+    """
+
+    def compact() -> Any:
+        ds = store._ds()
+        large = list(table_state(ds, small_rows).large_fragment_ids)
+        # The target is the bound too: with a hard budget, Lance drops a
+        # whole task whose rows exceed it, so a task may hold no more.
+        return ds.optimize.compact_files(
+            target_rows_per_fragment=max_source_rows,
+            max_source_rows=max_source_rows,
+            source_budget_mode="hard",
+            excluded_fragment_ids=large or None,
+        )
+
+    _repeat_on_conflict("upkeep compaction", compact, sleep)
+    if stop is not None and stop.is_set():
+        logger.info("Lance upkeep stopped before the index update")
+        return
+    if store._ds().describe_indices():
+        _repeat_on_conflict(
+            "upkeep index update",
+            lambda: store._ds().optimize.optimize_indices(
+                max_rows_per_task=UPKEEP_INDEX_ROWS_PER_TASK
+            ),
+            sleep,
+        )
+
+
+def upkeep(
+    store: Any,
+    db: MaintenanceDB,
+    key: str,
+    *,
+    sleep: Callable[[float], None] = time.sleep,
+    renew_every: float = RENEW_SECONDS,
+    gate_seconds: float = 0.0,
+    timer: Callable[[], float] = time.monotonic,
+    max_source_rows: int = UPKEEP_MAX_SOURCE_ROWS,
+    owner: str | None = None,
+    stop: threading.Event | None = None,
+) -> UpkeepResult:
+    """One upkeep under the table's claim (owner ``upkeep:…``); never raises.
+
+    A held claim gives ``SKIPPED``; a step that still conflicts after its
+    repeats gives ``CONFLICT``; any other error ``FAILED``. Records no
+    maintenance success.
+    """
+    owner = owner or UPKEEP_OWNER_PREFIX + uuid.uuid4().hex
+    started = timer()
+    try:
+        taken = db.take_claim(key, owner)
+    except Exception:  # noqa: BLE001 -- counted as failed
+        logger.warning("Lance upkeep: claim not taken", exc_info=True)
+        count_upkeep(UpkeepResult.FAILED)
+        return UpkeepResult.FAILED
+    if not taken:
+        logger.info("Lance upkeep skipped: another run holds the table's claim")
+        count_upkeep(UpkeepResult.SKIPPED)
+        return UpkeepResult.SKIPPED
+    before: TableState | None = None
+    after: TableState | None = None
+    compacted = 0
+    try:
+        with _Renewer(db, key, owner, renew_every):
+            before = table_state(store._ds())
+            upkeep_steps(store, sleep=sleep, max_source_rows=max_source_rows, stop=stop)
+            after = table_state(store._ds())
+            compacted = after.rows_gone_since(before)
+            export_table_state(after)
+        result = UpkeepResult.DONE
+    except Exception as exc:  # noqa: BLE001 -- the next request tries again
+        if is_commit_conflict(exc):
+            logger.warning(
+                "Lance upkeep: a step still conflicted after %d attempts; "
+                "the next request tries again",
+                STEP_ATTEMPTS,
+            )
+            result = UpkeepResult.CONFLICT
+        else:
+            logger.exception("Lance upkeep failed")
+            result = UpkeepResult.FAILED
+    finally:
+        try:
+            db.release_claim(key, owner)
+        except Exception:  # noqa: BLE001 -- the claim lapses on its own
+            logger.warning("Lance upkeep: claim release failed", exc_info=True)
+    count_upkeep(result)
+    logger.info(
+        "Lance upkeep %s: fragments=%s->%s rows_compacted=%d "
+        "unindexed_rows=%s->%s gate_wait_seconds=%.1f seconds=%.1f",
+        result.value,
+        before.fragments if before else "?",
+        after.fragments if after else "?",
+        compacted,
+        before.unindexed_rows if before else "?",
+        after.unindexed_rows if after else "?",
+        gate_seconds,
+        timer() - started,
+    )
+    return result
+
+
+CHECK_SECONDS = 60.0
+GATE_WAIT_SECONDS = 60.0
+GATE_WARN_SECONDS = 10 * 60.0
+BUSY_STREAK = 3
+POLL_SECONDS = 1.0
+
+_runner: UpkeepRunner | None = None
+
+
+def notify_commit() -> None:
+    """The writer's hook after a batch committed: wakes the runner, if any."""
+    runner = _runner
+    if runner is not None:
+        runner.request()
+
+
+def should_start(
+    state: TableState,
+    *,
+    small_fragments: int,
+    unindexed_rows: int,
+    interval: float,
+    last_start: float | None,
+    now: float,
+) -> bool:
+    """A threshold is reached (0 turns that one off) and the interval passed."""
+    if interval <= 0:
+        return False
+    reached = (small_fragments > 0 and state.small_fragments >= small_fragments) or (
+        unindexed_rows > 0 and state.unindexed_rows >= unindexed_rows
+    )
+    if not reached:
+        return False
+    return last_start is None or now - last_start >= interval
+
+
+def _opened_lance_store() -> Any:
+    from nextcloud_mcp_server.vector.store.factory import (  # noqa: PLC0415
+        opened_vector_store,
+    )
+    from nextcloud_mcp_server.vector.store.lance.store import (  # noqa: PLC0415
+        LanceVectorStore,
+    )
+
+    store = opened_vector_store()
+    return store if isinstance(store, LanceVectorStore) else None
+
+
+class UpkeepRunner:
+    """Waits for commit requests and starts at most one upkeep at a time.
+
+    ``request`` (the writer's hook) only sets a flag. The runner reads the
+    table state at most once per ``CHECK_SECONDS`` and starts an upkeep when
+    ``should_start``; a request while an upkeep runs is dropped.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        db: MaintenanceDB,
+        key: str,
+        *,
+        open_store: Callable[[], Any] = _opened_lance_store,
+        clock: Callable[[], float] = time.monotonic,
+        run: Callable[..., UpkeepResult] | None = None,
+    ) -> None:
+        self.small_fragments = settings.lance_upkeep_small_fragments_value()
+        self.unindexed_rows = settings.lance_upkeep_unindexed_rows_value()
+        self.interval = settings.lance_upkeep_min_interval_seconds()
+        self.db = db
+        self.key = key
+        self.open_store = open_store
+        self.clock = clock
+        self.run_upkeep = run or (lambda store, **kw: upkeep(store, db, key, **kw))
+        self.parse_slots = int(settings.document_parse_process_slots)
+        self.busy_streak = 0
+        self.requested = False
+        self.running = False
+        self.last_check: float | None = None
+        self.last_start: float | None = None
+
+    def request(self) -> None:
+        if self.interval > 0 and not self.running:
+            self.requested = True
+
+    async def step(self) -> UpkeepResult | None:
+        """One check, when requested and due; the upkeep's result or None."""
+        import anyio.to_thread  # noqa: PLC0415
+
+        if not self.requested:
+            return None
+        now = self.clock()
+        if self.last_check is not None and now - self.last_check < CHECK_SECONDS:
+            return None  # the request waits for the next check
+        self.requested = False
+        self.last_check = now
+        store = self.open_store()
+        if store is None:
+            return None
+        state = await anyio.to_thread.run_sync(lambda: table_state(store._ds()))
+        export_table_state(state)
+        if not should_start(
+            state,
+            small_fragments=self.small_fragments,
+            unindexed_rows=self.unindexed_rows,
+            interval=self.interval,
+            last_start=self.last_start,
+            now=now,
+        ):
+            return None
+        self.last_start = now
+        self.running = True
+        try:
+            result = await self._gated(store)
+        finally:
+            self.running = False
+            self.requested = False  # requests during the run are dropped
+        if result is UpkeepResult.BUSY:
+            self.busy_streak += 1
+        elif result is not UpkeepResult.FAILED:
+            self.busy_streak = 0
+        return result
+
+    async def _gated(self, store: Any) -> UpkeepResult:
+        """The upkeep under the parse gate; the claim is taken inside it.
+
+        On cancellation (``in_background`` exits) the runner does not wait
+        for a step still running in its thread: it stops further steps,
+        releases its own claim and reopens the gate.
+        """
+        import anyio  # noqa: PLC0415
+        import anyio.to_thread  # noqa: PLC0415
+
+        from nextcloud_mcp_server.document_processors import (  # noqa: PLC0415
+            _isolation,
+        )
+
+        bound = None if self.busy_streak >= BUSY_STREAK else GATE_WAIT_SECONDS
+        gate = _isolation.parse_gate()
+        limiter = _isolation.parse_process_limiter(self.parse_slots)
+        waited_from = self.clock()
+        owner = UPKEEP_OWNER_PREFIX + uuid.uuid4().hex
+        stop = threading.Event()
+        try:
+            async with gate.hold(limiter, bound):
+                gate_seconds = self.clock() - waited_from
+                held_from = self.clock()
+                try:
+                    result = await anyio.to_thread.run_sync(
+                        lambda: self.run_upkeep(
+                            store, owner=owner, stop=stop, gate_seconds=gate_seconds
+                        ),
+                        abandon_on_cancel=True,
+                    )
+                except anyio.get_cancelled_exc_class():
+                    stop.set()
+                    with anyio.CancelScope(shield=True):
+                        await anyio.to_thread.run_sync(
+                            self._release, owner, abandon_on_cancel=True
+                        )
+                    raise
+                held = self.clock() - held_from
+                if held > GATE_WARN_SECONDS:
+                    logger.warning(
+                        "Lance upkeep held PDF parses back for %.0f seconds", held
+                    )
+                return result
+        except _isolation.GateBusy:
+            logger.info(
+                "Lance upkeep busy: PDF parses still running after %.0f seconds",
+                GATE_WAIT_SECONDS,
+            )
+            count_upkeep(UpkeepResult.BUSY)
+            return UpkeepResult.BUSY
+
+    def _release(self, owner: str) -> None:
+        try:
+            self.db.release_claim(self.key, owner)
+        except Exception:  # noqa: BLE001 -- the claim lapses on its own
+            logger.warning("Lance upkeep: claim release failed", exc_info=True)
+
+    async def run(self, sleep: Callable[[float], Any] | None = None) -> None:
+        import anyio  # noqa: PLC0415
+
+        sleep = sleep or anyio.sleep
+        while True:
+            try:
+                await self.step()
+            except Exception:  # noqa: BLE001 -- the next request tries again
+                logger.warning("Lance upkeep check failed", exc_info=True)
+            await sleep(POLL_SECONDS)
+
+
+async def run_upkeep_runner(settings: Settings) -> None:
+    """This process's upkeep runner, registered for the writer's hook."""
+    global _runner
+    if settings.lance_upkeep_min_interval_seconds() == 0:
+        logger.info("Lance upkeep off (LANCE_UPKEEP_MIN_INTERVAL=0)")
+        return
+    db = MaintenanceDB(get_database_url())
+    runner = UpkeepRunner(settings, db, table_key(location_of(settings)))
+    _runner = runner
+    try:
+        await runner.run()
+    finally:
+        if _runner is runner:
+            _runner = None
+
+
 def is_due(last: float | None, interval: float, now: float) -> bool:
     return last is None or now - last >= interval
 
@@ -502,7 +965,7 @@ def maintain(
     max_rows = settings.lance_index_build_max_rows_value() if build_indexes else 0
     key = table_key(location_of(settings))
     owner = uuid.uuid4().hex
-    if not db.take_claim(key, owner):
+    if not _take_claim_after_upkeep(db, key, owner, sleep):
         logger.info("Lance maintenance skipped: another run holds the table's claim")
         return Outcome.SKIPPED
     try:
@@ -638,6 +1101,26 @@ def schedules_here(settings: Settings, *, worker: bool) -> bool:
     return postgres_queue if worker else not postgres_queue
 
 
+def default_io_buffer_here(settings: Settings, *, worker: bool) -> None:
+    """The 256 MiB I/O buffer default in the process that runs the upkeep.
+
+    Called at process start, before anything opens a Lance table. Elsewhere
+    (and with a Qdrant backend) the variable is left alone.
+    """
+    if not schedules_here(settings, worker=worker):
+        return
+    import os  # noqa: PLC0415
+
+    from nextcloud_mcp_server.vector.store.lance import build  # noqa: PLC0415
+
+    build.default_io_buffer()
+    logger.info(
+        "Lance I/O buffer: %s=%s bytes",
+        build.IO_BUFFER_ENV,
+        os.environ.get(build.IO_BUFFER_ENV),
+    )
+
+
 async def run_in_process(settings: Settings, *, worker: bool) -> None:
     """Start the schedule (when this process schedules) and the gauge export."""
     import anyio  # noqa: PLC0415
@@ -648,6 +1131,7 @@ async def run_in_process(settings: Settings, *, worker: bool) -> None:
         tg.start_soon(export_metric, settings)
         if schedules_here(settings, worker=worker):
             tg.start_soon(run_schedule, settings)
+            tg.start_soon(run_upkeep_runner, settings)
 
 
 async def _guarded(settings: Settings, worker: bool) -> None:
