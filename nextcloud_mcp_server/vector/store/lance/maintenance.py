@@ -619,6 +619,7 @@ def upkeep_steps(
     sleep: Callable[[float], None] = time.sleep,
     max_source_rows: int = UPKEEP_MAX_SOURCE_ROWS,
     small_rows: int | None = None,
+    stop: threading.Event | None = None,
 ) -> None:
     """A bounded compaction of the small fragments, then an index update.
 
@@ -640,6 +641,9 @@ def upkeep_steps(
         )
 
     _repeat_on_conflict("upkeep compaction", compact, sleep)
+    if stop is not None and stop.is_set():
+        logger.info("Lance upkeep stopped before the index update")
+        return
     if store._ds().describe_indices():
         _repeat_on_conflict(
             "upkeep index update",
@@ -661,6 +665,7 @@ def upkeep(
     timer: Callable[[], float] = time.monotonic,
     max_source_rows: int = UPKEEP_MAX_SOURCE_ROWS,
     owner: str | None = None,
+    stop: threading.Event | None = None,
 ) -> UpkeepResult:
     """One upkeep under the table's claim (owner ``upkeep:…``); never raises.
 
@@ -686,7 +691,7 @@ def upkeep(
     try:
         with _Renewer(db, key, owner, renew_every):
             before = table_state(store._ds())
-            upkeep_steps(store, sleep=sleep, max_source_rows=max_source_rows)
+            upkeep_steps(store, sleep=sleep, max_source_rows=max_source_rows, stop=stop)
             after = table_state(store._ds())
             compacted = after.rows_gone_since(before)
             export_table_state(after)
@@ -724,6 +729,9 @@ def upkeep(
 
 
 CHECK_SECONDS = 60.0
+GATE_WAIT_SECONDS = 60.0
+GATE_WARN_SECONDS = 10 * 60.0
+BUSY_STREAK = 3
 POLL_SECONDS = 1.0
 
 _runner: UpkeepRunner | None = None
@@ -784,7 +792,7 @@ class UpkeepRunner:
         *,
         open_store: Callable[[], Any] = _opened_lance_store,
         clock: Callable[[], float] = time.monotonic,
-        run: Callable[[Any], UpkeepResult] | None = None,
+        run: Callable[..., UpkeepResult] | None = None,
     ) -> None:
         self.small_fragments = settings.lance_upkeep_small_fragments_value()
         self.unindexed_rows = settings.lance_upkeep_unindexed_rows_value()
@@ -793,7 +801,9 @@ class UpkeepRunner:
         self.key = key
         self.open_store = open_store
         self.clock = clock
-        self.run_upkeep = run or (lambda store: upkeep(store, db, key))
+        self.run_upkeep = run or (lambda store, **kw: upkeep(store, db, key, **kw))
+        self.parse_slots = int(settings.document_parse_process_slots)
+        self.busy_streak = 0
         self.requested = False
         self.running = False
         self.last_check: float | None = None
@@ -831,10 +841,73 @@ class UpkeepRunner:
         self.last_start = now
         self.running = True
         try:
-            return await anyio.to_thread.run_sync(self.run_upkeep, store)
+            result = await self._gated(store)
         finally:
             self.running = False
             self.requested = False  # requests during the run are dropped
+        if result is UpkeepResult.BUSY:
+            self.busy_streak += 1
+        elif result is not UpkeepResult.FAILED:
+            self.busy_streak = 0
+        return result
+
+    async def _gated(self, store: Any) -> UpkeepResult:
+        """The upkeep under the parse gate; the claim is taken inside it.
+
+        On cancellation (``in_background`` exits) the runner does not wait
+        for a step still running in its thread: it stops further steps,
+        releases its own claim and reopens the gate.
+        """
+        import anyio  # noqa: PLC0415
+        import anyio.to_thread  # noqa: PLC0415
+
+        from nextcloud_mcp_server.document_processors import (  # noqa: PLC0415
+            _isolation,
+        )
+
+        bound = None if self.busy_streak >= BUSY_STREAK else GATE_WAIT_SECONDS
+        gate = _isolation.parse_gate()
+        limiter = _isolation.parse_process_limiter(self.parse_slots)
+        waited_from = self.clock()
+        owner = UPKEEP_OWNER_PREFIX + uuid.uuid4().hex
+        stop = threading.Event()
+        try:
+            async with gate.hold(limiter, bound):
+                gate_seconds = self.clock() - waited_from
+                held_from = self.clock()
+                try:
+                    result = await anyio.to_thread.run_sync(
+                        lambda: self.run_upkeep(
+                            store, owner=owner, stop=stop, gate_seconds=gate_seconds
+                        ),
+                        abandon_on_cancel=True,
+                    )
+                except anyio.get_cancelled_exc_class():
+                    stop.set()
+                    with anyio.CancelScope(shield=True):
+                        await anyio.to_thread.run_sync(
+                            self._release, owner, abandon_on_cancel=True
+                        )
+                    raise
+                held = self.clock() - held_from
+                if held > GATE_WARN_SECONDS:
+                    logger.warning(
+                        "Lance upkeep held PDF parses back for %.0f seconds", held
+                    )
+                return result
+        except _isolation.GateBusy:
+            logger.info(
+                "Lance upkeep busy: PDF parses still running after %.0f seconds",
+                GATE_WAIT_SECONDS,
+            )
+            count_upkeep(UpkeepResult.BUSY)
+            return UpkeepResult.BUSY
+
+    def _release(self, owner: str) -> None:
+        try:
+            self.db.release_claim(self.key, owner)
+        except Exception:  # noqa: BLE001 -- the claim lapses on its own
+            logger.warning("Lance upkeep: claim release failed", exc_info=True)
 
     async def run(self, sleep: Callable[[float], Any] | None = None) -> None:
         import anyio  # noqa: PLC0415

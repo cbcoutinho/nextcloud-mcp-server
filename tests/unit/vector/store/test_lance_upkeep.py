@@ -5,14 +5,18 @@ from __future__ import annotations
 import asyncio
 import math
 import random
+import threading
 from types import SimpleNamespace
 from typing import Any
 
+import anyio
+import anyio.to_thread
 import lance
 import pytest
 from lance.commit import CommitConflictError
 
 from nextcloud_mcp_server.config import Settings
+from nextcloud_mcp_server.document_processors import _isolation as iso
 from nextcloud_mcp_server.migrations import upgrade_database
 from nextcloud_mcp_server.observability.metrics import (
     vector_store_fragments,
@@ -397,7 +401,7 @@ def _runner(tmp_path, db, clock, runs: list[Any], **settings: Any) -> m.UpkeepRu
     }
     s = _settings(tmp_path / "t", **{**defaults, **settings})
 
-    def run(store: Any) -> m.UpkeepResult:
+    def run(store: Any, **_kw: Any) -> m.UpkeepResult:
         runs.append(store)
         return m.UpkeepResult.DONE
 
@@ -448,7 +452,7 @@ async def test_runner_drops_requests_while_an_upkeep_runs(
     runner: m.UpkeepRunner
     seen: list[bool] = []
 
-    def run(store: Any) -> m.UpkeepResult:
+    def run(store: Any, **_kw: Any) -> m.UpkeepResult:
         runner.request()  # a commit while the upkeep runs
         seen.append(runner.requested)
         return m.UpkeepResult.DONE
@@ -536,7 +540,7 @@ def test_import_keeps_fragments_and_unindexed_rows_bounded(tmp_path, db, clock):
         KEY,
         open_store=lambda: store,
         clock=clock,
-        run=lambda s: m.upkeep(s, db, KEY, sleep=_no_sleep),
+        run=lambda s, **kw: m.upkeep(s, db, KEY, sleep=_no_sleep, **kw),
     )
     rng = random.Random(7)
     m._runner = runner
@@ -616,3 +620,175 @@ def test_worker_sets_the_buffer_before_it_opens_the_store():
     buffer_at = source.index("default_io_buffer_here")
     assert "get_vector_store" not in source[:buffer_at]
     assert "_lance_maintenance" not in source[:buffer_at]
+
+
+# --- parse gate (AC-17, AC-18, AC-19, AC-21) --------------------------------
+
+
+def _fake_parse(release: threading.Event | None = None, started=None):
+    """A parse worker stand-in, run where the subprocess would be."""
+
+    def fn(*_a: Any) -> str:
+        if started is not None:
+            started.append(1)
+        if release is not None:
+            assert release.wait(10)
+        return "parsed"
+
+    return fn
+
+
+async def _parse(fn, timeout: float = 0.05, slots: int = 2) -> Any:
+    return await iso._run_one_shot(fn, (), timeout, iso.parse_process_limiter(slots))
+
+
+@pytest.fixture
+def fake_classified(monkeypatch):
+    """``_run_classified`` without a subprocess, still applying its timeout."""
+
+    async def classified(func, args, timeout_seconds, limiter):
+        with anyio.move_on_after(timeout_seconds):
+            return await anyio.to_thread.run_sync(func, *args)
+        raise iso.PdfParseFailed("timeout", "parse exceeded")
+
+    monkeypatch.setattr(iso, "_run_classified", classified)
+
+
+async def test_no_parse_starts_while_the_gate_is_held(fake_classified):
+    gate = iso.parse_gate()
+    limiter = iso.parse_process_limiter(2)
+    started: list[int] = []
+    results: list[Any] = []
+    async with anyio.create_task_group() as tg:
+        async with gate.hold(limiter, 1.0):
+            tg.start_soon(lambda: _collect(results, _parse(_fake_parse(None, started))))
+            # Far longer than the parse's 0.05 s timeout.
+            await anyio.sleep(0.3)
+            assert started == []
+            assert not gate.is_open
+    assert started == [1]
+    assert results == ["parsed"]  # no ``timeout`` from the wait
+    assert gate.is_open
+
+
+async def _collect(into: list[Any], coro) -> None:
+    into.append(await coro)
+
+
+async def test_a_cancelled_parse_keeps_the_gate_until_its_thread_ends(
+    fake_classified,
+):
+    gate = iso.parse_gate()
+    limiter = iso.parse_process_limiter(2)
+    release = threading.Event()
+    started: list[int] = []
+    with anyio.move_on_after(0.2):
+        await _parse(_fake_parse(release, started), timeout=30)
+    assert started == [1]
+    assert limiter.borrowed_tokens == 0  # its slot was freed on cancel
+    assert gate.live == 1
+    with pytest.raises(iso.GateBusy):
+        async with gate.hold(limiter, 0.3):
+            pass
+    assert gate.is_open and limiter.borrowed_tokens == 0
+    release.set()
+    async with gate.hold(limiter, 5.0):
+        assert gate.live == 0
+
+
+def _gate_runner(tmp_path, db, runs: list[Any], clock=None) -> m.UpkeepRunner:
+    s = _settings(
+        tmp_path / "t",
+        lance_upkeep_small_fragments=1,
+        lance_upkeep_min_interval="1s",
+    )
+
+    def run(store: Any, **kw: Any) -> m.UpkeepResult:
+        runs.append(kw)
+        return m.UpkeepResult.DONE
+
+    return m.UpkeepRunner(
+        s,
+        db,
+        KEY,
+        open_store=lambda: _FakeStore(_state(small=9)),
+        clock=clock or Clock(),
+        run=run,
+    )
+
+
+async def test_busy_then_no_starvation(
+    tmp_path, db, fake_state, fake_classified, monkeypatch
+):
+    monkeypatch.setattr(m, "GATE_WAIT_SECONDS", 0.2)
+    clock = Clock()
+    runs: list[Any] = []
+    runner = _gate_runner(tmp_path, db, runs, clock)
+    release = threading.Event()
+    busy = _counter("busy")
+    parses: list[Any] = []
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(lambda: _collect(parses, _parse(_fake_parse(release), 30)))
+        await anyio.sleep(0.05)
+        for attempt in range(m.BUSY_STREAK):
+            clock.now += 3600
+            runner.request()
+            assert await runner.step() is m.UpkeepResult.BUSY, attempt
+            assert iso.parse_gate().is_open
+            assert db.claim_owner(KEY) is None
+        assert runner.busy_streak == m.BUSY_STREAK
+        assert _counter("busy") == busy + m.BUSY_STREAK
+        clock.now += 3600
+        runner.request()
+        # Unbounded now: it waits for the running parse, then runs.
+        tg.start_soon(lambda: _later(0.4, release.set))
+        assert await runner.step() is m.UpkeepResult.DONE
+        assert runner.busy_streak == 0
+    assert parses == ["parsed"]
+    assert len(runs) == 1
+
+
+async def _later(seconds: float, fn) -> None:
+    await anyio.sleep(seconds)
+    fn()
+
+
+async def test_shutdown_releases_the_claim_and_reopens_the_gate(
+    tmp_path, db, clock, fake_state
+):
+    entered = threading.Event()
+    finish = threading.Event()
+    stops: list[threading.Event] = []
+    s = _settings(
+        tmp_path / "t", lance_upkeep_small_fragments=1, lance_upkeep_min_interval="1s"
+    )
+
+    def run(store: Any, *, owner: str, stop: threading.Event, **_kw: Any):
+        assert db.take_claim(KEY, owner)
+        stops.append(stop)
+        entered.set()
+        finish.wait(10)
+        return m.UpkeepResult.DONE
+
+    runner = m.UpkeepRunner(
+        s, db, KEY, open_store=lambda: _FakeStore(_state(small=9)), clock=clock, run=run
+    )
+    runner.request()
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(runner.step)
+        await anyio.to_thread.run_sync(entered.wait, 10)
+        assert db.claim_owner(KEY).startswith(m.UPKEEP_OWNER_PREFIX)
+        tg.cancel_scope.cancel()  # in_background exits
+    assert stops[0].is_set()  # no further step
+    assert db.claim_owner(KEY) is None
+    assert iso.parse_gate().is_open
+    finish.set()
+    # A maintain() through a second database client takes the claim at once.
+    other = m.MaintenanceDB(str(db.engine.url), clock)
+    waits: list[float] = []
+    settings = _settings(tmp_path / "t")
+    key = m.table_key(m.location_of(settings))
+    assert other.take_claim(key, "x") and other.claim_owner(key) == "x"
+    other.release_claim(key, "x")
+    assert m._take_claim_after_upkeep(other, KEY, "daily", waits.append)
+    assert waits == []

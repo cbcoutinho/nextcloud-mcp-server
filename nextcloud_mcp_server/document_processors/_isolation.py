@@ -22,12 +22,14 @@ space, so one failure dragged the next documents down with it. A new process
 costs ~0.35 s, small next to a markdown parse.
 """
 
+import contextlib
 import functools
 import logging
 import os
 import re
 import sys
-from collections.abc import Callable
+import threading
+from collections.abc import AsyncGenerator, Callable
 from pathlib import Path
 from typing import Any, cast
 
@@ -551,13 +553,103 @@ async def _run_one_shot(
     early, so for at most ``timeout_seconds`` more parses can run than
     ``document_parse_process_slots`` allows.
     """
+    gate = parse_gate()
+    # The gate and the limiter come before ``_run_classified`` starts the
+    # timeout: waiting during an upkeep never fails a parse with ``timeout``.
+    await gate.wait_open()
     return await anyio.to_thread.run_sync(
         functools.partial(
-            anyio.run, _run_classified, func, args, timeout_seconds, None
+            gate.counted, anyio.run, _run_classified, func, args, timeout_seconds, None
         ),
         limiter=limiter,
         abandon_on_cancel=True,
     )
+
+
+class GateBusy(RuntimeError):
+    """The parse gate could not be held within its wait bound."""
+
+
+GATE_POLL_SECONDS = 0.05
+
+
+class ParseGate:
+    """Holds parses back in this event loop while a Lance upkeep runs.
+
+    ``counted`` runs in the thread that owns a parse subprocess, around its
+    private ``anyio.run``, so a parse whose caller was cancelled (its limiter
+    slot freed by ``abandon_on_cancel``) still counts until it is gone.
+    """
+
+    def __init__(self) -> None:
+        self._open = anyio.Event()
+        self._open.set()
+        self._lock = threading.Lock()
+        self._live = 0
+
+    @property
+    def live(self) -> int:
+        with self._lock:
+            return self._live
+
+    @property
+    def is_open(self) -> bool:
+        return self._open.is_set()
+
+    async def wait_open(self) -> None:
+        while not self._open.is_set():
+            await self._open.wait()
+
+    def counted(self, fn: Callable[..., Any], *args: Any) -> Any:
+        with self._lock:
+            self._live += 1
+        try:
+            return fn(*args)
+        finally:
+            with self._lock:
+                self._live -= 1
+
+    @contextlib.asynccontextmanager
+    async def hold(
+        self, limiter: CapacityLimiter, wait_seconds: float | None
+    ) -> AsyncGenerator[None]:
+        """Close the gate, take every token, wait for no live parse.
+
+        ``wait_seconds`` None waits without a bound. Raises ``GateBusy`` when
+        the bound passes; the tokens are given back and the gate reopens, as
+        they are when the body ends (also on failure or cancellation).
+        """
+        self._open = anyio.Event()  # closed: new parses wait before the limiter
+        borrowers: list[object] = []
+        try:
+            try:
+                with anyio.fail_after(wait_seconds):
+                    for _ in range(int(limiter.total_tokens)):
+                        borrower = object()
+                        await limiter.acquire_on_behalf_of(borrower)
+                        borrowers.append(borrower)
+                    while self.live:
+                        await anyio.sleep(GATE_POLL_SECONDS)
+            except TimeoutError as exc:
+                raise GateBusy("parses still running") from exc
+            yield
+        finally:
+            for borrower in borrowers:
+                limiter.release_on_behalf_of(borrower)
+            self._open.set()
+
+
+_PARSE_GATE: RunVar[ParseGate] = RunVar("_pdf_parse_gate")
+
+
+def parse_gate() -> ParseGate:
+    """This event loop's parse gate (open unless an upkeep holds it)."""
+    try:
+        return _PARSE_GATE.get()
+    except LookupError:
+        gate = ParseGate()
+        _PARSE_GATE.set(gate)
+        return gate
 
 
 async def run_isolated_pdf_parse(
