@@ -305,6 +305,7 @@ _DEFAULTS: dict[str, Any] = {
     "lance_upkeep_small_fragments": 32,
     "lance_upkeep_unindexed_rows": 10_000,
     "lance_upkeep_min_interval": "10m",
+    "lance_upkeep_vector_build_max_rows": 200_000,
     # Qdrant
     "qdrant_url": None,
     "qdrant_location": None,
@@ -1619,6 +1620,7 @@ class Settings:
         self.lance_upkeep_small_fragments_value()
         self.lance_upkeep_unindexed_rows_value()
         self.lance_upkeep_min_interval_seconds()
+        self.lance_upkeep_vector_build_max_rows_value()
         dsn = self.lance_version_store_url()
         if self.lance_commit == "postgres" and dsn is None:
             raise lance_options.no_version_store_error()
@@ -1742,6 +1744,18 @@ class Settings:
             raise ValueError(
                 "LANCE_INDEX_BUILD_MAX_ROWS must be 0 or a positive integer; "
                 f"got {value!r}"
+            )
+        return value
+
+    def lance_upkeep_vector_build_max_rows_value(self) -> int:
+        """LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS (0 = off); ValueError when invalid."""
+        value = self.lance_upkeep_vector_build_max_rows
+        if isinstance(value, str) and value.strip().isdigit():
+            value = int(value.strip())
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(
+                "LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS must be 0 or a positive "
+                f"integer; got {value!r}"
             )
         return value
 
@@ -1872,6 +1886,9 @@ class Settings:
     lance_upkeep_small_fragments: int | str = 32
     lance_upkeep_unindexed_rows: int | str = 10_000
     lance_upkeep_min_interval: str | int = "10m"
+    # The upkeep builds a missing vector index on a table of at most this
+    # many rows (0 = it never builds); above it the daily job builds.
+    lance_upkeep_vector_build_max_rows: int | str = 200_000
 
     # Qdrant settings (mutually exclusive modes)
     qdrant_url: str | None = None  # Network mode: http://qdrant:6333

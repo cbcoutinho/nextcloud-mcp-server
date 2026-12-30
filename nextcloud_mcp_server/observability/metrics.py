@@ -424,6 +424,17 @@ vector_store_upkeep_runs_total = Counter(
     "Lance upkeep runs of the vector store during imports",
     ["store", "result"],  # result: done | skipped | busy | conflict | failed
 )
+vector_store_vector_index_missing = Gauge(
+    "mcp_vector_store_vector_index_missing",
+    "1 when the Lance table has more rows than an exact scan serves and no "
+    "vector index",
+    ["store"],
+)
+vector_store_vector_builds_total = Counter(
+    "mcp_vector_store_vector_builds_total",
+    "Vector index builds of the Lance upkeep",
+    ["store", "result"],  # done | conflict | failed | too_large | shortfall | backoff
+)
 vector_store_upkeep_write_hold_seconds = Histogram(
     "mcp_vector_store_upkeep_write_hold_seconds",
     "Seconds the Lance upkeep's last compaction attempt held this process's writes",

@@ -536,6 +536,8 @@ def test_import_keeps_fragments_and_unindexed_rows_bounded(tmp_path, db, clock):
         lance_upkeep_small_fragments=small,
         lance_upkeep_unindexed_rows=unindexed,
         lance_upkeep_min_interval="1s",
+        # This test covers compaction only: no vector build at 1,000 rows.
+        lance_exact_scan_max_rows=1_000_000,
     )
     runner = m.UpkeepRunner(
         settings,
