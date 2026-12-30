@@ -5,6 +5,19 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## [0.312.0](https://github.com/cbcoutinho/nextcloud-mcp-server/compare/v0.311.0...v0.312.0) (2026-12-30)
+
+
+### Features
+
+* **lance:** the upkeep builds a missing vector index ([#2337](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/2337)) ([5b8ecbb](https://github.com/cbcoutinho/nextcloud-mcp-server/commit/5b8ecbb268be5be1492319111d00f291e597a527))
+
+
+### Bug Fixes
+
+* **lance:** merge vector index segments on every index update ([#2338](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/2338)) ([739772d](https://github.com/cbcoutinho/nextcloud-mcp-server/commit/739772dafc4fa56e75f004d6fbd4cd03e3c853cf))
+* **lance:** run exact search as one full-text scan per Or leaf ([#2336](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/2336)) ([fd9d53c](https://github.com/cbcoutinho/nextcloud-mcp-server/commit/fd9d53c3ce476257908728c972187224e0f1543c))
+
 ## [0.311.0](https://github.com/cbcoutinho/nextcloud-mcp-server/compare/v0.310.0...v0.311.0) (2026-12-30)
 
 
