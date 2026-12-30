@@ -103,6 +103,13 @@ default** and support filtering so you fetch only what you need.
 | `description_max_length` | – | In `detail="full"`, truncate each description. |
 | `description_preview_length` | `140` | In `detail="summary"`, length of the preview. |
 
+**Network cost of the single-stack tools.** `deck_get_cards` and
+`deck_get_stack` (with `include_cards=True`) fetch the stacks of the whole
+board and pick the requested one, so their network cost matches
+`deck_get_stacks`. Deck's single-stack endpoint returns cards without their
+labels or comment counts, which would break the `label` filter.
+`deck_get_stack(include_cards=False)` reads only the stack.
+
 **`deck_get_board_overview(board_id, status="open", label=…, assigned_to=…)`**
 is the token-efficient way to see a whole board: it returns the board title,
 its label legend, and every stack with compact card rows in a single call —

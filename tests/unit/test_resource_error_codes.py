@@ -83,8 +83,9 @@ RECIPE = ("nc://Cookbook/9", "cookbook.get_recipe")
 DECK = [
     ("nc://Deck/boards/5", "deck.get_board", "Deck board 5"),
     ("nc://Deck/boards/5/stacks", "deck.get_stacks", "Deck board 5"),
-    ("nc://Deck/boards/5/stacks/6", "deck.get_stack", "Deck stack 6"),
-    ("nc://Deck/boards/5/stacks/6/cards", "deck.get_stack", "Deck stack 6"),
+    # The single-stack resources read the board-level listing (issue #2291).
+    ("nc://Deck/boards/5/stacks/6", "deck.get_stacks", "Deck stack 6"),
+    ("nc://Deck/boards/5/stacks/6/cards", "deck.get_stacks", "Deck stack 6"),
     ("nc://Deck/boards/5/stacks/6/cards/12", "deck.get_card", "Deck card 12"),
     ("nc://Deck/boards/5/labels", "deck.get_board", "Deck board 5"),
     ("nc://Deck/boards/5/labels/3", "deck.get_label", "Deck label 3"),
@@ -111,6 +112,18 @@ async def test_deck_refusal_is_invalid_params(uri, attr, obj, status):
     err = await _read_error(uri, _client(attr, _http_error(status)))
     assert err.code == INVALID_PARAMS
     assert err.message == f"{obj} not found or not accessible"
+
+
+@pytest.mark.parametrize(
+    "uri", ["nc://Deck/boards/5/stacks/99", "nc://Deck/boards/5/stacks/99/cards"]
+)
+async def test_deck_stack_missing_from_board_is_invalid_params(uri):
+    client = MagicMock()
+    client.deck.get_stacks = AsyncMock(return_value=[])
+    err = await _read_error(uri, client)
+    assert err.code == INVALID_PARAMS
+    assert err.message == "Deck stack 99 not found or not accessible"
+    client.deck.get_stacks.assert_awaited_once_with(5)
 
 
 async def test_deck_server_error_is_not_mapped_to_invalid_params():
