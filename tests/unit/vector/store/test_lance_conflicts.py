@@ -11,6 +11,7 @@ import json
 import lance
 import pyarrow as pa
 import pytest
+from lance.dataset import MergeInsertBuilder
 from prometheus_client import REGISTRY
 
 from nextcloud_mcp_server.observability import metrics
@@ -140,15 +141,48 @@ async def test_the_conflict_is_raised_after_the_limit(store):
     assert "mine" not in await _payload(store, 2)
 
 
-async def test_typed_only_updates_keep_lances_own_retries(store):
+@pytest.mark.parametrize(
+    "update",
+    [
+        PayloadUpdate(changes={"user_id": "bob"}, ids=(1, 2)),
+        PayloadUpdate(changes={"user_id": "bob"}, filter=Eq("doc_id", "doc-a")),
+    ],
+    ids=["id-selected", "filter-selected"],
+)
+async def test_typed_only_updates_are_read_derived(store, update, monkeypatch):
+    """``payload`` holds typed keys too: a typed-only update reads it, runs
+    with ``conflict_retries(0)`` and recomputes after a conflict, so the
+    other commit's untyped key survives."""
+    retries: list[int] = []
+    original = MergeInsertBuilder.conflict_retries
+
+    def spy(self, n):
+        retries.append(n)
+        return original(self, n)
+
+    monkeypatch.setattr(MergeInsertBuilder, "conflict_retries", spy)
+    other = OtherWriter(store)
+    before = _sample("mcp_vector_store_commits_total", **CONFLICT)
+    await store.update_payloads([update])
+    assert other.writes == 1
+    assert retries and set(retries) == {0}
+    assert _sample("mcp_vector_store_commits_total", **CONFLICT) - before == 1
+    payload = await _payload(store, 1)
+    assert payload["user_id"] == "bob"
+    assert payload["other_1"] == 1
+    stored = lance.dataset(store.uri).to_table(columns=["payload"]).to_pylist()
+    assert all(json.loads(r["payload"])["user_id"] == "bob" for r in stored)
+
+
+async def test_excerpt_only_updates_keep_lances_own_retries(store):
     other = OtherWriter(store)
     before = _sample("mcp_vector_store_commits_total", **CONFLICT)
     await store.update_payloads(
-        [PayloadUpdate(changes={"user_id": "bob"}, filter=Eq("doc_id", "doc-a"))]
+        [PayloadUpdate(changes={"excerpt": "new"}, filter=Eq("doc_id", "doc-a"))]
     )
     assert other.writes == 1
     assert _sample("mcp_vector_store_commits_total", **CONFLICT) == before
-    assert (await _payload(store, 1))["user_id"] == "bob"
+    assert (await _payload(store, 1))["excerpt"] == "new"
     assert (await _payload(store, 1))["other_1"] == 1
 
 
