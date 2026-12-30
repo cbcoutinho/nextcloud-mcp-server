@@ -31,6 +31,7 @@ pytestmark = pytest.mark.timeout(170)
 BUCKET = "lance-multi"
 WRITERS = 3
 SHARED = (1, 2, 3)
+BARRIER_TIMEOUT = 60
 
 
 class Serialised:
@@ -72,16 +73,23 @@ def _store(root: str, options: dict[str, str] | None) -> LanceVectorStore:
     )
 
 
-def _writer(root: str, options, n: int, scenario: str, start, out) -> None:
-    """One writer process; puts ``(n, error or None)`` on ``out``."""
+def _writer(root: str, options, n: int, scenario: str, barrier, out) -> None:
+    """One writer process; puts ``(n, error or None)`` on ``out``.
+
+    Every writer waits on ``barrier`` right before its writes, once its store
+    is open, so the writes of all processes start together and compete. A
+    writer that fails aborts the barrier, so the others stop waiting at once.
+    """
 
     async def run() -> None:
         store = _store(root, options)
         await store.ensure_ready()
-        start.wait(60)
+        barrier.wait(BARRIER_TIMEOUT)
         if scenario == "A":
             own = [_chunk(100 * (n + 1) + i, f"own-{n}") for i in range(3)]
             await store.upsert_chunks(own)
+            # The payload updates of the shared chunks compete too.
+            barrier.wait(BARRIER_TIMEOUT)
             await store.update_payloads(
                 [PayloadUpdate(changes={f"key_{n}": n}, ids=SHARED)]
             )
@@ -91,6 +99,7 @@ def _writer(root: str, options, n: int, scenario: str, start, out) -> None:
     try:
         anyio.run(run)
     except Exception as exc:  # reported to the test, which judges it
+        barrier.abort()
         out.put((n, f"{type(exc).__name__}: {exc}"))
         return
     out.put((n, None))
@@ -98,14 +107,13 @@ def _writer(root: str, options, n: int, scenario: str, start, out) -> None:
 
 def _run_writers(root: str, options, scenario: str) -> list[str | None]:
     ctx = multiprocessing.get_context("spawn")
-    start, out = ctx.Event(), ctx.Queue()
+    barrier, out = ctx.Barrier(WRITERS), ctx.Queue()
     procs = [
-        ctx.Process(target=_writer, args=(root, options, n, scenario, start, out))
+        ctx.Process(target=_writer, args=(root, options, n, scenario, barrier, out))
         for n in range(WRITERS)
     ]
     for proc in procs:
         proc.start()
-    start.set()
     results = dict(out.get(timeout=150) for _ in procs)
     for proc in procs:
         proc.join(30)
