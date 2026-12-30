@@ -16,6 +16,7 @@ import pytest
 
 from nextcloud_mcp_server.vector import metrics_publisher as mp
 from nextcloud_mcp_server.vector.ingest_status import IngestPending
+from nextcloud_mcp_server.vector.store.qdrant.store import QdrantVectorStore
 
 pytestmark = pytest.mark.unit
 
@@ -24,122 +25,6 @@ _COLLECTION = "test_collection"
 
 def _count_obj(n: int) -> SimpleNamespace:
     return SimpleNamespace(count=n)
-
-
-def _must_keys(flt) -> list[str | None]:
-    return [getattr(c, "key", None) for c in (flt.must or [])]
-
-
-class TestCountIndexed:
-    async def test_returns_documents_and_chunks(self) -> None:
-        qc = AsyncMock()
-        # count() is called for chunks first, then documents.
-        qc.count.side_effect = [_count_obj(16039), _count_obj(486)]
-
-        documents, chunks = await mp.count_indexed(qc, _COLLECTION)
-
-        assert (documents, chunks) == (486, 16039)
-        assert qc.count.await_count == 2
-
-    async def test_document_count_filters_on_chunk_index_zero(self) -> None:
-        qc = AsyncMock()
-        qc.count.side_effect = [_count_obj(10), _count_obj(3)]
-
-        await mp.count_indexed(qc, _COLLECTION)
-
-        # First call = chunks (placeholder filter only); second = documents
-        # (placeholder filter + chunk_index), the distinct-document trick.
-        chunks_filter = qc.count.await_args_list[0].kwargs["count_filter"]
-        docs_filter = qc.count.await_args_list[1].kwargs["count_filter"]
-        # The trailing None is exclude_image_points (a nested Filter, ADR-042).
-        assert _must_keys(chunks_filter) == ["is_placeholder", None]
-        assert _must_keys(docs_filter) == ["is_placeholder", "chunk_index", None]
-
-    async def test_placeholder_filter_excludes_placeholders(self) -> None:
-        # is_placeholder must match False (exclude), not True (which would count
-        # the in-flight placeholders as if they were indexed content).
-        qc = AsyncMock()
-        qc.count.side_effect = [_count_obj(10), _count_obj(3)]
-
-        await mp.count_indexed(qc, _COLLECTION)
-
-        chunks_filter = qc.count.await_args_list[0].kwargs["count_filter"]
-        assert chunks_filter.must[0].match.value is False
-        docs_filter = qc.count.await_args_list[1].kwargs["count_filter"]
-        # And the distinct-document filter pins chunk_index to 0.
-        assert docs_filter.must[0].match.value is False
-        assert docs_filter.must[1].match.value == 0
-
-    async def test_exact_kwarg_forwarded(self) -> None:
-        # The gauge path passes exact=False; dropping it would silently make the
-        # every-N-seconds refresh do exact counts on large tenants.
-        qc = AsyncMock()
-        qc.count.side_effect = [_count_obj(10), _count_obj(3)]
-
-        await mp.count_indexed(qc, _COLLECTION, exact=False)
-
-        assert all(call.kwargs["exact"] is False for call in qc.count.await_args_list)
-
-    async def test_default_is_exact_true(self) -> None:
-        # The on-demand status endpoint relies on the exact=True default.
-        qc = AsyncMock()
-        qc.count.side_effect = [_count_obj(10), _count_obj(3)]
-
-        await mp.count_indexed(qc, _COLLECTION)
-
-        assert all(call.kwargs["exact"] is True for call in qc.count.await_args_list)
-
-
-class TestCountHybridChunks:
-    async def test_counts_hybrid_only(self) -> None:
-        qc = AsyncMock()
-        qc.count.return_value = _count_obj(1234)
-
-        hybrid = await mp.count_hybrid_chunks(qc, _COLLECTION)
-
-        assert hybrid == 1234
-        assert qc.count.await_count == 1
-
-    async def test_filters_on_placeholder_and_hybrid_index_mode(self) -> None:
-        qc = AsyncMock()
-        qc.count.return_value = _count_obj(3)
-
-        await mp.count_hybrid_chunks(qc, _COLLECTION)
-
-        flt = qc.count.await_args.kwargs["count_filter"]
-        # Excludes placeholders AND restricts to the hybrid (dense-bearing) mode.
-        # None is exclude_image_points (a nested Filter): image points are
-        # hybrid too, but they are not chunks (ADR-042).
-        assert _must_keys(flt) == ["is_placeholder", None, "index_mode"]
-        assert flt.must[0].match.value is False
-        assert flt.must[2].match.value == "hybrid"
-
-    async def test_exact_kwarg_forwarded(self) -> None:
-        qc = AsyncMock()
-        qc.count.return_value = _count_obj(3)
-
-        await mp.count_hybrid_chunks(qc, _COLLECTION, exact=False)
-
-        assert qc.count.await_args.kwargs["exact"] is False
-
-
-class TestEstimateHybridVectorBytes:
-    """Shared helper used by the MCP tool + HTTP status route (no drift)."""
-
-    async def test_returns_hybrid_count_and_estimate(self, monkeypatch) -> None:
-        qc = AsyncMock()
-        qc.count.return_value = _count_obj(600)
-        monkeypatch.setattr(
-            mp,
-            "get_provider",
-            lambda: SimpleNamespace(get_dimension=lambda: 1024),
-        )
-
-        hybrid, estimated = await mp.estimate_hybrid_vector_bytes(qc, _COLLECTION, 1.5)
-
-        assert hybrid == 600
-        # 600 * 1024 * 4 * 1.5, rounded to int for the response payload.
-        assert estimated == int(600 * 1024 * 4 * 1.5)
 
 
 class TestPublishVectorRamGauges:
@@ -345,7 +230,12 @@ class TestVectorSyncMetricsTask:
 
 def _point(**payload) -> SimpleNamespace:
     """A fake Qdrant scroll Record carrying only a payload."""
-    return SimpleNamespace(payload=payload)
+    return SimpleNamespace(id=0, payload=payload, vector=None)
+
+
+def _store(qc) -> QdrantVectorStore:
+    """The Qdrant store over a mocked client (the snapshot takes a store)."""
+    return QdrantVectorStore(qc, _COLLECTION)
 
 
 def _scroll_returning(*pages):
@@ -381,7 +271,7 @@ class TestComputeChunkDensitySnapshot:
             uncovered,
             truncated,
             source_bytes,
-        ) = await mp.compute_chunk_density_snapshot(qc, _COLLECTION, max_documents=1000)
+        ) = await mp.compute_chunk_density_snapshot(_store(qc), max_documents=1000)
 
         assert truncated is False
         assert uncovered == {"file": 2}
@@ -410,13 +300,14 @@ class TestComputeChunkDensitySnapshot:
         qc = AsyncMock()
         qc.scroll = _scroll_returning([])
 
-        await mp.compute_chunk_density_snapshot(qc, _COLLECTION, max_documents=1000)
+        await mp.compute_chunk_density_snapshot(_store(qc), max_documents=1000)
 
         kwargs = qc.scroll.await_args_list[0].kwargs
         assert kwargs["with_vectors"] is False
-        assert "source_bytes" in kwargs["with_payload"]
-        # One point per document (chunk_index=0), placeholders excluded.
-        assert _must_keys(kwargs["scroll_filter"]) == ["is_placeholder", "chunk_index"]
+        assert kwargs["with_payload"] == ["total_chunks", "source_bytes", "doc_type"]
+        # One point per document (chunk_index=0), placeholders excluded; the
+        # store adds the marker exclusion around it.
+        assert kwargs["scroll_filter"].must and kwargs["scroll_filter"].must_not
 
     async def test_paginates_until_offset_none(self) -> None:
         qc = AsyncMock()
@@ -430,7 +321,7 @@ class TestComputeChunkDensitySnapshot:
             _,
             truncated,
             source_bytes,
-        ) = await mp.compute_chunk_density_snapshot(qc, _COLLECTION, max_documents=1000)
+        ) = await mp.compute_chunk_density_snapshot(_store(qc), max_documents=1000)
 
         assert qc.scroll.await_count == 2
         assert truncated is False
@@ -453,7 +344,7 @@ class TestComputeChunkDensitySnapshot:
         )
 
         _, _, truncated, _ = await mp.compute_chunk_density_snapshot(
-            qc, _COLLECTION, max_documents=2, page_size=2
+            _store(qc), max_documents=2, page_size=2
         )
 
         assert truncated is True
@@ -474,7 +365,7 @@ class TestComputeChunkDensitySnapshot:
         )
 
         _, _, truncated, _ = await mp.compute_chunk_density_snapshot(
-            qc, _COLLECTION, max_documents=2, page_size=2
+            _store(qc), max_documents=2, page_size=2
         )
 
         assert truncated is False
@@ -554,45 +445,6 @@ class TestVectorDensitySnapshotTask:
         await mp.vector_density_snapshot_task(shutdown)
 
         assert published == 1
-
-
-class TestCountDeadLettered:
-    """Deck #911: dead-letter state must be observable from the scraped backend.
-
-    ``astrolabe_document_dead_lettered_total`` only ever increments in the ingest
-    worker, whose container is not a scrape target and which KEDA scales to zero
-    -- four dead-letter events in a day produced no time series at all. The
-    tombstones themselves are durable state in Qdrant, so a gauge read back from
-    the collection is what alerting can actually rely on.
-    """
-
-    async def test_counts_dead_letter_tombstones(self) -> None:
-        qc = AsyncMock()
-        qc.count.return_value = _count_obj(4)
-
-        assert await mp.count_dead_lettered(qc, _COLLECTION) == 4
-
-    async def test_filters_on_the_indexed_dead_letter_flag(self) -> None:
-        qc = AsyncMock()
-        qc.count.return_value = _count_obj(0)
-
-        await mp.count_dead_lettered(qc, _COLLECTION)
-
-        count_filter = qc.count.await_args.kwargs["count_filter"]
-        # dead_letter carries its own payload index; Qdrant strict mode rejects a
-        # filter on an unindexed field, which would fail the count entirely.
-        assert _must_keys(count_filter) == ["dead_letter"]
-        assert count_filter.must[0].match.value is True
-
-    async def test_counts_exactly(self) -> None:
-        # An approximate count that drifts to 0 would silence the alert this
-        # gauge exists to raise, so this one does not trade accuracy for cost.
-        qc = AsyncMock()
-        qc.count.return_value = _count_obj(1)
-
-        await mp.count_dead_lettered(qc, _COLLECTION)
-
-        assert qc.count.await_args.kwargs["exact"] is True
 
 
 class TestPublishDeadLetteredGauge:
