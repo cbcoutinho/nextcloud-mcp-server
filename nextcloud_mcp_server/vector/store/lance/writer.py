@@ -38,6 +38,11 @@ STORE_LABEL = "lance"
 # Why a batch committed (mcp_vector_store_batches_total{reason}).
 BATCH_MIN_ROWS = "min_rows"
 BATCH_MAX_WAIT = "max_wait"
+# A held batch re-checks its rules at least this often: a document that
+# leaves flight without a write (it fails, is skipped or is deferred) or
+# starts to wait for a prepare slot wakes no one, and the in-flight count
+# is a plain per-process number, safe to read from any event loop.
+HOLD_RECHECK_SECONDS = 0.25
 BATCH_ALL_WAITING = "all_waiting"
 BATCH_UNMARKED = "unmarked"
 BATCH_CANCELLED = "cancelled"
@@ -319,7 +324,7 @@ class Writer:
                     continue
                 reason, wait = self.hold()
                 if reason is None:
-                    await self._next_tick(wait)
+                    await self._next_tick(min(wait, HOLD_RECHECK_SECONDS))
                     continue
                 op.waiter = False
                 with anyio.CancelScope(shield=True):

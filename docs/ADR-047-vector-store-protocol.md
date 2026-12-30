@@ -291,7 +291,9 @@ on its way (a lone document commits at once). An unmarked operation, or a
 caller cancelled while its operation waits, ends the wait at once; the
 cancelled operation is still committed. The writer stays caller-driven: the
 caller that would drive waits on the deadline or until a new operation or a
-finished commit wakes it, then checks again. `LANCE_WRITE_MAX_WAIT=0` is the
+finished commit wakes it, then checks again; it also re-checks at least every
+0.25 s, because a document that leaves flight without a write, or starts to
+wait for a prepare slot, wakes no one. `LANCE_WRITE_MAX_WAIT=0` is the
 old behaviour. `LANCE_WRITE_QUEUE_MAX_ROWS` bounds the queued rows: a marked
 operation that would exceed it waits before it is queued until a commit
 frees room; a single larger operation is admitted alone into an empty queue,
@@ -313,7 +315,8 @@ embedding); at most one wait for room in the writer's queue; and two commits
 `LANCE_WRITE_MAX_WAIT` and at most `LANCE_WRITE_RETRY_TIMEOUT_SECONDS` of
 conflict retries. `INGEST_PREPARE_SLOTS` limits the documents of a process
 that prepare at once; the slot is taken before a job's first fetch and store
-write and released before its store writes, and a job waiting for it does not
+write and released before its store writes (a document that claims an
+existing index releases it before its placeholder delete), and a job waiting for it does not
 count as in flight. A job that gets no slot within
 `INGEST_PREPARE_WAIT_SECONDS` raises `PrepareBusy`, which the retry strategy
 turns into a retry on the job's own queue after 30 s plus up to 30 s of
@@ -402,9 +405,13 @@ store calls (Deck card #2825), so at most two commits:
    of the clauses due: this user's placeholder of the document (always), the
    image point (`doc_id`, `doc_type = file`, `vector_kind = image`) when the
    write had no image vector for an image file while image vectors are on,
-   and the chunks with `chunk_index >= kept_chunks` when `kept_chunks > 0`.
-   These are the rows the separate placeholder, image point and prune deletes
-   removed. Every column is BTREE-indexed, so the delete reads the indexes,
+   the chunks with `chunk_index >= kept_chunks` when `kept_chunks > 0`, and,
+   for a file with an etag, the document's dead-letter marker of either kind,
+   terminal or counting (`dead_letter` is set only on markers). These are the
+   rows the separate placeholder, image point, prune and marker deletes
+   removed; the marker's own delete was a third commit even when no marker
+   existed. Deletes of a document (release) still clear the marker
+   separately. Every column is BTREE-indexed, so the delete reads the indexes,
    not the table: with up-to-date indexes and a warm session, its reads do
    not grow with the row count (`test_lance_store.py`).
 

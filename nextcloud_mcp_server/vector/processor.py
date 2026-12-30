@@ -68,6 +68,7 @@ from nextcloud_mcp_server.vector.collective_content import (
 from nextcloud_mcp_server.vector.collective_resolver import resolve_collective_id
 from nextcloud_mcp_server.vector.dead_letter import (
     clear_dead_letter,
+    dead_letter_selection,
     mark_dead_letter,
     record_index_failure,
 )
@@ -934,7 +935,7 @@ async def _upsert_points(
 
 
 def cleanup_selection(
-    doc_task: Any, *, kept_chunks: int, drop_image: bool
+    doc_task: Any, *, kept_chunks: int, drop_image: bool, clear_marker: bool = False
 ) -> Filter | None:
     """The rows a document write deletes after its upsert, as one ``Or``.
 
@@ -943,7 +944,8 @@ def cleanup_selection(
     image point when ``drop_image``, and the chunks from ``kept_chunks`` on
     when ``kept_chunks > 0`` (a zero-point write never prunes). ``None``
     when no clause is due, so the caller skips the delete: an empty delete
-    still commits on Lance.
+    still commits on Lance. ``clear_marker`` adds the document's dead-letter
+    marker, of either kind (it replaces ``clear_dead_letter``'s own commit).
     """
     clauses: list[Filter] = [
         _placeholder_selection(doc_task.doc_id, doc_task.doc_type, doc_task.user_id)
@@ -964,6 +966,8 @@ def cleanup_selection(
                 Range("chunk_index", gte=kept_chunks),
             )
         )
+    if clear_marker:
+        clauses.append(dead_letter_selection(doc_task.doc_id, doc_task.doc_type))
     return any_of(*clauses) if clauses else None
 
 
@@ -976,13 +980,15 @@ async def write_document_points(
     content_type: str | None,
     image_written: bool,
     trace_attributes: dict[str, Any] | None = None,
+    clear_marker: bool = False,
 ) -> None:
     """Write a document's points and remove what the write supersedes.
 
     On a store that states ``combined_cleanup_delete`` (Lance, ADR-047 §8)
     this is two store calls: the upserts (one call when the points fit in
     ``upsert_batch_rows``), then one ``delete_where`` of the placeholder,
-    stale image point and stale chunks. Upsert first: a crash or a failed
+    stale image point and stale chunks (and, with ``clear_marker``, the
+    document's dead-letter marker of either kind). Upsert first: a crash or a failed
     delete in between leaves old rows next to new ones, never a document
     without rows, and the next index removes them. A failed upsert raises
     and deletes nothing; a failed delete is logged and metered.
@@ -1022,7 +1028,10 @@ async def write_document_points(
 
     await _upsert_points(store, points, attributes)
     selection = cleanup_selection(
-        doc_task, kept_chunks=kept_chunks, drop_image=drop_image
+        doc_task,
+        kept_chunks=kept_chunks,
+        drop_image=drop_image,
+        clear_marker=clear_marker,
     )
     if selection is None:
         return
@@ -1668,6 +1677,9 @@ async def _index_document_inner(
         )
         == VERSION_CLAIMED
     ):
+        # Claimed: nothing more is prepared, so the placeholder delete (which
+        # may wait for a commit) runs without the prepare slot.
+        write_pacing.release_prepare_slot()
         await delete_placeholder_point(
             doc_id=doc_task.doc_id,
             doc_type=doc_task.doc_type,
@@ -1898,6 +1910,7 @@ async def _index_document_inner(
                 )
                 == VERSION_CLAIMED
             ):
+                write_pacing.release_prepare_slot()
                 await delete_placeholder_point(
                     doc_id=doc_task.doc_id,
                     doc_type=doc_task.doc_type,
@@ -1953,6 +1966,7 @@ async def _index_document_inner(
                     else None
                 ),
             ):
+                write_pacing.release_prepare_slot()
                 await delete_placeholder_point(
                     doc_id=doc_task.doc_id,
                     doc_type="file",
@@ -3090,6 +3104,10 @@ async def _index_document_inner(
 
     # Preparation is done: the store writes may wait without a slot.
     write_pacing.release_prepare_slot()
+    clear_marker = doc_task.doc_type == "file" and bool(doc_task.etag)
+    # A combined-cleanup store deletes the marker in the document's cleanup
+    # delete (two commits per document, ADR-047 §8); others clear it below.
+    combined = combined_cleanup_delete(store)
     await write_document_points(
         store,
         doc_task,
@@ -3101,6 +3119,7 @@ async def _index_document_inner(
             "vector_sync.collection": settings.get_collection_name(),
             "vector_sync.bboxes_count": len(chunk_bboxes),
         },
+        clear_marker=clear_marker and combined,
     )
 
     # A successful (re-)index supersedes any prior failure record: clear the
@@ -3121,7 +3140,7 @@ async def _index_document_inner(
     # record_index_failure upserts the same point ID, overwriting any stale
     # terminal marker with a soft one, so the document stays retryable either
     # way.
-    if doc_task.doc_type == "file" and doc_task.etag:
+    if clear_marker and not combined:
         await clear_dead_letter(doc_task.doc_id, doc_task.doc_type)
 
     # Report what was actually UPSERTED, not how many chunks were produced. The

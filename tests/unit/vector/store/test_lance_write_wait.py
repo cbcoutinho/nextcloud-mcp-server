@@ -584,3 +584,34 @@ def test_a_crash_while_rows_wait_completes_nothing_and_a_rerun_writes_once(
     assert len(ids) == len(set(ids)) == CRASH_DOCS * CRASH_CHUNKS
     for n in range(CRASH_DOCS):
         assert sum(c.payload["doc_id"] == f"doc-{n}" for c in rows) == CRASH_CHUNKS
+
+
+async def test_a_document_leaving_flight_without_a_write_ends_the_wait():
+    """Nothing wakes the writer when another document ends without a write;
+    the held caller re-checks at a short interval and commits."""
+    committed: list[float] = []
+
+    def commit(batch: list[Op]) -> None:
+        committed.append(time.monotonic())
+        for op in batch:
+            op.done = True
+
+    in_flight = [2]
+    writer = Writer(
+        commit,
+        lambda: 1000,
+        max_wait=lambda: 10.0,
+        min_rows=lambda: 500,
+        in_flight=lambda: in_flight[0],
+    )
+    start = time.monotonic()
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(
+            writer.submit,
+            Op(UPSERT, [], rows=3, docs=frozenset({"a"}), may_wait=True),
+        )
+        await anyio.sleep(0.1)
+        assert not committed
+        in_flight[0] = 1  # the other document failed before any write
+    assert committed
+    assert committed[0] - start < 2.0

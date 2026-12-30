@@ -231,3 +231,69 @@ def test_the_bound_on_time_in_doing_is_checked_at_startup(tmp_path):
     assert s.ingest_prepare_slots is None
     s = _settings(tmp_path, ingest_prepare_slots="3")
     assert s.ingest_prepare_slots == 3
+
+
+# --- an already indexed document releases its slot ---------------------------
+
+
+async def test_an_already_indexed_document_frees_its_slot_for_its_writes(mocker):
+    """With one slot, a dedup hit's placeholder delete (which may wait for a
+    commit) runs without the slot, so the next job can start preparing."""
+    from unittest.mock import MagicMock  # noqa: PLC0415
+
+    from nextcloud_mcp_server.vector import processor  # noqa: PLC0415
+
+    settings = SimpleNamespace(
+        ingest_prepare_slots=1,
+        ingest_prepare_wait_seconds=0.5,
+        get_image_embedding_identity=lambda: None,
+    )
+    mocker.patch.object(processor, "get_settings", lambda: settings)
+    claimed: list[str] = []
+
+    async def claim(doc_id, *_args, **_kwargs):
+        claimed.append(doc_id)
+        return True
+
+    mocker.patch.object(processor, "claim_existing_index", claim)
+    first_waits = anyio.Event()
+    first_may_go = anyio.Event()
+
+    async def delete_placeholder(*, doc_id, **_kwargs):
+        if doc_id == "101":
+            first_waits.set()
+            await first_may_go.wait()
+
+    mocker.patch.object(processor, "delete_placeholder_point", delete_placeholder)
+
+    def task(doc_id: str) -> DocumentTask:
+        return DocumentTask(
+            user_id="alice",
+            doc_id=doc_id,
+            doc_type="file",
+            operation="index",
+            modified_at=0,
+            file_path=f"/Notes/Meeting notes {doc_id}.md",
+            etag=f"etag-{doc_id}",
+        )
+
+    second_done = []
+
+    async def job(doc_id: str) -> None:
+        with write_pacing.document_in_flight():
+            await processor._index_document(task(doc_id), MagicMock(), MagicMock())
+        if doc_id == "102":
+            second_done.append(first_may_go.is_set())
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(job, "101")
+        with anyio.fail_after(2):
+            await first_waits.wait()
+        try:
+            with anyio.fail_after(2):
+                await job("102")
+        finally:
+            first_may_go.set()
+    assert claimed == ["101", "102"]
+    # The second job ran its claim and finished while the first still waited.
+    assert second_done == [False]
