@@ -595,6 +595,31 @@ async def _archived_cards_by_stack(
     }
 
 
+async def _get_enriched_stack(
+    client: NextcloudClient, board_id: int, stack_id: int
+) -> DeckStack | None:
+    """Return stack ``stack_id`` from the board-level listing, or ``None``.
+
+    Deck's single-stack endpoint (``GET .../stacks/{stackId}``) returns cards
+    without their labels or comment counts; only the board-level listing
+    enriches them. So the single-stack tools read the whole board's stacks
+    (one request) and pick the stack. An unset ``cards`` becomes an empty
+    list. Raises no not-found error: each caller maps ``None`` to its own.
+    """
+    for stack in await client.deck.get_stacks(board_id):
+        if stack.id == stack_id:
+            if stack.cards is None:
+                stack.cards = []
+            return stack
+    return None
+
+
+def _stack_not_on_board(board_id: int, stack_id: int) -> ToolError:
+    return ToolError(
+        f"Stack {stack_id} is not on board {board_id}; check the board and stack ids."
+    )
+
+
 async def _find_card_stack_id(
     client: NextcloudClient, board_id: int, card_id: int
 ) -> int:
@@ -890,6 +915,12 @@ async def deck_get_stack(
     Cards are returned as compact summaries by default. See
     deck_get_stacks for the shared parameter semantics.
 
+    With include_cards=True the tool reads the board-level stack listing
+    (one request for the whole board, the only endpoint that returns cards
+    with their labels and comment counts) and picks the stack, so its
+    network cost matches deck_get_stacks. With include_cards=False it reads
+    only the stack itself.
+
     Args:
         board_id: The ID of the board
         stack_id: The ID of the stack
@@ -915,17 +946,25 @@ async def deck_get_stack(
         stack = next((s for s in archived if s.id == stack_id), None)
         if stack is None:
             # findAllArchived returns every stack, so this is defensive;
-            # fall back to the active endpoint for the stack metadata.
-            stack = await client.deck.get_stack(board_id, stack_id)
+            # fall back to the board-level listing for the stack metadata.
+            stack = await _get_enriched_stack(client, board_id, stack_id)
+        if stack is None:
+            raise _stack_not_on_board(board_id, stack_id)
     else:
         # Active stack always needed (for metadata + open cards); fetch the
         # archived cards concurrently when status="all" needs both sets.
-        stack_holder: list[DeckStack] = []
+        # With cards, read the board-level listing: the single-stack endpoint
+        # returns cards without labels or comment counts (issue #2291).
+        stack_holder: list[DeckStack | None] = []
         archived_by_stack: dict[int, list[DeckCard]] = {}
         merge_archived = include_cards and status == "all"
 
         async def _get_active() -> None:
-            stack_holder.append(await client.deck.get_stack(board_id, stack_id))
+            if include_cards:
+                found = await _get_enriched_stack(client, board_id, stack_id)
+            else:
+                found = await client.deck.get_stack(board_id, stack_id)
+            stack_holder.append(found)
 
         async def _get_archived() -> None:
             archived_by_stack.update(await _archived_cards_by_stack(client, board_id))
@@ -935,7 +974,11 @@ async def deck_get_stack(
             if merge_archived:
                 tg.start_soon(_get_archived)
 
+        # Raised after the task group exits so the caller sees a plain
+        # ToolError rather than one wrapped in an ExceptionGroup.
         stack = stack_holder[0]
+        if stack is None:
+            raise _stack_not_on_board(board_id, stack_id)
         extra = archived_by_stack.get(stack_id)
         if extra:
             _append_archived_cards(stack, extra)
@@ -1028,11 +1071,14 @@ async def deck_get_cards(
 ) -> ListCardsResponse:
     """Get all cards in a Nextcloud Deck stack.
 
-    Cards are returned as compact summaries by default. Filtering and
-    projection are applied client-side after the API returns the full
-    stack, so they reduce the tokens the caller sees but not network
-    bandwidth — network-wise this tool is equivalent to
-    deck_get_stack(include_cards=True).
+    Cards are returned as compact summaries by default. The tool reads the
+    board-level stack listing (one request for the whole board, the only
+    endpoint that returns cards with their labels and comment counts) and
+    picks the stack, so its network cost matches deck_get_stacks. Filtering
+    and projection are applied client-side, so they reduce the tokens the
+    caller sees but not network bandwidth. An unknown stack_id raises an
+    error, except with status="archived", which reads only the archived
+    listing and returns no cards for it.
 
     Args:
         board_id: The ID of the board
@@ -1059,9 +1105,14 @@ async def deck_get_cards(
     archived_cards: list[DeckCard] = []
     need_active = status != "archived"
     need_archived = status in _ARCHIVED_STATUSES
+    stack_found = True
 
     async def _get_active() -> None:
-        stack = await client.deck.get_stack(board_id, stack_id)
+        nonlocal stack_found
+        stack = await _get_enriched_stack(client, board_id, stack_id)
+        if stack is None:
+            stack_found = False
+            return
         active_cards.extend(cast(list[DeckCard], stack.cards or []))
 
     async def _get_archived() -> None:
@@ -1073,6 +1124,10 @@ async def deck_get_cards(
             tg.start_soon(_get_active)
         if need_archived:
             tg.start_soon(_get_archived)
+
+    # Raised after the task group exits so the caller sees a plain ToolError.
+    if not stack_found:
+        raise _stack_not_on_board(board_id, stack_id)
 
     cards = _shape_cards(
         active_cards + archived_cards,
@@ -2560,7 +2615,9 @@ def configure_deck_tools(mcp: MCPServer):
         ctx = current_context(mcp)
         client = await get_client(ctx)
         with _deck_lookup("stack", stack_id):
-            stack = await client.deck.get_stack(board_id, stack_id)
+            stack = await _get_enriched_stack(client, board_id, stack_id)
+        if stack is None:
+            raise _deck_not_found("stack", stack_id)
         return stack.model_dump()
 
     @mcp.resource("nc://Deck/boards/{board_id}/stacks/{stack_id}/cards")
@@ -2573,7 +2630,9 @@ def configure_deck_tools(mcp: MCPServer):
         ctx = current_context(mcp)
         client = await get_client(ctx)
         with _deck_lookup("stack", stack_id):
-            stack = await client.deck.get_stack(board_id, stack_id)
+            stack = await _get_enriched_stack(client, board_id, stack_id)
+        if stack is None:
+            raise _deck_not_found("stack", stack_id)
         if stack.cards:
             return [card.model_dump() for card in stack.cards]
         return []

@@ -857,6 +857,36 @@ async def test_deck_update_card_empty_done_marks_not_done_mcp(
     assert {lbl.id for lbl in reopened.labels or []} == {label.id}
 
 
+async def test_deck_single_stack_tools_filter_by_label_mcp(
+    nc_mcp_client: ClientSession,
+    nc_client: NextcloudClient,
+    temporary_board_with_card: tuple,
+):
+    """``label=`` finds labelled cards through deck_get_cards and deck_get_stack.
+
+    Deck's single-stack endpoint returns cards without labels, so these tools
+    read the board-level listing instead (issue #2291).
+    """
+    _, _, card_data = temporary_board_with_card
+    board_id, stack_id, card_id = (
+        card_data["boardId"],
+        card_data["stackId"],
+        card_data["id"],
+    )
+    title = f"Label {uuid.uuid4().hex[:6]}"
+    label = await nc_client.deck.create_label(board_id, title, "AA0000")
+    await nc_client.deck.assign_label_to_card(board_id, stack_id, card_id, label.id)
+    args = {"board_id": board_id, "stack_id": stack_id, "label": title}
+
+    for tool in ("deck_get_cards", "deck_get_stack"):
+        result = await nc_mcp_client.call_tool(tool, args)
+        assert result.is_error is False, f"{tool} failed: {result.content}"
+        cards = json.loads(result.content[0].text)["cards"]
+        rows = [c for c in cards if c["id"] == card_id]
+        assert len(rows) == 1, f"{tool} did not find the labelled card: {cards}"
+        assert title in rows[0]["labels"]
+
+
 async def test_deck_update_card_title_only_keeps_done_mcp(
     nc_mcp_client: ClientSession,
     nc_client: NextcloudClient,

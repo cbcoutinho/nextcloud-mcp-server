@@ -39,6 +39,8 @@ from nextcloud_mcp_server.server.deck import (
     deck_get_board,
     deck_get_boards,
     deck_get_card,
+    deck_get_cards,
+    deck_get_stack,
 )
 
 pytestmark = pytest.mark.unit
@@ -1057,3 +1059,142 @@ async def test_deck_get_card_stack_id_without_board_id_reads_by_card_id(
     assert result is card
     boards_client.deck.get_card_by_id.assert_awaited_once_with(42)
     boards_client.deck.get_card.assert_not_called()
+
+
+# deck_get_cards / deck_get_stack read the board-level listing (#2291) ----
+
+_URGENT = DeckLabel(id=3, title="Urgent", color="FF0000")
+
+
+def _labelled_board_stacks() -> list[DeckStack]:
+    """Board listing: stack 5 holds a labelled and an unlabelled card."""
+    labelled = _card_on_stack(51, 5)
+    labelled.labels = [_URGENT]
+    return [
+        _make_stack(4, cards=[_card_on_stack(41, 4)]),
+        _make_stack(5, cards=[labelled, _card_on_stack(52, 5)]),
+    ]
+
+
+def _ids(cards) -> list[int]:
+    return [c.id for c in cards]
+
+
+@pytest.mark.parametrize("detail", ["summary", "full"])
+async def test_deck_get_cards_label_filter_uses_board_listing(boards_client, detail):
+    boards_client.deck.get_stacks.return_value = _labelled_board_stacks()
+
+    result = await deck_get_cards(
+        ctx=_boards_ctx(), board_id=7, stack_id=5, label="Urgent", detail=detail
+    )
+
+    assert _ids(result.cards) == [51]
+    card = result.cards[0]
+    if detail == "summary":
+        assert isinstance(card, DeckCardSummary)
+        assert card.labels == ["Urgent"]
+    else:
+        assert isinstance(card, DeckCard)
+    boards_client.deck.get_stacks.assert_awaited_once_with(7)
+    boards_client.deck.get_stack.assert_not_called()
+
+
+@pytest.mark.parametrize("detail", ["summary", "full"])
+async def test_deck_get_stack_label_filter_uses_board_listing(boards_client, detail):
+    boards_client.deck.get_stacks.return_value = _labelled_board_stacks()
+
+    result = await deck_get_stack(
+        ctx=_boards_ctx(), board_id=7, stack_id=5, label="Urgent", detail=detail
+    )
+
+    assert result.id == 5
+    assert _ids(result.cards or []) == [51]
+    boards_client.deck.get_stacks.assert_awaited_once_with(7)
+    boards_client.deck.get_stack.assert_not_called()
+
+
+def _assert_plain_stack_error(exc_info) -> None:
+    assert type(exc_info.value) is ToolError
+    message = str(exc_info.value)
+    assert "Stack 99" in message
+    assert "board 7" in message
+
+
+@pytest.mark.parametrize("status", ["open", "archived"])
+async def test_deck_get_stack_unknown_stack_raises_tool_error(boards_client, status):
+    boards_client.deck.get_stacks.return_value = _labelled_board_stacks()
+    boards_client.deck.get_archived_stacks.return_value = [_make_stack(5, cards=[])]
+
+    with pytest.raises(ToolError) as exc_info:
+        await deck_get_stack(ctx=_boards_ctx(), board_id=7, stack_id=99, status=status)
+
+    _assert_plain_stack_error(exc_info)
+    boards_client.deck.get_stack.assert_not_called()
+
+
+@pytest.mark.parametrize("status", ["open", "all"])
+async def test_deck_get_cards_unknown_stack_raises_tool_error(boards_client, status):
+    boards_client.deck.get_stacks.return_value = _labelled_board_stacks()
+    boards_client.deck.get_archived_stacks.return_value = [_make_stack(5, cards=[])]
+
+    with pytest.raises(ToolError) as exc_info:
+        await deck_get_cards(ctx=_boards_ctx(), board_id=7, stack_id=99, status=status)
+
+    _assert_plain_stack_error(exc_info)
+    boards_client.deck.get_stack.assert_not_called()
+
+
+async def test_deck_get_cards_archived_unknown_stack_returns_empty(boards_client):
+    boards_client.deck.get_archived_stacks.return_value = [_make_stack(5, cards=[])]
+
+    result = await deck_get_cards(
+        ctx=_boards_ctx(), board_id=7, stack_id=99, status="archived"
+    )
+
+    assert result.cards == []
+    assert result.total == 0
+    boards_client.deck.get_stacks.assert_not_called()
+    boards_client.deck.get_stack.assert_not_called()
+
+
+async def test_deck_get_stack_without_cards_reads_only_the_stack(boards_client):
+    boards_client.deck.get_stack.return_value = _make_stack(5, cards=None)
+
+    result = await deck_get_stack(
+        ctx=_boards_ctx(), board_id=7, stack_id=5, include_cards=False
+    )
+
+    assert result.id == 5
+    assert result.cards is None
+    boards_client.deck.get_stack.assert_awaited_once_with(7, 5)
+    boards_client.deck.get_stacks.assert_not_called()
+
+
+async def test_single_stack_tools_handle_unset_cards(boards_client):
+    boards_client.deck.get_stacks.return_value = [_make_stack(5, cards=None)]
+
+    stack = await deck_get_stack(ctx=_boards_ctx(), board_id=7, stack_id=5)
+    assert stack.cards == []
+
+    boards_client.deck.get_stacks.return_value = [_make_stack(5, cards=None)]
+    result = await deck_get_cards(ctx=_boards_ctx(), board_id=7, stack_id=5)
+    assert result.cards == []
+    assert result.total == 0
+
+
+async def test_deck_get_stack_all_merges_archived_onto_board_listing(boards_client):
+    boards_client.deck.get_stacks.return_value = _labelled_board_stacks()
+    archived = _card_on_stack(53, 5, archived=True)
+    archived.labels = [_URGENT]
+    boards_client.deck.get_archived_stacks.return_value = [
+        _make_stack(5, cards=[archived, _card_on_stack(54, 5, archived=True)])
+    ]
+
+    result = await deck_get_stack(
+        ctx=_boards_ctx(), board_id=7, stack_id=5, status="all", label="Urgent"
+    )
+
+    assert sorted(_ids(result.cards or [])) == [51, 53]
+    boards_client.deck.get_stacks.assert_awaited_once_with(7)
+    boards_client.deck.get_archived_stacks.assert_awaited_once_with(7)
+    boards_client.deck.get_stack.assert_not_called()
