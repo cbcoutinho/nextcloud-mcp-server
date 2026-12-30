@@ -935,6 +935,17 @@ answers from the target.
     in the exiting process may overlap that run's first step, and Lance's
     retryable commit conflict then fails one of them, which is repeated. A
     process killed without a shutdown leaves its claim until it expires.
+  - *Measured memory and length.* `scripts/measure_upkeep_memory.py` builds
+    a synthetic local table with the store's schema, a text column and its
+    scalar and full-text indexes created empty. It appends 200,000 rows in
+    200 fragments of 1,000 rows, then runs one upkeep in a child process with
+    the 256 MiB buffer. With pylance 15.0.0 on a local disk, the child peaked
+    at about 1.0 GB RSS (999 MB) and took about 5 s, process start included.
+    The same child at 300 rows peaked at about 0.64 GB, which is the
+    interpreter and its imports. So the upkeep at its 200,000-row bound adds
+    about 0.36 GB, below the 1 GB the bound allows, and the bound stays at
+    200,000. On object storage the run takes longer, and it adds the same
+    memory.
   - *Metrics.* `mcp_vector_store_fragments` and
     `mcp_vector_store_unindexed_rows` (set at each check and after the daily
     run), and `mcp_vector_store_upkeep_runs_total{result}` with `done`,
