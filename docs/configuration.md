@@ -741,7 +741,11 @@ runs as a separate, short-lived job (for example a one-off or scheduled job
 with its own memory limit), never inside the API server or the worker. It
 reads the same `LANCE_*` settings and `VECTOR_BACKEND=lance`, opens the
 existing table directly, and needs neither the embedding provider nor the
-BM25 service. It never creates a table.
+BM25 service. It resolves the commit method as the server does
+(`LANCE_COMMIT`, the method the table records, the version store's registry
+row and `LANCE_VERSION_STORE_DSN`), so a `postgres` table is opened and
+committed to through the commit store. It never creates a table, and never
+declares, registers or retires a table id in the version store.
 
 ```bash
 nextcloud-mcp-server vector-store build-index                # missing text indexes, then the vector index
@@ -763,7 +767,9 @@ nextcloud-mcp-server vector-store build-index --only vector  # only the dense ve
   `--only vector` it exits 1.
 - **Exit codes:** `0` every requested index was built (or the vector index
   was skipped as too small, without `--only`); `1` a failure (no table, a
-  table whose commit method is not `conditional`, `--only vector` on a table
+  table that records another commit method than the settings resolve, a
+  `postgres` table without a version store (the message names
+  `LANCE_VERSION_STORE_DSN`), `--only vector` on a table
   too small, a build error, or a commit conflict that outlasted the
   retries); `2` invalid usage or settings (an unknown `--only` value, an
   invalid `LANCE_*` setting, `VECTOR_BACKEND` not `lance`, or the `lance`

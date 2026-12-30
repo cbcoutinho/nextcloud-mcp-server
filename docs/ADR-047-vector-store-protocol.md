@@ -429,7 +429,10 @@ short-lived process of its own: a vector index build at one million rows
 peaked at 3.2 GB, more than the server has. It opens the existing table
 directly (no `ensure_ready`, no embedding provider, no BM25 service, no
 preload, never creating a table), reads the dense width from the table,
-checks the primary key and the commit method, builds the missing scalar and
+checks the primary key and the commit method (resolved as the server
+resolves it, so a `postgres` table opens through the commit store; it never
+declares, registers or retires a table id, and a `postgres` table without a
+version store fails naming `LANCE_VERSION_STORE_DSN`), builds the missing scalar and
 full-text indexes, then rebuilds the vector index through
 `LanceVectorStore.build_vector_index` from the `LANCE_VECTOR_INDEX_*`
 settings (default `IVF_PQ`). Exit codes: 0 built, 1 failed, 2 invalid usage

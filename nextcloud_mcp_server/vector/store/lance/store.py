@@ -843,10 +843,10 @@ class LanceVectorStore:
         value = (ds.schema.metadata or {}).get(key.encode())
         return value.decode() if value is not None else None
 
-    def _open_postgres(self) -> lance.LanceDataset | None:
+    def _open_postgres(self, *, retire: bool = True) -> lance.LanceDataset | None:
         """Open the location's live ``postgres`` table, or None when there is
         none (no registry row, a row that never committed, or a removed
-        folder, whose row is then retired)."""
+        folder, whose row is then retired unless ``retire`` is False)."""
         ns = self._namespace()
         live = ns.live_table_id()
         if live is None:
@@ -855,6 +855,8 @@ class LanceVectorStore:
         if not ns.has_versions(live):
             return None
         if not ns.manifests_exist(live):
+            if not retire:
+                return None
             # The folder was removed: a new table goes into the empty prefix,
             # the old rows stay under the retired id.
             logger.warning(
@@ -880,8 +882,12 @@ class LanceVectorStore:
                 "another table"
             )
 
-    def _resolve_existing(self) -> lance.LanceDataset | None:
-        """The existing table and its method; None when there is none."""
+    def _resolve_existing(self, *, retire: bool = True) -> lance.LanceDataset | None:
+        """The existing table and its method; None when there is none.
+
+        With ``retire=False`` (the index build) a removed folder's registry
+        row is left as it is: nothing is declared, registered or retired.
+        """
         if self.commit_store is not None:
             self.commit_store.check_tables()
             if self.commit_store.live_table_id() is not None:
@@ -889,7 +895,7 @@ class LanceVectorStore:
                 if self.commit_mode == "auto":
                     self.method = COMMIT_METHOD_POSTGRES
                 if self.method == COMMIT_METHOD_POSTGRES:
-                    ds = self._open_postgres()
+                    ds = self._open_postgres(retire=retire)
                     if ds is not None or self.table_id is not None:
                         return ds
         elif self.commit_mode == COMMIT_METHOD_POSTGRES:

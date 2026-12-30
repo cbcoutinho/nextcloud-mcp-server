@@ -714,3 +714,107 @@ def test_an_empty_versions_folder_reads_no_version_row(tmp_path, folder):
     shutil.rmtree(folder / "chunks.lance")
     ns._pool.read = None  # type: ignore[method-assign]  # no query is made
     assert ns.manifests_exist(store.table_id) is False
+
+
+# --- vector-store build-index on a ``postgres`` table ------------------------
+
+
+def _build_settings(folder: Path, **kwargs) -> Settings:
+    return Settings(
+        vector_backend="lance",
+        lance_table_uri=str(folder),
+        qdrant_collection="chunks",
+        lance_vector_index_type="IVF_FLAT",
+        lance_vector_index_partitions=4,
+        **kwargs,
+    )
+
+
+def _with_commit_store(monkeypatch, ns) -> None:
+    from nextcloud_mcp_server.vector.store import lance as lance_pkg  # noqa: PLC0415
+
+    monkeypatch.setattr(lance_pkg, "_commit_store", lambda *_args: ns)
+
+
+def _registry(db: Db) -> list[tuple]:
+    return db.rows(f"SELECT * FROM {cs.TABLES} ORDER BY table_id")
+
+
+def test_build_index_on_a_postgres_table(db, folder, monkeypatch):
+    from nextcloud_mcp_server.vector.store.lance import build as lance_build  # noqa: PLC0415
+
+    writer = _ready(_store(folder, _ns(db, folder)))
+    asyncio.run(writer.upsert_chunks([_chunk(i) for i in range(64)]))
+    before = writer._ds().version
+    registry = _registry(db)
+    _with_commit_store(monkeypatch, _ns(db, folder))
+    store = lance_build.open_table(_build_settings(folder, lance_commit="auto"))
+    assert store.method == "postgres" and store.table_id == writer.table_id
+    lance_build.run(store, None)
+    assert _registry(db) == registry
+
+    # A second store finds the new version through the commit store, and its
+    # search uses the vector index.
+    reader = _ready(_store(folder, _ns(db, folder), exact_scan_max_rows=0))
+    ds = reader._ds()
+    assert ds.version > before
+    assert max(v for v, _ in _versions(db, reader.table_id)) == ds.version
+    indexed = {i.field_names[0] for i in ds.describe_indices()}
+    assert {"dense", "excerpt"} <= indexed
+    used: list[bool] = []
+    import lance  # noqa: PLC0415
+
+    original = lance.LanceDataset.to_table
+
+    def to_table(self, *args, **kwargs):
+        nearest = kwargs.get("nearest")
+        if nearest is not None and nearest.get("column") == "dense":
+            used.append(bool(nearest.get("use_index")))
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(lance.LanceDataset, "to_table", to_table)
+    result = asyncio.run(
+        reader.search_dense((1.0, 3.0, 0.0, 0.0), SearchRequest(limit=3))
+    )
+    assert result.hits
+    assert used and all(used)
+
+
+def test_build_index_on_a_missing_table_creates_nothing(db, folder, monkeypatch):
+    from nextcloud_mcp_server.vector.store.lance import build as lance_build  # noqa: PLC0415
+
+    # The commit store is patched in; the DSN only passes the settings check.
+    settings = _build_settings(
+        folder, lance_commit="postgres", lance_version_store_dsn="postgresql://x/y"
+    )
+    _with_commit_store(monkeypatch, _ns(db, folder))
+    registry = _registry(db)
+    with pytest.raises(lance_build.BuildError):
+        lance_build.open_table(settings)
+    assert _registry(db) == registry
+    assert list(folder.iterdir()) == []
+
+    # A registered table whose folder was removed: its row is not retired.
+    store = _ready(_store(folder, _ns(db, folder)))
+    asyncio.run(store.upsert_chunks([_chunk(1)]))
+    shutil.rmtree(folder / "chunks.lance")
+    registry = _registry(db)
+    with pytest.raises(lance_build.BuildError):
+        lance_build.open_table(settings)
+    assert _registry(db) == registry
+    assert list(folder.iterdir()) == []
+
+
+@pytest.mark.unit
+def test_build_index_on_a_postgres_table_needs_a_version_store(
+    tmp_path, folder, monkeypatch
+):
+    from nextcloud_mcp_server.vector.store.lance import build as lance_build  # noqa: PLC0415
+
+    db = _sqlite_db(tmp_path)
+    store = _ready(_store(folder, _ns(db, folder)))
+    asyncio.run(store.upsert_chunks([_chunk(1)]))
+    _with_commit_store(monkeypatch, None)
+    for mode in ("auto", "postgres"):
+        with pytest.raises(ValueError, match="LANCE_VERSION_STORE_DSN"):
+            lance_build.open_table(_build_settings(folder, lance_commit=mode))
