@@ -127,7 +127,9 @@ def test_expired_failures_are_forgotten(mocker):
     clock.return_value += passwords.RATE_LIMIT_WINDOW_SECONDS + 1
     assert _status("198.51.100.9", WRONG) == 401
 
-    assert list(passwords._rate_limit_attempts) == [("198.51.100.9", "victim")]
+    assert {address for address, _ in passwords._rate_limit_attempts} == {
+        "198.51.100.9"
+    }
     assert _status(STRANGER, VALID) == 200
 
 

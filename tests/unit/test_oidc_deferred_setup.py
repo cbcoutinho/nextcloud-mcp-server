@@ -404,9 +404,7 @@ def hybrid_env(env, monkeypatch, fake_verifier):
     for name in ("user_manager_task", "credential_cleanup_task"):
         monkeypatch.setattr(oauth_sync, name, started_task)
     monkeypatch.setattr(metrics_publisher, "vector_sync_metrics_task", started_task)
-    monkeypatch.setattr(
-        app_module, "_validate_nextcloud_credentials", valid_credentials
-    )
+    monkeypatch.setattr(app_module, "validate_client_credentials", valid_credentials)
 
 
 def _basic_mcp_request(client: TestClient):

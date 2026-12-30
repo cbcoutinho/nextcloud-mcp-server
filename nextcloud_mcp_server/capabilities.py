@@ -1,6 +1,7 @@
 """Reads what a Nextcloud instance advertises on its OCS capabilities endpoint.
 
-Three consumers, one cached lookup of ``/ocs/v2.php/cloud/capabilities``:
+Three consumers share one cached lookup of ``/ocs/v2.php/cloud/capabilities``
+(``warn_unless_allowlisted`` makes its own, unauthenticated, at startup):
 
 **Link form.** ``core["mod-rewrite-working"]`` says whether browser links to
 app pages must leave out ``/index.php`` (``mod_rewrite_working``, used by
@@ -41,6 +42,7 @@ from packaging.version import InvalidVersion, Version
 
 from nextcloud_mcp_server.config import cfg_bool
 from nextcloud_mcp_server.context import get_client
+from nextcloud_mcp_server.http import nextcloud_httpx_client
 from nextcloud_mcp_server.request_context import current_context
 
 logger = logging.getLogger(__name__)
@@ -79,6 +81,39 @@ def _capabilities_block(payload: Any) -> dict | None:
     except (KeyError, TypeError):
         return None
     return caps if isinstance(caps, dict) else None
+
+
+async def warn_unless_allowlisted(nextcloud_host: str | None) -> None:
+    """Log whether Nextcloud's brute-force protection exempts this server.
+
+    Nextcloud answers for the address the request comes from, without a login.
+    Never raises: it runs in the server's own task group.
+    """
+    if not nextcloud_host:
+        return
+    try:
+        async with nextcloud_httpx_client(timeout=10.0) as client:
+            response = await client.get(
+                f"{nextcloud_host.rstrip('/')}/ocs/v2.php/cloud/capabilities",
+                params={"format": "json"},
+            )
+            response.raise_for_status()
+            block = (_capabilities_block(response.json()) or {}).get("bruteforce")
+    except Exception:  # noqa: BLE001 - advisory only
+        logger.warning(
+            "Could not check Nextcloud's brute-force allowlist", exc_info=True
+        )
+        return
+    allowlisted = block.get("allow-listed") if isinstance(block, dict) else None
+    if allowlisted is True:
+        logger.info("Nextcloud's brute-force allowlist includes this server")
+    elif allowlisted is False:
+        logger.warning(
+            "Nextcloud's brute-force allowlist does not include this server's "
+            "address. Failed logins by some users can make Nextcloud answer 429 "
+            "to all of them. See 'Nextcloud brute-force protection' in "
+            "docs/configuration.md"
+        )
 
 
 def _parse_enabled_doc_types(payload: Any) -> frozenset[str] | None:

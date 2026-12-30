@@ -2911,9 +2911,37 @@ client behind the proxy counts as one caller for these limits:
 - Failed passwords on the app-password, access and scope routes under
   `/api/v1/users/`, limited per client address and user. Without the real address,
   a stranger's wrong guesses can lock a user out of these routes for an hour.
+- Failed passwords for any user, on those routes and in multi-user BasicAuth mode,
+  limited per client address (see [below](#nextcloud-brute-force-protection)).
 
 If only the Astrolabe app uses `/api/v1/users/`, also allow that path only from your
 Nextcloud server's address at the proxy.
+
+### Nextcloud brute-force protection
+
+Nextcloud counts failed logins per address, and every login this server checks comes
+from the server's own address. After more than 10 failures in 30 minutes, Nextcloud 32
+and later answer 429 to that address for **all** users. Older versions delay each
+login instead.
+
+To keep one client from causing that, the server stops checking passwords from a
+client address after 7 rejected ones in 30 minutes and answers 429 with `Retry-After`.
+This covers `/api/v1/users/` and multi-user BasicAuth mode. It applies to everyone
+behind that address, including users with a valid password, so set
+`FORWARDED_ALLOW_IPS` if clients reach the server through a proxy.
+
+Failures from several client addresses still add up in Nextcloud. To rule the block
+out, add this server's address, as Nextcloud sees it, to the brute-force allowlist:
+
+```bash
+# Use a free number if whitelist_1 is taken
+occ config:app:set bruteForce whitelist_1 --value=203.0.113.5/32
+```
+
+Nextcloud then no longer slows down password guessing through this server, so keep
+`/api/v1/users/` restricted as described above. In multi-user deployments the server
+logs at startup whether its address is on the allowlist. It also warns when brute-force
+protection is switched off in Nextcloud, because Nextcloud does not report that.
 
 ### Prefer a CIDR over `*`
 
