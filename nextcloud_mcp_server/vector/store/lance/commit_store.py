@@ -10,8 +10,9 @@ copies its own.
 PgBouncer in transaction mode: connections run in autocommit. A read of one
 statement is one round trip (no ``BEGIN``/``COMMIT``); a write of one
 statement is atomic on its own; work of several statements runs in an
-explicit ``BEGIN`` ... ``COMMIT``. There is no session state (no advisory lock, no ``LISTEN``, no ``SET`` outside a
-transaction) and no server-side prepared statements (``prepare_threshold=None``).
+explicit ``BEGIN`` ... ``COMMIT``. There is no session state (no advisory
+lock, no ``LISTEN``, no ``SET`` outside a transaction) and no server-side
+prepared statements (``prepare_threshold=None``).
 """
 
 from __future__ import annotations

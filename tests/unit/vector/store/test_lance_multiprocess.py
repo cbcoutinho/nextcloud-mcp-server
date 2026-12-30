@@ -338,7 +338,7 @@ def _run_slow_writers(root: str, db_path: str) -> dict[str, str | None]:
 
 
 @pytest.mark.unit
-async def test_placeholders_and_documents_on_a_slow_commit_store_all_land(
+def test_placeholders_and_documents_on_a_slow_commit_store_all_land(
     tmp_path, monkeypatch
 ):
     monkeypatch.setenv("LANCE_WRITE_RETRY_TIMEOUT_SECONDS", "50")
@@ -346,11 +346,11 @@ async def test_placeholders_and_documents_on_a_slow_commit_store_all_land(
     upgrade_database(f"sqlite+aiosqlite:///{db_path}", "head")
     root = str(tmp_path / "table")
     store = _slow_store(root, str(db_path))
-    await store.ensure_ready()
+    anyio.run(store.ensure_ready)
     started = time.monotonic()
-    errors = await anyio.to_thread.run_sync(_run_slow_writers, root, str(db_path))
+    errors = _run_slow_writers(root, str(db_path))
     assert errors == {"placeholders": None, "documents": None}
     assert time.monotonic() - started < 60
     ids = [1000 + 10 * g + i for g in range(PLACEHOLDER_GROUPS) for i in range(3)]
     ids += [2000 + 10 * d + i for d in range(DOCS) for i in (0, 1)]
-    assert len(await store.get_chunks(ids)) == len(ids)
+    assert len(anyio.run(store.get_chunks, ids)) == len(ids)

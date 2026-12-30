@@ -110,7 +110,9 @@ async def test_read_derived_writes_keep_conflict_retries_zero(store, calls):
 def test_the_retry_timeout_defaults_to_120_seconds(tmp_path):
     settings = Settings(vector_backend="lance", lance_table_uri=str(tmp_path))
     assert settings.lance_write_retry_timeout_seconds == 120
-    store = LanceVectorStore(str(tmp_path), "chunks", dense_dimension=DIM)
+    store = LanceVectorStore(
+        str(tmp_path), "chunks", dense_dimension=DIM, bm25_params=PARAMS
+    )
     assert store.write_retry_timeout == timedelta(seconds=120)
 
 

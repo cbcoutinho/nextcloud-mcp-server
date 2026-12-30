@@ -1132,8 +1132,8 @@ def test_repair_latest_still_rereads_checks_the_size_and_copies(tmp_path, folder
 # The commit-store work of indexing one document of 2 chunks with today's write
 # sequence (upsert, prune of later chunks, placeholder delete): ceilings at the
 # counts this change reaches, so a regression that adds round trips fails.
-STATEMENT_CEILING = 0
-STORAGE_CEILING = 0
+STATEMENT_CEILING = 9  # 3 commits x (latest read, claim INSERT, repoint UPDATE)
+STORAGE_CEILING = 3  # 3 commits x one manifest copy
 
 
 @pytest.mark.unit
@@ -1171,7 +1171,7 @@ def test_indexing_a_two_chunk_document_stays_within_its_commit_store_ceilings(
     )
     asyncio.run(store.delete_where(all_of(Eq("doc_id", doc), Eq("doc_type", "stub"))))
     statements = [s for s in sql if s not in ("COMMIT", "ROLLBACK")]
-    print("statements", len(statements), statements, "storage", ns.storage.calls)
+    counts = (len(statements), len(ns.storage.calls))
     assert asyncio.run(store.count()) == 2
-    assert len(statements) <= STATEMENT_CEILING, statements
-    assert len(ns.storage.calls) <= STORAGE_CEILING, ns.storage.calls
+    assert counts[0] <= STATEMENT_CEILING, (counts, statements)
+    assert counts[1] <= STORAGE_CEILING, (counts, ns.storage.calls)
