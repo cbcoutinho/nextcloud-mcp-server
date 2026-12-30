@@ -483,3 +483,95 @@ def test_store_errors_are_classified():
         assert is_store_error(exc)
     assert not is_store_error(ValueError("rows"))
     assert not is_store_error(TypeError("rows"))
+
+
+# --- a crash while rows wait (several processes) -----------------------------
+
+
+def _crash_store(root: str, **kwargs) -> LanceVectorStore:
+    return LanceVectorStore(
+        root,
+        "chunks",
+        dense_dimension=DIM,
+        image_dimension=DIM,
+        bm25_params=Bm25Params(k=1.2, b=0.75, avg_len=256.0),
+        **kwargs,
+    )
+
+
+CRASH_DOCS = 4
+CRASH_CHUNKS = 3
+
+
+def _crash_child(root: str, progress: str) -> None:
+    """Queue the documents' writes with a long wait and report progress;
+    the parent kills this process while they wait."""
+
+    async def main() -> None:
+        store = _crash_store(root, write_max_wait_seconds=600.0, write_min_rows=1000)
+        await store.ensure_ready()
+
+        async def write(n: int) -> None:
+            with write_pacing.document_in_flight():
+                await store.upsert_chunks(
+                    [_chunk(n * 10 + k, f"doc-{n}", k) for k in range(CRASH_CHUNKS)]
+                )
+                with open(progress, "a") as f:
+                    f.write(f"returned {n}\n")
+
+        async with anyio.create_task_group() as tg:
+            # One more document in flight that never writes: the batch waits.
+            with write_pacing.document_in_flight():
+                for n in range(CRASH_DOCS):
+                    tg.start_soon(write, n)
+                while len(store._writer._queue) < CRASH_DOCS:
+                    await anyio.sleep(0.01)
+                with open(progress, "a") as f:
+                    f.write("waiting\n")
+                await anyio.sleep(600)
+
+    anyio.run(main)
+
+
+def test_a_crash_while_rows_wait_completes_nothing_and_a_rerun_writes_once(
+    tmp_path,
+):
+    import multiprocessing
+    import os
+    import signal
+
+    root = str(tmp_path / "table")
+    anyio.run(_crash_store(root).ensure_ready)
+    progress = tmp_path / "progress.txt"
+    progress.write_text("")
+    child = multiprocessing.get_context("spawn").Process(
+        target=_crash_child, args=(root, str(progress))
+    )
+    child.start()
+    try:
+        deadline = time.monotonic() + 120
+        while "waiting" not in progress.read_text():
+            assert child.is_alive(), "the child ended before its writes waited"
+            assert time.monotonic() < deadline, "the child's writes never queued"
+            time.sleep(0.05)
+        os.kill(child.pid, signal.SIGKILL)
+    finally:
+        child.join(30)
+    assert child.exitcode == -signal.SIGKILL
+    assert "returned" not in progress.read_text()
+
+    async def rerun() -> list[ChunkRecord]:
+        store = _crash_store(root)
+        await store.ensure_ready()
+        for n in range(CRASH_DOCS):
+            with write_pacing.document_in_flight():
+                await store.upsert_chunks(
+                    [_chunk(n * 10 + k, f"doc-{n}", k) for k in range(CRASH_CHUNKS)]
+                )
+        return await store.get_chunks(list(range(CRASH_DOCS * 10)))
+
+    rows = anyio.run(rerun)
+    ids = [c.id for c in rows]
+    assert len(ids) == len(set(ids)) == CRASH_DOCS * CRASH_CHUNKS
+    for n in range(CRASH_DOCS):
+        assert sum(c.payload["doc_id"] == f"doc-{n}" for c in rows) == CRASH_CHUNKS
