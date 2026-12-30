@@ -1173,3 +1173,18 @@ def test_schedule_leaves_the_io_buffer_alone(tmp_path, monkeypatch, db, clock):
     with pytest.raises(Stop):
         anyio.run(lambda: m.run_schedule(_settings(tmp_path), db, sleep=sleeper))
     assert seen == [None]
+
+
+def test_failed_build_check_keeps_the_recorded_success(tmp_path, monkeypatch, db):
+    _bulk_table(tmp_path)
+    settings = _build_settings(tmp_path, lance_vector_index_partitions=16)
+
+    def broken(*args):
+        raise OSError("stats unreadable")
+
+    monkeypatch.setattr(m, "vector_build_reason", broken)
+    with pytest.raises(m.BuildPhaseError, match="maintenance succeeded"):
+        m.maintain(settings, db, build_indexes=True)
+    key = m.table_key(m.location_of(settings))
+    assert db.last_success(key) is not None
+    assert db.take_claim(key, "next")

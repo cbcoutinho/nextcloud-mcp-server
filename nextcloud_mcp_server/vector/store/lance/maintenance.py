@@ -515,7 +515,17 @@ def maintain(
             run_steps(store, retention, sleep=sleep, clock=db.clock)
             db.record_success(key)
             logger.info("Lance maintenance finished")
-            failed = build_phase(store, max_rows) if build_indexes else []
+            failed: list[str] = []
+            if build_indexes:
+                try:
+                    failed = build_phase(store, max_rows)
+                except Exception as exc:  # noqa: BLE001 -- maintenance is recorded
+                    logger.error(
+                        "Lance index build failed: kind=check %s: %s",
+                        type(exc).__name__,
+                        _first_line(exc),
+                    )
+                    failed = ["vector or text"]
         if failed:
             raise BuildPhaseError(
                 f"Lance maintenance succeeded, but the {' and '.join(failed)} "
