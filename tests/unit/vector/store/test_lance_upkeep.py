@@ -889,3 +889,102 @@ def test_write_between_plan_and_commit_is_kept(tmp_path, db, monkeypatch, caplog
     assert encode_id(1) not in ids
     assert encode_id(4) in ids
     assert len(ids) == 17
+
+
+# --- an upkeep racing a stream of writes (AC-2) ------------------------------
+
+
+def test_upkeep_racing_a_stream_of_writes_loses_none(tmp_path, db, monkeypatch, caplog):
+    from nextcloud_mcp_server.vector.store import PayloadUpdate
+
+    monkeypatch.setattr(m, "SMALL_FRAGMENT_ROWS", 10)
+    # ids 0..29 in a large fragment the upkeep leaves alone, 30..69 small.
+    store = _indexed_table(tmp_path / "t", [30] + [4] * 10)
+    expected = {i: f"/n{i}.md" for i in range(70)}
+    first_round = threading.Event()
+    upkeep_done = threading.Event()
+    real_state = m.table_state
+    held: list[int] = []
+
+    def table_state(ds: Any, *args: Any) -> Any:
+        if args and threading.current_thread().name == "upkeep" and not held:
+            # The compaction's handle is open and it plans on it; it commits
+            # only after the stream has updated and deleted its rows.
+            held.append(1)
+            assert first_round.wait(30)
+        return real_state(ds, *args)
+
+    monkeypatch.setattr(m, "table_state", table_state)
+    caplog.set_level("WARNING")
+    result: list[Any] = []
+    failed: list[BaseException] = []
+
+    def run_upkeep() -> None:
+        try:
+            result.append(m.upkeep(store, db, KEY, sleep=_no_sleep))
+        finally:
+            upkeep_done.set()
+
+    def moved(i: int, path: str) -> ChunkRecord:
+        chunk = _chunk(i)
+        return ChunkRecord(
+            id=i,
+            payload={**chunk.payload, "file_path": path},
+            dense=chunk.dense,
+            sparse=chunk.sparse,
+        )
+
+    def round_of(first: int, new: int) -> list[tuple[Any, Any]]:
+        """An upsert of an existing row, a payload update, a delete and an
+        upsert of a new row, on ids ``first``, ``first + 1``, ``first + 2``."""
+        a, b, c = first, first + 1, first + 2
+        return [
+            (
+                lambda: store.upsert_chunks([moved(a, f"/m{a}.md")]),
+                lambda: expected.__setitem__(a, f"/m{a}.md"),
+            ),
+            (
+                lambda: store.update_payloads(
+                    [PayloadUpdate({"file_path": f"/u{b}.md"}, ids=(b,))]
+                ),
+                lambda: expected.__setitem__(b, f"/u{b}.md"),
+            ),
+            (lambda: store.delete_chunks([c]), lambda: expected.pop(c)),
+            (
+                lambda: store.upsert_chunks([_chunk(new)]),
+                lambda: expected.__setitem__(new, f"/n{new}.md"),
+            ),
+        ]
+
+    async def writes() -> None:
+        # Round 0 changes rows of the fragments being compacted while the
+        # compaction is held; later rounds keep writing, each to rows not
+        # written before, until the upkeep ends (at most 9 rounds).
+        rounds = 0
+        while rounds < 3 or (rounds < 9 and not upkeep_done.is_set()):
+            first = 30 if rounds == 0 else 3 * (rounds - 1)
+            for call, confirm in round_of(first, 100 + rounds):
+                try:
+                    await call()
+                    confirm()
+                except Exception as exc:  # noqa: BLE001 -- recorded
+                    failed.append(exc)
+            rounds += 1
+            first_round.set()
+            await anyio.sleep(0)
+
+    async def main() -> None:
+        thread = threading.Thread(target=run_upkeep, name="upkeep")
+        thread.start()
+        await writes()
+        await anyio.to_thread.run_sync(thread.join)
+
+    anyio.run(main)
+    assert result == [m.UpkeepResult.DONE]
+    assert held == [1]
+    assert failed == []
+    # The interleaving happened: the held compaction lost to the writes.
+    assert "upkeep compaction conflicted" in caplog.text
+    rows = store._ds().to_table(columns=["id", "file_path"]).to_pylist()
+    got = {row["id"]: row["file_path"] for row in rows}
+    assert got == {encode_id(i): path for i, path in expected.items()}
