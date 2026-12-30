@@ -732,12 +732,21 @@ answers from the target.
   is removed), `compact_files(materialize_deletions_threshold=0)`,
   `optimize_indices()`, on a `postgres` table the removal of the version rows
   older than `LANCE_VERSION_RETENTION` (never the latest), then
-  `cleanup_old_versions(older_than=LANCE_VERSION_RETENTION)`. The threshold of
+  `cleanup_old_versions` for the versions older than the same cut-off. The threshold of
   0 rewrites a fragment with a single deleted row; with Lance's default (10%)
   the deleted text stays in the data file. Rows go before files: a crash in
   between leaves every listed version openable, and the next run removes the
   files. In the other order the store would list versions that can no longer
   be opened.
+- **One cut-off per run.** The cut-off (now minus `LANCE_VERSION_RETENTION`)
+  is taken once, before the version rows are removed. Each
+  `cleanup_old_versions` call gets `older_than` = now minus that cut-off, because
+  Lance counts `older_than` back from the moment of the call. Otherwise a
+  version that passes the retention age between the two steps would lose its
+  files while its row stays, and since `versions()` lists only the manifests
+  still in storage, no later run would remove that row. Row removal also drops
+  rows below the oldest version storage still lists (rows left over from
+  earlier runs), never the latest.
 - **No `delete_unverified`.** Files of a write that never committed are
   removed only by Lance's own 7-day rule, on every kind of table; there is
   no fence or write pause.

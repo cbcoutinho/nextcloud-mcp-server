@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import asyncio
 import os
+import time
 import uuid
 from datetime import timedelta
 
 import pytest
 
 from nextcloud_mcp_server.vector.store.lance import maintenance as m
+from nextcloud_mcp_server.vector.store.lance.commit_store import _local
 from tests.unit.vector.store.test_lance_commit_store import (
     CrashBeforeCopy,
     Db,
@@ -146,10 +148,47 @@ def test_a_writer_crash_between_claim_and_copy_is_completed(vdb, folder, mdb):
 
 def test_version_rows_keep_the_latest(vdb, folder):
     store = _written(folder, vdb)
-    removed = m.remove_version_rows(store, timedelta(0))
+    removed = m.remove_version_rows(store, time.time() + 1)
     rows = _versions(vdb, store.table_id)
     assert removed > 0
     assert [v for v, _p in rows] == [store._ds().latest_version]
+
+
+def test_a_version_passing_the_retention_between_steps_keeps_row_and_files(vdb, folder):
+    """Step 3 runs an hour (on the clock) before step 4: a version that passes
+    the retention in between keeps both its row and its files."""
+    store = _written(folder, vdb)
+    before = {v for v, _p in _versions(vdb, store.table_id)}
+    reads = iter([time.time() - 3600])
+
+    def clock() -> float:
+        # The cut-off is read an hour ago; every later read is now.
+        return next(reads, time.time())
+
+    m.run_steps(store, timedelta(0), sleep=lambda _s: None, clock=clock)
+    rows = {v for v, _p in _versions(vdb, store.table_id)}
+    assert before <= rows
+    _every_listed_version_opens(store, vdb)
+    listed = {int(v["version"]) for v in store._ds().versions()}
+    assert rows <= listed
+    assert asyncio.run(store.count()) == 6
+
+
+def test_a_leftover_row_without_a_manifest_is_removed(vdb, folder):
+    """A row whose manifest an earlier run's cleanup removed goes on the next
+    run, even though nothing is older than the retention."""
+    store = _written(folder, vdb)
+    rows = _versions(vdb, store.table_id)
+    oldest, path = rows[0]
+    assert oldest < store._ds().latest_version
+    os.remove(_local(path))
+    assert oldest not in {int(v["version"]) for v in store._ds().versions()}
+    m.run_steps(store, timedelta(days=1), sleep=lambda _s: None)
+    remaining = {v for v, _p in _versions(vdb, store.table_id)}
+    assert oldest not in remaining
+    assert store._ds().latest_version in remaining
+    _every_listed_version_opens(store, vdb)
+    assert asyncio.run(store.count()) == 6
 
 
 @pytest.mark.postgres

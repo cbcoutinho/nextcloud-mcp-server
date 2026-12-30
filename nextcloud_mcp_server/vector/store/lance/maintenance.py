@@ -9,10 +9,14 @@ The steps, in this order:
    single deleted row is rewritten and the deleted text leaves the data files;
 2. ``optimize_indices()`` without retraining, so new rows join the indexes;
 3. on a ``postgres`` table, removal of the version rows older than
-   ``LANCE_VERSION_RETENTION`` (never the latest);
-4. ``cleanup_old_versions(older_than=LANCE_VERSION_RETENTION)``, never with
-   ``delete_unverified``: files of a write that never committed go only by
-   Lance's own 7-day rule.
+   ``LANCE_VERSION_RETENTION`` (never the latest), and of rows left over
+   below the oldest version storage still lists;
+4. ``cleanup_old_versions`` for the versions older than the same cut-off,
+   never with ``delete_unverified``: files of a write that never committed
+   go only by Lance's own 7-day rule.
+
+The cut-off (now minus the retention) is taken once per run, before step 3,
+and every cleanup call's ``older_than`` is computed from it.
 
 Rows go before files: a crash in between leaves every listed version
 openable. The run never holds the batching writer: writes keep committing,
@@ -189,45 +193,62 @@ def _repeat_on_conflict(
     raise AssertionError("unreachable")  # pragma: no cover
 
 
-def remove_version_rows(store: Any, retention: timedelta, clock=_now) -> int:
-    """Step 3: drop the version rows older than ``retention``, never the latest."""
+def remove_version_rows(store: Any, cutoff: float) -> int:
+    """Step 3: drop the version rows older than ``cutoff``, never the latest.
+
+    Also drops rows left over from earlier runs: rows whose version is lower
+    than the oldest version storage still lists (their manifest is gone, so
+    they are no longer in ``ds.versions()``).
+    """
     ds = store._ds()
     latest = ds.latest_version
-    cutoff = clock() - retention.total_seconds()
-    old = [
-        int(v["version"])
-        for v in ds.versions()
-        if int(v["version"]) != latest and v["timestamp"].timestamp() < cutoff
-    ]
-    if not old:
-        return 0
+    listed = [(int(v["version"]), v["timestamp"].timestamp()) for v in ds.versions()]
+    old = [v for v, ts in listed if v != latest and ts < cutoff]
     ranges = [{"start_version": v, "end_version": v + 1} for v in sorted(old)]
+    oldest = min((v for v, _ts in listed), default=None)
+    if oldest is not None and oldest > 1:
+        # ``oldest`` <= ``latest`` and the end is exclusive: never the latest.
+        ranges.insert(0, {"start_version": 0, "end_version": min(oldest, latest)})
+    if not ranges:
+        return 0
     response = store._namespace().batch_delete_table_versions(
         {"id": [store._table_id()], "ranges": ranges}
     )
     return int(getattr(response, "deleted_count", 0) or 0)
 
 
-def cleanup(store: Any, retention: timedelta, sleep: Callable[[float], None]) -> Any:
-    """Step 4, called again while deletes fail, up to ``CLEANUP_CALLS`` calls."""
+def cleanup(
+    store: Any,
+    cutoff: float,
+    sleep: Callable[[float], None],
+    clock: Callable[[], float] = _now,
+) -> Any:
+    """Step 4, called again while deletes fail, up to ``CLEANUP_CALLS`` calls.
+
+    Every call removes only versions older than the run's one ``cutoff`` (the
+    one step 3 used): ``older_than`` is computed from it at each call, since
+    Lance counts it back from the moment of the call.
+    """
+
+    def call() -> Any:
+        ds = store._ds()
+        older_than = timedelta(seconds=max(0.0, clock() - cutoff))
+        return ds.cleanup_old_versions(older_than=older_than)
+
     stats = None
-    for call in range(1, CLEANUP_CALLS + 1):
-        stats = _repeat_on_conflict(
-            "cleanup",
-            lambda: store._ds().cleanup_old_versions(older_than=retention),
-            sleep,
-        )
+    for attempt in range(1, CLEANUP_CALLS + 1):
+        stats = _repeat_on_conflict("cleanup", call, sleep)
         failed = int(getattr(stats, "failed_deletes", 0) or 0)
         if failed == 0:
             return stats
         logger.warning(
             "Lance maintenance: cleanup could not delete %d files (call %d of %d)",
             failed,
-            call,
+            attempt,
             CLEANUP_CALLS,
         )
-        if call < CLEANUP_CALLS:
-            sleep(BACKOFF_SECONDS * call)
+        if attempt < CLEANUP_CALLS:
+            sleep(BACKOFF_SECONDS * attempt)
     raise MaintenanceError(
         f"Lance cleanup could not delete {failed} files after {CLEANUP_CALLS} calls"
     )
@@ -254,10 +275,13 @@ def run_steps(
         _repeat_on_conflict(
             "index update", lambda: store._ds().optimize.optimize_indices(), sleep
         )
+    # One cut-off for steps 3 and 4, taken once: no step removes a version
+    # newer than it, so a version never loses its files while its row stays.
+    cutoff = clock() - retention.total_seconds()
     if store.method == COMMIT_METHOD_POSTGRES:
-        removed = remove_version_rows(store, retention, clock)
+        removed = remove_version_rows(store, cutoff)
         logger.info("Lance maintenance: removed %d version rows", removed)
-    stats = cleanup(store, retention, sleep)
+    stats = cleanup(store, cutoff, sleep, clock)
     logger.info(
         "Lance maintenance: removed %d old versions (%d bytes)",
         int(getattr(stats, "old_versions", 0) or 0),
@@ -419,7 +443,9 @@ async def run_schedule(
             await sleep(FAILED_RUN_WAIT_SECONDS)
 
 
-async def export_metric(settings: Settings, every: float = 60.0) -> None:
+async def export_metric(
+    settings: Settings, every: float = 60.0, timeout: float = 10.0
+) -> None:
     """Refresh the last-success gauge from the database in the background."""
     import anyio  # noqa: PLC0415
 
@@ -427,8 +453,12 @@ async def export_metric(settings: Settings, every: float = 60.0) -> None:
     key = table_key(location_of(settings))
     while True:
         try:
-            with anyio.fail_after(10):
-                await anyio.to_thread.run_sync(refresh_metric, db, key)
+            with anyio.fail_after(timeout):
+                # abandon_on_cancel: the timeout (and shutdown) do not wait
+                # for a database read that hangs in its thread.
+                await anyio.to_thread.run_sync(
+                    refresh_metric, db, key, abandon_on_cancel=True
+                )
         except Exception:  # noqa: BLE001 -- a slow database never blocks
             logger.debug("Lance maintenance metric refresh failed", exc_info=True)
         await anyio.sleep(every)

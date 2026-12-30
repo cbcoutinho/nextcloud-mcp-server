@@ -299,8 +299,78 @@ def test_cleanup_never_passes_delete_unverified(monkeypatch):
             return SimpleNamespace(failed_deletes=0)
 
     store = SimpleNamespace(_ds=DS)
-    m.cleanup(store, m.timedelta(days=1), lambda _s: None)
+    m.cleanup(store, 1000.0 - 86400, lambda _s: None, clock=lambda: 1000.0)
     assert calls == [{"older_than": m.timedelta(days=1)}]
+
+
+def test_every_step_uses_the_same_cutoff():
+    """The clock moves between steps and between cleanup calls; step 3 and
+    every cleanup call still use the one cut-off taken before step 3."""
+    from datetime import datetime, timezone
+
+    ticks = iter(range(1000, 2000, 10))
+    reads: list[float] = []
+
+    def clock() -> float:
+        reads.append(float(next(ticks)))
+        return reads[-1]
+
+    retention = m.timedelta(seconds=100)
+    cutoff = 1000.0 - 100  # the first clock read, before step 3
+    cleanup_at: list[tuple[float, m.timedelta]] = []
+    failed = [3, 1, 0]
+    deleted: list[list[dict]] = []
+
+    def at(ts: float):
+        return datetime.fromtimestamp(ts, tz=timezone.utc)
+
+    class DS:
+        latest_version = 4
+        optimize = SimpleNamespace(
+            compact_files=lambda **kw: None, optimize_indices=lambda **kw: None
+        )
+
+        def describe_indices(self):
+            return []
+
+        def versions(self):
+            return [
+                {"version": 2, "timestamp": at(cutoff - 1)},
+                {"version": 3, "timestamp": at(cutoff + 1)},
+                {"version": 4, "timestamp": at(cutoff - 50)},
+            ]
+
+        def cleanup_old_versions(self, **kwargs):
+            # The time maintenance read for this call.
+            cleanup_at.append((reads[-1], kwargs["older_than"]))
+            return SimpleNamespace(failed_deletes=failed.pop(0))
+
+    ns = SimpleNamespace(
+        batch_delete_table_versions=lambda req: (
+            deleted.append(req["ranges"]),
+            SimpleNamespace(deleted_count=1),
+        )[1]
+    )
+    store = SimpleNamespace(
+        _ds=DS,
+        method="postgres",
+        _namespace=lambda: ns,
+        _table_id=lambda: "t",
+    )
+    m.run_steps(store, retention, sleep=lambda _s: None, clock=clock)
+    # Step 3: only version 2 is older than the cut-off; the latest stays; the
+    # leftover range covers the rows below the oldest listed version.
+    assert deleted == [
+        [
+            {"start_version": 0, "end_version": 2},
+            {"start_version": 2, "end_version": 3},
+        ]
+    ]
+    assert len(cleanup_at) == 3
+    # The clock moved between the calls, the cut-off did not.
+    assert len({now for now, _o in cleanup_at}) == 3
+    for now, older_than in cleanup_at:
+        assert now - older_than.total_seconds() == cutoff
 
 
 def _stub_store(results: list[int]):
@@ -542,6 +612,35 @@ def test_metric_reads_the_database(tmp_path, db, clock):
     assert vector_store_maintenance_last_success.labels(
         store="lance"
     )._value.get() == pytest.approx(clock.now)
+
+
+def test_metric_export_does_not_wait_for_a_hanging_read(tmp_path, monkeypatch):
+    """A database read that hangs neither holds the export past its timeout
+    nor delays cancellation (shutdown)."""
+    release = threading.Event()
+    calls: list[int] = []
+
+    def hanging(_db, _key):
+        calls.append(1)
+        release.wait(30)
+
+    monkeypatch.setattr(m, "refresh_metric", hanging)
+    monkeypatch.setattr(m, "MaintenanceDB", lambda _url: None)
+    monkeypatch.setattr(m, "get_database_url", lambda: "sqlite://")
+
+    async def main() -> float:
+        start = time.monotonic()
+        with anyio.move_on_after(0.5):
+            await m.export_metric(_settings(tmp_path), every=0.01, timeout=0.1)
+        return time.monotonic() - start
+
+    try:
+        elapsed = anyio.run(main)
+    finally:
+        release.set()
+    assert elapsed < 2.0
+    # The timeout gave up on each hanging read and the loop went on.
+    assert len(calls) >= 2
 
 
 # --- command --------------------------------------------------------------
