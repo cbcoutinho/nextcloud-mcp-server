@@ -1,16 +1,15 @@
 """Operator re-drive of terminal dead-letter markers (Deck card #523)."""
 
 import json
-from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from qdrant_client import models
 
 from nextcloud_mcp_server.admin import dead_letter_redrive as handler_mod
 from nextcloud_mcp_server.api.management import AdminScopeRequired
 from nextcloud_mcp_server.config import Settings
 from nextcloud_mcp_server.vector import dead_letter
+from nextcloud_mcp_server.vector.store import ChunkPage, ChunkRecord, Eq, factory
 
 ETAG = "etag-1"
 SIG = "sig-1"
@@ -19,7 +18,7 @@ WINDOW_END = 1_700_003_600
 
 
 class FakeQdrant:
-    """In-memory stand-in for scroll/delete over MatchValue filters."""
+    """In-memory stand-in for the vector store's list_chunks/delete_chunks."""
 
     def __init__(self, points: dict[str, dict[str, Any]]) -> None:
         self.points = dict(points)
@@ -28,30 +27,27 @@ class FakeQdrant:
         self.fail_delete_on_call: int | None = None
 
     @staticmethod
-    def _matches(payload: dict[str, Any], flt: models.Filter | None) -> bool:
-        for cond in (flt.must if flt else None) or []:
-            assert isinstance(cond, models.FieldCondition)
-            assert isinstance(cond.match, models.MatchValue)
-            if payload.get(cond.key) != cond.match.value:
+    def _matches(payload: dict[str, Any], flt: Any) -> bool:
+        for cond in (flt.children if flt is not None else None) or []:
+            assert isinstance(cond, Eq)
+            if payload.get(cond.field) != cond.value:
                 return False
         return True
 
-    async def scroll(self, *, scroll_filter=None, limit=10, offset=None, **_kw):
+    async def list_chunks(self, filter=None, cursor=None, limit=100, **_kw):
         self.scroll_limits.append(limit)
-        ids = sorted(
-            pid for pid, p in self.points.items() if self._matches(p, scroll_filter)
-        )
-        if offset is not None:
-            ids = [pid for pid in ids if pid >= offset]
+        ids = sorted(pid for pid, p in self.points.items() if self._matches(p, filter))
+        if cursor is not None:
+            ids = [pid for pid in ids if pid >= cursor]
         page = ids[:limit]
-        next_offset = ids[limit] if len(ids) > limit else None
-        records = [SimpleNamespace(id=pid, payload=self.points[pid]) for pid in page]
-        return records, next_offset
+        next_cursor = ids[limit] if len(ids) > limit else None
+        records = [ChunkRecord(id=pid, payload=self.points[pid]) for pid in page]
+        return ChunkPage(records, next_cursor)
 
-    async def delete(self, *, points_selector, **_kw):
+    async def delete_chunks(self, ids):
         if self.fail_delete_on_call == len(self.delete_batches) + 1:
             raise RuntimeError("qdrant unavailable")
-        batch = list(points_selector.points)
+        batch = list(ids)
         self.delete_batches.append(batch)
         for pid in batch:
             self.points.pop(pid, None)
@@ -89,7 +85,7 @@ def _marker(
 def fake_qdrant(mocker):
     def install(*markers: tuple[str, dict[str, Any]]) -> FakeQdrant:
         fake = FakeQdrant(dict(markers))
-        mocker.patch.object(dead_letter, "get_qdrant_client", return_value=fake)
+        mocker.patch.object(factory, "_override", fake)
         return fake
 
     return install

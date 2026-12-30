@@ -20,7 +20,9 @@ from qdrant_client import AsyncQdrantClient
 from qdrant_client import models as m
 
 from nextcloud_mcp_server.vector import dead_letter
-from nextcloud_mcp_server.vector.qdrant_client import _PAYLOAD_INDEX_FIELDS
+from nextcloud_mcp_server.vector.store import factory
+from nextcloud_mcp_server.vector.store.qdrant.client import _PAYLOAD_INDEX_FIELDS
+from nextcloud_mcp_server.vector.store.qdrant.store import QdrantVectorStore
 
 pytestmark = pytest.mark.integration
 
@@ -57,7 +59,7 @@ async def server_collection(mocker):
         await client.create_payload_index(
             name, field_name=field, field_schema=schema, wait=True
         )
-    mocker.patch.object(dead_letter, "get_qdrant_client", return_value=client)
+    mocker.patch.object(factory, "_override", QdrantVectorStore(client, name))
     settings = mocker.MagicMock()
     settings.get_collection_name.return_value = name
     settings.vector_sync_max_index_failures = 3

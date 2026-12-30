@@ -488,33 +488,27 @@ async def redrive_dead_letters(
     NOT fail-open: a Qdrant error raises :class:`RedriveError` carrying the
     count deleted so far, so a partial run is never reported as complete.
     """
-    settings = get_settings()
-    collection = settings.get_collection_name()
-    must = [
-        FieldCondition(key="is_placeholder", match=MatchValue(value=True)),
-        FieldCondition(key=DEAD_LETTER_KEY, match=MatchValue(value=True)),
+    conditions = [
+        Eq("is_placeholder", True),
+        Eq(DEAD_LETTER_KEY, True),
     ]
     if doc_type is not None:
-        must.append(FieldCondition(key="doc_type", match=MatchValue(value=doc_type)))
-    scroll_filter = Filter(must=must)
+        conditions.append(Eq("doc_type", doc_type))
+    scroll_filter = all_of(*conditions)
 
     matched = 0
     deleted = 0
     sample: list[dict[str, str]] = []
-    offset: Any = None
+    cursor: Any = None
     try:
-        qdrant_client = await get_qdrant_client()
+        store = await get_vector_store()
         while True:
-            points, offset = await qdrant_client.scroll(
-                collection_name=collection,
-                scroll_filter=scroll_filter,
-                limit=batch_size,
-                offset=offset,
-                with_payload=True,
-                with_vectors=False,
+            page = await store.list_chunks(
+                scroll_filter, cursor=cursor, limit=batch_size
             )
+            cursor = page.next_cursor
             ids: list[Any] = []
-            for point in points:
+            for point in page.chunks:
                 payload = dict(point.payload or {})
                 # Re-check the terminal flag: a soft marker must never match,
                 # even if a backend ignores part of the filter.
@@ -537,17 +531,13 @@ async def redrive_dead_letters(
                             "doc_id": str(payload.get("doc_id", "")),
                         }
                     )
-            # Deleting this page's points before the next scroll is safe:
-            # Qdrant's next_page_offset is a point ID, not a position, so
+            # Deleting this page's points before the next page is safe: the
+            # cursor is a point ID in a stable id order, not a position, so
             # removing already-read points does not skip any unread ones.
             if ids and not dry_run:
-                await qdrant_client.delete(
-                    collection_name=collection,
-                    points_selector=models.PointIdsList(points=ids),
-                    wait=True,
-                )
+                await store.delete_chunks(ids)
                 deleted += len(ids)
-            if offset is None:
+            if cursor is None:
                 break
     except Exception as e:
         raise RedriveError(
