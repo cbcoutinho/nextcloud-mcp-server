@@ -12,7 +12,9 @@ from typing import Any
 
 import pytest
 
-from nextcloud_mcp_server.vector import dead_letter, placeholder
+from nextcloud_mcp_server.config import get_settings
+from nextcloud_mcp_server.vector import dead_letter, payload_keys, placeholder
+from nextcloud_mcp_server.vector.collection_metadata import build_embedding_identity
 from nextcloud_mcp_server.vector.dead_letter import (
     PLACEHOLDER_FAILED_REASON,
     RedriveError,
@@ -87,6 +89,10 @@ def _indexed_chunks() -> list[ChunkRecord]:
                 "doc_type": "file",
                 "is_placeholder": False,
                 "etag": ETAG,
+                "modified_at": 100,
+                payload_keys.EMBEDDING_IDENTITY: build_embedding_identity(
+                    get_settings()
+                ),
                 "chunk_index": i,
                 "excerpt": f"invented text {i}",
                 "file_path": "/Invented/indexed.pdf",
@@ -294,3 +300,54 @@ async def test_store_error_on_second_page_reports_counts_so_far(store):
     remaining = await _placeholder_points(store)
     # Four placeholder-flagged points minus what the first page cleared.
     assert len(remaining) == 4 - err.deleted
+
+
+def _tagged_file(doc_id: str) -> dict:
+    return {
+        "id": int(doc_id),
+        "path": f"/Invented/doc-{doc_id}.pdf",
+        "etag": ETAG,
+        "size": 10,
+        "content_type": "application/pdf",
+        "last_modified_timestamp": 100,
+        "_index_mode": "hybrid",
+    }
+
+
+async def test_next_scan_queues_exactly_the_cleared_documents(store, mocker):
+    """AC-2: after the clear, the scan queues the three formerly failed
+    documents, not the indexed one and not the one whose marker is soft
+    (that document also has an indexed version, so it is not due)."""
+    from nextcloud_mcp_server.document_processors import escalation
+    from nextcloud_mcp_server.vector import scanner
+
+    from .test_scan_payload_batching import _patch_scan, _Sink
+
+    await store.upsert_chunks(
+        [
+            ChunkRecord(
+                id="00000000-0000-0000-0000-0000000000aa",
+                payload={**_indexed_chunks()[0].payload, "doc_id": SOFT_DOC},
+                dense=(1.0, 0.0, 0.0, 0.0),
+                sparse=SparseVector((0,), (1.0,)),
+            )
+        ]
+    )
+    docs = [INDEXED_DOC, ERROR_DOC, TIMEOUT_DOC, SOFT_DOC, PLACEHOLDER_DOC]
+    _patch_scan(mocker, [_tagged_file(d) for d in docs])
+    # The real gates: dead-letter skip and stored metadata.
+    mocker.patch.object(scanner, "is_dead_lettered", dead_letter.is_dead_lettered)
+    mocker.patch.object(escalation, "escalation_tiers_signature", return_value=SIG)
+    mocker.patch.object(escalation, "image_tiers_suffix", return_value="")
+    nc_client = mocker.MagicMock()
+
+    async def scan() -> set[str]:
+        sink = _Sink([])
+        await scanner.scan_user_documents(USER, sink, nc_client)
+        return {doc_id for op, doc_id in sink.tasks if op == "index"}
+
+    assert await scan() == set()
+
+    await clear_failed_documents(dry_run=False)
+
+    assert await scan() == {ERROR_DOC, TIMEOUT_DOC, PLACEHOLDER_DOC}
