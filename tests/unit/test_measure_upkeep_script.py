@@ -26,3 +26,7 @@ def test_measurement_script_runs_at_a_tiny_row_count(tmp_path):
     assert report["unindexed_after"] == 0
     assert report["peak_rss_mb"] > 0
     assert report["seconds"] > 0
+    # The held last attempt alone, at its bound: every small fragment here.
+    assert report["held_seconds"] > 0
+    assert report["held_rows"] == 60
+    assert report["held_max_source_rows"] == 200_000

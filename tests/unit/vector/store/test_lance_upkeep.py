@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import math
 import random
+import re
 import threading
+import time
 from types import SimpleNamespace
 from typing import Any
 
 import anyio
+import anyio.from_thread
 import anyio.to_thread
 import lance
 import pytest
@@ -997,3 +1000,336 @@ def test_upkeep_racing_a_stream_of_writes_loses_none(tmp_path, db, monkeypatch, 
     rows = store._ds().to_table(columns=["id", "file_path"]).to_pylist()
     got = {row["id"]: row["file_path"] for row in rows}
     assert got == {encode_id(i): path for i, path in expected.items()}
+
+
+# --- the held last compaction attempt (Deck card #2886) -----------------------
+
+
+def _each_compaction(monkeypatch, write) -> list[bool]:
+    """Before each compaction attempt plans, on its open handle, ``write(n,
+    held)`` runs (``n`` counts the attempts, ``held``: the upkeep store's
+    writer lock is held). Returns whether each attempt was held."""
+    real = m._compact
+    held: list[bool] = []
+
+    def compact(store: Any, *args: Any) -> Any:
+        real_ds = LanceVectorStore._ds
+        is_held = store._writer.lock.locked()
+        held.append(is_held)
+        n = len(held)
+
+        def ds_once(self: Any) -> Any:
+            ds = real_ds(self)
+            monkeypatch.setattr(LanceVectorStore, "_ds", real_ds)
+            write(n, is_held)
+            return ds
+
+        monkeypatch.setattr(LanceVectorStore, "_ds", ds_once)
+        try:
+            return real(store, *args)
+        finally:
+            monkeypatch.setattr(LanceVectorStore, "_ds", real_ds)
+
+    monkeypatch.setattr(m, "_compact", compact)
+    return held
+
+
+def _wait_queued(store: LanceVectorStore) -> None:
+    for _ in range(1000):
+        if store._writer.queued_ops():
+            return
+        time.sleep(0.01)
+    raise AssertionError("the write never reached the queue")
+
+
+def _held_upkeep(store, db, start_write) -> tuple[m.UpkeepResult, list[Any]]:
+    """One upkeep in a worker thread with the runner's hold; ``start_write``
+    gets a function that starts a coroutine on the loop without waiting."""
+    errors: list[Any] = []
+
+    async def main() -> m.UpkeepResult:
+        async with anyio.create_task_group() as tg:
+
+            async def guarded(coro_fn: Any) -> None:
+                try:
+                    await coro_fn()
+                except Exception as exc:  # noqa: BLE001 -- recorded
+                    errors.append(exc)
+
+            start_write.append(
+                lambda coro_fn: anyio.from_thread.run_sync(
+                    tg.start_soon, guarded, coro_fn
+                )
+            )
+            return await anyio.to_thread.run_sync(
+                lambda: m.upkeep(
+                    store, db, KEY, sleep=_no_sleep, hold=store.hold_writes
+                )
+            )
+
+    return anyio.run(main), errors
+
+
+def _write_each_attempt(store, op) -> tuple[Any, list[Any]]:
+    """``op(n)`` (a coroutine function) commits during every unheld attempt
+    and is started (queued) during the held one."""
+    start: list[Any] = []
+
+    def write(n: int, held: bool) -> None:
+        if held:
+            start[0](lambda: op(n))
+            _wait_queued(store)
+        else:
+            anyio.from_thread.run(op, n)
+
+    return write, start
+
+
+VICTIMS = {1: 1, 2: 4, 3: 7}  # attempt -> a row in a small fragment
+
+
+def test_held_attempt_wins_against_deletes(tmp_path, db, monkeypatch):
+    store = _indexed_table(tmp_path / "t", [3] * 6)
+    write, start = _write_each_attempt(
+        store, lambda n: store.delete_chunks([VICTIMS[n]])
+    )
+    held = _each_compaction(monkeypatch, write)
+    result, errors = _held_upkeep(store, db, start)
+    assert result is m.UpkeepResult.DONE
+    assert held == [False, False, True]
+    assert errors == []
+    ds = store._ds()
+    assert len(ds.get_fragments()) < 6  # the small fragments were merged
+    ids = set(ds.to_table(columns=["id"]).column("id").to_pylist())
+    assert ids == {encode_id(i) for i in range(18)} - {
+        encode_id(v) for v in VICTIMS.values()
+    }
+
+
+def _moved(i: int) -> ChunkRecord:
+    chunk = _chunk(i)
+    return ChunkRecord(
+        id=i,
+        payload={**chunk.payload, "file_path": f"/moved{i}.md"},
+        dense=chunk.dense,
+        sparse=chunk.sparse,
+    )
+
+
+def test_held_attempt_wins_against_updates(tmp_path, db, monkeypatch):
+    store = _indexed_table(tmp_path / "t", [3] * 6)
+    write, start = _write_each_attempt(
+        store, lambda n: store.upsert_chunks([_moved(VICTIMS[n])])
+    )
+    held = _each_compaction(monkeypatch, write)
+    result, errors = _held_upkeep(store, db, start)
+    assert result is m.UpkeepResult.DONE
+    assert held == [False, False, True]
+    assert errors == []
+    ds = store._ds()
+    assert len(ds.get_fragments()) < 6
+    rows = ds.to_table(columns=["id", "file_path"]).to_pylist()
+    got = {row["id"]: row["file_path"] for row in rows}
+    assert len(got) == 18
+    for v in VICTIMS.values():
+        assert got[encode_id(v)] == f"/moved{v}.md"
+
+
+def test_write_during_the_hold_commits_after_the_compaction(tmp_path, db, monkeypatch):
+    store = _indexed_table(tmp_path / "t", [3] * 6)
+    events: list[str] = []
+    real_compact = m._compact
+
+    def compact(st: Any, *args: Any) -> Any:
+        out = real_compact(st, *args)
+        events.append("compaction committed")
+        return out
+
+    monkeypatch.setattr(m, "_compact", compact)
+    monkeypatch.setattr(
+        store, "_before_commit", lambda kind, operations: events.append("write")
+    )
+    write, start = _write_each_attempt(
+        store,
+        lambda n: (
+            store.upsert_chunks([_chunk(100)])
+            if n == 3
+            else store.delete_chunks([VICTIMS[n]])
+        ),
+    )
+    held = _each_compaction(monkeypatch, write)
+    result, errors = _held_upkeep(store, db, start)
+    assert result is m.UpkeepResult.DONE
+    assert held == [False, False, True]
+    assert errors == []  # the held write's caller returned without an error
+    assert events[-2:] == ["compaction committed", "write"]
+    ids = set(store._ds().to_table(columns=["id"]).column("id").to_pylist())
+    assert encode_id(100) in ids
+
+
+def test_held_attempt_is_bounded_and_measured(tmp_path, db, monkeypatch, caplog):
+    from nextcloud_mcp_server.observability.metrics import (
+        vector_store_upkeep_write_hold_seconds,
+    )
+
+    monkeypatch.setattr(m, "UPKEEP_HOLD_MAX_SOURCE_ROWS", 9)
+    store = _indexed_table(tmp_path / "t", [3] * 10)
+    start: list[Any] = []
+
+    def write(_n: int, is_held: bool) -> None:
+        # The unheld attempts lose; one write waits during the held one.
+        if not is_held:
+            raise CommitConflictError("conflict")
+        start[0](lambda: store.upsert_chunks([_chunk(100)]))
+        _wait_queued(store)
+
+    held = _each_compaction(monkeypatch, write)
+    hist = vector_store_upkeep_write_hold_seconds.labels(store=m.STORE_LABEL)
+    count_before = sum(s.value for s in hist._samples() if s.name == "_count")
+    caplog.set_level("INFO")
+    result, errors = _held_upkeep(store, db, start)
+    assert result is m.UpkeepResult.DONE
+    assert held == [False, False, True]
+    assert errors == []
+    line = next(
+        r.getMessage() for r in caplog.records if "held writes" in r.getMessage()
+    )
+    rows = int(re.search(r"rows_compacted=(\d+)", line).group(1))
+    assert 0 < rows <= 9
+    assert re.search(r"hold_seconds=\d+\.\d", line)
+    assert "writes_waited=1" in line
+    summary = next(
+        r.getMessage() for r in caplog.records if "Lance upkeep done" in r.getMessage()
+    )
+    assert re.search(r"hold_seconds=\d+\.\d", summary)
+    count_after = sum(s.value for s in hist._samples() if s.name == "_count")
+    assert count_after == count_before + 1
+
+
+def test_another_process_still_wins_the_held_attempt(tmp_path, db, monkeypatch):
+    store = _indexed_table(tmp_path / "t", [3] * 6)
+    assert m.table_state(store._ds()).unindexed_rows > 0
+    other = LanceVectorStore(
+        str(tmp_path / "t"), "chunks", bm25_params=PARAMS, dense_dimension=DIM
+    )
+    failed: list[BaseException] = []
+
+    def write(n: int, _held: bool) -> None:
+        try:
+            asyncio.run(other.delete_chunks([VICTIMS[n]]))
+        except BaseException as exc:  # noqa: BLE001 -- recorded
+            failed.append(exc)
+
+    held = _each_compaction(monkeypatch, write)
+    result, errors = _held_upkeep(store, db, [])
+    assert result is m.UpkeepResult.CONFLICT
+    assert held == [False, False, True]
+    assert failed == [] and errors == []
+    state = m.table_state(store._ds())
+    assert state.unindexed_rows == 0  # the index update still ran
+    assert state.live_rows == 15
+
+
+def test_upkeep_without_hold_makes_three_unheld_attempts(tmp_path, db, monkeypatch):
+    store = _indexed_table(tmp_path / "t", [3] * 6)
+
+    def write(n: int, _held: bool) -> None:
+        asyncio.run(store.delete_chunks([VICTIMS[n]]))
+
+    held = _each_compaction(monkeypatch, write)
+    assert m.upkeep(store, db, KEY, sleep=_no_sleep) is m.UpkeepResult.CONFLICT
+    assert held == [False, False, False]
+
+
+def test_a_hold_that_never_ran_records_no_hold(tmp_path, monkeypatch, caplog):
+    from nextcloud_mcp_server.observability.metrics import (
+        vector_store_upkeep_write_hold_seconds,
+    )
+
+    store = _indexed_table(tmp_path / "t", [3] * 6)
+
+    def write(_n: int, _held: bool) -> None:
+        raise CommitConflictError("conflict")
+
+    _each_compaction(monkeypatch, write)
+
+    def hold(_fn: Any) -> Any:
+        raise RuntimeError("the Lance writer is driven by another event loop")
+
+    hist = vector_store_upkeep_write_hold_seconds.labels(store=m.STORE_LABEL)
+    count_before = sum(s.value for s in hist._samples() if s.name == "_count")
+    stats = m.HoldStats()
+    caplog.set_level("INFO")
+    with pytest.raises(RuntimeError):
+        m.upkeep_steps(store, sleep=_no_sleep, hold=hold, stats=stats)
+    assert stats.seconds is None
+    assert not any("held writes" in r.getMessage() for r in caplog.records)
+    count_after = sum(s.value for s in hist._samples() if s.name == "_count")
+    assert count_after == count_before
+    repeats = [r.getMessage() for r in caplog.records if "repeating" in r.getMessage()]
+    assert len(repeats) == m.STEP_ATTEMPTS - 1
+    assert "held" not in repeats[0] and repeats[-1].endswith("writes held")
+
+
+# --- Lance's spent conflict retries count as a conflict ------------------------
+
+TOO_MANY_WRITERS = (
+    "Too many concurrent writers. Attempted 5 times, but failed on "
+    "retry_timeout of 30.000 seconds."
+)
+
+
+def test_too_many_writers_in_an_unheld_attempt_reaches_the_held_one(
+    tmp_path, db, monkeypatch
+):
+    store = _indexed_table(tmp_path / "t", [3] * 6)
+
+    def write(_n: int, held: bool) -> None:
+        if not held:
+            raise OSError(TOO_MANY_WRITERS)
+
+    held = _each_compaction(monkeypatch, write)
+    result, errors = _held_upkeep(store, db, [])
+    assert result is m.UpkeepResult.DONE
+    assert held == [False, False, True]
+    assert errors == []
+    state = m.table_state(store._ds())
+    assert len(store._ds().get_fragments()) < 6  # the held attempt merged them
+    assert state.unindexed_rows == 0  # and the index update ran
+
+
+def test_too_many_writers_in_the_index_update_is_repeated(tmp_path, db, monkeypatch):
+    import sys
+
+    optimizer = sys.modules["lance.dataset"].DatasetOptimizer
+    real = optimizer.optimize_indices
+    calls: list[int] = []
+
+    def flaky(self: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        if len(calls) < m.STEP_ATTEMPTS:
+            raise OSError(TOO_MANY_WRITERS)
+        return real(self, **kwargs)
+
+    store = _indexed_table(tmp_path / "t", [3] * 6)
+    monkeypatch.setattr(optimizer, "optimize_indices", flaky)
+    assert m.upkeep(store, db, KEY, sleep=_no_sleep) is m.UpkeepResult.DONE
+    assert len(calls) == m.STEP_ATTEMPTS
+    assert m.table_state(store._ds()).unindexed_rows == 0
+
+
+def test_too_many_writers_on_every_index_update_counts_conflict(
+    tmp_path, db, monkeypatch
+):
+    import sys
+
+    optimizer = sys.modules["lance.dataset"].DatasetOptimizer
+
+    def busy(self: Any, **kwargs: Any) -> Any:
+        raise OSError(TOO_MANY_WRITERS)
+
+    store = _indexed_table(tmp_path / "t", [3] * 6)
+    monkeypatch.setattr(optimizer, "optimize_indices", busy)
+    before = _counter("conflict")
+    assert m.upkeep(store, db, KEY, sleep=_no_sleep) is m.UpkeepResult.CONFLICT
+    assert _counter("conflict") == before + 1

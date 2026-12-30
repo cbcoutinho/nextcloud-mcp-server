@@ -221,15 +221,23 @@ class WriteRaceError(RuntimeError):
 
 def is_commit_conflict(exc: BaseException) -> bool:
     """Whether ``exc`` is a Lance commit conflict that a new read may get
-    past: pylance 15 raises an ``OSError`` ("Too many concurrent writers")
-    once a call's conflict retries are spent, and a commit handler raises
-    ``CommitConflictError``."""
+    past. The one check of the store, the upkeep and maintenance
+    (``maintenance``) and the index build (``build``):
+
+    - ``CommitConflictError`` from a commit handler, by its ``retryable``
+      flag;
+    - an ``OSError`` saying "Too many concurrent writers": pylance 15 raises
+      it once a call's own conflict retries are spent (``compact_files`` and
+      ``optimize_indices`` included);
+    - an ``OSError`` naming a conflict: Lance's retryable or incompatible
+      commit conflict ("Retryable commit conflict for version …").
+    """
     if isinstance(exc, CommitConflictError):
         return exc.retryable
     if not isinstance(exc, OSError):
         return False
     text = str(exc)
-    return "Too many concurrent writers" in text or "commit conflict" in text.lower()
+    return "Too many concurrent writers" in text or "conflict" in text.lower()
 
 
 def is_store_error(exc: BaseException) -> bool:
@@ -644,6 +652,27 @@ class LanceVectorStore:
     async def _run_exclusive(self, fn, *args):
         """``ensure_ready``: alone, outside the batches and their metrics."""
         return await self._writer.exclusive(fn, *args)
+
+    def hold_writes(self, fn: Callable[[], Any]) -> tuple[Any, int]:
+        """Run ``fn`` with no batch of this store's writer committing.
+
+        Called from a worker thread that ``anyio.to_thread`` started on the
+        loop driving the writer (the upkeep's, ADR-047 §11): the lock is
+        taken on that loop. Writes submitted meanwhile wait in the queue and
+        commit afterwards. Returns ``fn``'s result and the writes that
+        waited (queued when ``fn`` ended)."""
+        import anyio.from_thread  # noqa: PLC0415
+
+        writer = self._writer
+
+        def run() -> tuple[Any, int]:
+            return fn(), writer.queued_ops()
+
+        async def held() -> tuple[Any, int]:
+            writer.check_driver()
+            return await writer.exclusive(run)
+
+        return anyio.from_thread.run(held)
 
     async def _submit(self, op: batching.Op) -> None:
         """Queue one checked write and wait for its commits."""

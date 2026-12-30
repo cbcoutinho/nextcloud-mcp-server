@@ -366,6 +366,39 @@ def test_one_conflict_is_retried(tmp_path, monkeypatch):
     assert "dense" in _indexes(store.uri)
 
 
+def test_too_many_writers_is_retried(tmp_path, monkeypatch):
+    store = _bare_table(tmp_path, 64)
+    original = LanceVectorStore.build_vector_index
+    calls: list[int] = []
+
+    def flaky(self: LanceVectorStore) -> None:
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError("Too many concurrent writers. Attempted 5 times.")
+        original(self)
+
+    monkeypatch.setattr(LanceVectorStore, "build_vector_index", flaky)
+    result = _invoke(monkeypatch, lambda: _settings(tmp_path), "--only", "vector")
+    assert result.exit_code == 0, result.output
+    assert len(calls) == 2
+    assert "dense" in _indexes(store.uri)
+
+
+def test_non_retryable_conflict_exits_1_without_a_repeat(tmp_path, monkeypatch):
+    _bare_table(tmp_path, 64)
+    calls: list[int] = []
+
+    def lost(self: LanceVectorStore) -> None:
+        calls.append(1)
+        raise CommitConflictError("incompatible", retryable=False)
+
+    monkeypatch.setattr(LanceVectorStore, "build_vector_index", lost)
+    result = _invoke(monkeypatch, lambda: _settings(tmp_path), "--only", "vector")
+    assert result.exit_code == 1
+    assert len(calls) == 1
+    assert "lost to a concurrent change" in result.output
+
+
 def test_conflict_on_every_attempt_exits_1_and_keeps_writes(tmp_path, monkeypatch):
     _bare_table(tmp_path, 64)
     writer = _store(tmp_path)

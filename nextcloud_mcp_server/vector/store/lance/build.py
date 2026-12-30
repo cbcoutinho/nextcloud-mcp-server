@@ -12,11 +12,14 @@ from __future__ import annotations
 import logging
 import os
 
+from lance.commit import CommitConflictError
+
 from nextcloud_mcp_server import lance_settings as lance_options
 from nextcloud_mcp_server.config import Settings
 from nextcloud_mcp_server.vector.store.lance.store import (
     LanceVectorStore,
     check_primary_key,
+    is_commit_conflict,
 )
 
 logger = logging.getLogger(__name__)
@@ -57,14 +60,6 @@ def _lost_to_concurrent_change(attempts: int | None = None) -> BuildError:
         "The index build lost to a concurrent change of the table (for example "
         f"a compaction){tries}; run the command again"
     )
-
-
-def is_commit_conflict(exc: BaseException) -> bool:
-    """Lance's ``CommitConflictError``, or its retryable or incompatible
-    commit conflict (raised as an ``OSError`` naming the conflict)."""
-    if type(exc).__name__ == "CommitConflictError":
-        return True
-    return isinstance(exc, OSError) and "conflict" in str(exc).lower()
 
 
 def open_table(settings: Settings) -> LanceVectorStore:
@@ -158,7 +153,7 @@ def build_text(store: LanceVectorStore) -> list[str]:
     try:
         store._ensure_indexes(ds)  # retries CommitConflictError itself
     except Exception as exc:
-        if is_commit_conflict(exc):
+        if is_commit_conflict(exc) or isinstance(exc, CommitConflictError):
             raise _lost_to_concurrent_change() from exc
         raise
     logger.info(
@@ -176,6 +171,9 @@ def build_vector(store: LanceVectorStore, attempts: int = VECTOR_ATTEMPTS) -> No
         try:
             store.build_vector_index()
         except Exception as exc:
+            if isinstance(exc, CommitConflictError) and not exc.retryable:
+                # Lost to a concurrent change, and a repeat would lose again.
+                raise _lost_to_concurrent_change(attempt) from exc
             if not is_commit_conflict(exc):
                 raise
             logger.warning(

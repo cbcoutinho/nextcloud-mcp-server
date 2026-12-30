@@ -19,9 +19,18 @@ The cut-off (now minus the retention) is taken once per run, before step 3,
 and every cleanup call's ``older_than`` is computed from it.
 
 Rows go before files: a crash in between leaves every listed version
-openable. The run never holds the batching writer: writes keep committing,
-and a conflict with compaction or an index update is Lance's retryable
-conflict on either side.
+openable. The daily run never holds the batching writer: writes keep
+committing, and a conflict with compaction is Lance's retryable conflict on
+either side.
+
+The upkeep during imports (``upkeep``, ADR-047 §11) holds it once: its
+compaction's first ``STEP_ATTEMPTS - 1`` attempts run beside the writes, and
+its last attempt (given a ``hold``) runs inside this store's
+``Writer.exclusive``, bounded to ``UPKEEP_HOLD_MAX_SOURCE_ROWS`` source rows,
+so no batch of this process commits while it reads, rewrites and commits.
+Writes that arrive meanwhile wait in the queue and commit after it. The index
+update is never held: on the pinned Lance it does not conflict with deletes,
+updates or appends, and it runs even after a lost compaction.
 
 One run per table at a time: a claim row in the server's database
 (``DATABASE_URL``), 15 minutes long and renewed every minute, taken and
@@ -179,7 +188,8 @@ class MaintenanceDB:
 
 
 def is_commit_conflict(exc: BaseException) -> bool:
-    from nextcloud_mcp_server.vector.store.lance.build import (  # noqa: PLC0415
+    """The store's check (``store.is_commit_conflict``), imported lazily."""
+    from nextcloud_mcp_server.vector.store.lance.store import (  # noqa: PLC0415
         is_commit_conflict as conflict,
     )
 
@@ -523,6 +533,14 @@ SMALL_FRAGMENT_ROWS = 50_000
 UPKEEP_MAX_SOURCE_ROWS = 200_000
 UPKEEP_INDEX_ROWS_PER_TASK = 200_000
 UPKEEP_OWNER_PREFIX = "upkeep:"
+# The held last compaction attempt's source-row bound (Q-1: as unheld), and
+# the hold length above which it logs a WARNING.
+UPKEEP_HOLD_MAX_SOURCE_ROWS = UPKEEP_MAX_SOURCE_ROWS
+UPKEEP_HOLD_WARN_SECONDS = 60.0
+
+# ``hold(fn)`` runs ``fn`` with no batch of this process's writer committing
+# and returns ``(fn's result, writes that waited)``.
+Hold = Callable[[Callable[[], Any]], tuple[Any, int]]
 CLAIM_POLL_SECONDS = 5.0
 
 
@@ -613,6 +631,126 @@ def count_upkeep(result: UpkeepResult) -> None:
     vector_store_upkeep_runs_total.labels(store=STORE_LABEL, result=result.value).inc()
 
 
+@dataclass
+class HoldStats:
+    """What the held compaction attempt did (``seconds`` None: no hold)."""
+
+    seconds: float | None = None
+    rows: int = 0
+    waited: int = 0
+
+
+def _compact(store: Any, max_source_rows: int, small_rows: int | None) -> Any:
+    """One bounded compaction of the small fragments, on a fresh handle."""
+    ds = store._ds()
+    large = list(table_state(ds, small_rows).large_fragment_ids)
+    # The target is the bound too: with a hard budget, Lance drops a
+    # whole task whose rows exceed it, so a task may hold no more.
+    return ds.optimize.compact_files(
+        target_rows_per_fragment=max_source_rows,
+        max_source_rows=max_source_rows,
+        source_budget_mode="hard",
+        excluded_fragment_ids=large or None,
+    )
+
+
+def held_compaction(
+    store: Any,
+    *,
+    max_source_rows: int | None = None,
+    small_rows: int | None = None,
+    stats: HoldStats | None = None,
+    timer: Callable[[], float] = time.monotonic,
+) -> Any:
+    """The held attempt's work: a compaction at ``UPKEEP_HOLD_MAX_SOURCE_ROWS``.
+
+    Fills ``stats`` (seconds and rows compacted) also when it conflicts.
+    """
+    if max_source_rows is None:
+        max_source_rows = UPKEEP_HOLD_MAX_SOURCE_ROWS
+    stats = stats if stats is not None else HoldStats()
+    started = timer()
+    before = table_state(store._ds(), small_rows)
+    try:
+        return _compact(store, max_source_rows, small_rows)
+    finally:
+        stats.seconds = timer() - started
+        stats.rows = table_state(store._ds(), small_rows).rows_gone_since(before)
+
+
+def observe_hold(stats: HoldStats) -> None:
+    from nextcloud_mcp_server.observability.metrics import (  # noqa: PLC0415
+        vector_store_upkeep_write_hold_seconds,
+    )
+
+    seconds = stats.seconds or 0.0
+    vector_store_upkeep_write_hold_seconds.labels(store=STORE_LABEL).observe(seconds)
+    logger.info(
+        "Lance upkeep held writes: hold_seconds=%.1f rows_compacted=%d "
+        "writes_waited=%d",
+        seconds,
+        stats.rows,
+        stats.waited,
+    )
+    if seconds > UPKEEP_HOLD_WARN_SECONDS:
+        logger.warning(
+            "Lance upkeep held this process's writes for %.0f seconds "
+            "(warning above %.0f)",
+            seconds,
+            UPKEEP_HOLD_WARN_SECONDS,
+        )
+
+
+def _compaction_step(
+    store: Any,
+    *,
+    sleep: Callable[[float], None],
+    max_source_rows: int,
+    small_rows: int | None,
+    hold: Hold | None,
+    stats: HoldStats,
+) -> None:
+    """The compaction's attempts; with ``hold``, the last one is held."""
+    name = "upkeep compaction"
+    if hold is None:
+        _repeat_on_conflict(
+            name, lambda: _compact(store, max_source_rows, small_rows), sleep
+        )
+        return
+    for attempt in range(1, STEP_ATTEMPTS):
+        try:
+            _compact(store, max_source_rows, small_rows)
+            return
+        except Exception as exc:
+            if not is_commit_conflict(exc):
+                raise
+            logger.warning(
+                "Lance maintenance: %s conflicted with a concurrent change "
+                "(attempt %d of %d); repeating%s",
+                name,
+                attempt,
+                STEP_ATTEMPTS,
+                " with this process's writes held"
+                if attempt == STEP_ATTEMPTS - 1
+                else "",
+            )
+            sleep(BACKOFF_SECONDS * attempt)
+    waited: list[int] = []
+
+    def held() -> Any:
+        return held_compaction(store, small_rows=small_rows, stats=stats)
+
+    try:
+        _result, count = hold(held)
+        waited.append(count)
+    finally:
+        stats.waited = waited[0] if waited else 0
+        # Only a hold whose compaction started is measured: ``hold`` can
+        # raise before it runs ``held`` (another loop drives the writer).
+        if stats.seconds is not None:
+            observe_hold(stats)
+
+
 def upkeep_steps(
     store: Any,
     *,
@@ -620,31 +758,38 @@ def upkeep_steps(
     max_source_rows: int = UPKEEP_MAX_SOURCE_ROWS,
     small_rows: int | None = None,
     stop: threading.Event | None = None,
+    hold: Hold | None = None,
+    stats: HoldStats | None = None,
 ) -> None:
     """A bounded compaction of the small fragments, then an index update.
 
     Fragments of ``small_rows`` live rows or more are excluded; at most
     ``max_source_rows`` rows are read (a hard budget); Lance's default
     deletion threshold. No version is removed, no index is built.
+
+    With ``hold``, the compaction's last attempt runs inside it (bounded to
+    ``UPKEEP_HOLD_MAX_SOURCE_ROWS``) and ``stats`` records it. A compaction
+    that still conflicts does not skip the index update: the conflict is
+    raised after it.
     """
-
-    def compact() -> Any:
-        ds = store._ds()
-        large = list(table_state(ds, small_rows).large_fragment_ids)
-        # The target is the bound too: with a hard budget, Lance drops a
-        # whole task whose rows exceed it, so a task may hold no more.
-        return ds.optimize.compact_files(
-            target_rows_per_fragment=max_source_rows,
+    stats = stats if stats is not None else HoldStats()
+    lost: BaseException | None = None
+    try:
+        _compaction_step(
+            store,
+            sleep=sleep,
             max_source_rows=max_source_rows,
-            source_budget_mode="hard",
-            excluded_fragment_ids=large or None,
+            small_rows=small_rows,
+            hold=hold,
+            stats=stats,
         )
-
-    _repeat_on_conflict("upkeep compaction", compact, sleep)
+    except Exception as exc:
+        if not is_commit_conflict(exc):
+            raise
+        lost = exc
     if stop is not None and stop.is_set():
         logger.info("Lance upkeep stopped before the index update")
-        return
-    if store._ds().describe_indices():
+    elif store._ds().describe_indices():
         _repeat_on_conflict(
             "upkeep index update",
             lambda: store._ds().optimize.optimize_indices(
@@ -652,6 +797,8 @@ def upkeep_steps(
             ),
             sleep,
         )
+    if lost is not None:
+        raise lost
 
 
 def upkeep(
@@ -666,12 +813,14 @@ def upkeep(
     max_source_rows: int = UPKEEP_MAX_SOURCE_ROWS,
     owner: str | None = None,
     stop: threading.Event | None = None,
+    hold: Hold | None = None,
 ) -> UpkeepResult:
     """One upkeep under the table's claim (owner ``upkeep:…``); never raises.
 
     A held claim gives ``SKIPPED``; a step that still conflicts after its
     repeats gives ``CONFLICT``; any other error ``FAILED``. Records no
-    maintenance success.
+    maintenance success. ``hold`` (the runner's) holds this process's writes
+    for the compaction's last attempt (see ``upkeep_steps``).
     """
     owner = owner or UPKEEP_OWNER_PREFIX + uuid.uuid4().hex
     started = timer()
@@ -688,19 +837,29 @@ def upkeep(
     before: TableState | None = None
     after: TableState | None = None
     compacted = 0
+    stats = HoldStats()
     try:
         with _Renewer(db, key, owner, renew_every):
             before = table_state(store._ds())
-            upkeep_steps(store, sleep=sleep, max_source_rows=max_source_rows, stop=stop)
-            after = table_state(store._ds())
-            compacted = after.rows_gone_since(before)
-            export_table_state(after)
+            try:
+                upkeep_steps(
+                    store,
+                    sleep=sleep,
+                    max_source_rows=max_source_rows,
+                    stop=stop,
+                    hold=hold,
+                    stats=stats,
+                )
+            finally:
+                after = table_state(store._ds())
+                compacted = after.rows_gone_since(before)
+                export_table_state(after)
         result = UpkeepResult.DONE
     except Exception as exc:  # noqa: BLE001 -- the next request tries again
         if is_commit_conflict(exc):
             logger.warning(
-                "Lance upkeep: a step still conflicted after %d attempts; "
-                "the next request tries again",
+                "Lance upkeep: a step still conflicted after %d attempts "
+                "(another process's write won); the next request tries again",
                 STEP_ATTEMPTS,
             )
             result = UpkeepResult.CONFLICT
@@ -715,7 +874,7 @@ def upkeep(
     count_upkeep(result)
     logger.info(
         "Lance upkeep %s: fragments=%s->%s rows_compacted=%d "
-        "unindexed_rows=%s->%s gate_wait_seconds=%.1f seconds=%.1f",
+        "unindexed_rows=%s->%s gate_wait_seconds=%.1f hold_seconds=%s seconds=%.1f",
         result.value,
         before.fragments if before else "?",
         after.fragments if after else "?",
@@ -723,6 +882,7 @@ def upkeep(
         before.unindexed_rows if before else "?",
         after.unindexed_rows if after else "?",
         gate_seconds,
+        "-" if stats.seconds is None else f"{stats.seconds:.1f}",
         timer() - started,
     )
     return result
@@ -878,7 +1038,11 @@ class UpkeepRunner:
                 try:
                     result = await anyio.to_thread.run_sync(
                         lambda: self.run_upkeep(
-                            store, owner=owner, stop=stop, gate_seconds=gate_seconds
+                            store,
+                            owner=owner,
+                            stop=stop,
+                            gate_seconds=gate_seconds,
+                            hold=getattr(store, "hold_writes", None),
                         ),
                         abandon_on_cancel=True,
                     )
