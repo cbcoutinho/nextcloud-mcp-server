@@ -424,6 +424,12 @@ vector_store_upkeep_runs_total = Counter(
     "Lance upkeep runs of the vector store during imports",
     ["store", "result"],  # result: done | skipped | busy | conflict | failed
 )
+vector_store_upkeep_write_hold_seconds = Histogram(
+    "mcp_vector_store_upkeep_write_hold_seconds",
+    "Seconds the Lance upkeep's last compaction attempt held this process's writes",
+    ["store"],
+    buckets=(0.5, 1, 2, 5, 10, 20, 30, 60, 120, 300, 600),
+)
 # Batched writes that may wait (ADR-047 §8).
 vector_store_write_wait_seconds = Histogram(
     "mcp_vector_store_write_wait_seconds",

@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import threading
 import time
 from collections.abc import Callable
 from typing import Any
@@ -234,6 +235,8 @@ class Writer:
         self.lock = anyio.Lock()
         self._queue: list[Op] = []
         self._tick: anyio.Event | None = None
+        # The thread of the loop whose callers last submitted (the driver).
+        self._driver: int | None = None
         # Called after each batch that committed (the upkeep trigger).
         self.on_commit: Callable[[], None] | None = None
 
@@ -286,6 +289,20 @@ class Writer:
             return BATCH_ALL_WAITING, 0.0
         return None, max_wait - waited
 
+    def queued_ops(self) -> int:
+        return len(self._queue)
+
+    def check_driver(self) -> None:
+        """Raise unless called on the thread whose loop drives this writer.
+
+        ``lock`` is an ``anyio.Lock``: taken from another event loop it
+        would not hold back this loop's batches."""
+        driver = self._driver
+        if driver is not None and driver != threading.get_ident():
+            raise RuntimeError(
+                "the Lance writer is driven by another event loop's thread"
+            )
+
     async def exclusive(self, fn: Callable[..., Any], *args: Any) -> Any:
         """Run ``fn`` in a worker thread with no batch committing."""
         try:
@@ -307,6 +324,7 @@ class Writer:
 
         Cancelling the caller does not take a queued ``op`` out of the
         queue: it is committed all the same, without waiting further."""
+        self._driver = threading.get_ident()
         await self._admit(op)
         op.waiter = True
         op.arrived = self._clock()

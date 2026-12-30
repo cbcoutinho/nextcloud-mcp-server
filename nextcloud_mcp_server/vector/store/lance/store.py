@@ -645,6 +645,27 @@ class LanceVectorStore:
         """``ensure_ready``: alone, outside the batches and their metrics."""
         return await self._writer.exclusive(fn, *args)
 
+    def hold_writes(self, fn: Callable[[], Any]) -> tuple[Any, int]:
+        """Run ``fn`` with no batch of this store's writer committing.
+
+        Called from a worker thread that ``anyio.to_thread`` started on the
+        loop driving the writer (the upkeep's, ADR-047 §11): the lock is
+        taken on that loop. Writes submitted meanwhile wait in the queue and
+        commit afterwards. Returns ``fn``'s result and the writes that
+        waited (queued when ``fn`` ended)."""
+        import anyio.from_thread  # noqa: PLC0415
+
+        writer = self._writer
+
+        def run() -> tuple[Any, int]:
+            return fn(), writer.queued_ops()
+
+        async def held() -> tuple[Any, int]:
+            writer.check_driver()
+            return await writer.exclusive(run)
+
+        return anyio.from_thread.run(held)
+
     async def _submit(self, op: batching.Op) -> None:
         """Queue one checked write and wait for its commits."""
         if not self._write_checked:
