@@ -167,6 +167,14 @@ class PayloadFormatMismatch(RuntimeError):
     """The table does not record the payload format this store reads."""
 
 
+def _notify_upkeep() -> None:
+    from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415
+        maintenance,
+    )
+
+    maintenance.notify_commit()
+
+
 def check_payload_format(ds: lance.LanceDataset, collection: str) -> None:
     """Refuse a table whose ``PAYLOAD_FORMAT_KEY`` is missing or differs."""
     recorded = (ds.schema.metadata or {}).get(PAYLOAD_FORMAT_KEY.encode())
@@ -509,6 +517,8 @@ class LanceVectorStore:
         self._writer = batching.Writer(
             self._commit_batch, lambda: self.write_batch_max_rows
         )
+        # Wakes this process's upkeep runner, if it has one (ADR-047 §11).
+        self._writer.on_commit = _notify_upkeep
 
     # --- helpers ---------------------------------------------------------
 

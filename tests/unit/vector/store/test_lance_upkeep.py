@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 import random
+from types import SimpleNamespace
 from typing import Any
 
 import lance
@@ -21,7 +22,11 @@ from nextcloud_mcp_server.observability.metrics import (
 from nextcloud_mcp_server.vector.store import ChunkRecord, SparseVector
 from nextcloud_mcp_server.vector.store.lance import maintenance as m
 from nextcloud_mcp_server.vector.store.lance.keyword import Bm25Params
-from nextcloud_mcp_server.vector.store.lance.store import LanceVectorStore, _schema
+from nextcloud_mcp_server.vector.store.lance.store import (
+    LanceVectorStore,
+    _schema,
+    encode_id,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -341,3 +346,219 @@ def test_daily_run_sets_the_gauges(tmp_path, db):
     assert vector_store_unindexed_rows.labels(**labels)._value.get() == (
         state.unindexed_rows
     )
+
+
+# --- trigger (AC-6) ---------------------------------------------------------
+
+
+def _state(small: int = 0, unindexed: int = 0) -> m.TableState:
+    return m.TableState(small, small, unindexed, unindexed, ())
+
+
+@pytest.mark.parametrize(
+    ("state", "last_start", "now", "interval", "fires"),
+    [
+        (_state(small=3), None, 100.0, 10, False),
+        (_state(small=4), None, 100.0, 10, True),
+        (_state(unindexed=50), None, 100.0, 10, True),
+        (_state(unindexed=49), None, 100.0, 10, False),
+        (_state(small=4), 95.0, 100.0, 10, False),
+        (_state(small=4), 90.0, 100.0, 10, True),
+        (_state(small=99, unindexed=999), None, 100.0, 0, False),
+    ],
+)
+def test_should_start(state, last_start, now, interval, fires):
+    assert (
+        m.should_start(
+            state,
+            small_fragments=4,
+            unindexed_rows=50,
+            interval=interval,
+            last_start=last_start,
+            now=now,
+        )
+        is fires
+    )
+
+
+class _FakeStore:
+    def __init__(self, state: m.TableState) -> None:
+        self.state = state
+
+    def _ds(self) -> Any:
+        return self
+
+
+def _runner(tmp_path, db, clock, runs: list[Any], **settings: Any) -> m.UpkeepRunner:
+    defaults = {
+        "lance_upkeep_small_fragments": 4,
+        "lance_upkeep_unindexed_rows": 50,
+        "lance_upkeep_min_interval": "10m",
+    }
+    s = _settings(tmp_path / "t", **{**defaults, **settings})
+
+    def run(store: Any) -> m.UpkeepResult:
+        runs.append(store)
+        return m.UpkeepResult.DONE
+
+    return m.UpkeepRunner(
+        s, db, KEY, open_store=lambda: _FakeStore(_state(small=9)), clock=clock, run=run
+    )
+
+
+@pytest.fixture
+def fake_state(monkeypatch):
+    monkeypatch.setattr(m, "table_state", lambda ds, small_rows=None: ds.state)
+
+
+async def test_runner_starts_only_when_requested_and_due(
+    tmp_path, db, clock, fake_state
+):
+    runs: list[Any] = []
+    runner = _runner(tmp_path, db, clock, runs)
+    assert await runner.step() is None  # no commit, no check
+    runner.request()
+    assert await runner.step() is m.UpkeepResult.DONE
+    clock.now += m.CHECK_SECONDS
+    runner.request()
+    assert await runner.step() is None  # within the minimum interval
+    clock.now += 600
+    runner.request()
+    assert await runner.step() is m.UpkeepResult.DONE
+    assert len(runs) == 2
+
+
+async def test_runner_checks_at_most_once_a_minute(tmp_path, db, clock, fake_state):
+    runs: list[Any] = []
+    runner = _runner(tmp_path, db, clock, runs, lance_upkeep_min_interval="1s")
+    runner.request()
+    await runner.step()
+    clock.now += 30
+    runner.request()
+    assert await runner.step() is None
+    assert runner.requested  # kept for the next check
+    clock.now += 30
+    assert await runner.step() is m.UpkeepResult.DONE
+    assert len(runs) == 2
+
+
+async def test_runner_drops_requests_while_an_upkeep_runs(
+    tmp_path, db, clock, fake_state
+):
+    runner: m.UpkeepRunner
+    seen: list[bool] = []
+
+    def run(store: Any) -> m.UpkeepResult:
+        runner.request()  # a commit while the upkeep runs
+        seen.append(runner.requested)
+        return m.UpkeepResult.DONE
+
+    runner = _runner(tmp_path, db, clock, [], lance_upkeep_min_interval="1s")
+    runner.run_upkeep = run
+    runner.request()
+    assert await runner.step() is m.UpkeepResult.DONE
+    assert seen == [False]
+    assert not runner.requested
+
+
+async def test_runner_is_off_with_interval_zero(tmp_path, db, clock, fake_state):
+    runs: list[Any] = []
+    runner = _runner(tmp_path, db, clock, runs, lance_upkeep_min_interval="0")
+    runner.request()
+    assert await runner.step() is None
+    assert runs == []
+
+
+def test_upkeep_commits_never_request(tmp_path, db, clock, monkeypatch):
+    """The upkeep commits outside the writer, so it never wakes the runner."""
+    store = _indexed_table(tmp_path / "t", [2] * 4)
+    requests: list[int] = []
+    monkeypatch.setattr(m, "notify_commit", lambda: requests.append(1))
+    assert m.upkeep(store, db, KEY, sleep=_no_sleep) is m.UpkeepResult.DONE
+    assert requests == []
+    asyncio.run(store.upsert_chunks([_chunk(1000)]))
+    assert requests == [1]
+
+
+# --- where it runs (AC-9) ---------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("backend", "queue", "worker", "runs"),
+    [
+        ("lance", "postgres", True, True),
+        ("lance", "postgres", False, False),
+        ("lance", "", False, True),
+        ("lance", "", True, False),
+        ("qdrant", "postgres", True, False),
+        ("qdrant", "", False, False),
+    ],
+)
+async def test_upkeep_runner_starts_only_where_schedules_here(
+    tmp_path, monkeypatch, backend, queue, worker, runs
+):
+    started: list[str] = []
+
+    async def record(name: str) -> None:
+        started.append(name)
+
+    monkeypatch.setattr(m, "export_metric", lambda s: record("export"))
+    monkeypatch.setattr(m, "run_schedule", lambda s: record("schedule"))
+    monkeypatch.setattr(m, "run_upkeep_runner", lambda s: record("upkeep"))
+    # A namespace: Settings refuses INGEST_QUEUE=postgres without Postgres.
+    settings = SimpleNamespace(vector_backend=backend, ingest_queue=queue)
+    await m.run_in_process(settings, worker=worker)  # type: ignore[arg-type]
+    assert ("upkeep" in started) is runs
+
+
+def test_vector_store_commands_start_no_runner(tmp_path, db):
+    """``maintain`` (the commands' entry) never registers an upkeep runner."""
+    store = _indexed_table(tmp_path / "t", [2])
+    m.maintain(_settings(tmp_path / "t"), db, open_store=lambda s: store)
+    assert m._runner is None
+
+
+# --- import through the writer (AC-1) ---------------------------------------
+
+
+def test_import_keeps_fragments_and_unindexed_rows_bounded(tmp_path, db, clock):
+    small, unindexed = 8, 120
+    store = _indexed_table(tmp_path / "t", [])
+    settings = _settings(
+        tmp_path / "t",
+        lance_upkeep_small_fragments=small,
+        lance_upkeep_unindexed_rows=unindexed,
+        lance_upkeep_min_interval="1s",
+    )
+    runner = m.UpkeepRunner(
+        settings,
+        db,
+        KEY,
+        open_store=lambda: store,
+        clock=clock,
+        run=lambda s: m.upkeep(s, db, KEY, sleep=_no_sleep),
+    )
+    rng = random.Random(7)
+    m._runner = runner
+    results: list[m.UpkeepResult | None] = []
+    written = 0
+    largest = 0
+    try:
+        while written < 2000:
+            rows = rng.randint(5, 20)
+            largest = max(largest, rows)
+            chunks = [_chunk(written + j) for j in range(rows)]
+            written += rows
+            asyncio.run(store.upsert_chunks(chunks))
+            clock.now += m.CHECK_SECONDS
+            results.append(asyncio.run(runner.step()))
+    finally:
+        m._runner = None
+    assert m.UpkeepResult.DONE in results
+    state = m.table_state(store._ds())
+    assert state.small_fragments <= small + 1
+    assert state.unindexed_rows <= unindexed + largest
+    ds = store._ds()
+    assert ds.count_rows() == written
+    ids = set(ds.to_table(columns=["id"]).column("id").to_pylist())
+    assert ids == {encode_id(i) for i in range(written)}

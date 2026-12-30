@@ -723,6 +723,147 @@ def upkeep(
     return result
 
 
+CHECK_SECONDS = 60.0
+POLL_SECONDS = 1.0
+
+_runner: UpkeepRunner | None = None
+
+
+def notify_commit() -> None:
+    """The writer's hook after a batch committed: wakes the runner, if any."""
+    runner = _runner
+    if runner is not None:
+        runner.request()
+
+
+def should_start(
+    state: TableState,
+    *,
+    small_fragments: int,
+    unindexed_rows: int,
+    interval: float,
+    last_start: float | None,
+    now: float,
+) -> bool:
+    """A threshold is reached (0 turns that one off) and the interval passed."""
+    if interval <= 0:
+        return False
+    reached = (small_fragments > 0 and state.small_fragments >= small_fragments) or (
+        unindexed_rows > 0 and state.unindexed_rows >= unindexed_rows
+    )
+    if not reached:
+        return False
+    return last_start is None or now - last_start >= interval
+
+
+def _opened_lance_store() -> Any:
+    from nextcloud_mcp_server.vector.store.factory import (  # noqa: PLC0415
+        opened_vector_store,
+    )
+    from nextcloud_mcp_server.vector.store.lance.store import (  # noqa: PLC0415
+        LanceVectorStore,
+    )
+
+    store = opened_vector_store()
+    return store if isinstance(store, LanceVectorStore) else None
+
+
+class UpkeepRunner:
+    """Waits for commit requests and starts at most one upkeep at a time.
+
+    ``request`` (the writer's hook) only sets a flag. The runner reads the
+    table state at most once per ``CHECK_SECONDS`` and starts an upkeep when
+    ``should_start``; a request while an upkeep runs is dropped.
+    """
+
+    def __init__(
+        self,
+        settings: Settings,
+        db: MaintenanceDB,
+        key: str,
+        *,
+        open_store: Callable[[], Any] = _opened_lance_store,
+        clock: Callable[[], float] = time.monotonic,
+        run: Callable[[Any], UpkeepResult] | None = None,
+    ) -> None:
+        self.small_fragments = settings.lance_upkeep_small_fragments_value()
+        self.unindexed_rows = settings.lance_upkeep_unindexed_rows_value()
+        self.interval = settings.lance_upkeep_min_interval_seconds()
+        self.db = db
+        self.key = key
+        self.open_store = open_store
+        self.clock = clock
+        self.run_upkeep = run or (lambda store: upkeep(store, db, key))
+        self.requested = False
+        self.running = False
+        self.last_check: float | None = None
+        self.last_start: float | None = None
+
+    def request(self) -> None:
+        if self.interval > 0 and not self.running:
+            self.requested = True
+
+    async def step(self) -> UpkeepResult | None:
+        """One check, when requested and due; the upkeep's result or None."""
+        import anyio.to_thread  # noqa: PLC0415
+
+        if not self.requested:
+            return None
+        now = self.clock()
+        if self.last_check is not None and now - self.last_check < CHECK_SECONDS:
+            return None  # the request waits for the next check
+        self.requested = False
+        self.last_check = now
+        store = self.open_store()
+        if store is None:
+            return None
+        state = await anyio.to_thread.run_sync(lambda: table_state(store._ds()))
+        export_table_state(state)
+        if not should_start(
+            state,
+            small_fragments=self.small_fragments,
+            unindexed_rows=self.unindexed_rows,
+            interval=self.interval,
+            last_start=self.last_start,
+            now=now,
+        ):
+            return None
+        self.last_start = now
+        self.running = True
+        try:
+            return await anyio.to_thread.run_sync(self.run_upkeep, store)
+        finally:
+            self.running = False
+            self.requested = False  # requests during the run are dropped
+
+    async def run(self, sleep: Callable[[float], Any] | None = None) -> None:
+        import anyio  # noqa: PLC0415
+
+        sleep = sleep or anyio.sleep
+        while True:
+            try:
+                await self.step()
+            except Exception:  # noqa: BLE001 -- the next request tries again
+                logger.warning("Lance upkeep check failed", exc_info=True)
+            await sleep(POLL_SECONDS)
+
+
+async def run_upkeep_runner(settings: Settings) -> None:
+    """This process's upkeep runner, registered for the writer's hook."""
+    global _runner
+    if settings.lance_upkeep_min_interval_seconds() == 0:
+        logger.info("Lance upkeep off (LANCE_UPKEEP_MIN_INTERVAL=0)")
+        return
+    db = MaintenanceDB(get_database_url())
+    runner = UpkeepRunner(settings, db, table_key(location_of(settings)))
+    _runner = runner
+    try:
+        await runner.run()
+    finally:
+        if _runner is runner:
+            _runner = None
+
+
 def is_due(last: float | None, interval: float, now: float) -> bool:
     return last is None or now - last >= interval
 
@@ -897,6 +1038,7 @@ async def run_in_process(settings: Settings, *, worker: bool) -> None:
         tg.start_soon(export_metric, settings)
         if schedules_here(settings, worker=worker):
             tg.start_soon(run_schedule, settings)
+            tg.start_soon(run_upkeep_runner, settings)
 
 
 async def _guarded(settings: Settings, worker: bool) -> None:

@@ -14,6 +14,7 @@ groups that give the same rows as applying them one by one.
 from __future__ import annotations
 
 import dataclasses
+import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -21,6 +22,8 @@ import anyio
 import anyio.to_thread
 
 from nextcloud_mcp_server.vector.store.types import And, AnyOf, Eq, Filter
+
+logger = logging.getLogger(__name__)
 
 # Kinds of operation, and of commit group: one group holds one kind.
 UPSERT = "upsert"
@@ -173,6 +176,8 @@ class Writer:
         self.lock = anyio.Lock()
         self._queue: list[Op] = []
         self._tick: anyio.Event | None = None
+        # Called after each batch that committed (the upkeep trigger).
+        self.on_commit: Callable[[], None] | None = None
 
     def _awaited(self) -> bool:
         """Whether a queued operation has a live caller to drive it."""
@@ -220,6 +225,15 @@ class Writer:
         if op.error is not None:
             raise op.error
 
+    def _committed(self) -> None:
+        """Call ``on_commit`` (it only wakes the upkeep; never waits)."""
+        if self.on_commit is None:
+            return
+        try:
+            self.on_commit()
+        except Exception:  # noqa: BLE001 -- a hook never fails a write
+            logger.warning("Lance writer: on_commit hook failed", exc_info=True)
+
     async def _drive(self, own: Op | None) -> None:
         """Commit batches until ``own`` is done and a queued operation has
         a live caller to take over, or the queue is empty. An operation
@@ -237,6 +251,8 @@ class Writer:
                     for op in batch:
                         if not op.done:
                             op.error, op.done = err, True
+                else:
+                    self._committed()
                 if (own is None or own.done) and self._awaited():
                     break
         finally:
