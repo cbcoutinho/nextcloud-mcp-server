@@ -5,6 +5,20 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.308.0 (2026-12-30)
+
+### Feat
+
+- **ingest**: prepare slots, and defer a job that gets none in time
+- **lance**: split a failed upsert group so one bad document fails alone
+- **lance**: ingest writes may wait for other documents' commits
+
+### Fix
+
+- **lance**: re-check held batches, free claimed documents' slots, clear the marker in the cleanup delete
+- **lance**: record rows per upsert commit, not per batch
+- **ingest**: read the prepare settings with defaults from partial settings
+
 ## v0.307.0 (2026-12-30)
 
 ### Feat
