@@ -12,9 +12,12 @@ The work is split in dependency order:
   `VECTOR_BACKEND` and the import-boundary test. No caller moves yet.
 - **Part 1b**: the search path uses the protocol; `SearchAlgorithm` drops the
   Qdrant types; search surfaces map `UnsupportedByStore` to a client error.
-- **Part 1c**: the write paths use the protocol, single-change payload writes
-  are batched, and the client factory (`vector/qdrant_client.py`) moves into
-  `vector/store/qdrant/`. The boundary test's not-yet-migrated list ends empty.
+- **Part 1c**: the write paths use the protocol and single-change payload
+  writes are batched.
+- **Part 1d** (#2726): the client factory moves from `vector/qdrant_client.py`
+  into `vector/store/qdrant/client.py`, the counts, gauges and billing meter
+  use the protocol, and the boundary test's not-yet-migrated list is empty
+  (§5).
 - **Part 2**: a Lance store (tables on S3-compatible storage or a local
   folder), its settings, commit method and maintenance. This ADR is updated
   with the results of the gate spike (#2690).
@@ -48,12 +51,20 @@ library (`tests/unit/test_core_import_boundary.py` checks it):
   `SearchResult` (hits, and per-document groups when grouped).
 - **Writes**: `PayloadUpdate` (changes, selected by ids or by a filter).
 - **`VectorStore`**: `ensure_ready`, `upsert_chunks`, `get_chunks`,
-  `list_chunks` (stable order by id, cursor paging), `count`,
+  `list_chunks` (stable order by id, cursor paging),
+  `count(filter=None, *, exact=True)`,
   `delete_documents`, `delete_where`, `delete_chunks` (by id),
   `update_payloads` (a batch),
   `search_dense`, `search_keyword`, `search_hybrid` (fusion and `k`, optional
   image ranking with its own `image_score_threshold`), `search_exact`,
   `get_collection_metadata` / `set_collection_metadata`, and `stats`.
+
+`count` takes `exact`: with `exact=False` a store may answer with an
+estimate where that is cheaper. Qdrant forwards it to its own `count`; Lance
+always counts exactly (`count_rows`). The periodic gauges count with
+`exact=False`; the dead-letter gauge and the daily `chunks_stored` billing
+meter count with `exact=True` (`vector/status_counts.py` holds the one set of
+counts).
 
 Every write takes a batch. In Lance each call is one table version, so one
 call per sync batch or per set of share-state changes, not one per document.
@@ -113,12 +124,24 @@ client error, never an empty result (Part 1b).
 
 ### 5. Where Qdrant lives
 
-`vector/store/qdrant/` holds the only Qdrant implementation. When Part 1c is
-done it holds the only imports of `qdrant_client` (the package, or the
-server's client factory module) in `nextcloud_mcp_server/`, with the
+`vector/store/qdrant/` holds the only Qdrant implementation and, since Part
+1d, the only imports of `qdrant_client` in `nextcloud_mcp_server/`, with the
 historical Alembic migration excepted.
-`tests/unit/test_vector_store_import_boundary.py` enforces it, with a list of
-modules not yet migrated that may only shrink. The Qdrant store maps the
+`tests/unit/test_vector_store_import_boundary.py` enforces it; its list of
+modules not yet migrated is empty.
+
+The client factory lives in `vector/store/qdrant/client.py`
+(`get_qdrant_client`): the shared client, the dense width check, collection
+creation, the legacy `doc_id` backfill (one `batch_update_points` call per
+scroll page, one set-payload operation per distinct value, `wait=True`) and
+the image-vector provisioning. `QdrantVectorStore.ensure_ready` creates every
+missing payload index of `_PAYLOAD_INDEX_FIELDS` (and the `excerpt` text index
+when exact-match indexing is on) on a new or an existing collection; the
+startup init calls it on every start, after the backfill, inside the
+transient-error retry, so the API server and the ingest worker both repair a
+dropped index. The "Qdrant vectors" gauges read the raw `vectors_count` or
+`points_count` that the Qdrant store adds to `stats().extra`, so their value
+is unchanged. The Qdrant store maps the
 protocol onto exactly today's calls, so Qdrant behaviour with the default
 configuration does not change.
 

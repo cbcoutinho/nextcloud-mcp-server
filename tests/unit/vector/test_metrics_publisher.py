@@ -186,7 +186,7 @@ class TestPublishVectorRamGauges:
         qc.get_collection.return_value = SimpleNamespace(
             vectors_count=700, points_count=1000
         )
-        monkeypatch.setattr(mp, "get_qdrant_client", AsyncMock(return_value=qc))
+        monkeypatch.setattr(mp, "get_vector_store", AsyncMock(return_value=qc))
 
         await mp.publish_vector_sync_metrics(
             task_producer=None, document_receive_stream=object()
@@ -210,7 +210,7 @@ class TestPublishVectorRamGauges:
         qc.get_collection.return_value = SimpleNamespace(
             vectors_count=None, points_count=999
         )
-        monkeypatch.setattr(mp, "get_qdrant_client", AsyncMock(return_value=qc))
+        monkeypatch.setattr(mp, "get_vector_store", AsyncMock(return_value=qc))
 
         await mp.publish_vector_sync_metrics(
             task_producer=None, document_receive_stream=object()
@@ -223,7 +223,7 @@ class TestPublishVectorRamGauges:
         qc = AsyncMock()
         qc.count.side_effect = [_count_obj(1000), _count_obj(200), _count_obj(600)]
         qc.get_collection.side_effect = RuntimeError("qdrant down")
-        monkeypatch.setattr(mp, "get_qdrant_client", AsyncMock(return_value=qc))
+        monkeypatch.setattr(mp, "get_vector_store", AsyncMock(return_value=qc))
 
         await mp.publish_vector_sync_metrics(
             task_producer=None, document_receive_stream=object()
@@ -267,7 +267,7 @@ class TestPublishVectorSyncMetrics:
         )
         qc = AsyncMock()
         qc.count.side_effect = [_count_obj(16039), _count_obj(486)]
-        monkeypatch.setattr(mp, "get_qdrant_client", AsyncMock(return_value=qc))
+        monkeypatch.setattr(mp, "get_vector_store", AsyncMock(return_value=qc))
 
         await mp.publish_vector_sync_metrics(
             task_producer=None, document_receive_stream=object()
@@ -289,7 +289,7 @@ class TestPublishVectorSyncMetrics:
         )
         qc = AsyncMock()
         qc.count.side_effect = [_count_obj(10), _count_obj(3)]
-        monkeypatch.setattr(mp, "get_qdrant_client", AsyncMock(return_value=qc))
+        monkeypatch.setattr(mp, "get_vector_store", AsyncMock(return_value=qc))
 
         await mp.publish_vector_sync_metrics(
             task_producer=None, document_receive_stream=object()
@@ -308,7 +308,7 @@ class TestPublishVectorSyncMetrics:
             AsyncMock(return_value=IngestPending(pending=42)),
         )
         monkeypatch.setattr(
-            mp, "get_qdrant_client", AsyncMock(side_effect=RuntimeError("qdrant down"))
+            mp, "get_vector_store", AsyncMock(side_effect=RuntimeError("qdrant down"))
         )
 
         await mp.publish_vector_sync_metrics(
@@ -494,7 +494,7 @@ class TestPublishChunkDensitySnapshot:
         qc.scroll = _scroll_returning(
             [_point(doc_type="note", total_chunks=3, source_bytes=1_000_000)],
         )
-        monkeypatch.setattr(mp, "get_qdrant_client", AsyncMock(return_value=qc))
+        monkeypatch.setattr(mp, "get_vector_store", AsyncMock(return_value=qc))
         published = MagicMock()
         monkeypatch.setattr(mp, "update_qdrant_chunk_density_snapshot", published)
 
@@ -517,7 +517,7 @@ class TestPublishChunkDensitySnapshot:
             ),
         )
         monkeypatch.setattr(
-            mp, "get_qdrant_client", AsyncMock(side_effect=RuntimeError("qdrant down"))
+            mp, "get_vector_store", AsyncMock(side_effect=RuntimeError("qdrant down"))
         )
         published = MagicMock()
         monkeypatch.setattr(mp, "update_qdrant_chunk_density_snapshot", published)
@@ -616,7 +616,7 @@ class TestPublishDeadLetteredGauge:
         monkeypatch.setattr(mp, "update_vector_sync_dead_lettered_documents", gauge)
         monkeypatch.setattr(mp, "count_dead_lettered", AsyncMock(return_value=7))
         monkeypatch.setattr(
-            mp, "get_qdrant_client", AsyncMock(return_value=AsyncMock())
+            mp, "get_vector_store", AsyncMock(return_value=AsyncMock())
         )
 
         await mp.publish_vector_sync_metrics(
@@ -636,7 +636,7 @@ class TestPublishDeadLetteredGauge:
             AsyncMock(side_effect=RuntimeError("qdrant down")),
         )
         monkeypatch.setattr(
-            mp, "get_qdrant_client", AsyncMock(return_value=AsyncMock())
+            mp, "get_vector_store", AsyncMock(return_value=AsyncMock())
         )
 
         await mp.publish_vector_sync_metrics(
@@ -667,7 +667,7 @@ class TestRecordStorageStock:
         )
         monkeypatch.setattr(mp, "get_settings", lambda: settings)
         monkeypatch.setattr(
-            mp, "get_qdrant_client", AsyncMock(return_value=AsyncMock())
+            mp, "get_vector_store", AsyncMock(return_value=AsyncMock())
         )
         monkeypatch.setattr(mp, "count_indexed", AsyncMock(return_value=(0, total)))
         monkeypatch.setattr(mp, "count_hybrid_chunks", AsyncMock(return_value=hybrid))

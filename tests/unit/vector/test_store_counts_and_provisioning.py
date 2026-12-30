@@ -222,11 +222,15 @@ async def test_storage_stock_never_negative(usage, override) -> None:
     ]
 
 
-async def test_storage_stock_failure_warns_and_returns(usage, override, caplog) -> None:
+async def test_storage_stock_failure_warns_and_returns(
+    usage, override, monkeypatch
+) -> None:
+    warnings = []
+    monkeypatch.setattr(mp.logger, "warning", lambda msg, *a: warnings.append(msg))
     override(_CountingStore(total=1, hybrid=1, error=RuntimeError("down")))
     await mp.record_storage_stock(on_date=READING_DATE)
     assert usage.events == []
-    assert "Failed to record storage-stock usage events" in caplog.text
+    assert warnings == ["Failed to record storage-stock usage events: %s"]
 
 
 # --- gauges -----------------------------------------------------------------
@@ -432,7 +436,7 @@ async def test_backfill_makes_one_batched_write_per_page() -> None:
 # --- image_vector_ready on Lance does not import the Qdrant store -----------
 
 
-def test_lance_image_vector_ready_imports_no_qdrant_store() -> None:
+def test_lance_image_vector_ready_imports_no_qdrant_store(tmp_path) -> None:
     script = (
         "import sys\n"
         "from nextcloud_mcp_server.vector.store import factory\n"
@@ -447,7 +451,7 @@ def test_lance_image_vector_ready_imports_no_qdrant_store() -> None:
         "'nextcloud_mcp_server.vector.store.qdrant')}\n"
         "print(first, second, sorted(after - before))\n"
     )
-    env = {**os.environ, "VECTOR_BACKEND": "lance"}
+    env = {**os.environ, "VECTOR_BACKEND": "lance", "LANCE_TABLE_URI": str(tmp_path)}
     out = subprocess.run(
         [sys.executable, "-c", script],
         env=env,
