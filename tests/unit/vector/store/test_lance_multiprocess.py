@@ -14,7 +14,9 @@ handles one request at a time; the tests check that it did.
 from __future__ import annotations
 
 import multiprocessing
+import sqlite3
 import threading
+import time
 import uuid
 from collections.abc import Iterator
 
@@ -22,9 +24,19 @@ import anyio
 import pytest
 
 from nextcloud_mcp_server.lance_settings import S3Settings, storage_options
-from nextcloud_mcp_server.vector.store import ChunkRecord, PayloadUpdate, SparseVector
+from nextcloud_mcp_server.migrations import upgrade_database
+from nextcloud_mcp_server.vector.store import (
+    ChunkRecord,
+    Eq,
+    PayloadUpdate,
+    SparseVector,
+)
+from nextcloud_mcp_server.vector.store.lance import commit_store as cs
 from nextcloud_mcp_server.vector.store.lance.keyword import Bm25Params
-from nextcloud_mcp_server.vector.store.lance.store import LanceVectorStore
+from nextcloud_mcp_server.vector.store.lance.store import (
+    LanceVectorStore,
+    table_location,
+)
 
 pytestmark = pytest.mark.timeout(170)
 
@@ -204,3 +216,141 @@ async def test_writers_inserting_the_same_ids_store_each_once(table):
     assert len(ids) == len(SHARED) + 3
     # A failed writer failed its own call: the ids are there all the same.
     assert errors.count(None) >= 1, errors
+
+
+# --- a slow commit store (Deck card #2822) ---------------------------------------
+
+SLOW = 0.02  # seconds added to every commit-store statement and storage call
+DOCS = 4
+PLACEHOLDER_GROUPS = 4
+
+
+class _SlowConn:
+    def __init__(self, inner) -> None:
+        self.inner = inner
+
+    def cursor(self):
+        cur = self.inner.cursor()
+
+        class C:
+            def execute(self, sql, params=()):
+                time.sleep(SLOW)
+                cur.execute(sql, params)
+                return self
+
+            def fetchone(self):
+                return cur.fetchone()
+
+            def fetchall(self):
+                return cur.fetchall()
+
+            @property
+            def rowcount(self):
+                return cur.rowcount
+
+        return C()
+
+    def commit(self):
+        self.inner.commit()
+
+    def rollback(self):
+        self.inner.rollback()
+
+    def close(self):
+        self.inner.close()
+
+
+class _SlowStorage(cs.LocalStorage):
+    def size(self, path):
+        time.sleep(SLOW)
+        return super().size(path)
+
+    def copy(self, src, dst):
+        time.sleep(SLOW)
+        super().copy(src, dst)
+
+    def any_under(self, prefix):
+        time.sleep(SLOW)
+        return super().any_under(prefix)
+
+
+def _slow_store(root: str, db_path: str) -> LanceVectorStore:
+    ns = cs.PostgresNamespace(
+        lambda: _SlowConn(
+            sqlite3.connect(db_path, check_same_thread=False, timeout=30)
+        ),
+        table_location(root, "chunks"),
+        paramstyle="?",
+        storage=_SlowStorage(),
+    )
+    return LanceVectorStore(
+        root,
+        "chunks",
+        bm25_params=Bm25Params(k=1.2, b=0.75, avg_len=256.0),
+        dense_dimension=4,
+        commit_mode="postgres",
+        commit_store=ns,
+        write_retry_timeout_seconds=50,
+    )
+
+
+def _slow_writer(root: str, db_path: str, role: str, barrier, out) -> None:
+    async def run() -> None:
+        store = _slow_store(root, db_path)
+        await store.ensure_ready()
+        barrier.wait(BARRIER_TIMEOUT)
+        if role == "placeholders":
+            for g in range(PLACEHOLDER_GROUPS):
+                await store.upsert_chunks(
+                    [_chunk(1000 + 10 * g + i, f"pending-{g}-{i}") for i in range(3)]
+                )
+        else:
+            for d in range(DOCS):
+                doc = f"doc-{d}"
+                await store.upsert_chunks(
+                    [_chunk(2000 + 10 * d + i, doc) for i in (0, 1)]
+                )
+                await store.delete_where(Eq("doc_id", f"stub-{d}"))
+
+    try:
+        anyio.run(run)
+    except Exception as exc:  # reported to the test, which judges it
+        barrier.abort()
+        out.put((role, f"{type(exc).__name__}: {exc}"))
+        return
+    out.put((role, None))
+
+
+def _run_slow_writers(root: str, db_path: str) -> dict[str, str | None]:
+    ctx = multiprocessing.get_context("spawn")
+    roles = ("placeholders", "documents")
+    barrier, out = ctx.Barrier(len(roles)), ctx.Queue()
+    procs = [
+        ctx.Process(target=_slow_writer, args=(root, db_path, role, barrier, out))
+        for role in roles
+    ]
+    for proc in procs:
+        proc.start()
+    results = dict(out.get(timeout=150) for _ in procs)
+    for proc in procs:
+        proc.join(30)
+    return results
+
+
+@pytest.mark.unit
+async def test_placeholders_and_documents_on_a_slow_commit_store_all_land(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("LANCE_WRITE_RETRY_TIMEOUT_SECONDS", "50")
+    db_path = tmp_path / "versions.db"
+    upgrade_database(f"sqlite+aiosqlite:///{db_path}", "head")
+    root = str(tmp_path / "table")
+    store = _slow_store(root, str(db_path))
+    await store.ensure_ready()
+    started = time.monotonic()
+    errors = await anyio.to_thread.run_sync(_run_slow_writers, root, str(db_path))
+    assert errors == {"placeholders": None, "documents": None}
+    assert time.monotonic() - started < 60
+    ids = [1000 + 10 * g + i for g in range(PLACEHOLDER_GROUPS) for i in range(3)]
+    ids += [2000 + 10 * d + i for d in range(DOCS) for i in (0, 1)]
+    assert len(await store.get_chunks(ids)) == len(ids)

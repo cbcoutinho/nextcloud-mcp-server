@@ -289,6 +289,7 @@ _DEFAULTS: dict[str, Any] = {
     "lance_search_candidates": 40,
     "lance_write_batch_max_rows": 1000,
     "lance_write_conflict_rounds": 5,
+    "lance_write_retry_timeout_seconds": 120,
     "lance_version_retention": "1d",
     "lance_maintenance_interval": "1d",
     "lance_index_build_max_rows": 1_000_000,
@@ -1593,6 +1594,9 @@ class Settings:
             ("LANCE_PRELOAD_TIMEOUT_SECONDS", self.lance_preload_timeout_seconds),
         ):
             lance_options.check_positive(name, value)
+        self.lance_write_retry_timeout_seconds = _positive_number(
+            "LANCE_WRITE_RETRY_TIMEOUT_SECONDS", self.lance_write_retry_timeout_seconds
+        )
         candidates = self.lance_search_candidates
         if (
             isinstance(candidates, bool)
@@ -1727,6 +1731,8 @@ class Settings:
     lance_write_batch_max_rows: int = 1000
     # Commits one read-derived payload update may make after conflicts.
     lance_write_conflict_rounds: int = 5
+    # Seconds Lance's own conflict retries of a write may take (ADR-047 §8).
+    lance_write_retry_timeout_seconds: float | int | str = 120
     # Maintenance (ADR-047 §10): versions older than the retention are
     # removed; the in-process schedule runs once per interval (0 = off).
     lance_version_retention: str | int = "1d"

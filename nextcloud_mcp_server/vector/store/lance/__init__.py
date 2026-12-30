@@ -137,6 +137,7 @@ async def _create_store(*, preload: bool = True) -> LanceVectorStore:
         write_batch_max_rows=settings.lance_write_batch_max_rows,
         write_conflict_rounds=settings.lance_write_conflict_rounds,
         commit_store=commit_store,
+        write_retry_timeout_seconds=float(settings.lance_write_retry_timeout_seconds),
     )
     await store.ensure_ready()
     # In the background: the server answers while the indexes load, and

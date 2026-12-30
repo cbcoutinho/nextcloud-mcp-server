@@ -394,7 +394,14 @@ raised to the step's callers as a failed commit (the acknowledgement rule
 above), and no later commit applies it. Calls that write no read-derived
 values keep Lance's own retries: upserts on the primary key, deletes, an
 id-selected update of typed columns only, and a filter-selected update of
-typed columns only, which stays one `update(where=...)`.
+typed columns only, which stays one `update(where=...)`. Each of these calls
+passes `retry_timeout` = `LANCE_WRITE_RETRY_TIMEOUT_SECONDS` (default 120 s;
+Lance's own default is 30 s) and keeps Lance's default `conflict_retries`
+(10). Lance makes at least one attempt and starts no new one once that time
+is spent: with commits of about 5 s on a slow commit store, 30 s allowed
+only about three attempts against a busy writer and failed with "Too many
+concurrent writers"; 120 s allows the full ten. The `conflict_retries(0)`
+calls above do not take it.
 
 **Latency bound.** With the defaults, an operation waits at most for the
 commit in flight plus its own batch's commits. A document of N chunks needs
@@ -402,7 +409,10 @@ ceil(N / 1000) upsert commits plus its placeholder delete; at 3 s per commit
 on object storage, a document of up to 10,000 chunks needs about 36 s of store
 writes (11 commits plus the one in flight), which leaves the rest of a minute
 for embedding. A larger document, or a store busy with other documents'
-batches, can exceed it. Embedding time is not part of the bound.
+batches, can exceed it. Embedding time is not part of the bound. Under
+contention from other processes, one write call that keeps Lance's own
+retries gives up after `LANCE_WRITE_RETRY_TIMEOUT_SECONDS` (default 120 s),
+the attempt in flight then finishing first.
 
 **Commits per group.** `upsert_chunks` is one `merge_insert` on `id` (one
 version), each delete one `delete(predicate)` (idempotent; it writes a deletion vector, which
@@ -584,9 +594,24 @@ goes through it, with no change to the writer.
   incarnation owns a prefix). A mismatch between schema and registry stops
   startup. A registered location with no manifest object left is retired
   (rows kept) and gets a new id; one with any manifest is never retired.
-- *PgBouncer.* psycopg, a small pool, every statement in a short
-  transaction, `prepare_threshold=None`, no advisory lock, `LISTEN` or `SET`:
-  it works through PgBouncer in transaction mode.
+- *PgBouncer.* psycopg, a small pool, connections in autocommit,
+  `prepare_threshold=None`, no advisory lock, `LISTEN` or `SET`: it works
+  through PgBouncer in transaction mode. A single-statement read
+  (`live_table_id`, `has_versions`, a row, the version list,
+  `describe_table_version`) is one round trip, with no `BEGIN` or `COMMIT`.
+  A single-statement write (the claim's `INSERT`, the repoint's `UPDATE`,
+  `register`, `retire`) is atomic on its own and is one round trip too; work
+  of several statements (`batch_delete_table_versions`, `check_tables`) runs
+  in an explicit `BEGIN` ... `COMMIT`.
+- *Round trips of one commit.* `create_table_version` makes one database
+  round trip for the claim, one storage copy of the staging manifest, and
+  one conditional `UPDATE ... WHERE table_id = ? AND version = ? AND
+  manifest_path = <staging>`: `complete()` made the copy itself, so it
+  neither reads the row again nor checks the final manifest's size. An
+  `UPDATE` that matches no row means a reader completed the commit first
+  (reader repair below) and is a success. `repair_latest` and the read-side
+  completion keep their checks (row read, size check, a copy only when the
+  final manifest is missing or of another size).
 - *Evidence.* The gate spike ran this design on pylance 15.0.0 and
   PostgreSQL 18.7, on a local folder and on S3-compatible storage without
   conditional writes through PgBouncer in transaction mode: competing
