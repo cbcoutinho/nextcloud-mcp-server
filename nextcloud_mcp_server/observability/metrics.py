@@ -392,6 +392,14 @@ vector_store_commit_operations = Histogram(
     ["store"],
     buckets=(1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000),
 )
+# Finish time of the last Lance maintenance run that finished every step
+# (ADR-047 §10), read from the server's database so that a run of
+# ``vector-store maintain`` shows up in every process. Unset until known.
+vector_store_maintenance_last_success = Gauge(
+    "mcp_vector_store_maintenance_last_success_timestamp_seconds",
+    "Unix time of the last successful Lance maintenance run of the vector store",
+    ["store"],
+)
 vector_store_search_duration_seconds = Histogram(
     "mcp_vector_store_search_duration_seconds",
     "Duration of one vector store search",
