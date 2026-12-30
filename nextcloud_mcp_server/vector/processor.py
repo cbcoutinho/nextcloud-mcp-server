@@ -1596,13 +1596,14 @@ async def _index_document(
     ``document_source.spool_target``).
     """
     settings = get_settings()
-    slots = settings.ingest_prepare_slots
+    # getattr: callers may pass a partial settings object (test doubles).
+    slots = getattr(settings, "ingest_prepare_slots", None)
     # The prepare slot (INGEST_PREPARE_SLOTS) is taken before the first fetch
     # and store write, and released before the document's store writes.
     async with (
         write_pacing.prepare_slot(
             None if slots is None else int(slots),
-            float(settings.ingest_prepare_wait_seconds),
+            float(getattr(settings, "ingest_prepare_wait_seconds", 600)),
         ),
         AsyncExitStack() as stack,
     ):
