@@ -1239,3 +1239,33 @@ def test_upkeep_without_hold_makes_three_unheld_attempts(tmp_path, db, monkeypat
     held = _each_compaction(monkeypatch, write)
     assert m.upkeep(store, db, KEY, sleep=_no_sleep) is m.UpkeepResult.CONFLICT
     assert held == [False, False, False]
+
+
+def test_a_hold_that_never_ran_records_no_hold(tmp_path, monkeypatch, caplog):
+    from nextcloud_mcp_server.observability.metrics import (
+        vector_store_upkeep_write_hold_seconds,
+    )
+
+    store = _indexed_table(tmp_path / "t", [3] * 6)
+
+    def write(_n: int, _held: bool) -> None:
+        raise CommitConflictError("conflict")
+
+    _each_compaction(monkeypatch, write)
+
+    def hold(_fn: Any) -> Any:
+        raise RuntimeError("the Lance writer is driven by another event loop")
+
+    hist = vector_store_upkeep_write_hold_seconds.labels(store=m.STORE_LABEL)
+    count_before = sum(s.value for s in hist._samples() if s.name == "_count")
+    stats = m.HoldStats()
+    caplog.set_level("INFO")
+    with pytest.raises(RuntimeError):
+        m.upkeep_steps(store, sleep=_no_sleep, hold=hold, stats=stats)
+    assert stats.seconds is None
+    assert not any("held writes" in r.getMessage() for r in caplog.records)
+    count_after = sum(s.value for s in hist._samples() if s.name == "_count")
+    assert count_after == count_before
+    repeats = [r.getMessage() for r in caplog.records if "repeating" in r.getMessage()]
+    assert len(repeats) == m.STEP_ATTEMPTS - 1
+    assert "held" not in repeats[0] and repeats[-1].endswith("writes held")

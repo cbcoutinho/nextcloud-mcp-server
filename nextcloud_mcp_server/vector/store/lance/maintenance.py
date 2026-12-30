@@ -725,13 +725,15 @@ def _compaction_step(
                 raise
             logger.warning(
                 "Lance maintenance: %s conflicted with a concurrent change "
-                "(attempt %d of %d); repeating with this process's writes held",
+                "(attempt %d of %d); repeating%s",
                 name,
                 attempt,
                 STEP_ATTEMPTS,
+                " with this process's writes held"
+                if attempt == STEP_ATTEMPTS - 1
+                else "",
             )
             sleep(BACKOFF_SECONDS * attempt)
-    stats.seconds = 0.0
     waited: list[int] = []
 
     def held() -> Any:
@@ -742,7 +744,10 @@ def _compaction_step(
         waited.append(count)
     finally:
         stats.waited = waited[0] if waited else 0
-        observe_hold(stats)
+        # Only a hold whose compaction started is measured: ``hold`` can
+        # raise before it runs ``held`` (another loop drives the writer).
+        if stats.seconds is not None:
+            observe_hold(stats)
 
 
 def upkeep_steps(
