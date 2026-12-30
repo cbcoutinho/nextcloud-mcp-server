@@ -1269,3 +1269,67 @@ def test_a_hold_that_never_ran_records_no_hold(tmp_path, monkeypatch, caplog):
     repeats = [r.getMessage() for r in caplog.records if "repeating" in r.getMessage()]
     assert len(repeats) == m.STEP_ATTEMPTS - 1
     assert "held" not in repeats[0] and repeats[-1].endswith("writes held")
+
+
+# --- Lance's spent conflict retries count as a conflict ------------------------
+
+TOO_MANY_WRITERS = (
+    "Too many concurrent writers. Attempted 5 times, but failed on "
+    "retry_timeout of 30.000 seconds."
+)
+
+
+def test_too_many_writers_in_an_unheld_attempt_reaches_the_held_one(
+    tmp_path, db, monkeypatch
+):
+    store = _indexed_table(tmp_path / "t", [3] * 6)
+
+    def write(_n: int, held: bool) -> None:
+        if not held:
+            raise OSError(TOO_MANY_WRITERS)
+
+    held = _each_compaction(monkeypatch, write)
+    result, errors = _held_upkeep(store, db, [])
+    assert result is m.UpkeepResult.DONE
+    assert held == [False, False, True]
+    assert errors == []
+    state = m.table_state(store._ds())
+    assert len(store._ds().get_fragments()) < 6  # the held attempt merged them
+    assert state.unindexed_rows == 0  # and the index update ran
+
+
+def test_too_many_writers_in_the_index_update_is_repeated(tmp_path, db, monkeypatch):
+    import sys
+
+    optimizer = sys.modules["lance.dataset"].DatasetOptimizer
+    real = optimizer.optimize_indices
+    calls: list[int] = []
+
+    def flaky(self: Any, **kwargs: Any) -> Any:
+        calls.append(1)
+        if len(calls) < m.STEP_ATTEMPTS:
+            raise OSError(TOO_MANY_WRITERS)
+        return real(self, **kwargs)
+
+    store = _indexed_table(tmp_path / "t", [3] * 6)
+    monkeypatch.setattr(optimizer, "optimize_indices", flaky)
+    assert m.upkeep(store, db, KEY, sleep=_no_sleep) is m.UpkeepResult.DONE
+    assert len(calls) == m.STEP_ATTEMPTS
+    assert m.table_state(store._ds()).unindexed_rows == 0
+
+
+def test_too_many_writers_on_every_index_update_counts_conflict(
+    tmp_path, db, monkeypatch
+):
+    import sys
+
+    optimizer = sys.modules["lance.dataset"].DatasetOptimizer
+
+    def busy(self: Any, **kwargs: Any) -> Any:
+        raise OSError(TOO_MANY_WRITERS)
+
+    store = _indexed_table(tmp_path / "t", [3] * 6)
+    monkeypatch.setattr(optimizer, "optimize_indices", busy)
+    before = _counter("conflict")
+    assert m.upkeep(store, db, KEY, sleep=_no_sleep) is m.UpkeepResult.CONFLICT
+    assert _counter("conflict") == before + 1

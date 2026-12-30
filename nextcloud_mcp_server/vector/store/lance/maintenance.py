@@ -188,7 +188,8 @@ class MaintenanceDB:
 
 
 def is_commit_conflict(exc: BaseException) -> bool:
-    from nextcloud_mcp_server.vector.store.lance.build import (  # noqa: PLC0415
+    """The store's check (``store.is_commit_conflict``), imported lazily."""
+    from nextcloud_mcp_server.vector.store.lance.store import (  # noqa: PLC0415
         is_commit_conflict as conflict,
     )
 

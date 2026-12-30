@@ -194,6 +194,23 @@ def test_conflict_errors_are_told_apart():
     assert not is_commit_conflict(CommitConflictError("no", retryable=False))
     assert not is_commit_conflict(OSError("disk full"))
     assert not is_commit_conflict(ValueError("Too many concurrent writers"))
+    # Lance's commit conflict texts, retryable and incompatible.
+    assert is_commit_conflict(
+        OSError("Retryable commit conflict for version 5: preempted by Delete")
+    )
+    assert is_commit_conflict(OSError("Commit conflict for version 5: Rewrite"))
+
+
+def test_one_conflict_check_for_store_maintenance_and_build():
+    from nextcloud_mcp_server.vector.store.lance import build, maintenance
+
+    assert build.is_commit_conflict is is_commit_conflict
+    spent = OSError("Too many concurrent writers. Attempted 5 times.")
+    for check in (build.is_commit_conflict, maintenance.is_commit_conflict):
+        assert check(spent)
+        assert check(CommitConflictError("preempted"))
+        assert not check(CommitConflictError("no", retryable=False))
+        assert not check(OSError("disk full"))
 
 
 # --- filter-selected updates in groups -------------------------------------

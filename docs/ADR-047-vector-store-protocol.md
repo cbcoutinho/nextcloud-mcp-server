@@ -1070,7 +1070,13 @@ answers from the target.
     so the index update is never held, keeps its own 3 attempts, and runs
     also after a lost compaction (the result stays `conflict`). Object storage
     and the `postgres` commit store use the same conflict resolver; they were
-    not tried.
+    not tried. A conflict is what the store's one check
+    (`store.is_commit_conflict`, also used by `maintenance` and `build`)
+    recognises: a retryable `CommitConflictError`, Lance's commit conflict
+    texts, and the `OSError` "Too many concurrent writers" that pylance raises
+    once a call's own conflict retries are spent. On dev, `compact_files` and
+    `optimize_indices` both raised the last during imports; it is repeated as
+    a conflict, never counted `failed`.
   - *Hold length.* The held attempt alone at its 200,000-row bound took
     about 7 s (6.8 s) on a local disk with pylance 15.0.0
     (`scripts/measure_upkeep_memory.py`, `held_seconds`); an unheld attempt
