@@ -491,8 +491,10 @@ class TestPublishChunkDensitySnapshot:
             ),
         )
         qc = AsyncMock()
-        qc.scroll = _scroll_returning(
-            [_point(doc_type="note", total_chunks=3, source_bytes=1_000_000)],
+        # next_cursor must be None: an AsyncMock's default never ends the paging loop.
+        qc.list_chunks.return_value = SimpleNamespace(
+            chunks=[_point(doc_type="note", total_chunks=3, source_bytes=1_000_000)],
+            next_cursor=None,
         )
         monkeypatch.setattr(mp, "get_vector_store", AsyncMock(return_value=qc))
         published = MagicMock()
@@ -615,9 +617,7 @@ class TestPublishDeadLetteredGauge:
         gauge = MagicMock()
         monkeypatch.setattr(mp, "update_vector_sync_dead_lettered_documents", gauge)
         monkeypatch.setattr(mp, "count_dead_lettered", AsyncMock(return_value=7))
-        monkeypatch.setattr(
-            mp, "get_vector_store", AsyncMock(return_value=AsyncMock())
-        )
+        monkeypatch.setattr(mp, "get_vector_store", AsyncMock(return_value=AsyncMock()))
 
         await mp.publish_vector_sync_metrics(
             task_producer=None, document_receive_stream=object()
@@ -635,9 +635,7 @@ class TestPublishDeadLetteredGauge:
             "count_dead_lettered",
             AsyncMock(side_effect=RuntimeError("qdrant down")),
         )
-        monkeypatch.setattr(
-            mp, "get_vector_store", AsyncMock(return_value=AsyncMock())
-        )
+        monkeypatch.setattr(mp, "get_vector_store", AsyncMock(return_value=AsyncMock()))
 
         await mp.publish_vector_sync_metrics(
             task_producer=None, document_receive_stream=object()
@@ -666,9 +664,7 @@ class TestRecordStorageStock:
             get_collection_name=lambda: _COLLECTION,
         )
         monkeypatch.setattr(mp, "get_settings", lambda: settings)
-        monkeypatch.setattr(
-            mp, "get_vector_store", AsyncMock(return_value=AsyncMock())
-        )
+        monkeypatch.setattr(mp, "get_vector_store", AsyncMock(return_value=AsyncMock()))
         monkeypatch.setattr(mp, "count_indexed", AsyncMock(return_value=(0, total)))
         monkeypatch.setattr(mp, "count_hybrid_chunks", AsyncMock(return_value=hybrid))
 
