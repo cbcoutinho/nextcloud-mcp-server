@@ -870,7 +870,54 @@ answers from the target.
   its 2 GiB default is what scans and compaction use. With the 2 GiB default
   a vector build at 300,000 rows was killed at a 1536Mi limit; with 256 MiB a
   build at one million rows (a vector-only table) peaked at about 0.9 GB.
-  The server and the worker keep Lance's default.
+  The one process that runs the in-process schedule and the upkeep (the
+  worker with `INGEST_QUEUE=postgres`, otherwise the API server) sets the
+  same default at its start, before it opens a Lance table, and logs the
+  value in effect. The variable is process-wide, so that process's searches
+  and its in-process daily run use the smaller buffer too. Other processes
+  keep Lance's default.
+- **Upkeep during imports.** A large first import commits many small
+  batches, and until the daily run every new row stays out of the scalar and
+  full-text indexes, so each commit and search reads more fragments. The
+  upkeep (`maintenance.upkeep`) keeps this bounded:
+  - *Trigger.* After a batch commits, the writer only sets a flag. A runner
+    task, started by `maintenance.in_background` in the process that runs the
+    schedule (never in the `vector-store` commands, never with Qdrant), reads
+    the table state at most once a minute: the number of fragments with fewer
+    than 50,000 live rows, and the unindexed rows (live rows minus the lowest
+    `num_rows_indexed` over the scalar and full-text indexes). This is one
+    manifest read (fragment metadata and `describe_indices()`), with no data or
+    index file read. An upkeep starts when either value reaches its threshold
+    (`LANCE_UPKEEP_SMALL_FRAGMENTS`, `LANCE_UPKEEP_UNINDEXED_ROWS`) and none
+    started in this process within `LANCE_UPKEEP_MIN_INTERVAL` (`0` turns the
+    upkeep off). The upkeep's own commits do not go through the writer, so
+    they never trigger it. Requests while an upkeep runs are dropped.
+  - *Bounds.* A compaction of the small fragments only (larger ones are
+    excluded), reading at most 200,000 source rows under a hard budget with
+    Lance's default deletion threshold. The target fragment size is the same
+    bound, because with a hard budget Lance drops a whole task whose rows
+    exceed it. Then `optimize_indices()` without retraining, with
+    `max_rows_per_task` bounded. The upkeep never removes a version or a
+    version row, never builds an index and records no maintenance success;
+    the next daily run removes the versions it committed and materialises
+    the deletions.
+  - *Claim.* The upkeep takes the table's maintenance claim with an owner
+    starting `upkeep:`. A held claim skips it (`skipped`), and the next
+    request after the minimum interval tries again. `maintain()` (the command
+    and the schedule) waits for an upkeep's claim, polling every 5 seconds for
+    up to one claim length, instead of skipping. It still skips at once on
+    another `maintain()` run's claim.
+  - *Conflicts.* The steps run in a worker thread, never under the writer's
+    lock, so writes never wait for them. A step that loses a commit conflict
+    to a write is repeated up to 3 times; when it still conflicts, the upkeep
+    ends with a WARNING (`conflict`) and nothing is half-applied. Writes keep
+    their own conflict handling, so a write that races the upkeep succeeds.
+  - *Metrics.* `mcp_vector_store_fragments` and
+    `mcp_vector_store_unindexed_rows` (set at each check and after the daily
+    run), and `mcp_vector_store_upkeep_runs_total{result}` with `done`,
+    `skipped`, `busy`, `conflict` or `failed`. Each upkeep logs one INFO line
+    with the fragments, rows compacted and unindexed rows before and after,
+    and its duration.
 
 ### 12. Lance's own log lines
 

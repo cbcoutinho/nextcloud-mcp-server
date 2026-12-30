@@ -757,6 +757,9 @@ runs these steps, in this order:
 | --- | --- | --- |
 | `LANCE_VERSION_RETENTION` | `1d` | Versions older than this are removed; the latest never is. |
 | `LANCE_MAINTENANCE_INTERVAL` | `1d` | How often the in-process schedule runs; `0` turns it off. |
+| `LANCE_UPKEEP_SMALL_FRAGMENTS` | `32` | Small fragments (under 50,000 live rows) that start an upkeep during imports; `0` turns this trigger off. See *Upkeep during imports* below. |
+| `LANCE_UPKEEP_UNINDEXED_ROWS` | `10000` | Rows not yet in the scalar and full-text indexes that start an upkeep; `0` turns this trigger off. |
+| `LANCE_UPKEEP_MIN_INTERVAL` | `10m` | The shortest time between two upkeeps of one process, in the duration format below; `0` turns the upkeep off. |
 | `LANCE_INDEX_BUILD_MAX_ROWS` | `1000000` | The largest table `vector-store maintain` builds indexes on; `0` turns its builds off. See *Index builds of the command* below. |
 
 The two durations take a number of seconds or a number with `s`, `m`, `h` or `d`
@@ -850,7 +853,21 @@ own process when it is unset, instead of Lance's default of 2 GiB that its
 scans and compaction use. Lance reads the variable once per process, at its
 first read, so the commands set it before they open the table. Set
 `LANCE_DEFAULT_IO_BUFFER_SIZE` in the job's environment to use another value;
-it is kept as given. The API server and the worker never set it.
+it is kept as given. The process that runs the in-process schedule and the
+upkeep (the worker with `INGEST_QUEUE=postgres`, otherwise the API server)
+sets the same default at its start and logs the value in effect; it then
+applies to that process's searches too. Other processes never set it.
+
+*Upkeep during imports.* While documents are imported, the process that runs
+the schedule checks the table at most once a minute after its writes. When it
+has `LANCE_UPKEEP_SMALL_FRAGMENTS` small fragments or
+`LANCE_UPKEEP_UNINDEXED_ROWS` unindexed rows, and no upkeep ran within
+`LANCE_UPKEEP_MIN_INTERVAL`, it compacts up to 200,000 rows of small
+fragments and brings the indexes up to date, without blocking writes. It
+removes no version and does not replace the daily run. It shares the daily
+run's claim: the daily run waits for a running upkeep. The gauges
+`mcp_vector_store_fragments` and `mcp_vector_store_unindexed_rows` and the
+counter `mcp_vector_store_upkeep_runs_total{result}` show how it keeps up.
 
 The gauge `mcp_vector_store_maintenance_last_success_timestamp_seconds`
 (label `store`) exports the last success recorded in the database, from
