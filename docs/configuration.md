@@ -769,6 +769,7 @@ runs these steps, in this order:
 | `LANCE_UPKEEP_SMALL_FRAGMENTS` | `32` | Small fragments (under 50,000 live rows) that start an upkeep during imports; `0` turns this trigger off. See *Upkeep during imports* below. |
 | `LANCE_UPKEEP_UNINDEXED_ROWS` | `10000` | Rows not yet in the scalar and full-text indexes that start an upkeep; `0` turns this trigger off. |
 | `LANCE_UPKEEP_MIN_INTERVAL` | `10m` | The shortest time between two upkeeps of one process, in the duration format below; `0` turns the upkeep off. |
+| `LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS` | `200000` | The largest table the upkeep builds a missing vector index on; `0` turns the upkeep's build off. Lower it (for example to `50000`) where the API server runs the upkeep at 1Gi. See *Upkeep during imports* below. |
 | `LANCE_INDEX_BUILD_MAX_ROWS` | `1000000` | The largest table `vector-store maintain` builds indexes on; `0` turns its builds off. See *Index builds of the command* below. |
 
 The two durations take a number of seconds or a number with `s`, `m`, `h` or `d`
@@ -808,8 +809,10 @@ recorded but an index build failed (the message says so and names
 settings, for example a store other than Lance or an invalid
 `LANCE_VERSION_RETENTION` or `LANCE_INDEX_BUILD_MAX_ROWS`.
 
-*Index builds of the command.* Only `vector-store maintain` builds indexes;
-the in-process schedule of the API server and the worker never does. After
+*Index builds of the command.* The in-process schedule never builds
+indexes; besides `vector-store maintain`, only the upkeep builds, and only a
+missing vector index up to `LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS` (see *Upkeep
+during imports*). After
 steps 1–4 and the recorded success, still under the claim, the command:
 
 1. leaves a table of at most `LANCE_EXACT_SCAN_MAX_ROWS` rows without a
@@ -839,9 +842,10 @@ atomically, so the previous index stays, and files of a build that never
 committed go by the 7-day rule of the cleanup.
 
 Each build logs one line: `Lance index build done: kind=vector reason=missing
-rows=… partitions=… seconds=…` (or `kind=text` with the columns, or
-`reason=growth`) on success, and `Lance index build failed: kind=…
-reason=… <error type>: <first line> seconds=…` at ERROR on a failure.
+source=command rows=… partitions=… seconds=…` (or `kind=text` with the
+columns, or `reason=growth`) on success, and `Lance index build failed:
+kind=… reason=… source=command <error type>: <first line> seconds=…` at
+ERROR on a failure. The upkeep's builds say `source=upkeep`.
 Skips above the limit start with `Lance index build skipped`. The job
 exposes no metrics endpoint, so count these lines in your log store, for
 example with Loki, selecting the job's pods by their labels (Kubernetes sets
@@ -877,6 +881,31 @@ removes no version and does not replace the daily run. It shares the daily
 run's claim: the daily run waits for a running upkeep. The gauges
 `mcp_vector_store_fragments` and `mcp_vector_store_unindexed_rows` and the
 counter `mcp_vector_store_upkeep_runs_total{result}` show how it keeps up.
+
+The upkeep also builds a **missing vector index**. The build belongs to the
+process that runs the upkeep and does not depend on ingest jobs: when a check
+finds more than `LANCE_EXACT_SCAN_MAX_ROWS` rows and no vector index, it
+builds the index at once (no minimum interval), under the upkeep's claim,
+after the compaction and index update when those are due. Writes keep
+committing during the build. Where that process parses PDFs, the build runs
+under the parse gate like the rest of the upkeep, and a `busy` result is
+tried again at the next check. It never rebuilds an existing index (growth is
+left to the daily run). Above `LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS` it logs one
+WARNING and leaves the build to the daily `vector-store maintain` (up to
+`LANCE_INDEX_BUILD_MAX_ROWS`) or `vector-store build-index`. A build start
+with no recorded end less than an hour old (a process killed during a build)
+stops another upkeep build. **The index should exist within 10 minutes** of
+the table passing the threshold, once that process is up; `busy` results
+while PDFs are parsed, that back-off, and a process that stops first do not
+count (a stopped process repeats the build at its next start, and the daily
+run is the backstop). The gauge `mcp_vector_store_vector_index_missing` is 1
+while the index is missing above the threshold, and
+`mcp_vector_store_vector_builds_total{result}` counts `done`, `conflict`,
+`failed`, `too_large`, `shortfall` and `backoff`. An index built this early
+is trained on few rows and costs about 3 points of Recall@20 until the daily
+run retrains it at the next growth step. **An API server that runs the upkeep
+at a 1Gi memory limit** should lower `LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS`
+(for example to `50000`).
 
 The gauge `mcp_vector_store_maintenance_last_success_timestamp_seconds`
 (label `store`) exports the last success recorded in the database, from
@@ -944,8 +973,9 @@ indexes only on a table that holds no rows (a new table, or one left empty by
 a server that stopped before indexing it). On a table that holds rows and
 lacks any of them, the server builds nothing, logs one warning naming
 `vector-store build-index` and the missing index columns, and serves without
-them (searches scan). The server never builds the vector index; the daily
-`vector-store maintain` job builds missing indexes up to
+them (searches scan). The upkeep of the process that runs it builds a
+missing vector index up to `LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS` rows, and the
+daily `vector-store maintain` job builds missing indexes up to
 `LANCE_INDEX_BUILD_MAX_ROWS` rows (see above). For a larger table, run the
 command after the first bulk load, and again after many writes: rows written
 after a build are still found, by a scan beside the index, which gets slower

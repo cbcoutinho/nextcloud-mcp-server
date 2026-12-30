@@ -613,7 +613,8 @@ or settings.
   only on a table with no rows (a new table, one another server created
   first, or an existing empty one). On a table with rows that lacks any, it
   builds none and logs one warning naming the command and the missing
-  columns; searches scan meanwhile. The server never builds the vector index.
+  columns; searches scan meanwhile. The server builds the vector index only
+  in the upkeep, when it is missing on a bounded table (§11).
 - *Small tables.* Before the vector build the command counts the rows with a
   dense vector; it needs the larger of the partition count the build uses
   and, for a `PQ` type, `2 ** num_bits`. Below that the vector index is
@@ -978,9 +979,11 @@ answers from the target.
   the process it runs in (the worker, or the API server). To move it to a
   separate job with its own memory limit, set `LANCE_MAINTENANCE_INTERVAL=0`
   and run `vector-store maintain` from an external scheduler.
-- **Build phase (command only).** `vector-store maintain` calls
-  `maintain(..., build_indexes=True)`; the in-process schedule never does, so
-  the API server and the worker never build an index. The phase runs after
+- **Build phase of the command.** `vector-store maintain` calls
+  `maintain(..., build_indexes=True)`; the in-process schedule never does.
+  Outside the command, only the upkeep builds, and only a missing vector
+  index up to its own cap (see *Vector index build* under the upkeep). The
+  phase runs after
   the four steps and the recorded success, still under the claim, so a build
   that fails or is killed (memory, the job's deadline) leaves the maintenance
   done; an index commits atomically (`replace=True`), so the previous index
@@ -1121,6 +1124,81 @@ answers from the target.
     about 0.36 GB, below the 1 GB the bound allows, and the bound stays at
     200,000. On object storage the run takes longer, and it adds the same
     memory.
+  - *Vector index build.* The upkeep also builds a missing vector index. It
+    is a step of the upkeep in the process that runs the upkeep (today the
+    worker with `INGEST_QUEUE=postgres`, otherwise the API server; later any
+    process that takes over the upkeep), with no dependency on ingest jobs,
+    the ingest queue or `INGEST_QUEUE`: the commit hook and the process start
+    trigger the runner's check, and only the check decides.
+    - *Trigger.* At each check the runner reads, from the same manifest, the
+      live row count and whether an IVF index on `dense` exists. A build is
+      wanted when the table has more than `LANCE_EXACT_SCAN_MAX_ROWS` live
+      rows and no vector index (`missing`). It starts at that check, without
+      `LANCE_UPKEEP_MIN_INTERVAL` or the fragment and unindexed-row
+      thresholds. The upkeep never builds for `growth`: an existing index is
+      left to the daily job. The runner asks for one check when it starts,
+      so a restarted process repeats a build that was cut off.
+    - *Order and claim.* When an upkeep is due as well, the order is
+      compaction, index update, then the build, all under one `upkeep:`
+      claim. The build goes through `build_vector` with the store's
+      settings (3 attempts on a commit conflict), so `auto` partitions and
+      the sample rate match the command.
+    - *Parse gate.* The gate applies only where the process parses PDFs.
+      `UpkeepRunner(parse_gate=...)` says so; with it on (today wherever the
+      runner runs, since the worker and the API server with the in-memory
+      queue parse PDFs) the runner holds the gate around the whole upkeep,
+      build included, and `busy` means no build until the next check. With
+      it off the runner never touches the gate and never gives `busy`. The
+      build step itself does not use the gate.
+    - *No write hold.* The build never runs inside the writer's hold. A
+      vector index commits on top of a concurrent delete, append or update;
+      only a compaction can make it lose. A build that loses all 3 attempts
+      ends the upkeep as `conflict`; any other error as `failed`, with one
+      ERROR line.
+    - *Cap.* `LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS` (default 200,000; `0` = the
+      upkeep never builds) caps the table the upkeep builds on. Above it one
+      WARNING per process names the daily `vector-store maintain` (up to
+      `LANCE_INDEX_BUILD_MAX_ROWS`) and `vector-store build-index` beyond
+      that. A table too small to train logs one INFO line per process and is
+      checked again later.
+    - *Back-off.* Before a build the upkeep records its start in
+      `lance_vector_builds` (server database); every end (done, conflict,
+      failed, or a cancellation at shutdown, recorded in a shielded step) is
+      recorded too. A start with no end that is less than an hour old
+      (`VECTOR_BUILD_RETRY_SECONDS`) stops another upkeep build, so a process
+      killed during a build (for example for memory) does not loop. A build
+      cancelled at scale to zero has an end and is repeated at the next start
+      or check; the daily job is the backstop.
+    - *Metrics and logs.* `mcp_vector_store_vector_index_missing{store}` is 1
+      above the threshold with no vector index (set at each check and after
+      the daily run), and `mcp_vector_store_vector_builds_total{store,result}`
+      counts `done`, `conflict`, `failed`, `too_large`, `shortfall` and
+      `backoff`. The first check that finds the index missing logs one INFO
+      line. Build lines carry `source=upkeep` (the command's `source=command`):
+      `Lance index build done: kind=vector reason=missing source=upkeep
+      rows=… partitions=… seconds=…`.
+    - *Time.* The index should exist within 10 minutes of the table passing
+      the threshold with no index, once the process that runs the upkeep is
+      up: at most 60 s to the next check, at most 60 s at the gate (where
+      there is one), and the build (74 s at about 17,000 rows of 1,024
+      dimensions with 16 partitions; a few minutes at the cap). `busy`
+      results while PDFs are parsed, a back-off, and a process that stops
+      first do not count against it.
+    - *Early training.* An index built just above `LANCE_EXACT_SCAN_MAX_ROWS`
+      has 16 partitions and is trained on those rows; new rows join through
+      `optimize_indices` without retraining, and the daily job's growth rule
+      retrains it once `auto` gives 32 partitions (above 73,728 rows). The
+      upkeep does not retrain. Measured with IVF_PQ, 16 partitions, 4 probes
+      and 40 re-ranked candidates over 200 queries against an exact scan,
+      Recall@20 was 0.878 trained on 1,100 rows, 0.893 on 4,400, 0.902 on
+      8,800 and 0.911 on all rows: early training costs about 3 points.
+    - *Memory.* The interpreter and its imports are about 0.64 GB; earlier
+      measurements of vector builds with the 256 MiB buffer suggest about
+      0.6 to 0.7 GB more at the 200,000-row cap, so about 1.1 to 1.3 GB in
+      total, within the worker's 2.5Gi limit. The measured peak at the cap is
+      still to be recorded here; an API server at 1Gi that runs the upkeep
+      should lower `LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS` (for example to
+      50,000).
   - *Metrics.* `mcp_vector_store_fragments` and
     `mcp_vector_store_unindexed_rows` (set at each check and after the daily
     run), and `mcp_vector_store_upkeep_runs_total{result}` with `done`,
