@@ -808,6 +808,37 @@ answers from the target.
   the process it runs in (the worker, or the API server). To move it to a
   separate job with its own memory limit, set `LANCE_MAINTENANCE_INTERVAL=0`
   and run `vector-store maintain` from an external scheduler.
+- **Build phase (command only).** `vector-store maintain` calls
+  `maintain(..., build_indexes=True)`; the in-process schedule never does, so
+  the API server and the worker never build an index. The phase runs after
+  the four steps and the recorded success, still under the claim, so a build
+  that fails or is killed (memory, the job's deadline) leaves the maintenance
+  done; an index commits atomically (`replace=True`), so the previous index
+  stays, and files of an uncommitted build go by the 7-day rule. On the table
+  version after the steps: a table of at most `LANCE_EXACT_SCAN_MAX_ROWS`
+  rows gets no vector index (searches scan it). Otherwise the reason is
+  `missing` (no dense IVF index) or `growth` (`auto` partitions, and
+  `auto_partitions(rows)` at least 2× the built index's partition count);
+  else nothing is built and new rows join through `optimize_indices`. A
+  fixed partition count never rebuilds on growth, and the 4096 cap of `auto`
+  ends the growth rebuilds. Above `LANCE_INDEX_BUILD_MAX_ROWS` (default
+  1,000,000; 0 = off) nothing is built and one WARNING names `vector-store
+  build-index` and the setting; the exit code stays 0. Then the training
+  check of `build-index` (a shortfall is logged at INFO), then the vector
+  build with its 3 attempts on a commit conflict, then the missing scalar
+  and full-text indexes under the same limit, also after a failed vector
+  build. A failed build logs one ERROR line and the command exits 1 with a
+  message that maintenance succeeded. Each successful build logs one INFO
+  line (kind, reason, rows, partitions, seconds); the job has no metrics
+  endpoint, so these lines are counted in the log store.
+- **I/O buffer of the commands.** `vector-store maintain` and
+  `vector-store build-index` set `LANCE_DEFAULT_IO_BUFFER_SIZE` to 256 MiB in
+  their own process when the operator has not set it, before the table is
+  opened: Lance reads the variable once per process, at its first read, and
+  its 2 GiB default is what scans and compaction use. With the 2 GiB default
+  a vector build at 300,000 rows was killed at a 1536Mi limit; with 256 MiB a
+  build at one million rows (a vector-only table) peaked at about 0.9 GB.
+  The server and the worker keep Lance's default.
 
 ## Generalisation table
 

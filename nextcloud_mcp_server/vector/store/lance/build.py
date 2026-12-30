@@ -10,6 +10,7 @@ write waits on: Lance rebases its index commit over the server's commits.
 from __future__ import annotations
 
 import logging
+import os
 
 from nextcloud_mcp_server import lance_settings as lance_options
 from nextcloud_mcp_server.config import Settings
@@ -23,6 +24,24 @@ logger = logging.getLogger(__name__)
 TEXT = "text"
 VECTOR = "vector"
 VECTOR_ATTEMPTS = 3
+
+
+IO_BUFFER_ENV = "LANCE_DEFAULT_IO_BUFFER_SIZE"
+COMMAND_IO_BUFFER_BYTES = 256 * 1024 * 1024
+
+
+def default_io_buffer() -> None:
+    """Give this command's process a 256 MiB Lance I/O buffer, unless set.
+
+    Lance reads ``LANCE_DEFAULT_IO_BUFFER_SIZE`` once per process, at its
+    first read (a lazily initialised static), and its default of 2 GiB is
+    used by scans and compaction. So this must run before the command opens
+    the table; a later change has no effect in the same process. A value the
+    operator set is kept. Only the ``vector-store maintain`` and
+    ``build-index`` commands call it: the API server, the ingest worker and
+    the in-process schedule keep Lance's default.
+    """
+    os.environ.setdefault(IO_BUFFER_ENV, str(COMMAND_IO_BUFFER_BYTES))
 
 
 class BuildError(RuntimeError):
@@ -187,8 +206,11 @@ __all__ = [
     "TEXT",
     "VECTOR",
     "VECTOR_ATTEMPTS",
+    "COMMAND_IO_BUFFER_BYTES",
+    "IO_BUFFER_ENV",
     "BuildError",
     "build_text",
+    "default_io_buffer",
     "build_vector",
     "is_commit_conflict",
     "open_table",

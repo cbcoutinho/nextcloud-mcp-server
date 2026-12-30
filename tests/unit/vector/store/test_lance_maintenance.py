@@ -861,3 +861,334 @@ def test_searches_return_the_same_after_maintenance(tmp_path):
     for idx in ds.describe_indices():
         if idx.field_names[0] == field:
             assert ds.stats.index_stats(idx.name)["num_unindexed_rows"] == 0
+
+
+# --- the command's build phase ----------------------------------------------
+
+BUILD_ROWS = 40
+
+
+def _bulk_table(path, rows: int = BUILD_ROWS) -> LanceVectorStore:
+    store = LanceVectorStore(
+        str(path), "chunks", bm25_params=PARAMS, dense_dimension=DIM
+    )
+    schema = _schema(DIM, None)
+    lance.write_dataset(schema.empty_table(), store.uri, schema=schema, mode="create")
+    asyncio.run(store.upsert_chunks([_chunk(i) for i in range(rows)]))
+    return store
+
+
+def _build_settings(path, **kwargs: Any) -> Settings:
+    kwargs.setdefault("lance_exact_scan_max_rows", 10)
+    # IVF_FLAT trains every requested partition on a few dozen rows.
+    kwargs.setdefault("lance_vector_index_type", "IVF_FLAT")
+    return _settings(path, **kwargs)
+
+
+def _vector_partitions(path) -> int | None:
+    ds = lance.dataset(str(path / "chunks.lance"))
+    for idx in ds.describe_indices():
+        if "dense" in idx.field_names and "IVF" in str(idx.index_type).upper():
+            stats = ds.stats.index_stats(idx.name)
+            return max(int(s["num_partitions"]) for s in stats["segments"])
+    return None
+
+
+def _auto(monkeypatch, partitions: int) -> None:
+    from nextcloud_mcp_server import lance_settings
+
+    monkeypatch.setattr(lance_settings, "auto_partitions", lambda rows: partitions)
+
+
+def _seed_index(store: LanceVectorStore, partitions: int) -> None:
+    store.vector_index_partitions = partitions
+    store.vector_index_type = "IVF_FLAT"
+    store.build_vector_index()
+
+
+def _warnings(caplog, needle: str) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelname == "WARNING" and needle in r.getMessage()
+    ]
+
+
+def test_command_builds_a_missing_vector_index(tmp_path, monkeypatch, db_url):
+    store = _bulk_table(tmp_path)
+    assert store._vector_index(lance.dataset(store.uri), "dense") is None
+    settings = _build_settings(tmp_path, lance_vector_index_partitions=16)
+    result = _invoke(monkeypatch, settings, db_url)
+    assert result.exit_code == 0, result.output
+    assert _vector_partitions(tmp_path) == 16
+
+
+def test_build_success_logs_one_info_line(tmp_path, monkeypatch, db_url, caplog):
+    _bulk_table(tmp_path)
+    settings = _build_settings(tmp_path, lance_vector_index_partitions=16)
+    with caplog.at_level("INFO"):
+        result = _invoke(monkeypatch, settings, db_url)
+    assert result.exit_code == 0, result.output
+    lines = [
+        r.getMessage()
+        for r in caplog.records
+        if r.levelname == "INFO"
+        and "Lance index build done: kind=vector" in r.getMessage()
+    ]
+    assert len(lines) == 1
+    line = lines[0]
+    assert "reason=missing" in line
+    assert f"rows={BUILD_ROWS}" in line
+    assert "partitions=16" in line
+    assert "seconds=" in line
+
+
+def test_small_table_gets_no_vector_index(tmp_path, monkeypatch, db_url):
+    _bulk_table(tmp_path, 8)
+    settings = _settings(tmp_path, lance_vector_index_type="IVF_FLAT")  # 1000 rows
+    result = _invoke(monkeypatch, settings, db_url)
+    assert result.exit_code == 0, result.output
+    assert _vector_partitions(tmp_path) is None
+
+
+def test_table_too_small_to_train_gets_no_index(tmp_path, monkeypatch, db_url, caplog):
+    _bulk_table(tmp_path, 12)
+    # Above the exact-scan limit, but 16 partitions need 16 vectors.
+    settings = _build_settings(
+        tmp_path, lance_exact_scan_max_rows=5, lance_vector_index_partitions=16
+    )
+    with caplog.at_level("INFO"):
+        result = _invoke(monkeypatch, settings, db_url)
+    assert result.exit_code == 0, result.output
+    assert _vector_partitions(tmp_path) is None
+    assert any("Vector index skipped" in r.getMessage() for r in caplog.records)
+
+
+def test_table_above_the_build_limit_only_warns(
+    tmp_path, monkeypatch, db_url, db, caplog, capfd
+):
+    _table(tmp_path, 20)
+    settings = _build_settings(
+        tmp_path, lance_vector_index_partitions=16, lance_index_build_max_rows=15
+    )
+    ran = []
+    cleanup, compact = m.cleanup, m.run_steps
+
+    def spy_cleanup(*args, **kwargs):
+        ran.append("cleanup")
+        return cleanup(*args, **kwargs)
+
+    def spy_steps(*args, **kwargs):
+        ran.append("steps")
+        return compact(*args, **kwargs)
+
+    monkeypatch.setattr(m, "cleanup", spy_cleanup)
+    monkeypatch.setattr(m, "run_steps", spy_steps)
+    with caplog.at_level("INFO"):
+        result = _invoke(monkeypatch, settings, db_url)
+    assert result.exit_code == 0, result.output
+    assert ran == ["steps", "cleanup"]
+    assert len(lance.dataset(str(tmp_path / "chunks.lance")).get_fragments()) == 1
+    assert _vector_partitions(tmp_path) is None
+    warned = _warnings(caplog, "vector-store build-index")
+    assert len(warned) == 1
+    assert "20 rows" in warned[0]
+    assert "LANCE_INDEX_BUILD_MAX_ROWS=15" in warned[0]
+    assert "doc_id" in warned[0]  # the missing scalar indexes are named
+    assert db.last_success(m.table_key(m.location_of(settings))) is not None
+
+
+def test_growth_rebuilds_at_twice_the_built_partitions(tmp_path, monkeypatch, db):
+    store = _bulk_table(tmp_path)
+    _seed_index(store, 16)
+    settings = _build_settings(tmp_path)  # auto partitions
+    _auto(monkeypatch, 31)
+    m.maintain(settings, db, build_indexes=True)
+    assert _vector_partitions(tmp_path) == 16
+    _auto(monkeypatch, 32)
+    m.maintain(settings, db, build_indexes=True)
+    assert _vector_partitions(tmp_path) == 32
+
+
+def test_fixed_partitions_never_rebuild_on_growth(tmp_path, monkeypatch, db):
+    store = _bulk_table(tmp_path)
+    _seed_index(store, 16)
+    settings = _build_settings(tmp_path, lance_vector_index_partitions=16)
+    _auto(monkeypatch, 4096)
+    calls = []
+    monkeypatch.setattr(LanceVectorStore, "build_vector_index", calls.append)
+    m.maintain(settings, db, build_indexes=True)
+    assert calls == []
+    assert _vector_partitions(tmp_path) == 16
+
+
+def test_schedule_never_builds(tmp_path, monkeypatch, db, clock):
+    _bulk_table(tmp_path)
+    settings = _build_settings(tmp_path, lance_vector_index_partitions=16)
+    builds = []
+    monkeypatch.setattr(m, "build_phase", lambda *a, **k: builds.append(a) or [])
+    monkeypatch.setattr(
+        LanceVectorStore, "build_vector_index", lambda self: builds.append(self)
+    )
+    sleeper = Sleeper(clock, 1)
+    with pytest.raises(Stop):
+        anyio.run(lambda: m.run_schedule(settings, db, sleep=sleeper))
+    key = m.table_key(m.location_of(settings))
+    assert db.last_success(key) is not None  # the scheduled run maintained
+    assert builds == []
+    assert _vector_partitions(tmp_path) is None
+
+
+def test_failed_vector_build_keeps_maintenance_and_the_old_index(
+    tmp_path, monkeypatch, db_url, db, caplog, capfd
+):
+    store = _bulk_table(tmp_path)
+    _seed_index(store, 16)
+    settings = _build_settings(tmp_path)
+    _auto(monkeypatch, 32)  # growth
+    steps = []
+    run_steps = m.run_steps
+    monkeypatch.setattr(
+        m, "run_steps", lambda *a, **k: steps.append(1) or run_steps(*a, **k)
+    )
+
+    def boom(self):
+        raise RuntimeError("no memory left\nsecond line")
+
+    monkeypatch.setattr(LanceVectorStore, "build_vector_index", boom)
+    result = _invoke(monkeypatch, settings, db_url)
+    assert result.exit_code == 1
+    # Click wrote the message to the process stderr here, not the runner.
+    message = result.output + capfd.readouterr().err
+    assert "maintenance succeeded" in message
+    assert "vector-store build-index" in message
+    assert steps == [1]
+    assert _vector_partitions(tmp_path) == 16
+    key = m.table_key(m.location_of(settings))
+    assert db.last_success(key) is not None
+    assert db.take_claim(key, "next")  # released
+    # The text step still ran after the vector failure.
+    assert store.missing_indexes(lance.dataset(store.uri)) == []
+
+
+def test_build_failure_logs_one_error_line(tmp_path, monkeypatch, db, caplog):
+    _bulk_table(tmp_path)
+    settings = _build_settings(tmp_path, lance_vector_index_partitions=16)
+
+    def boom(self):
+        raise RuntimeError("no memory left\nsecond line")
+
+    monkeypatch.setattr(LanceVectorStore, "build_vector_index", boom)
+    with pytest.raises(m.BuildPhaseError):
+        m.maintain(settings, db, build_indexes=True)
+    records = [r for r in caplog.records if r.levelname == "ERROR"]
+    errors = [r.getMessage() for r in records]
+    assert len(errors) == 1
+    # The traceback rides on the record; the message stays one line.
+    assert records[0].exc_info is not None
+    assert "kind=vector" in errors[0]
+    assert "RuntimeError: no memory left" in errors[0]
+    assert "second line" not in errors[0]
+    assert "seconds=" in errors[0]
+
+
+def test_missing_text_indexes_are_built(tmp_path, monkeypatch, db_url, caplog):
+    store = _bulk_table(tmp_path, 8)
+    assert store.missing_indexes(lance.dataset(store.uri))
+    with caplog.at_level("INFO"):
+        result = _invoke(monkeypatch, _settings(tmp_path), db_url)
+    assert result.exit_code == 0, result.output
+    assert store.missing_indexes(lance.dataset(store.uri)) == []
+    assert any(
+        "Lance index build done: kind=text reason=missing" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_nothing_to_build_logs_nothing_above_debug(tmp_path, monkeypatch, db, caplog):
+    store = _bulk_table(tmp_path, 8)
+    store._ensure_indexes(lance.dataset(store.uri))
+    with caplog.at_level("DEBUG", logger=m.logger.name):
+        m.build_phase(m.open_table(_settings(tmp_path)), 1_000_000)
+    assert [r for r in caplog.records if r.levelno > 10] == []
+
+
+@pytest.mark.parametrize("value", [-1, "-1", "abc"])
+def test_command_exit_2_on_invalid_build_limit(tmp_path, monkeypatch, db_url, value):
+    def settings():
+        return _settings(tmp_path, lance_index_build_max_rows=value)
+
+    result = _invoke(monkeypatch, settings, db_url)
+    assert result.exit_code == 2
+    assert "LANCE_INDEX_BUILD_MAX_ROWS" in result.output
+
+
+def test_build_limit_zero_turns_the_build_off(tmp_path, monkeypatch, db_url, caplog):
+    _bulk_table(tmp_path)
+    settings = _build_settings(
+        tmp_path, lance_vector_index_partitions=16, lance_index_build_max_rows=0
+    )
+    result = _invoke(monkeypatch, settings, db_url)
+    assert result.exit_code == 0, result.output
+    assert _vector_partitions(tmp_path) is None
+    assert _warnings(caplog, "build-index") == []
+
+
+# --- the commands' Lance I/O buffer ------------------------------------------
+
+
+def _record_open(monkeypatch) -> list[str | None]:
+    from nextcloud_mcp_server.vector.store.lance import build
+
+    seen: list[str | None] = []
+
+    def recording_open(settings):
+        seen.append(os.environ.get("LANCE_DEFAULT_IO_BUFFER_SIZE"))
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(build, "open_table", recording_open)
+    return seen
+
+
+@pytest.mark.parametrize("command", ["maintain", "build-index"])
+@pytest.mark.parametrize(
+    ("operator", "expected"), [(None, "268435456"), ("536870912", "536870912")]
+)
+def test_commands_set_the_io_buffer_before_opening(
+    tmp_path, monkeypatch, db_url, command, operator, expected
+):
+    monkeypatch.delenv("LANCE_DEFAULT_IO_BUFFER_SIZE", raising=False)
+    if operator is not None:
+        monkeypatch.setenv("LANCE_DEFAULT_IO_BUFFER_SIZE", operator)
+    seen = _record_open(monkeypatch)
+    settings = _settings(tmp_path)
+    monkeypatch.setattr(cli_mod, "get_settings", lambda: settings)
+    monkeypatch.setattr(cli_mod, "get_database_url", lambda: db_url)
+    result = CliRunner().invoke(cli_mod.cli, ["vector-store", command])
+    assert result.exit_code == 1  # the recording open stops the command
+    assert seen == [expected]
+
+
+def test_schedule_leaves_the_io_buffer_alone(tmp_path, monkeypatch, db, clock):
+    monkeypatch.delenv("LANCE_DEFAULT_IO_BUFFER_SIZE", raising=False)
+    seen = _record_open(monkeypatch)
+    sleeper = Sleeper(clock, 1)
+    with pytest.raises(Stop):
+        anyio.run(lambda: m.run_schedule(_settings(tmp_path), db, sleep=sleeper))
+    assert seen == [None]
+
+
+def test_failed_build_check_keeps_the_recorded_success(tmp_path, monkeypatch, db):
+    _bulk_table(tmp_path)
+    settings = _build_settings(tmp_path, lance_vector_index_partitions=16)
+
+    def broken(*args):
+        raise OSError("stats unreadable")
+
+    monkeypatch.setattr(m, "vector_build_reason", broken)
+    with pytest.raises(m.BuildPhaseError, match="maintenance succeeded") as raised:
+        m.maintain(settings, db, build_indexes=True)
+    assert "the check before the index build failed" in str(raised.value)
+    key = m.table_key(m.location_of(settings))
+    assert db.last_success(key) is not None
+    assert db.take_claim(key, "next")

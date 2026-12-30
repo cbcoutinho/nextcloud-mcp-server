@@ -291,6 +291,7 @@ _DEFAULTS: dict[str, Any] = {
     "lance_write_conflict_rounds": 5,
     "lance_version_retention": "1d",
     "lance_maintenance_interval": "1d",
+    "lance_index_build_max_rows": 1_000_000,
     # Qdrant
     "qdrant_url": None,
     "qdrant_location": None,
@@ -1568,6 +1569,7 @@ class Settings:
         lance_options.check_commit_mode(self.lance_commit)
         self.lance_version_retention_seconds()
         self.lance_maintenance_interval_seconds()
+        self.lance_index_build_max_rows_value()
         dsn = self.lance_version_store_url()
         if self.lance_commit == "postgres" and dsn is None:
             raise lance_options.no_version_store_error()
@@ -1624,6 +1626,18 @@ class Settings:
         return lance_options.parse_duration(
             "LANCE_MAINTENANCE_INTERVAL", self.lance_maintenance_interval
         )
+
+    def lance_index_build_max_rows_value(self) -> int:
+        """LANCE_INDEX_BUILD_MAX_ROWS (0 = off); ValueError when invalid."""
+        value = self.lance_index_build_max_rows
+        if isinstance(value, str) and value.strip().isdigit():
+            value = int(value.strip())
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(
+                "LANCE_INDEX_BUILD_MAX_ROWS must be 0 or a positive integer; "
+                f"got {value!r}"
+            )
+        return value
 
     def lance_version_store_url(self) -> str | None:
         """The libpq DSN of the Lance commit store, or None (no Postgres)."""
@@ -1717,6 +1731,9 @@ class Settings:
     # removed; the in-process schedule runs once per interval (0 = off).
     lance_version_retention: str | int = "1d"
     lance_maintenance_interval: str | int = "1d"
+    # The ``vector-store maintain`` command builds no index on a table with
+    # more rows than this (0 = it never builds); ``build-index`` has no limit.
+    lance_index_build_max_rows: int | str = 1_000_000
 
     # Qdrant settings (mutually exclusive modes)
     qdrant_url: str | None = None  # Network mode: http://qdrant:6333
