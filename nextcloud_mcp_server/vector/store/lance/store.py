@@ -1118,8 +1118,7 @@ class LanceVectorStore:
         self,
         ds: lance.LanceDataset,
         where: str,
-        loose: dict[str, dict[str, Any]] | dict[str, Any],
-        per_row: bool,
+        loose: dict[str, dict[str, Any]],
     ) -> dict[str, str]:
         """JSON-column keys: read and rewrite ``payload`` under the store's
         lock, so no write of this process is lost in between."""
@@ -1131,7 +1130,7 @@ class LanceVectorStore:
             strict=True,
         ):
             payload = json.loads(text) if text else {}
-            payload.update(loose[row_id] if per_row else loose)  # type: ignore[index]
+            payload.update(loose[row_id])
             out[row_id] = _json(payload)
         return out
 
@@ -1154,7 +1153,6 @@ class LanceVectorStore:
                 ds,
                 where,
                 {i: {k: rows[i][k] for k in loose_keys} for i in rows},
-                per_row=True,
             )
             ids = [i for i in rows if i in merged]
             source = {
@@ -1189,27 +1187,35 @@ class LanceVectorStore:
             self._update_where(ds, updates[0])
             return False
         read_version = ds.version
-        matches: list[set[str]] = []
-        for update in updates:
-            assert update.filter is not None
-            where = self._sql(update.filter, ds)
-            table = ds.to_table(columns=["id"], filter=where)
-            matches.append(set(table.column("id").to_pylist()))
-        selected = set().union(*matches)
-        if not selected:
-            return False
         changed = {k for u in updates for k in u.changes}
         typed_keys = sorted(k for k in changed if k in TYPED_FIELDS)
         loose = any(k not in TYPED_FIELDS for k in changed)
         columns = ["id", *typed_keys] + (["payload"] if loose else [])
-        where = "id IN (" + ", ".join(_quote(i) for i in sorted(selected)) + ")"
+        # One scan for the whole group: each filter is a boolean column of
+        # it, so the number of scans does not grow with the group. NULL in
+        # such a column means "no match", as in a WHERE clause.
+        sql = []
+        for update in updates:
+            assert update.filter is not None
+            sql.append(self._sql(update.filter, ds))
+        flags = [f"_group_match_{i}" for i in range(len(sql))]
+        table = ds.to_table(
+            columns={
+                **{c: c for c in columns},
+                **dict(zip(flags, sql, strict=True)),
+            },
+            filter=" OR ".join(f"({q})" for q in sql),
+        )
+        if not table.num_rows:
+            return False
         rows = []
-        for row in ds.to_table(columns=columns, filter=where).to_pylist():
+        for scanned in table.to_pylist():
+            row = {c: scanned[c] for c in columns}
             before = dict(row)
             payload = json.loads(row["payload"] or "{}") if loose else {}
             stored = dict(payload)
-            for update, matched in zip(updates, matches, strict=True):
-                if row["id"] not in matched:
+            for update, flag in zip(updates, flags, strict=True):
+                if scanned[flag] is not True:
                     continue
                 for key, value in update.changes.items():
                     if key in TYPED_FIELDS:
@@ -1237,31 +1243,11 @@ class LanceVectorStore:
         return ds.version != read_version + 1
 
     def _update_where(self, ds: lance.LanceDataset, update: PayloadUpdate) -> None:
-        typed, loose = self._split(update.changes)
+        """A single typed-only filter update: no read-derived values, so it
+        keeps Lance's own conflict retries."""
         assert update.filter is not None
         where = self._sql(update.filter, ds)
-        if loose:
-            merged = self._merged_payloads(ds, where, loose, per_row=False)
-            if not merged:
-                return
-            source: dict[str, list[Any]] = {
-                "id": list(merged),
-                "payload": list(merged.values()),
-            }
-            fields = [ds.schema.field("id"), ds.schema.field("payload")]
-            for key, value in typed.items():
-                source[key] = [_typed_value(key, value)] * len(merged)
-                fields.append(ds.schema.field(key))
-            table = pa.Table.from_pydict(source, schema=pa.schema(fields))
-            # Rows and ``payload`` come from a read: never replayed.
-            (
-                ds.merge_insert("id")
-                .when_matched_update_all()
-                .conflict_retries(0)
-                .execute(table)
-            )
-            return
-        ds.update({k: _literal(k, v) for k, v in typed.items()}, where=where)
+        ds.update({k: _literal(k, v) for k, v in update.changes.items()}, where=where)
 
     # --- reads -----------------------------------------------------------
 

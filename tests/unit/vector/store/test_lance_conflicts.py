@@ -224,6 +224,44 @@ async def test_many_filter_updates_share_few_commits(tmp_path):
     }
 
 
+async def test_a_filter_group_is_read_with_one_scan(store, monkeypatch):
+    """The number of table scans of a group does not grow with its filters."""
+    await store.upsert_chunks([_chunk(i, f"doc-{i}") for i in range(3, 67)])
+    scans: list[object] = []
+    to_table = lance.LanceDataset.to_table
+
+    def counted(self, *args, **kwargs):
+        scans.append(kwargs.get("filter"))
+        return to_table(self, *args, **kwargs)
+
+    monkeypatch.setattr(lance.LanceDataset, "to_table", counted)
+    await store.update_payloads(
+        [
+            PayloadUpdate(changes={"mine": i}, filter=Eq("doc_id", f"doc-{i}"))
+            for i in range(3, 67)
+        ]
+    )
+    assert len(scans) == 1
+    monkeypatch.undo()
+    for i in range(3, 67):
+        assert (await _payload(store, i))["mine"] == i
+
+
+async def test_a_null_filter_value_is_no_match(store):
+    """``owner_id`` is unset, so ``owner_id = ...`` is NULL for the rows the
+    other filter of the group matches: those rows get only that update."""
+    await store.update_payloads(
+        [
+            PayloadUpdate(changes={"first": 1}, filter=Eq("owner_id", "bob")),
+            PayloadUpdate(changes={"second": 2}, filter=Eq("doc_id", "doc-a")),
+        ]
+    )
+    for i in (1, 2):
+        payload = await _payload(store, i)
+        assert payload["second"] == 2
+        assert "first" not in payload
+
+
 async def test_a_filter_on_a_changed_field_is_applied_in_its_own_pass(store):
     # Typed field ``doc_type``, invented values: update 1 sets a -> b, update 2 c -> a.
     await store.update_payloads([PayloadUpdate(changes={"doc_type": "c"}, ids=(1,))])

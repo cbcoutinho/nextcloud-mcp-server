@@ -245,9 +245,11 @@ are the `field`s of all its nodes, through `And`, `Or` and `Not`. An update
 starts a new group when its filter reads a field an earlier update of the
 group changes, or when it changes a field a filter of the group reads; an
 update that changes a field its own filter reads is alone in its group. A
-group computes each filter's matching ids at one read version, reads `id`,
-`payload` and the typed columns the group changes for those rows in one
-scan, applies the updates in order per row in memory (a row gets an update
+group is read at one version with one scan, whatever the number of its
+filters: the scan's filter is the `OR` of the group's filters, and each
+filter is also a boolean column of the same scan (a NULL there means no
+match), next to `id`, `payload` and the typed columns the group changes.
+`TextMatch` and `Phrase` still run their own full-text query first. It applies the updates in order per row in memory (a row gets an update
 only when it matches that update's filter), and writes them with one
 matched-only `merge_insert("id")`. The boundaries make one group equal to
 applying its updates one by one. Example, with invented values: update 1
