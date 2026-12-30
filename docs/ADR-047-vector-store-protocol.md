@@ -660,13 +660,36 @@ with the number of matches, so a phrase matching a large share of a table of
 hundreds of thousands of chunks makes every such search slow. So in
 `list_chunks` (and `search_exact`'s pages) a `Phrase` / `TextMatch`, or an `Or`
 whose children are all `Phrase` / `TextMatch`, that is the whole filter or a
-direct child of the top-level `And` runs as Lance's own full-text query (an
-`Or` as a `BooleanQuery` of `Occur.SHOULD` clauses), with the rest of the
-filter as `filter`, in one scan. `search_exact`'s phrase-or-path match takes
-this path, so it builds no id list. The scan passes
+direct child of the top-level `And` runs as Lance's own full-text query, with
+the rest of the filter as `filter`. A single `Phrase` / `TextMatch` runs in one
+scan. An `Or` runs one scan per child, each with a single-leaf query
+(`PhraseQuery` or `MatchQuery`) and the same filter, cursor, `prefilter=True`,
+`order_by=["id"]` and `limit + 1`; the id-sorted results are merged in our
+code, duplicate ids dropped, and the first `limit + 1` rows form the page. So
+an `Or` costs one scan per child (two for `search_exact`'s phrase-or-path
+match), and still builds no id list. Every scan passes
 `disable_scoring_autoprojection=True`, since it reads rows, not `_score`. The
 id list stays only for full-text nodes nested deeper (under `Not`, or an `Or`
 that mixes other nodes).
+
+The per-child scans work around a Lance fault seen on pylance 15.0.0: a
+compound full-text query (`BooleanQuery`, `BoostQuery`) with `prefilter=True`
+shares one prefilter stream across its leaves, so it returns too few rows, and
+different rows from run to run, when the filter mixes a part an index can
+answer (a bitmap or BTREE equality) with one it cannot (any `COALESCE(...)`,
+such as the `Not` translation of §2, or `length(...)`), and the scan has
+`order_by` or some fragment is not yet in the full-text index. `_list` always
+sets `order_by`, so a fully indexed table is affected too. A single-leaf query
+is not. The fix is upstream in
+[lance-format/lance#11258](https://github.com/lance-format/lance/pull/11258),
+backported to `release/v15.0` in
+[#12191](https://github.com/lance-format/lance/pull/12191) and in the 16.0.0
+release candidates; no stable pylance release we can pin has it yet. Until
+then `_full_text_query` refuses an `Or`, so no `BooleanQuery` is built. Once a
+stable pylance release with the fix (a 15.x backport or 16+) is pinned, `_list`
+returns to one `BooleanQuery` scan, guarded by the exact-search and
+single-leaf tests in `tests/unit/vector/store/test_lance_exact_per_leaf.py`. We
+do not move to a beta or release candidate for it.
 
 ### 9. Part 2b: Lance on S3-compatible storage
 
