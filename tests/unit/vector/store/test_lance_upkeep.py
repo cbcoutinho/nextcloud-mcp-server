@@ -843,3 +843,49 @@ def test_two_processes_one_upkeep(tmp_path, db):
     starts = [line for line in lines if line.startswith("start")]
     assert len(starts) == 1  # only one ran its steps: no overlap
     assert store._ds().count_rows() == 4
+
+
+# --- a write between the compaction plan and its commit (AC-3) --------------
+
+
+def _stale_compaction_handle(store, monkeypatch, write) -> list[int]:
+    """The compaction's handle is opened, then ``write`` commits through the
+    writer before the compaction runs: its commit must lose to the write."""
+    real = LanceVectorStore._ds
+    calls: list[int] = []
+    real_compact = m.upkeep_steps
+
+    def steps(st: Any, **kw: Any) -> None:
+        def ds_once(self: Any) -> Any:
+            ds = real(self)
+            if not calls:
+                calls.append(1)
+                write()
+            return ds
+
+        monkeypatch.setattr(LanceVectorStore, "_ds", ds_once)
+        try:
+            real_compact(st, **kw)
+        finally:
+            monkeypatch.setattr(LanceVectorStore, "_ds", real)
+
+    monkeypatch.setattr(m, "upkeep_steps", steps)
+    return calls
+
+
+def test_write_between_plan_and_commit_is_kept(tmp_path, db, monkeypatch, caplog):
+    store = _indexed_table(tmp_path / "t", [3] * 6)
+
+    def write() -> None:
+        asyncio.run(store.delete_chunks([1]))  # a row in a small fragment
+        asyncio.run(store.upsert_chunks([_chunk(4)]))
+
+    calls = _stale_compaction_handle(store, monkeypatch, write)
+    caplog.set_level("WARNING")
+    assert m.upkeep(store, db, KEY, sleep=_no_sleep) is m.UpkeepResult.DONE
+    assert calls == [1]
+    assert "conflicted with a concurrent change" in caplog.text  # repeated
+    ids = set(store._ds().to_table(columns=["id"]).column("id").to_pylist())
+    assert encode_id(1) not in ids
+    assert encode_id(4) in ids
+    assert len(ids) == 17
