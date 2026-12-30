@@ -45,11 +45,10 @@ documentation, fixes and new features.
    Claude review also runs. Pull requests from forks are reviewed by a person
    only. Expect questions and change requests. That is normal and not a
    rejection.
-6. **Merge and release.** PRs are merged with a merge commit, so your
-   individual commits land on `master` as written. Use
-   [conventional commit](#commit-message-format) messages, because they drive
-   the version bump and the changelog. Releases are cut from `master`
-   regularly.
+6. **Merge and release.** PRs are squash-merged, so each one lands on `master`
+   as a single commit named after the PR title. Write the title as a
+   [conventional commit](#commit-message-format), because it drives the version
+   bump and the changelog. Releases are cut from `master` regularly.
 
 ## AI-assisted contributions
 
@@ -122,7 +121,10 @@ This project uses [release-please](https://github.com/googleapis/release-please)
 
 ### Commit Message Format
 
-Use [conventional commits](https://www.conventionalcommits.org/):
+Use [conventional commits](https://www.conventionalcommits.org/), for the PR title
+above all: it becomes the changelog entry. If a PR mixes types, use the one with
+the largest effect (`feat` over `fix` over `test`). A `BREAKING CHANGE:` footer
+counts from any commit in the PR.
 
 ```bash
 feat: add new feature
@@ -133,7 +135,7 @@ docs: update README
 
 ### Release Workflow
 
-1. Merge PRs with conventional commits. `feat`, `fix`, `perf`, `refactor` and
+1. Merge PRs with conventional titles. `feat`, `fix`, `perf`, `refactor` and
    breaking changes lead to a release; `docs`, `ci`, `chore` and `test` alone
    do not.
 2. release-please keeps one release PR open with the next version and its
