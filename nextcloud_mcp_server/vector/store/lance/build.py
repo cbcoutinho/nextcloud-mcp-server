@@ -1,0 +1,188 @@
+"""The index build of ``nextcloud-mcp-server vector-store build-index`` (ADR-047 §8).
+
+A short-lived process of its own: an index build on a large table takes more
+memory than the server has. It opens the existing table directly (never
+``ensure_ready``), so it needs neither the embedding provider nor the BM25
+service, creates no table and preloads nothing. It takes no lock a server's
+write waits on: Lance rebases its index commit over the server's commits.
+"""
+
+from __future__ import annotations
+
+import logging
+
+from nextcloud_mcp_server import lance_settings as lance_options
+from nextcloud_mcp_server.config import Settings
+from nextcloud_mcp_server.vector.store.lance.store import (
+    LanceVectorStore,
+    check_primary_key,
+)
+
+logger = logging.getLogger(__name__)
+
+TEXT = "text"
+VECTOR = "vector"
+VECTOR_ATTEMPTS = 3
+
+
+class BuildError(RuntimeError):
+    """A build that failed; the message says what failed and what to do."""
+
+
+def _lost_to_concurrent_change(attempts: int) -> BuildError:
+    return BuildError(
+        f"The index build lost to a concurrent change of the table (for example "
+        f"a compaction) after {attempts} attempt(s); run the command again"
+    )
+
+
+def is_commit_conflict(exc: BaseException) -> bool:
+    """Lance's ``CommitConflictError``, or its retryable or incompatible
+    commit conflict (raised as an ``OSError`` naming the conflict)."""
+    if type(exc).__name__ == "CommitConflictError":
+        return True
+    return isinstance(exc, OSError) and "conflict" in str(exc).lower()
+
+
+def open_table(settings: Settings) -> LanceVectorStore:
+    """The store over the existing configured table, checked for a build.
+
+    The dense width comes from the table's ``dense`` column. Raises
+    ``BuildError`` when there is no table, and ``CommitMethodMismatch`` or
+    ``PrimaryKeyMissing`` from the store's own checks.
+    """
+    uri = settings.lance_table_uri or ""
+    storage: dict[str, str] = {}
+    if lance_options.is_s3(uri):
+        storage = lance_options.storage_options(settings.lance_s3_settings())
+    store = LanceVectorStore(
+        uri,
+        settings.get_collection_name(),
+        bm25_params=None,
+        exact_scan_max_rows=settings.lance_exact_scan_max_rows,
+        nprobes=settings.lance_nprobes,
+        vector_index_type=settings.lance_vector_index_type,
+        vector_index_partitions=settings.lance_vector_index_partitions,
+        vector_index_num_bits=settings.lance_vector_index_num_bits,
+        vector_index_sample_rate=settings.lance_vector_index_sample_rate,
+        storage_options=storage,
+        index_cache_size_bytes=settings.lance_index_cache_size_bytes,
+        metadata_cache_size_bytes=settings.lance_metadata_cache_size_bytes,
+        commit_mode=settings.lance_commit,
+    )
+    ds = store._open_existing()
+    if ds is None:
+        raise BuildError(
+            f"Lance table {store.collection!r} does not exist under "
+            "LANCE_TABLE_URI; start the server once to create it, then run "
+            "the command again"
+        )
+    check_primary_key(ds, store.collection)
+    store._check_writable(ds)
+    store.dense_dimension = ds.schema.field("dense").type.list_size
+    return store
+
+
+def vector_rows_needed(store: LanceVectorStore, rows: int) -> int:
+    """Rows with a dense vector needed to train the vector index.
+
+    The partition count ``build_vector_index`` uses for a table of ``rows``
+    rows, and for a ``PQ`` type at least ``2 ** num_bits`` (one row per code).
+    """
+    partitions = store.vector_index_partitions
+    if lance_options.is_auto(partitions):
+        partitions = lance_options.auto_partitions(rows)
+    needed = int(partitions)
+    if store.vector_index_type.endswith("PQ"):
+        needed = max(needed, 2**store.vector_index_num_bits)
+    return needed
+
+
+def vector_shortfall(store: LanceVectorStore) -> str | None:
+    """Why the table is too small to train the vector index, or None."""
+    ds = store._ds()
+    with_vector = ds.count_rows("dense IS NOT NULL")
+    needed = vector_rows_needed(store, ds.count_rows())
+    if with_vector >= needed:
+        return None
+    return (
+        f"Vector index skipped: Lance table {store.collection!r} has "
+        f"{with_vector} rows with a dense vector, and "
+        f"{store.vector_index_type} needs {needed} to train "
+        "(LANCE_VECTOR_INDEX_PARTITIONS, LANCE_VECTOR_INDEX_NUM_BITS)"
+    )
+
+
+def build_text(store: LanceVectorStore) -> list[str]:
+    """Build the scalar and full-text indexes the table lacks; their columns."""
+    ds = store._ds()
+    missing = store.missing_indexes(ds)
+    if not missing:
+        logger.info(
+            "Lance table %r has every scalar and full-text index; nothing to build",
+            store.collection,
+        )
+        return []
+    try:
+        store._ensure_indexes(ds)  # retries CommitConflictError itself
+    except Exception as exc:
+        if is_commit_conflict(exc):
+            raise _lost_to_concurrent_change(2 * len(missing) + 2) from exc
+        raise
+    logger.info(
+        "Lance table %r: built the indexes on %s", store.collection, ", ".join(missing)
+    )
+    return missing
+
+
+def build_vector(store: LanceVectorStore, attempts: int = VECTOR_ATTEMPTS) -> None:
+    """Build (replace) the dense vector index, retrying a commit conflict.
+
+    Each attempt opens the latest table version (``build_vector_index``).
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            store.build_vector_index()
+        except Exception as exc:
+            if not is_commit_conflict(exc):
+                raise
+            logger.warning(
+                "Lance vector index commit conflicted with a concurrent change "
+                "(attempt %d of %d)",
+                attempt,
+                attempts,
+            )
+            continue
+        logger.info("Lance table %r: built the vector index", store.collection)
+        return
+    raise _lost_to_concurrent_change(attempts)
+
+
+def run(store: LanceVectorStore, only: str | None) -> None:
+    """Build the requested indexes; ``BuildError`` on a failure."""
+    if only in (None, TEXT):
+        build_text(store)
+    if only not in (None, VECTOR):
+        return
+    reason = vector_shortfall(store)
+    if reason is not None:
+        if only == VECTOR:
+            raise BuildError(reason)
+        logger.warning(reason)
+        return
+    build_vector(store)
+
+
+__all__ = [
+    "TEXT",
+    "VECTOR",
+    "VECTOR_ATTEMPTS",
+    "BuildError",
+    "build_text",
+    "build_vector",
+    "is_commit_conflict",
+    "open_table",
+    "run",
+    "vector_rows_needed",
+    "vector_shortfall",
+]

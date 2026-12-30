@@ -680,6 +680,66 @@ The numeric settings must be positive integers (`LANCE_SEARCH_CANDIDATES` may
 be `0`; `LANCE_NPROBES` and `LANCE_VECTOR_INDEX_PARTITIONS` may be `auto`). `LANCE_*` settings set while `VECTOR_BACKEND=qdrant` are ignored with
 a warning.
 
+**Building the indexes: `nextcloud-mcp-server vector-store build-index`.**
+An index build on a large table needs more memory than the server has, so it
+runs as a separate, short-lived job (for example a one-off or scheduled job
+with its own memory limit), never inside the API server or the worker. It
+reads the same `LANCE_*` settings and `VECTOR_BACKEND=lance`, opens the
+existing table directly, and needs neither the embedding provider nor the
+BM25 service. It never creates a table.
+
+```bash
+nextcloud-mcp-server vector-store build-index                # missing text indexes, then the vector index
+nextcloud-mcp-server vector-store build-index --only text    # only the missing scalar and full-text indexes
+nextcloud-mcp-server vector-store build-index --only vector  # only the dense vector index
+```
+
+- The scalar and full-text indexes that exist are left alone; with none
+  missing, the text step logs that there was nothing to build.
+- The vector index is always rebuilt from the `LANCE_VECTOR_INDEX_*`
+  settings and replaces the previous one.
+- **A table too small to train the vector index is skipped.** Before the
+  build, the command counts the rows with a dense vector and compares the
+  count with the rows needed: the partition count the build uses (for
+  `auto`, from the table's row count) and, for a `PQ` type,
+  `2 ** LANCE_VECTOR_INDEX_NUM_BITS`, whichever is larger. Below that it
+  logs a warning with both numbers. Without `--only` it still builds the
+  text indexes and exits 0 (searches scan a small table anyway); with
+  `--only vector` it exits 1.
+- **Exit codes:** `0` every requested index was built (or the vector index
+  was skipped as too small, without `--only`); `1` a failure (no table, a
+  table whose commit method is not `conditional`, `--only vector` on a table
+  too small, a build error, or a commit conflict that outlasted the
+  retries); `2` invalid usage or settings (an unknown `--only` value, an
+  invalid `LANCE_*` setting, `VECTOR_BACKEND` not `lance`, or the `lance`
+  extra not installed).
+
+**When to run it.** At start the server builds the scalar and full-text
+indexes only on a table that holds no rows (a new table, or one left empty by
+a server that stopped before indexing it). On a table that holds rows and
+lacks any of them, the server builds nothing, logs one warning naming
+`vector-store build-index` and the missing index columns, and serves without
+them (searches scan). The server never builds the vector index. Run the
+command after the first bulk load, and again after many writes: rows written
+after a build are still found, by a scan beside the index, which gets slower
+as they accumulate.
+
+**Beside a running server.** The server keeps answering searches and
+committing writes during a build, and uses the new index on its next search
+without a restart. The command takes no lock a server's write waits on, and
+rows written during the build are found by search. When its index commit
+loses to a concurrent change (for example a compaction, or a second build),
+the command reopens the latest version and builds the vector index again, up
+to 3 attempts in all, then exits 1 with a message saying it can be run again.
+A failed build leaves the previous index in place.
+
+**Memory of the job.** Measured at one million rows: the vector index build
+peaked at 3.2 GB with `LANCE_VECTOR_INDEX_SAMPLE_RATE=64` (Lance's own
+default sample rate went past 4 GB), and the text index build at 0.8 GB.
+These figures were measured with an explicit partition count, before the
+`auto` default; the peak at other settings, `auto` partitions included, was
+not measured. Size the job's memory limit from them with headroom.
+
 Qdrant (the default; no `LANCE_*` setting):
 
 ```bash

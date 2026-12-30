@@ -925,6 +925,59 @@ def migrate(message: str):
         raise click.ClickException(str(e))
 
 
+@click.group("vector-store")
+def vector_store():
+    """Lance vector store commands (VECTOR_BACKEND=lance)."""
+
+
+@vector_store.command("build-index")
+@click.option(
+    "--only",
+    type=click.Choice(["vector", "text"]),
+    default=None,
+    help="Build only the dense vector index, or only the missing scalar and "
+    "full-text indexes. Default: both.",
+)
+def build_index(only: str | None):
+    """Build the Lance table's indexes, as a job of its own (not the server).
+
+    Exit codes: 0 built (a vector index skipped on a table too small to train
+    counts as done without --only), 1 failed, 2 invalid usage or settings.
+    """
+    try:
+        settings = get_settings()
+    except ValueError as exc:
+        raise click.UsageError(f"Invalid settings: {exc}") from exc
+    if settings.vector_backend != "lance":
+        raise click.UsageError(
+            "vector-store build-index needs VECTOR_BACKEND=lance; "
+            f"got VECTOR_BACKEND={settings.vector_backend!r}"
+        )
+    try:
+        from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415
+            build as lance_build,
+        )
+    except ImportError as exc:
+        raise click.UsageError(
+            "VECTOR_BACKEND=lance needs the 'lance' extra (pylance), which is "
+            f"not installed: {exc}"
+        ) from exc
+    if not logging.getLogger().handlers:
+        logging.basicConfig(
+            level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s"
+        )
+    try:
+        store = lance_build.open_table(settings)
+        lance_build.run(store, only)
+    except lance_build.BuildError as exc:
+        raise click.ClickException(str(exc)) from exc
+    except Exception as exc:  # noqa: BLE001 -- one clear line, exit 1
+        first = (str(exc).splitlines() or [""])[0]
+        raise click.ClickException(
+            f"Index build failed: {type(exc).__name__}: {first}"
+        ) from exc
+
+
 # Create CLI group with subcommands
 @click.group()
 @click.version_option(
@@ -937,6 +990,7 @@ def cli():
 cli.add_command(run)
 cli.add_command(worker)
 cli.add_command(db)
+cli.add_command(vector_store)
 
 
 if __name__ == "__main__":

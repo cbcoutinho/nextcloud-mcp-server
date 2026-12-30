@@ -321,8 +321,41 @@ provisional until measured on object storage) it scans exactly; above it, it
 uses the vector index with `prefilter=True` and
 `minimum_nprobes=LANCE_NPROBES`, or scans when there is no
 index, because an approximate index can miss rows under a narrow prefilter.
-The vector index is built by `LanceVectorStore.build_vector_index` from the
-`LANCE_VECTOR_INDEX_*` settings (default `IVF_PQ`).
+
+**Index builds.** The indexes of a table with rows are built by the command
+`nextcloud-mcp-server vector-store build-index [--only vector|text]`, a
+short-lived process of its own: a vector index build at one million rows
+peaked at 3.2 GB, more than the server has. It opens the existing table
+directly (no `ensure_ready`, no embedding provider, no BM25 service, no
+preload, never creating a table), reads the dense width from the table,
+checks the primary key and the commit method, builds the missing scalar and
+full-text indexes, then rebuilds the vector index through
+`LanceVectorStore.build_vector_index` from the `LANCE_VECTOR_INDEX_*`
+settings (default `IVF_PQ`). Exit codes: 0 built, 1 failed, 2 invalid usage
+or settings.
+
+- *Server start.* `ensure_ready` builds the scalar and full-text indexes
+  only on a table with no rows (a new table, one another server created
+  first, or an existing empty one). On a table with rows that lacks any, it
+  builds none and logs one warning naming the command and the missing
+  columns; searches scan meanwhile. The server never builds the vector index.
+- *Small tables.* Before the vector build the command counts the rows with a
+  dense vector; it needs the larger of the partition count the build uses
+  and, for a `PQ` type, `2 ** num_bits`. Below that the vector index is
+  skipped with a warning: exit 0 without `--only`, exit 1 with
+  `--only vector`. The decision comes from the count, not from a Lance error.
+- *Concurrent commits.* The command takes no lock a server's write waits on;
+  Lance rebases its index commit. Over an append, a delete or an update
+  (`merge_insert`) the index lands and the rows it does not cover are
+  scanned, so rows written during the build are found. Another index commit
+  of the same name is a retryable conflict; a compaction (rewrite) can be
+  retryable or incompatible; an overwrite or restore is incompatible. On a
+  commit conflict the command reopens the latest version and builds the
+  vector index again, up to 3 attempts in all (the text indexes keep their
+  own retry), then exits 1 saying the build lost to a concurrent change. An
+  index commit is atomic, so a failed build leaves the previous index.
+  A running server opens the latest version per call and uses the new index
+  on its next search.
 
 **Index defaults (provisional).** Until a quantization benchmark decides the
 final index type and compression: `LANCE_VECTOR_INDEX_PARTITIONS=auto` is the
