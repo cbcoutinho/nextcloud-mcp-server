@@ -26,14 +26,6 @@ from typing import Any
 
 import anyio
 from anyio.abc import TaskStatus
-from qdrant_client import AsyncQdrantClient
-from qdrant_client.models import (
-    FieldCondition,
-    Filter,
-    IsEmptyCondition,
-    MatchValue,
-    PayloadField,
-)
 
 from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.observability.metrics import (
@@ -55,213 +47,21 @@ from nextcloud_mcp_server.observability.metrics import (
 from nextcloud_mcp_server.providers import get_provider
 from nextcloud_mcp_server.usage import UsageEvent, UsageEventStore
 from nextcloud_mcp_server.vector import payload_keys
-from nextcloud_mcp_server.vector.dead_letter import DEAD_LETTER_KEY
 from nextcloud_mcp_server.vector.ingest_status import get_ingest_pending
-from nextcloud_mcp_server.vector.qdrant_client import (
-    get_qdrant_client,
+from nextcloud_mcp_server.vector.status_counts import (
+    count_dead_lettered,
+    count_hybrid_chunks,
+    count_images,
+    count_indexed,
+)
+from nextcloud_mcp_server.vector.store.factory import (
+    get_vector_store,
     image_vector_ready,
 )
-from nextcloud_mcp_server.vector.status_counts import ImageCounts
-from nextcloud_mcp_server.vector.store.qdrant.store import to_qdrant_condition
+from nextcloud_mcp_server.vector.store.protocol import VectorStore
+from nextcloud_mcp_server.vector.store.types import Eq, all_of
 
 logger = logging.getLogger(__name__)
-
-
-# Qdrant forms of the store-neutral filters in ``payload_keys``, for this
-# module's direct Qdrant counts until it moves onto the store (Part 1d). They
-# lived in ``vector/placeholder.py``, which no longer imports ``qdrant_client``.
-def exclude_image_points() -> Filter:
-    """``must`` condition that drops image points and keeps text points.
-
-    Text points carry no ``vector_kind``, and a ``must_not`` on a ``match``
-    keeps points that lack the field. Derived from the store-neutral filter,
-    so the two cannot drift.
-    """
-    condition = to_qdrant_condition(payload_keys.exclude_image_points())
-    if not isinstance(condition, Filter):
-        raise TypeError(f"expected a Qdrant Filter, got {condition!r}")
-    return condition
-
-
-def get_placeholder_filter() -> FieldCondition:
-    """Condition that leaves out placeholder points (``is_placeholder``).
-
-    Derived from the store-neutral filter, so the two cannot drift.
-    """
-    condition = to_qdrant_condition(payload_keys.placeholder_filter())
-    if not isinstance(condition, FieldCondition):
-        raise TypeError(f"expected a Qdrant FieldCondition, got {condition!r}")
-    return condition
-
-
-async def count_indexed(
-    qdrant_client: AsyncQdrantClient, collection: str, *, exact: bool = True
-) -> tuple[int, int]:
-    """Return ``(documents, chunks)`` indexed in the collection.
-
-    ``chunks`` is every non-placeholder point; ``documents`` is the distinct
-    document count via the ``chunk_index=0`` point each document carries (no
-    facet needed). Excludes in-flight placeholder points.
-
-    ``exact`` is forwarded to Qdrant ``count``: the periodic gauge publisher
-    passes ``exact=False`` so the every-N-seconds refresh stays O(1)-ish on
-    large tenants, while the on-demand status endpoint keeps the default
-    ``exact=True`` for an accurate user-facing figure.
-    """
-    chunks_result = await qdrant_client.count(
-        collection_name=collection,
-        count_filter=Filter(must=[get_placeholder_filter(), exclude_image_points()]),
-        exact=exact,
-    )
-    docs_result = await qdrant_client.count(
-        collection_name=collection,
-        count_filter=Filter(
-            must=[
-                get_placeholder_filter(),
-                FieldCondition(key="chunk_index", match=MatchValue(value=0)),
-                # Image points carry no chunk_index today; excluded explicitly
-                # so the count doesn't depend on that staying true.
-                exclude_image_points(),
-            ]
-        ),
-        exact=exact,
-    )
-    return docs_result.count, chunks_result.count
-
-
-async def count_images(
-    qdrant_client: AsyncQdrantClient, collection: str, *, exact: bool = True
-) -> ImageCounts:
-    """Count image documents. Every figure is one point per document.
-
-    A skipped file with text records the skip on its text points (counted by
-    their ``chunk_index == 0`` point); a textless one on its dead-letter marker.
-    """
-
-    async def _count(flt: Filter) -> int:
-        return (
-            await qdrant_client.count(
-                collection_name=collection, count_filter=flt, exact=exact
-            )
-        ).count
-
-    def _match(key: str, value: Any) -> FieldCondition:
-        return FieldCondition(key=key, match=MatchValue(value=value))
-
-    image = _match(payload_keys.VECTOR_KIND, payload_keys.VECTOR_KIND_IMAGE)
-    filters = {
-        "pending": Filter(
-            must=[
-                _match("is_placeholder", True),
-                _match(payload_keys.IMAGE_PENDING, True),
-            ]
-        ),
-        "embedded": Filter(must=[image]),
-        "image_only": Filter(must=[image, _match(payload_keys.IMAGE_ONLY, True)]),
-        # With no ``must``, Qdrant requires at least one ``should`` to match: a
-        # skip recorded on chunk 0 or on a dead-letter marker, one per document.
-        # Pinned on a real server by test_count_images_on_a_server.
-        "skipped": Filter(
-            must_not=[
-                IsEmptyCondition(
-                    is_empty=PayloadField(key=payload_keys.IMAGE_SKIPPED_REASON)
-                )
-            ],
-            should=[_match("chunk_index", 0), _match(DEAD_LETTER_KEY, True)],
-        ),
-    }
-    counts: dict[str, int] = {}
-
-    async def _run(name: str, flt: Filter) -> None:
-        counts[name] = await _count(flt)  # distinct keys per task
-
-    # Concurrent: this runs on every status poll.
-    async with anyio.create_task_group() as tg:
-        for name, flt in filters.items():
-            tg.start_soon(_run, name, flt)
-    return ImageCounts(**counts)
-
-
-async def count_images_or_zero(
-    qdrant_client: AsyncQdrantClient, collection: str
-) -> ImageCounts:
-    """:func:`count_images` for the status surfaces, zeros on failure.
-
-    Its own failure domain: an image-count error (e.g. an index the startup
-    migration hasn't created yet) must not also zero the text figures.
-    """
-    try:
-        return await count_images(qdrant_client, collection)
-    except Exception as e:  # noqa: BLE001
-        logger.warning("Failed to count image points: %s", e, exc_info=True)
-        return ImageCounts()
-
-
-async def count_hybrid_chunks(
-    qdrant_client: AsyncQdrantClient, collection: str, *, exact: bool = True
-) -> int:
-    """Return the number of hybrid (dense-bearing) chunks in the collection.
-
-    Only ``index_mode == hybrid`` points carry a dense vector; keyword-index
-    points are sparse-only and cost no dense-vector RAM. This is the count that
-    drives the RAM estimate. Excludes in-flight placeholder points.
-    """
-    result = await qdrant_client.count(
-        collection_name=collection,
-        count_filter=Filter(
-            must=[
-                get_placeholder_filter(),
-                exclude_image_points(),
-                FieldCondition(
-                    key=payload_keys.INDEX_MODE,
-                    match=MatchValue(value=payload_keys.INDEX_MODE_HYBRID),
-                ),
-            ]
-        ),
-        exact=exact,
-    )
-    return result.count
-
-
-async def count_dead_lettered(
-    qdrant_client: AsyncQdrantClient, collection: str, *, exact: bool = True
-) -> int:
-    """Return the number of documents parked as permanently-failed.
-
-    One tombstone point per ``(doc_type, doc_id)`` (``mark_dead_letter`` upserts
-    a deterministic ID), so this counts documents, not chunks. ``dead_letter`` is
-    payload-indexed -- required, since Qdrant strict mode rejects a filter on an
-    unindexed field.
-    """
-    result = await qdrant_client.count(
-        collection_name=collection,
-        count_filter=Filter(
-            must=[FieldCondition(key=DEAD_LETTER_KEY, match=MatchValue(value=True))]
-        ),
-        exact=exact,
-    )
-    return result.count
-
-
-async def estimate_hybrid_vector_bytes(
-    qdrant_client: AsyncQdrantClient,
-    collection: str,
-    overhead: float,
-    *,
-    exact: bool = True,
-) -> tuple[int, int]:
-    """Return ``(hybrid_chunks, estimated_vector_bytes)`` for the collection.
-
-    Single source of truth for the dense-vector RAM figure surfaced by the MCP
-    tool and the ``/api/v1/vector-sync/status`` HTTP route, so the two can't
-    drift. ``overhead`` is ``settings.vector_ram_hnsw_overhead_factor``;
-    ``estimated_vector_bytes`` is ``hybrid_chunks * dim * 4 * overhead`` (card
-    #624), rounded to an int for the response payloads.
-    """
-    hybrid_chunks = await count_hybrid_chunks(qdrant_client, collection, exact=exact)
-    dim = get_provider().get_dimension()
-    estimated = int(estimate_vector_bytes(hybrid_chunks, dim, overhead))
-    return hybrid_chunks, estimated
 
 
 async def publish_vector_sync_metrics(
@@ -295,12 +95,10 @@ async def publish_vector_sync_metrics(
     # Corpus size — documents and chunks separately (the chunk fan-out makes a
     # single "indexed" number ambiguous).
     try:
-        qdrant_client = await get_qdrant_client()
+        store = await get_vector_store()
         # Approximate is plenty for a gauge refreshed every few seconds and keeps
         # the cost bounded on large tenants; the status endpoint counts exactly.
-        documents, chunks = await count_indexed(
-            qdrant_client, settings.get_collection_name(), exact=False
-        )
+        documents, chunks = await count_indexed(store, exact=False)
         update_vector_sync_indexed_documents(documents)
         update_vector_sync_indexed_chunks(chunks)
     except Exception as exc:  # noqa: BLE001 — metrics must not break ingest
@@ -313,28 +111,17 @@ async def publish_vector_sync_metrics(
     #   * actuals   = Qdrant vectors_count (get_collection) * dim * 4 * overhead
     # Separate try/except so a Qdrant hiccup here never blocks the gauges above.
     try:
-        qdrant_client = await get_qdrant_client()
-        collection = settings.get_collection_name()
+        store = await get_vector_store()
         dim = get_provider().get_dimension()
         overhead = settings.vector_ram_hnsw_overhead_factor
 
-        hybrid_chunks = await count_hybrid_chunks(
-            qdrant_client, collection, exact=False
-        )
+        hybrid_chunks = await count_hybrid_chunks(store, exact=False)
         update_vector_sync_estimated_vector_bytes(
             estimate_vector_bytes(hybrid_chunks, dim, overhead)
         )
 
-        # Qdrant's own reported count as an independent reality check.
-        # ``vectors_count`` is optional/deprecated in the client model (often None);
-        # ``getattr`` keeps this robust across client versions and falls back to
-        # ``points_count``. It aggregates all named vectors / includes non-dense
-        # points, so it is a coarse upper bound, not a clean dense-only figure —
-        # the gap vs the estimate is the drift signal, not a bug.
-        info = await qdrant_client.get_collection(collection)
-        qdrant_count = getattr(info, "vectors_count", None)
-        if qdrant_count is None:
-            qdrant_count = info.points_count or 0
+        # The store's own reported count as an independent reality check.
+        qdrant_count = await _store_vector_count(store)
         update_vector_sync_qdrant_vectors(qdrant_count)
         update_vector_sync_qdrant_vector_bytes(
             estimate_vector_bytes(qdrant_count, dim, overhead)
@@ -347,14 +134,12 @@ async def publish_vector_sync_metrics(
     # gauge's definition in observability/metrics.py. Own try/except so a Qdrant
     # hiccup counting tombstones cannot suppress the gauges above.
     try:
-        qdrant_client = await get_qdrant_client()
+        store = await get_vector_store()
         # Exact: this is a small, bounded population (one point per failed
         # document) and an approximate count that drifts to 0 would silence the
         # alert this gauge exists to raise.
         update_vector_sync_dead_lettered_documents(
-            await count_dead_lettered(
-                qdrant_client, settings.get_collection_name(), exact=True
-            )
+            await count_dead_lettered(store, exact=True)
         )
     except Exception as exc:  # noqa: BLE001 — metrics must not break ingest
         logger.warning("Failed to publish dead-lettered-documents gauge: %s", exc)
@@ -362,15 +147,31 @@ async def publish_vector_sync_metrics(
     # Indexed image points, next to the image-search hit counter (ADR-042 §6).
     if image_vector_ready():
         try:
-            qdrant_client = await get_qdrant_client()
-            images = await count_images(
-                qdrant_client, settings.get_collection_name(), exact=False
-            )
+            store = await get_vector_store()
+            images = await count_images(store, exact=False)
             update_vector_sync_image_points(images.embedded)
         except Exception as exc:  # noqa: BLE001 — metrics must not break ingest
             logger.warning(
                 "Failed to publish image-points gauge: %s", exc, exc_info=True
             )
+
+
+async def _store_vector_count(store: VectorStore) -> int:
+    """The figure behind the "Qdrant vectors" gauges, read from ``stats()``.
+
+    Qdrant reports its raw ``vectors_count`` (optional and often None in the
+    client model) or else ``points_count`` in ``StoreStats.extra``, marker
+    points included, as the gauge always showed. It aggregates all named
+    vectors and non-dense points, so it is a coarse upper bound: the gap to the
+    estimate is the drift signal, not a bug. A store without those figures
+    reports its chunk count.
+    """
+    stats = await store.stats()
+    for key in ("vectors_count", "points_count"):
+        value = stats.extra.get(key)
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+    return stats.chunks
 
 
 async def vector_sync_metrics_task(
@@ -400,8 +201,7 @@ async def vector_sync_metrics_task(
 
 
 async def compute_chunk_density_snapshot(
-    qdrant_client: AsyncQdrantClient,
-    collection: str,
+    store: VectorStore,
     *,
     max_documents: int,
     page_size: int = 1000,
@@ -436,24 +236,20 @@ async def compute_chunk_density_snapshot(
     uncovered: dict[str, int] = {}
     scanned = 0
     truncated = False
-    offset = None
+    cursor = None
 
-    doc_filter = Filter(
-        must=[
-            get_placeholder_filter(),
-            FieldCondition(key="chunk_index", match=MatchValue(value=0)),
-        ]
-    )
+    doc_filter = all_of(payload_keys.placeholder_filter(), Eq("chunk_index", 0))
 
     while True:
-        points, offset = await qdrant_client.scroll(
-            collection_name=collection,
-            scroll_filter=doc_filter,
-            with_payload=["total_chunks", payload_keys.SOURCE_BYTES, "doc_type"],
-            with_vectors=False,
+        page = await store.list_chunks(
+            filter=doc_filter,
+            cursor=cursor,
             limit=page_size,
-            offset=offset,
+            fields=["total_chunks", payload_keys.SOURCE_BYTES, "doc_type"],
+            with_vectors=False,
         )
+        points = page.chunks
+        cursor = page.next_cursor
         for point in points:
             payload = point.payload or {}
             doc_type = payload.get("doc_type") or "unknown"
@@ -480,7 +276,7 @@ async def compute_chunk_density_snapshot(
             else:
                 uncovered[doc_type] = uncovered.get(doc_type, 0) + 1
         scanned += len(points)
-        # Qdrant's end-of-scroll signal (offset is None) is authoritative and is
+        # The end-of-listing signal (next_cursor is None) is authoritative and is
         # checked FIRST: reaching it means the whole collection was covered, so it
         # is never truncated — even if the final page pushed ``scanned`` to/over
         # the cap. Only when there is genuinely more to fetch (offset not None)
@@ -489,7 +285,7 @@ async def compute_chunk_density_snapshot(
         # false positive when the collection size lands exactly on the cap: Qdrant
         # returns a non-None next offset even when the following scroll would come
         # back empty, so ``offset is not None`` alone is not proof of more data.
-        if offset is None:
+        if cursor is None:
             break
         if scanned > max_documents:
             truncated = True
@@ -507,15 +303,14 @@ async def publish_chunk_density_snapshot() -> None:
     """
     settings = get_settings()
     try:
-        qdrant_client = await get_qdrant_client()
+        store = await get_vector_store()
         (
             per_doc_type,
             uncovered,
             truncated,
             source_bytes_totals,
         ) = await compute_chunk_density_snapshot(
-            qdrant_client,
-            settings.get_collection_name(),
+            store,
             max_documents=settings.vector_density_snapshot_max_documents,
         )
         update_qdrant_chunk_density_snapshot(
@@ -613,11 +408,10 @@ async def record_storage_stock(on_date: date | None = None) -> None:
 
     reading_date = on_date or datetime.now(timezone.utc).date()
     try:
-        qdrant_client = await get_qdrant_client()
-        collection = settings.get_collection_name()
+        vector_store = await get_vector_store()
         # count_indexed returns (documents, chunks); only the chunk total is
         # billable here -- documents are a display figure.
-        _, total_chunks = await count_indexed(qdrant_client, collection, exact=True)
+        _, total_chunks = await count_indexed(vector_store, exact=True)
 
         # A never-indexed tenant records nothing rather than zero-value billing
         # rows, matching the chunk_count guard in record_indexing_usage
@@ -626,7 +420,7 @@ async def record_storage_stock(on_date: date | None = None) -> None:
         if total_chunks <= 0:
             return
 
-        hybrid = await count_hybrid_chunks(qdrant_client, collection, exact=True)
+        hybrid = await count_hybrid_chunks(vector_store, exact=True)
         # Clamp: the two counts are separate round-trips, so an upsert landing
         # between them could otherwise yield a negative keyword count.
         #

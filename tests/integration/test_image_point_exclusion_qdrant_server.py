@@ -15,7 +15,13 @@ from qdrant_client import AsyncQdrantClient
 from qdrant_client import models as m
 
 from nextcloud_mcp_server.vector import payload_keys
-from nextcloud_mcp_server.vector.metrics_publisher import exclude_image_points
+from nextcloud_mcp_server.vector.store.qdrant.store import to_qdrant_condition
+
+
+def exclude_image_points():
+    """The Qdrant form of the store-neutral image exclusion."""
+    return to_qdrant_condition(payload_keys.exclude_image_points())
+
 
 pytestmark = pytest.mark.integration
 

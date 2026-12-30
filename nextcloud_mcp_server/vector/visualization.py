@@ -13,10 +13,9 @@ from typing import Any
 import anyio.to_thread
 import numpy as np
 
-from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.observability.tracing import trace_operation
 from nextcloud_mcp_server.vector.pca import PCA
-from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
+from nextcloud_mcp_server.vector.store.factory import get_vector_store
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +26,7 @@ async def compute_pca_coordinates(
 ) -> dict[str, Any]:
     """Compute PCA 3D coordinates for search results visualization.
 
-    Retrieves the result vectors from Qdrant and applies PCA dimensionality
+    Retrieves the result vectors from the vector store and applies PCA dimensionality
     reduction. Called by the OAuth bearer-token search endpoints in
     ``api/visualization.py``.
 
@@ -41,7 +40,6 @@ async def compute_pca_coordinates(
             - query_coords: [x, y, z] for the query point
             - pca_variance: Dict with pc1, pc2, pc3 explained variance ratios
     """
-    settings = get_settings()
 
     # Collect point IDs from search results for batch retrieval
     point_ids = [r.point_id for r in search_results if r.point_id]
@@ -49,38 +47,31 @@ async def compute_pca_coordinates(
     if len(point_ids) < 2:
         return {"coordinates_3d": [], "query_coords": []}
 
-    qdrant_client = await get_qdrant_client()
+    store = await get_vector_store()
 
-    # Batch retrieve vectors from Qdrant
+    # Batch retrieve vectors from the store
     with trace_operation(
         "search.pca_retrieve_vectors", {"pca.num_point_ids": len(point_ids)}
     ):
-        points_response = await qdrant_client.retrieve(
-            collection_name=settings.get_collection_name(),
-            ids=point_ids,
-            with_vectors=["dense"],
-            with_payload=["doc_id", "chunk_start_offset", "chunk_end_offset"],
+        records = await store.get_chunks(
+            point_ids,
+            with_vectors=True,
+            fields=["doc_id", "chunk_start_offset", "chunk_end_offset"],
         )
 
     # Build chunk_vectors_map from batch response
     chunk_vectors_map: dict[tuple[Any, Any, Any], Any] = {}
-    for point in points_response:
-        if point.vector is not None:
-            # Extract dense vector (handle both named and unnamed vectors)
-            if isinstance(point.vector, dict):
-                vector = point.vector.get("dense")
-            else:
-                vector = point.vector
-
-            if vector is not None and point.payload:
-                # SearchResult.id is str; coerce payload doc_id to match so the
-                # tuple lookup below succeeds even on legacy int-typed payloads.
-                raw_doc_id = point.payload.get("doc_id")
-                doc_id = None if raw_doc_id is None else str(raw_doc_id)
-                chunk_start = point.payload.get("chunk_start_offset")
-                chunk_end = point.payload.get("chunk_end_offset")
-                chunk_key = (doc_id, chunk_start, chunk_end)
-                chunk_vectors_map[chunk_key] = vector
+    for record in records:
+        vector = record.dense
+        if vector is not None and record.payload:
+            # SearchResult.id is str; coerce payload doc_id to match so the
+            # tuple lookup below succeeds even on legacy int-typed payloads.
+            raw_doc_id = record.payload.get("doc_id")
+            doc_id = None if raw_doc_id is None else str(raw_doc_id)
+            chunk_start = record.payload.get("chunk_start_offset")
+            chunk_end = record.payload.get("chunk_end_offset")
+            chunk_key = (doc_id, chunk_start, chunk_end)
+            chunk_vectors_map[chunk_key] = list(vector)
 
     if len(chunk_vectors_map) < 2:
         return {"coordinates_3d": [], "query_coords": []}

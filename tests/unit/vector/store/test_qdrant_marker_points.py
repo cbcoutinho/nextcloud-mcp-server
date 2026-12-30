@@ -10,12 +10,12 @@ import pytest
 from qdrant_client import AsyncQdrantClient, models
 
 from nextcloud_mcp_server.vector.collection_metadata import SENTINEL_POINT_ID
-from nextcloud_mcp_server.vector.qdrant_client import DOC_ID_BACKFILL_SENTINEL_ID
 from nextcloud_mcp_server.vector.store import (
     ChunkRecord,
     SearchRequest,
     SparseVector,
 )
+from nextcloud_mcp_server.vector.store.qdrant.client import DOC_ID_BACKFILL_SENTINEL_ID
 from nextcloud_mcp_server.vector.store.qdrant.store import (
     MARKER_POINT_IDS,
     QdrantVectorStore,
@@ -47,7 +47,7 @@ async def store():
         ]
     )
     await s.set_collection_metadata({"embedding_identity": "model-x"})
-    # The backfill marker as vector/qdrant_client.py writes it: a near-zero
+    # The backfill marker as vector/store/qdrant/client.py writes it: a near-zero
     # dense vector and no is_sentinel field.
     await client.upsert(
         "markers",
@@ -106,44 +106,43 @@ def test_markers_are_dropped_by_point_id_not_payload():
     assert "is_sentinel" not in qdrant_filter.model_dump_json()
 
 
-async def test_metadata_marker_matches_upsert_sentinel_with_dimension_in_metadata():
+async def test_metadata_marker_takes_the_dimension_from_metadata():
     """A store built without a dimension takes it from ``metadata["dimension"]``.
 
-    The marker it writes is the one ``upsert_sentinel`` writes: same id, same
-    vectors and the same payload, with no ``dimension`` key stored.
+    The marker has the cosine-safe dense vector of that width and the metadata
+    payload, with no ``dimension`` key stored.
     """
-    from nextcloud_mcp_server.vector.collection_metadata import upsert_sentinel
+    from nextcloud_mcp_server.vector.collection_metadata import (  # noqa: PLC0415
+        CHUNKING_CONFIG,
+        EMBEDDING_IDENTITY,
+        IS_SENTINEL,
+    )
 
     config = {"strategy": "invented", "size": 512}
-    points = {}
-    for name in ("via_store", "via_sentinel"):
-        client = AsyncQdrantClient(location=":memory:")
-        try:
-            await QdrantVectorStore(client, name, dense_dimension=DIM).ensure_ready()
-            if name == "via_store":
-                await QdrantVectorStore(client, name).set_collection_metadata(
-                    {
-                        "embedding_identity": "model-x",
-                        "chunking_config": config,
-                        "dimension": DIM,
-                    }
-                )
-            else:
-                await upsert_sentinel(
-                    client,
-                    name,
-                    embedding_identity="model-x",
-                    chunking_config=config,
-                    dimension=DIM,
-                )
-            (points[name],) = await client.retrieve(
-                name, ids=[SENTINEL_POINT_ID], with_payload=True, with_vectors=True
-            )
-        finally:
-            await client.close()
-    assert points["via_store"].payload == points["via_sentinel"].payload
-    assert "dimension" not in points["via_store"].payload
-    assert points["via_store"].vector == points["via_sentinel"].vector
+    client = AsyncQdrantClient(location=":memory:")
+    try:
+        await QdrantVectorStore(client, "c", dense_dimension=DIM).ensure_ready()
+        await QdrantVectorStore(client, "c").set_collection_metadata(
+            {
+                "embedding_identity": "model-x",
+                "chunking_config": config,
+                "dimension": DIM,
+            }
+        )
+        (point,) = await client.retrieve(
+            "c", ids=[SENTINEL_POINT_ID], with_payload=True, with_vectors=True
+        )
+    finally:
+        await client.close()
+    assert point.payload == {
+        EMBEDDING_IDENTITY: "model-x",
+        CHUNKING_CONFIG: config,
+        IS_SENTINEL: True,
+    }
+    assert isinstance(point.vector, dict)
+    dense = point.vector["dense"]
+    assert len(dense) == DIM
+    assert dense[0] > 0.0
 
 
 async def test_metadata_marker_without_a_dimension_is_refused():

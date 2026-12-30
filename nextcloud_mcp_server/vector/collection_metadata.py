@@ -19,15 +19,17 @@ query availability is preserved (design §10.1).
 from __future__ import annotations
 
 import logging
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx2
-from qdrant_client import AsyncQdrantClient, models
 
 from nextcloud_mcp_server.user_agent import service_httpx_client
 
 from ..config import Settings, get_settings
-from .payload_keys import EMBEDDING_IDENTITY
+from .payload_keys import EMBEDDING_IDENTITY  # noqa: F401 — re-exported for the stores
+
+if TYPE_CHECKING:
+    from .store.protocol import VectorStore
 
 logger = logging.getLogger(__name__)
 
@@ -82,57 +84,6 @@ def env_default_metadata(settings: Settings | None = None) -> dict[str, Any]:
     }
 
 
-def _sentinel_dense(dimension: int) -> list[float]:
-    # Cosine distance is undefined for the zero vector (and Qdrant Cloud strict
-    # mode rejects it), so use one tiny non-zero element — mirrors the doc-id
-    # backfill sentinel in qdrant_client.py.
-    return [1e-9] + [0.0] * (dimension - 1)
-
-
-async def upsert_sentinel(
-    client: AsyncQdrantClient,
-    collection_name: str,
-    *,
-    embedding_identity: str,
-    chunking_config: dict[str, Any],
-    dimension: int,
-) -> None:
-    """Idempotently write the metadata sentinel point for a collection."""
-    point = models.PointStruct(
-        id=SENTINEL_POINT_ID,
-        vector={
-            "dense": _sentinel_dense(dimension),
-            "sparse": models.SparseVector(indices=[], values=[]),
-        },
-        payload={
-            EMBEDDING_IDENTITY: embedding_identity,
-            CHUNKING_CONFIG: chunking_config,
-            IS_SENTINEL: True,
-        },
-    )
-    await client.upsert(collection_name=collection_name, points=[point], wait=True)
-    logger.debug("Upserted metadata sentinel on '%s'", collection_name)
-
-
-async def _read_from_qdrant(
-    client: AsyncQdrantClient, collection_name: str
-) -> dict[str, Any] | None:
-    points = await client.retrieve(
-        collection_name=collection_name,
-        ids=[SENTINEL_POINT_ID],
-        with_payload=True,
-    )
-    if not points:
-        return None
-    payload = points[0].payload or {}
-    if EMBEDDING_IDENTITY not in payload:
-        return None
-    return {
-        "embedding_identity": payload.get(EMBEDDING_IDENTITY),
-        "chunking_config": payload.get(CHUNKING_CONFIG),
-    }
-
-
 async def _read_from_api(
     api_url: str,
     collection_name: str,
@@ -168,7 +119,7 @@ async def _read_from_api(
 
 
 async def read_collection_metadata(
-    client: AsyncQdrantClient,
+    store: VectorStore,
     collection_name: str,
     settings: Settings | None = None,
     *,
@@ -179,6 +130,8 @@ async def read_collection_metadata(
 
     ``http_client`` is forwarded to the ``api`` source so callers on the query
     path can share a lifespan-managed client instead of opening one per read.
+    The ``qdrant`` source reads the marker through the store's
+    ``get_collection_metadata``.
     """
     s = settings or get_settings()
     meta: dict[str, Any] | None = None
@@ -195,7 +148,7 @@ async def read_collection_metadata(
                 s.collection_metadata_api_url, collection_name, client=http_client
             )
         else:
-            meta = await _read_from_qdrant(client, collection_name)
+            meta = await store.get_collection_metadata()
     except Exception:
         logger.warning(
             "Collection metadata read failed for '%s' (source=%s); using env defaults",

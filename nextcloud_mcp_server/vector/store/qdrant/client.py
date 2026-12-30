@@ -335,7 +335,7 @@ def _drive_local_coroutine(coro: Coroutine[Any, Any, Any]) -> Any:
                 raise RuntimeError(
                     "embedded Qdrant coroutine suspended unexpectedly "
                     f"(yielded {yielded!r}); the thread-offload shim in "
-                    "vector/qdrant_client.py assumes the local backend is "
+                    "vector/store/qdrant/client.py assumes the local backend is "
                     "synchronous"
                 )
     except StopIteration as exc:
@@ -515,12 +515,47 @@ async def _create_one_payload_index(
         return False
 
 
+async def get_collection_or_none(
+    client: AsyncQdrantClient, collection_name: str
+) -> models.CollectionInfo | None:
+    """Return ``get_collection(collection_name)``, or ``None`` when it is missing.
+
+    ``get_collection`` (``GET /collections/{name}``) is the existence probe
+    because a Qdrant Cloud key or JWT scoped to one collection is refused
+    (403) on the cluster-level ``GET /collections`` and
+    ``GET /collections/{name}/exists`` (``collection_exists()``) endpoints.
+
+    "Missing" is a 404 ``UnexpectedResponse`` (network mode) or the local /
+    in-memory client's ``ValueError("Collection ... not found")`` (see
+    ``qdrant_client/local/async_qdrant_local.py``). Every other error,
+    a 403 included, is raised.
+    """
+    try:
+        return await client.get_collection(collection_name)
+    except UnexpectedResponse as exc:
+        if exc.status_code != 404:
+            raise
+        logger.debug("Collection '%s' not found (404).", collection_name)
+    except ValueError as exc:
+        # Match on the message so genuine programming bugs still propagate.
+        if "not found" not in str(exc):
+            raise
+        logger.debug("Collection '%s' not found (local mode).", collection_name)
+    return None
+
+
 async def _ensure_payload_indexes(
     client: AsyncQdrantClient,
     collection_name: str,
     existing_schema: dict[str, Any] | None = None,
+    *,
+    exact_match_index: bool | None = None,
 ) -> None:
     """Create payload indexes for fields used in exact-match filters.
+
+    Called by ``QdrantVectorStore.ensure_ready`` on every start. The
+    ``excerpt`` text index is added when ``exact_match_index`` is true (the
+    setting ``EXACT_MATCH_INDEX_ENABLED`` when None).
 
     Each entry in ``_PAYLOAD_INDEX_FIELDS`` is created with its declared
     schema type (KEYWORD for string fields, BOOL for ``is_placeholder``,
@@ -560,7 +595,9 @@ async def _ensure_payload_indexes(
         existing_schema = collection_info.payload_schema or {}
 
     fields: dict[str, PayloadSchemaType | TextIndexParams] = dict(_PAYLOAD_INDEX_FIELDS)
-    if get_settings().exact_match_index_enabled:
+    if exact_match_index is None:
+        exact_match_index = get_settings().exact_match_index_enabled
+    if exact_match_index:
         fields["excerpt"] = _EXCERPT_INDEX
     failed_fields: list[str] = []
     for field, schema_type in fields.items():
@@ -639,7 +676,7 @@ async def _apply_backfill_writes(
     collection_name: str,
     by_value: dict[str, list[Any]],
 ) -> int:
-    """Apply one ``set_payload`` per stringified doc_id; return rewritten count.
+    """Apply one batched write for a page of stringified doc_ids; return rewritten count.
 
     ``wait=True`` is load-bearing for two reasons:
 
@@ -656,16 +693,24 @@ async def _apply_backfill_writes(
        payloads are still int values in flight to disk, leaving them
        silently invisible to ``FieldCondition`` filters.
     """
-    rewritten = 0
-    for str_val, point_ids in by_value.items():
-        await client.set_payload(
-            collection_name=collection_name,
-            payload={"doc_id": str_val},
-            points=point_ids,
-            wait=True,
-        )
-        rewritten += len(point_ids)
-    return rewritten
+    if not by_value:
+        return 0
+    # One round trip per page: a batch of set-payload operations, one per
+    # distinct value. Each only turns an int into the same value as a string,
+    # so a repeated or overlapping run writes the same result.
+    await client.batch_update_points(
+        collection_name=collection_name,
+        update_operations=[
+            models.SetPayloadOperation(
+                set_payload=models.SetPayload(
+                    payload={"doc_id": str_val}, points=point_ids
+                )
+            )
+            for str_val, point_ids in by_value.items()
+        ],
+        wait=True,
+    )
+    return sum(len(point_ids) for point_ids in by_value.values())
 
 
 async def _backfill_doc_id_to_string(
@@ -683,8 +728,8 @@ async def _backfill_doc_id_to_string(
     second pass with the sentinel manually deleted is the same zero-write
     scroll the first pass would do on an already-clean collection).
 
-    Within each scroll batch, points sharing the same int doc_id are batched
-    into a single ``set_payload`` call to minimize Qdrant round-trips.
+    Each scroll page with legacy values makes one ``batch_update_points``
+    call, one set-payload operation per distinct value.
 
     Only called for **existing** collections (see the
     ``if collection_name in collection_names`` branch in
@@ -954,42 +999,11 @@ async def get_qdrant_client() -> AsyncQdrantClient:
 
             expected_dimension = provider.get_dimension()
 
-            # Existence check folded into the get_collection() call.
-            #
-            # In managed multi-tenant Qdrant Cloud setups, per-tenant JWTs are
-            # scoped to a single collection (`access: [{"collection": "...",
-            # "access": "rw"}]`) and Qdrant denies the cluster-level meta
-            # endpoints `GET /collections` (used by `get_collections()`) and
-            # `GET /collections/{name}/exists` (used by `collection_exists()`)
-            # with 403 Forbidden — by design, since listing or probing
-            # collections cluster-wide is a tenant-isolation boundary.
-            # `GET /collections/{name}` (the underlying call for
-            # `get_collection()`) is the only existence-probe permitted on a
-            # collection-scoped JWT — it returns 200 with the collection
-            # detail on hit and 404 on miss.
+            # Existence check folded into the get_collection() call; see
+            # ``get_collection_or_none`` for why ``collection_exists()`` is
+            # not used.
             logger.debug("Fetching collection '%s' details...", collection_name)
-            collection_info = None
-            try:
-                collection_info = await provisional.get_collection(collection_name)
-            except UnexpectedResponse as exc:
-                if exc.status_code != 404:
-                    raise
-                logger.debug("Collection '%s' not found (404).", collection_name)
-            except ValueError as exc:
-                # Local/in-memory qdrant_client raises ValueError(f"Collection
-                # {name} not found") instead of UnexpectedResponse — see
-                # qdrant_client/local/async_qdrant_local.py. Match on the
-                # message rather than catching every ValueError so genuine
-                # programming bugs (bad collection_name validation, etc.)
-                # still propagate. PR #779 introduced this regression by
-                # switching the existence probe from `collection_exists()`
-                # (which returned a bool in both modes) to `get_collection`
-                # without accounting for the local-mode signalling
-                # convention; the failing single-user / login-flow /
-                # multi-user-basic CI jobs all exercise this path.
-                if "not found" not in str(exc):
-                    raise
-                logger.debug("Collection '%s' not found (local mode).", collection_name)
+            collection_info = await get_collection_or_none(provisional, collection_name)
 
             if collection_info is not None:
                 # Collection exists - validate dimensions
@@ -1027,20 +1041,12 @@ async def get_qdrant_client() -> AsyncQdrantClient:
                 )
 
                 # Existing collections may pre-date the doc_id normalization /
-                # payload-index work. Backfill before creating the index so the
-                # index covers every point. Pass the already-fetched
-                # collection_info.payload_schema through to avoid a redundant
-                # get_collection round-trip on every restart — safe because
-                # _backfill_doc_id_to_string only rewrites payload *values*,
-                # never schema or indexes, so the snapshot remains accurate
-                # across the backfill call.
+                # payload-index work. Backfill here, before
+                # ``QdrantVectorStore.ensure_ready`` repairs the payload indexes
+                # (called at every start), so the indexes are built over the
+                # string values written here.
                 await _backfill_doc_id_to_string(
                     provisional, collection_name, expected_dimension
-                )
-                await _ensure_payload_indexes(
-                    provisional,
-                    collection_name,
-                    existing_schema=collection_info.payload_schema or {},
                 )
 
             else:
@@ -1074,19 +1080,7 @@ async def get_qdrant_client() -> AsyncQdrantClient:
                     expected_dimension,
                     embedding_model,
                 )
-                # Freshly created collection has no payload schema yet; pass
-                # {} explicitly to skip the otherwise-redundant
-                # get_collection call. Every field in _PAYLOAD_INDEX_FIELDS
-                # then goes through create_payload_index; on a brand-new
-                # collection none of them exist yet, so the WARNING in the
-                # 400-handler should *never* fire on this path. If it does
-                # on Qdrant Cloud first-start, that points at a
-                # deployment-level issue (race with a concurrent creator,
-                # implicit auto-indexes, etc.) worth investigating before
-                # suppressing.
-                await _ensure_payload_indexes(
-                    provisional, collection_name, existing_schema={}
-                )
+                # Payload indexes: created by ``QdrantVectorStore.ensure_ready``.
 
             # ADR-042 step 3: decided before publishing, so no caller can see
             # the client with the flag still unset. A new collection takes the
@@ -1106,8 +1100,10 @@ async def get_qdrant_client() -> AsyncQdrantClient:
 
             # Publish only after the migration awaits completed. From this
             # point on, fast-path callers may short-circuit the lock and
-            # use the client; every payload index they could filter on now
-            # exists.
+            # use the client. The payload indexes are not created here:
+            # ``QdrantVectorStore.ensure_ready`` creates the missing ones
+            # afterwards, at every start, so a caller outside the app startup
+            # must call it before relying on them.
             _qdrant_client = provisional
 
     # Lock released. ``_qdrant_client`` is guaranteed non-None here:

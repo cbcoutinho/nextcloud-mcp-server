@@ -25,8 +25,9 @@ from nextcloud_mcp_server.vector import (
     status_counts,
 )
 from nextcloud_mcp_server.vector.dead_letter import DEAD_LETTER_KEY
-from nextcloud_mcp_server.vector.metrics_publisher import ImageCounts, count_images
+from nextcloud_mcp_server.vector.status_counts import ImageCounts, count_images
 from nextcloud_mcp_server.vector.store import factory
+from nextcloud_mcp_server.vector.store.qdrant.store import QdrantVectorStore
 
 pytestmark = pytest.mark.unit
 
@@ -62,7 +63,7 @@ async def test_count_images_counts_one_point_per_document():
             for i, p in enumerate(payloads, start=1)
         ],
     )
-    assert await count_images(client, "c") == expected
+    assert await count_images(QdrantVectorStore(client, "c")) == expected
     await client.close()
 
 
@@ -148,14 +149,12 @@ async def test_a_failed_placeholder_leaves_image_pending(monkeypatch, status, pe
             )
         ],
     )
-    from nextcloud_mcp_server.vector.store import factory as store_factory
-    from nextcloud_mcp_server.vector.store.qdrant.store import QdrantVectorStore
 
-    monkeypatch.setattr(store_factory, "_override", QdrantVectorStore(client, "c"))
+    monkeypatch.setattr(factory, "_override", QdrantVectorStore(client, "c"))
 
     await placeholder.update_placeholder_status("7", "file", "alice", status)
 
-    assert (await count_images(client, "c")).pending == pending
+    assert (await count_images(QdrantVectorStore(client, "c"))).pending == pending
     await client.close()
 
 

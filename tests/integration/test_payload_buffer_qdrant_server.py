@@ -17,15 +17,15 @@ import pytest
 from qdrant_client import AsyncQdrantClient
 
 from nextcloud_mcp_server.vector.payload_buffer import FLUSH_CAP, PayloadBuffer
-from nextcloud_mcp_server.vector.qdrant_client import _PAYLOAD_INDEX_FIELDS
 from nextcloud_mcp_server.vector.store import ChunkRecord, Eq, SparseVector
 from nextcloud_mcp_server.vector.store.qdrant import QdrantVectorStore
+from nextcloud_mcp_server.vector.store.qdrant.client import _PAYLOAD_INDEX_FIELDS
 
 pytestmark = pytest.mark.integration
 
 _URL = os.getenv("QDRANT_TEST_URL", "http://localhost:6333")
 _API_KEY = os.getenv("QDRANT_API_KEY", "my_secret_api_key")
-# The production network client's timeout (vector/qdrant_client.py).
+# The production network client's timeout (vector/store/qdrant/client.py).
 _CLIENT_TIMEOUT_S = 30
 _CHUNKS_PER_DOC = 4
 

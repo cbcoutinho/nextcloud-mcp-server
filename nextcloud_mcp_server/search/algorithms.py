@@ -301,7 +301,7 @@ def build_search_result_from_point(
     Returns ``None`` when the payload is missing — callers should skip the
     point. The defensive ``str()`` coercion on ``doc_id`` covers legacy int
     payloads until the startup backfill has run everywhere (see
-    ``vector/qdrant_client.py:_backfill_doc_id_to_string``).
+    ``vector/store/qdrant/client.py:_backfill_doc_id_to_string``).
 
     Args:
         point: A protocol ``SearchHit`` (or any :class:`ScoredHit`).

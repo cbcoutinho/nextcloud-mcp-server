@@ -1,25 +1,17 @@
 """Collection metadata source + sentinel (design §10.1)."""
 
-from types import SimpleNamespace
-
 import httpx2
 
 from nextcloud_mcp_server.config import Settings
 from nextcloud_mcp_server.vector import collection_metadata as cm
-from nextcloud_mcp_server.vector.payload_keys import EMBEDDING_IDENTITY
 
 
 async def test_qdrant_read_hit(mocker):
     client = mocker.AsyncMock()
-    client.retrieve.return_value = [
-        SimpleNamespace(
-            payload={
-                EMBEDDING_IDENTITY: "mistral-embed",
-                cm.CHUNKING_CONFIG: {"chunk_size": 1024, "chunk_overlap": 100},
-                cm.IS_SENTINEL: True,
-            }
-        )
-    ]
+    client.get_collection_metadata.return_value = {
+        "embedding_identity": "mistral-embed",
+        "chunking_config": {"chunk_size": 1024, "chunk_overlap": 100},
+    }
     meta = await cm.read_collection_metadata(client, "col", Settings())
     assert meta["embedding_identity"] == "mistral-embed"
     assert meta["chunking_config"]["chunk_size"] == 1024
@@ -27,7 +19,7 @@ async def test_qdrant_read_hit(mocker):
 
 async def test_qdrant_miss_falls_back_to_env(mocker):
     client = mocker.AsyncMock()
-    client.retrieve.return_value = []  # no sentinel
+    client.get_collection_metadata.return_value = None  # no sentinel
     settings = Settings(document_chunk_size=2048, document_chunk_overlap=200)
     meta = await cm.read_collection_metadata(client, "col", settings)
     assert meta == cm.env_default_metadata(settings)
@@ -36,7 +28,7 @@ async def test_qdrant_miss_falls_back_to_env(mocker):
 
 async def test_qdrant_error_falls_back_to_env(mocker):
     client = mocker.AsyncMock()
-    client.retrieve.side_effect = RuntimeError("qdrant down")
+    client.get_collection_metadata.side_effect = RuntimeError("qdrant down")
     settings = Settings()
     meta = await cm.read_collection_metadata(client, "col", settings)
     assert meta == cm.env_default_metadata(settings)
@@ -107,24 +99,3 @@ async def test_api_missing_url_falls_back_to_env(mocker):
     settings.collection_metadata_api_url = None
     meta = await cm.read_collection_metadata(mocker.AsyncMock(), "col", settings)
     assert meta == cm.env_default_metadata(settings)
-
-
-async def test_upsert_sentinel_builds_point(mocker):
-    client = mocker.AsyncMock()
-    await cm.upsert_sentinel(
-        client,
-        "col",
-        embedding_identity="mistral-embed",
-        chunking_config={"chunk_size": 2048, "chunk_overlap": 200},
-        dimension=4,
-    )
-    client.upsert.assert_awaited_once()
-    kwargs = client.upsert.await_args.kwargs
-    assert kwargs["collection_name"] == "col"
-    point = kwargs["points"][0]
-    assert str(point.id) == cm.SENTINEL_POINT_ID
-    # Non-zero dense (cosine-safe), empty sparse.
-    assert point.vector["dense"][0] > 0.0
-    assert len(point.vector["dense"]) == 4
-    assert point.payload[EMBEDDING_IDENTITY] == "mistral-embed"
-    assert point.payload[cm.IS_SENTINEL] is True

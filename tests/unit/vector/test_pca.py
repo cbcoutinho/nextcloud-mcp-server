@@ -328,7 +328,7 @@ class TestComputePcaCoordinates:
     @staticmethod
     def _point(doc_id: str, vector, start: int = 0, end: int = 10):
         return SimpleNamespace(
-            vector={"dense": vector},
+            dense=tuple(vector),
             payload={
                 "doc_id": doc_id,
                 "chunk_start_offset": start,
@@ -338,20 +338,13 @@ class TestComputePcaCoordinates:
 
     @pytest.fixture
     def patched(self, mocker):
-        """Stub out Qdrant and settings; yield the retrieve mock."""
-        retrieve = mocker.AsyncMock()
-        client = SimpleNamespace(retrieve=retrieve)
+        """Stub out the store; yield its get_chunks mock."""
+        get_chunks = mocker.AsyncMock()
         mocker.patch(
-            "nextcloud_mcp_server.vector.visualization.get_qdrant_client",
-            mocker.AsyncMock(return_value=client),
+            "nextcloud_mcp_server.vector.visualization.get_vector_store",
+            mocker.AsyncMock(return_value=SimpleNamespace(get_chunks=get_chunks)),
         )
-        mocker.patch(
-            "nextcloud_mcp_server.vector.visualization.get_settings",
-            return_value=SimpleNamespace(
-                get_collection_name=lambda: "tenant_test",
-            ),
-        )
-        return retrieve
+        return get_chunks
 
     async def test_returns_coordinates_for_each_result(self, patched):
         rng = np.random.default_rng(7)
@@ -367,8 +360,11 @@ class TestComputePcaCoordinates:
         assert len(out["query_coords"]) == 3
         assert set(out["pca_variance"]) == {"pc1", "pc2", "pc3"}
         patched.assert_awaited_once()
-        assert patched.await_args.kwargs["collection_name"] == "tenant_test"
-        assert patched.await_args.kwargs["ids"] == ["p0", "p1", "p2", "p3"]
+        assert patched.await_args.args == (["p0", "p1", "p2", "p3"],)
+        assert patched.await_args.kwargs == {
+            "with_vectors": True,
+            "fields": ["doc_id", "chunk_start_offset", "chunk_end_offset"],
+        }
 
     async def test_fewer_than_two_point_ids_short_circuits(self, patched):
         results = [self._result("p0", "d0"), self._result(None, "d1")]

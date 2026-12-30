@@ -1658,7 +1658,9 @@ class LanceVectorStore:
             next_cursor=decode_id(rest[0]["id"]) if rest else None,
         )
 
-    async def count(self, filter: Filter | None = None) -> int:
+    async def count(self, filter: Filter | None = None, *, exact: bool = True) -> int:
+        # count_rows is always exact; ``exact`` only matters to Qdrant.
+        del exact
         return await self._run(self._count, filter)
 
     def _count(self, filter: Filter | None) -> int:

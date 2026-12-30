@@ -552,7 +552,7 @@ async def _check_qdrant_health() -> None:
     """Probe Qdrant (network mode) and record the result in the readiness cache.
 
     Qdrant Cloud's auth gateway 403s unauthenticated requests, so forward the
-    same api-key the configured client uses (see vector/qdrant_client.py).
+    same api-key the configured client uses (see vector/store/qdrant/client.py).
 
     Probes the tenant's **collection** (``GET /collections/{name}``) rather than
     the cluster's ``/readyz``. That matters because the deployed api-key is a
@@ -665,7 +665,7 @@ async def _init_qdrant_collection_with_retry() -> None:
     a full traceback every time Qdrant is briefly unreachable during a deploy,
     ride out the window with capped exponential backoff + full jitter. Genuine
     (non-transient) errors fail fast, and the budget still fails clearly if
-    Qdrant stays down. ``get_qdrant_client`` only publishes its singleton after
+    Qdrant stays down. The Qdrant client factory only publishes its singleton after
     migrations succeed, so re-entering it on retry is safe. Set
     ``QDRANT_INIT_MAX_ATTEMPTS=1`` to restore the original fail-fast behavior.
     """
@@ -682,11 +682,15 @@ async def _init_qdrant_collection_with_retry() -> None:
         jitter=True,
     )
     async def _attempt() -> None:
-        from nextcloud_mcp_server.vector.qdrant_client import (  # noqa: PLC0415
-            get_qdrant_client,
+        from nextcloud_mcp_server.vector.store.factory import (  # noqa: PLC0415
+            get_vector_store,
         )
 
-        await get_qdrant_client()  # Triggers collection creation if needed
+        # Building the store provisions the shared client (width check,
+        # collection creation, doc_id backfill, image vector); ensure_ready then
+        # repairs any missing payload index, on every start.
+        store = await get_vector_store()
+        await store.ensure_ready()
 
     try:
         await _attempt()

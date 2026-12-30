@@ -271,7 +271,7 @@ class OpenAIProvider(Provider):
         real embed. Models outside OPENAI_EMBEDDING_DIMENSIONS — every model on
         an OpenAI-compatible endpoint (llama.cpp, LM Studio, vLLM, ...) — are
         only knowable by asking the service, so the vector-sync bootstrap calls
-        this hook (``vector/qdrant_client.py``) the same way it does for
+        this hook (``vector/store/qdrant/client.py``) the same way it does for
         Ollama/Bedrock. ``embed()`` caches the dimension it observes.
         """
         if self._dimension is None and self.supports_embeddings:

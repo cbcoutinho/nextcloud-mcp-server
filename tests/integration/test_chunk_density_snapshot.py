@@ -3,7 +3,7 @@
 Complements the mocked unit tests in
 ``tests/unit/vector/test_metrics_publisher.py`` by running
 ``compute_chunk_density_snapshot`` over an in-memory Qdrant collection: this
-exercises the actual ``scroll`` pagination, the real ``get_placeholder_filter``
+exercises the actual ``scroll`` pagination, the real placeholder filter
 + ``chunk_index == 0`` filter, and the payload round-trip of
 ``payload_keys.SOURCE_BYTES`` — none of which the AsyncMock unit tests can
 prove.
@@ -21,6 +21,7 @@ from nextcloud_mcp_server.config import get_settings
 from nextcloud_mcp_server.observability.metrics import density_bucket_index
 from nextcloud_mcp_server.vector import payload_keys
 from nextcloud_mcp_server.vector.metrics_publisher import compute_chunk_density_snapshot
+from nextcloud_mcp_server.vector.store.qdrant.store import QdrantVectorStore
 
 pytestmark = pytest.mark.integration
 
@@ -89,7 +90,9 @@ async def test_snapshot_covers_uncovered_and_excludes_placeholder(seeded_collect
         uncovered,
         truncated,
         source_bytes,
-    ) = await compute_chunk_density_snapshot(client, collection, max_documents=1000)
+    ) = await compute_chunk_density_snapshot(
+        QdrantVectorStore(client, collection), max_documents=1000
+    )
 
     assert truncated is False
     # Placeholder excluded; legacy file counted as uncovered.
@@ -117,7 +120,7 @@ async def test_truncation_signalled_against_real_engine(seeded_collection):
     # Cap below the covered-document count with a tiny page size so the scroll
     # has a next page when the cap is reached.
     _, _, truncated, _ = await compute_chunk_density_snapshot(
-        client, collection, max_documents=1, page_size=1
+        QdrantVectorStore(client, collection), max_documents=1, page_size=1
     )
 
     assert truncated is True

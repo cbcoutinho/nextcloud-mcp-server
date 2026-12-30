@@ -18,11 +18,11 @@ from qdrant_client import models as m
 
 from nextcloud_mcp_server.search import exact
 from nextcloud_mcp_server.search.exact import ExactMatchAlgorithm
-from nextcloud_mcp_server.vector.qdrant_client import (
+from nextcloud_mcp_server.vector.store.qdrant import QdrantVectorStore
+from nextcloud_mcp_server.vector.store.qdrant.client import (
     _EXCERPT_INDEX,
     _PAYLOAD_INDEX_FIELDS,
 )
-from nextcloud_mcp_server.vector.store.qdrant import QdrantVectorStore
 
 pytestmark = pytest.mark.integration
 

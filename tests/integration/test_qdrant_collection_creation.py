@@ -10,7 +10,7 @@ These tests validate that:
 import pytest
 from qdrant_client.models import VectorParams
 
-from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client
+from nextcloud_mcp_server.vector.store.qdrant.client import get_qdrant_client
 
 pytestmark = pytest.mark.integration
 
@@ -27,7 +27,7 @@ def get_vector_params(collection_info) -> VectorParams:
 async def reset_singleton():
     """Reset the global Qdrant client singleton between tests."""
     global _qdrant_client
-    import nextcloud_mcp_server.vector.qdrant_client as qdrant_module
+    import nextcloud_mcp_server.vector.store.qdrant.client as qdrant_module
 
     # Store original
     original = qdrant_module._qdrant_client
@@ -56,7 +56,8 @@ async def test_collection_auto_created_on_first_access(monkeypatch):
         vector_sync_enabled=False,  # Disable background sync for test
     )
     monkeypatch.setattr(
-        "nextcloud_mcp_server.vector.qdrant_client.get_settings", lambda: mock_settings
+        "nextcloud_mcp_server.vector.store.qdrant.client.get_settings",
+        lambda: mock_settings,
     )
 
     # The dense slot is sized from the provider's dimension.
@@ -64,7 +65,7 @@ async def test_collection_auto_created_on_first_access(monkeypatch):
 
     mock_provider = SimpleProvider(dimension=384)
     monkeypatch.setattr(
-        "nextcloud_mcp_server.vector.qdrant_client.get_provider",
+        "nextcloud_mcp_server.vector.store.qdrant.client.get_provider",
         lambda: mock_provider,
     )
 
@@ -97,7 +98,8 @@ async def test_existing_collection_reused(monkeypatch):
         vector_sync_enabled=False,
     )
     monkeypatch.setattr(
-        "nextcloud_mcp_server.vector.qdrant_client.get_settings", lambda: mock_settings
+        "nextcloud_mcp_server.vector.store.qdrant.client.get_settings",
+        lambda: mock_settings,
     )
 
     # The dense slot is sized from the provider's dimension.
@@ -105,7 +107,7 @@ async def test_existing_collection_reused(monkeypatch):
 
     mock_provider = SimpleProvider(dimension=384)
     monkeypatch.setattr(
-        "nextcloud_mcp_server.vector.qdrant_client.get_provider",
+        "nextcloud_mcp_server.vector.store.qdrant.client.get_provider",
         lambda: mock_provider,
     )
 
@@ -114,7 +116,7 @@ async def test_existing_collection_reused(monkeypatch):
     collection_name = mock_settings.get_collection_name()
 
     # Reset singleton to simulate second initialization
-    import nextcloud_mcp_server.vector.qdrant_client as qdrant_module
+    import nextcloud_mcp_server.vector.store.qdrant.client as qdrant_module
 
     qdrant_module._qdrant_client = None
 
@@ -147,7 +149,8 @@ async def test_dimension_mismatch_detected(monkeypatch, tmp_path):
         vector_sync_enabled=False,
     )
     monkeypatch.setattr(
-        "nextcloud_mcp_server.vector.qdrant_client.get_settings", lambda: mock_settings
+        "nextcloud_mcp_server.vector.store.qdrant.client.get_settings",
+        lambda: mock_settings,
     )
 
     # First embedding service: 384 dimensions
@@ -155,7 +158,7 @@ async def test_dimension_mismatch_detected(monkeypatch, tmp_path):
 
     mock_provider_1 = SimpleProvider(dimension=384)
     monkeypatch.setattr(
-        "nextcloud_mcp_server.vector.qdrant_client.get_provider",
+        "nextcloud_mcp_server.vector.store.qdrant.client.get_provider",
         lambda: mock_provider_1,
     )
 
@@ -171,14 +174,14 @@ async def test_dimension_mismatch_detected(monkeypatch, tmp_path):
     await client1.close()
 
     # Reset singleton (but collection persists in temp directory)
-    import nextcloud_mcp_server.vector.qdrant_client as qdrant_module
+    import nextcloud_mcp_server.vector.store.qdrant.client as qdrant_module
 
     qdrant_module._qdrant_client = None
 
     # Change embedding service to different dimension (768)
     mock_provider_2 = SimpleProvider(dimension=768)
     monkeypatch.setattr(
-        "nextcloud_mcp_server.vector.qdrant_client.get_provider",
+        "nextcloud_mcp_server.vector.store.qdrant.client.get_provider",
         lambda: mock_provider_2,
     )
 
@@ -206,7 +209,8 @@ async def test_idempotent_initialization(monkeypatch):
         vector_sync_enabled=False,
     )
     monkeypatch.setattr(
-        "nextcloud_mcp_server.vector.qdrant_client.get_settings", lambda: mock_settings
+        "nextcloud_mcp_server.vector.store.qdrant.client.get_settings",
+        lambda: mock_settings,
     )
 
     # The dense slot is sized from the provider's dimension.
@@ -214,7 +218,7 @@ async def test_idempotent_initialization(monkeypatch):
 
     mock_provider = SimpleProvider(dimension=384)
     monkeypatch.setattr(
-        "nextcloud_mcp_server.vector.qdrant_client.get_provider",
+        "nextcloud_mcp_server.vector.store.qdrant.client.get_provider",
         lambda: mock_provider,
     )
 
@@ -248,7 +252,8 @@ async def test_collection_name_generation(monkeypatch):
     )
 
     monkeypatch.setattr(
-        "nextcloud_mcp_server.vector.qdrant_client.get_settings", lambda: mock_settings
+        "nextcloud_mcp_server.vector.store.qdrant.client.get_settings",
+        lambda: mock_settings,
     )
 
     # The dense slot is sized from the provider's dimension.
@@ -256,7 +261,7 @@ async def test_collection_name_generation(monkeypatch):
 
     mock_provider = SimpleProvider(dimension=384)
     monkeypatch.setattr(
-        "nextcloud_mcp_server.vector.qdrant_client.get_provider",
+        "nextcloud_mcp_server.vector.store.qdrant.client.get_provider",
         lambda: mock_provider,
     )
 
@@ -285,7 +290,8 @@ async def test_collection_uses_cosine_distance(monkeypatch):
         vector_sync_enabled=False,
     )
     monkeypatch.setattr(
-        "nextcloud_mcp_server.vector.qdrant_client.get_settings", lambda: mock_settings
+        "nextcloud_mcp_server.vector.store.qdrant.client.get_settings",
+        lambda: mock_settings,
     )
 
     # The dense slot is sized from the provider's dimension.
@@ -293,7 +299,7 @@ async def test_collection_uses_cosine_distance(monkeypatch):
 
     mock_provider = SimpleProvider(dimension=384)
     monkeypatch.setattr(
-        "nextcloud_mcp_server.vector.qdrant_client.get_provider",
+        "nextcloud_mcp_server.vector.store.qdrant.client.get_provider",
         lambda: mock_provider,
     )
 

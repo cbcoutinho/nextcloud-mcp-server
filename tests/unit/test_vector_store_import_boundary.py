@@ -3,10 +3,10 @@
 The vector store protocol (``nextcloud_mcp_server/vector/store/``) keeps the
 index behind one interface, so a second store (Lance) can serve it. That holds
 only while ``qdrant_client`` stays inside ``vector/store/qdrant/``. Modules
-that predate the protocol are listed in ``NOT_YET_MIGRATED``; Parts 1b (search
-path) and 1c (write paths) move them, and the list only shrinks: a listed
-module that no longer imports ``qdrant_client`` fails the test until it is
-removed from the list.
+that predate the protocol were listed in ``NOT_YET_MIGRATED``; Parts 1b, 1c
+and 1d moved them all, so the list is empty. Should an exemption ever be
+added, a listed module that no longer imports ``qdrant_client`` fails the test
+until it is removed from the list.
 """
 
 import ast
@@ -29,23 +29,14 @@ FACTORY = "vector/store/factory.py"
 # Historical Alembic migration; it is never rewritten.
 HISTORICAL = frozenset({"alembic/versions/20260721_1200_009_add_document_paths.py"})
 
-NOT_YET_MIGRATED = frozenset(
-    {
-        "app.py",
-        "vector/collection_metadata.py",
-        "vector/image_ingest.py",
-        "vector/metrics_publisher.py",
-        "vector/qdrant_client.py",
-        "vector/visualization.py",
-    }
-)
+# Every module has moved onto the protocol (ADR-047 Part 1d); the list stays,
+# empty, so a new exemption is a visible change.
+NOT_YET_MIGRATED: frozenset[str] = frozenset()
 
 
 def _is_qdrant(name: str) -> bool:
-    """The ``qdrant_client`` package, or the server's own client factory module
-    ``vector/qdrant_client.py`` (it moves into the store in Part 1c)."""
-    parts = name.split(".")
-    return parts[0] == "qdrant_client" or "qdrant_client" in parts[1:]
+    """The ``qdrant_client`` package or one of its modules."""
+    return name.split(".")[0] == "qdrant_client"
 
 
 def imports_qdrant_client(source: str) -> bool:
@@ -173,14 +164,16 @@ def test_planted_import_inside_the_store_passes(tmp_path):
 @pytest.mark.parametrize(
     "source",
     [
-        "from .qdrant_client import get_qdrant_client\n",
-        "from ..vector import qdrant_client\n",
-        "from nextcloud_mcp_server.vector.qdrant_client import get_qdrant_client\n",
+        "from .store.qdrant.client import get_qdrant_client\n",
+        "from ..vector.store.qdrant import client\n",
+        "from nextcloud_mcp_server.vector.store.qdrant.client import get_qdrant_client\n",
     ],
 )
 def test_client_factory_import_fails(tmp_path, source):
+    """The client factory now lives in the store: importing it from outside
+    ``vector/store/`` is a direct Qdrant store import."""
     (tmp_path / "m.py").write_text(source)
-    assert len(violations(scan(tmp_path), frozenset())) == 1
+    assert len(store_import_violations(tmp_path)) == 1
 
 
 @pytest.mark.parametrize(

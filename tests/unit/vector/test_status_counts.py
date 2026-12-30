@@ -9,11 +9,12 @@ in ``vector/metrics_publisher.py`` report.
 import pytest
 from qdrant_client import AsyncQdrantClient, models
 
-from nextcloud_mcp_server.vector import metrics_publisher, payload_keys, status_counts
+from nextcloud_mcp_server.vector import payload_keys, status_counts
 from nextcloud_mcp_server.vector.dead_letter import DEAD_LETTER_KEY
-from nextcloud_mcp_server.vector.qdrant_client import DOC_ID_BACKFILL_SENTINEL_ID
 from nextcloud_mcp_server.vector.store import ChunkRecord
 from nextcloud_mcp_server.vector.store.qdrant import QdrantVectorStore
+from nextcloud_mcp_server.vector.store.qdrant.client import DOC_ID_BACKFILL_SENTINEL_ID
+from nextcloud_mcp_server.vector.store.types import Eq
 
 pytestmark = [
     pytest.mark.unit,
@@ -78,27 +79,40 @@ async def collection():
     await client.close()
 
 
-async def test_store_counts_match_the_client_helpers(collection, monkeypatch):
-    client, store = collection
+async def test_store_counts(collection, monkeypatch):
+    _, store = collection
     provider = type("P", (), {"get_dimension": lambda self: DIM})()
     monkeypatch.setattr("nextcloud_mcp_server.providers.get_provider", lambda: provider)
-    monkeypatch.setattr(metrics_publisher, "get_provider", lambda: provider)
 
-    assert await status_counts.count_indexed(store) == (
-        await metrics_publisher.count_indexed(client, "c")
-    )
     assert await status_counts.count_indexed(store) == (2, 3)
-    assert await status_counts.count_hybrid_chunks(store) == (
-        await metrics_publisher.count_hybrid_chunks(client, "c")
-    )
+    assert await status_counts.count_indexed(store, exact=False) == (2, 3)
+    hybrid = await status_counts.count_hybrid_chunks(store)
     assert await status_counts.estimate_hybrid_vector_bytes(store, 1.5) == (
-        await metrics_publisher.estimate_hybrid_vector_bytes(client, "c", 1.5)
+        hybrid,
+        int(hybrid * DIM * 4 * 1.5),
     )
     images = await status_counts.count_images(store)
-    assert images == await metrics_publisher.count_images(client, "c")
     assert images == status_counts.ImageCounts(
         pending=1, embedded=2, image_only=1, skipped=1
     )
+
+
+async def test_count_dead_lettered_is_zero_without_markers(collection):
+    _, store = collection
+    assert await status_counts.count_dead_lettered(store) == 0
+    assert await status_counts.count_dead_lettered(store, exact=False) == 0
+
+
+async def test_count_dead_lettered_selects_dead_letter_true():
+    calls = []
+
+    class _Store:
+        async def count(self, filter=None, *, exact=True):
+            calls.append((filter, exact))
+            return 7
+
+    assert await status_counts.count_dead_lettered(_Store(), exact=False) == 7
+    assert calls == [(Eq(DEAD_LETTER_KEY, True), False)]
 
 
 def test_dead_letter_key_matches_the_marker_module():

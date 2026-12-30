@@ -255,7 +255,7 @@ class GatewayProvider(OpenAIProvider):
 
         Qdrant collection init needs the vector size at startup (it calls
         ``get_dimension()`` before any ``embed()``); the vector-sync bootstrap
-        invokes this hook first (``vector/qdrant_client.py`` —
+        invokes this hook first (``vector/store/qdrant/client.py`` —
         ``hasattr(provider, "_detect_dimension")``). The gateway is the
         authority on the dimensions of the models it serves (``mistral-embed``
         isn't an OpenAI model, so the OpenAI-wire base class can't know its

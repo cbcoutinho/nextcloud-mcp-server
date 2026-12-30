@@ -28,7 +28,7 @@ from nextcloud_mcp_server.providers.base import (
     ImageInputRejected,
 )
 from nextcloud_mcp_server.vector import payload_keys
-from nextcloud_mcp_server.vector.qdrant_client import image_vector_ready
+from nextcloud_mcp_server.vector.store.factory import image_vector_ready
 
 logger = logging.getLogger(__name__)
 
