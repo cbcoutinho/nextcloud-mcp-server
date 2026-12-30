@@ -5,6 +5,21 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.307.0 (2026-12-30)
+
+### Feat
+
+- **lance**: script measuring one upkeep's peak memory and run time
+- **lance**: hold PDF parses back while an upkeep runs
+- **lance**: 256 MiB I/O buffer default in the upkeep process
+- **lance**: start an upkeep from the writer's commits
+- **lance**: bounded upkeep run with a shared claim, settings and metrics
+
+### Fix
+
+- **vector-sync**: raise the open files limit at startup (Deck #2881)
+- **lance**: log the upkeep failure with logger.exception; pass the measured table by env
+
 ## v0.306.0 (2026-12-30)
 
 ### Feat
