@@ -29,10 +29,11 @@ class BuildError(RuntimeError):
     """A build that failed; the message says what failed and what to do."""
 
 
-def _lost_to_concurrent_change(attempts: int) -> BuildError:
+def _lost_to_concurrent_change(attempts: int | None = None) -> BuildError:
+    tries = f" after {attempts} attempts" if attempts else ""
     return BuildError(
-        f"The index build lost to a concurrent change of the table (for example "
-        f"a compaction) after {attempts} attempt(s); run the command again"
+        "The index build lost to a concurrent change of the table (for example "
+        f"a compaction){tries}; run the command again"
     )
 
 
@@ -127,7 +128,7 @@ def build_text(store: LanceVectorStore) -> list[str]:
         store._ensure_indexes(ds)  # retries CommitConflictError itself
     except Exception as exc:
         if is_commit_conflict(exc):
-            raise _lost_to_concurrent_change(2 * len(missing) + 2) from exc
+            raise _lost_to_concurrent_change() from exc
         raise
     logger.info(
         "Lance table %r: built the indexes on %s", store.collection, ", ".join(missing)
