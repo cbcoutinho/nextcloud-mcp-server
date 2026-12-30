@@ -5,6 +5,16 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## v0.298.1 (2026-12-30)
+
+### Fix
+
+- **vector**: ensure_ready probes the collection with get_collection
+
+### Refactor
+
+- **vector**: move the Qdrant client factory into the store, counts and billing on the protocol
+
 ## v0.298.0 (2026-12-30)
 
 ### Feat
