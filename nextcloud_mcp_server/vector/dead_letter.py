@@ -419,6 +419,141 @@ def _stale_parse_rev(payload: dict[str, Any]) -> bool:
     return not isinstance(rev, int) or rev < PARSE_REV
 
 
+REDRIVE_BATCH_SIZE = 256
+REDRIVE_SAMPLE_SIZE = 20
+
+
+class RedriveError(Exception):
+    """A Qdrant error interrupted a re-drive; ``deleted`` markers were removed."""
+
+    def __init__(self, message: str, *, matched: int, deleted: int) -> None:
+        super().__init__(message)
+        self.matched = matched
+        self.deleted = deleted
+
+
+def _redrive_matches(
+    payload: dict[str, Any],
+    *,
+    reason: str | None,
+    failed_after: int | None,
+    failed_before: int | None,
+    path_prefix: str | None,
+) -> bool:
+    """Apply the filters that have no payload index (and so cannot go to Qdrant)."""
+    if reason is not None and payload.get("reason") != reason:
+        return False
+    if failed_after is not None or failed_before is not None:
+        failed_at = payload.get("failed_at")
+        if not isinstance(failed_at, int) or isinstance(failed_at, bool):
+            return False
+        if failed_after is not None and failed_at < failed_after:
+            return False
+        if failed_before is not None and failed_at > failed_before:
+            return False
+    if path_prefix is not None:
+        file_path = payload.get("file_path")
+        if not isinstance(file_path, str) or not file_path.startswith(path_prefix):
+            return False
+    return True
+
+
+async def redrive_dead_letters(
+    *,
+    dry_run: bool = True,
+    reason: str | None = None,
+    failed_after: int | None = None,
+    failed_before: int | None = None,
+    doc_type: str | None = None,
+    path_prefix: str | None = None,
+    batch_size: int = REDRIVE_BATCH_SIZE,
+) -> dict[str, Any]:
+    """Delete the TERMINAL dead-letter markers matching every given filter.
+
+    The operator re-drive (Deck card #523): with its marker gone, a document is
+    no longer ``is_dead_lettered`` and the next scan re-queues it through the
+    normal freshness gate. Nothing is enqueued here, so the ingest rate stays
+    bounded by the scanner.
+
+    Only ``dead_letter=True`` markers are touched; a soft marker is still
+    counting consecutive failures and is left alone. Filters are ANDed:
+    ``reason`` and ``doc_type`` exact, ``failed_after``/``failed_before``
+    inclusive bounds on ``failed_at`` (unix seconds), ``path_prefix`` a prefix
+    of ``file_path``. Only the indexed fields (``is_placeholder``,
+    ``dead_letter``, ``doc_type``) go to Qdrant (strict mode needs an index for
+    every filter field); the rest are applied to each scrolled page.
+
+    Pages through the collection ``batch_size`` points at a time and deletes
+    each page's matches by point ID. Unlike the rest of this module this is
+    NOT fail-open: a Qdrant error raises :class:`RedriveError` carrying the
+    count deleted so far, so a partial run is never reported as complete.
+    """
+    conditions = [
+        Eq("is_placeholder", True),
+        Eq(DEAD_LETTER_KEY, True),
+    ]
+    if doc_type is not None:
+        conditions.append(Eq("doc_type", doc_type))
+    scroll_filter = all_of(*conditions)
+
+    matched = 0
+    deleted = 0
+    sample: list[dict[str, str]] = []
+    cursor: Any = None
+    try:
+        store = await get_vector_store()
+        while True:
+            page = await store.list_chunks(
+                scroll_filter, cursor=cursor, limit=batch_size
+            )
+            cursor = page.next_cursor
+            ids: list[Any] = []
+            for point in page.chunks:
+                payload = dict(point.payload or {})
+                # Re-check the terminal flag: a soft marker must never match,
+                # even if a backend ignores part of the filter.
+                if payload.get(DEAD_LETTER_KEY) is not True:
+                    continue
+                if not _redrive_matches(
+                    payload,
+                    reason=reason,
+                    failed_after=failed_after,
+                    failed_before=failed_before,
+                    path_prefix=path_prefix,
+                ):
+                    continue
+                matched += 1
+                ids.append(point.id)
+                if len(sample) < REDRIVE_SAMPLE_SIZE:
+                    sample.append(
+                        {
+                            "doc_type": str(payload.get("doc_type", "")),
+                            "doc_id": str(payload.get("doc_id", "")),
+                        }
+                    )
+            # Deleting this page's points before the next page is safe: the
+            # cursor is a point ID in a stable id order, not a position, so
+            # removing already-read points does not skip any unread ones.
+            if ids and not dry_run:
+                await store.delete_chunks(ids)
+                deleted += len(ids)
+            if cursor is None:
+                break
+    except Exception as e:
+        raise RedriveError(
+            f"dead-letter re-drive interrupted after deleting {deleted} marker(s): {e}",
+            matched=matched,
+            deleted=deleted,
+        ) from e
+
+    return {
+        "dry_run": dry_run,
+        "matched": matched,
+        "deleted": deleted,
+        "sample": sample,
+    }
+
+
 async def clear_dead_letter(doc_id: str, doc_type: str) -> None:
     """Delete a document's dead-letter marker (on successful index / release).
 
