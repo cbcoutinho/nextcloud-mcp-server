@@ -338,3 +338,148 @@ def test_write_max_wait_zero_turns_waiting_off(tmp_path):
 def test_invalid_write_wait_setting_stops_startup(tmp_path, field, name, value):
     with pytest.raises(ValueError, match=name):
         _settings(tmp_path, **{field: value})
+
+
+# --- one bad document does not fail its batch-mates --------------------------
+
+
+def _split_store(tmp_path):
+    from tests.unit.vector.store.test_lance_writer import _store
+
+    return _store(tmp_path)
+
+
+async def _eight_documents(store, fail) -> tuple[list, list]:
+    """Queue 8 documents' upserts behind a held commit, so they share one
+    batch; ``fail(chunks)`` returns the error the upsert raises, or None."""
+    from tests.unit.vector.store.test_lance_writer import Gate
+
+    real = store._upsert
+    calls: list[int] = []
+
+    def upsert(chunks):
+        if any(c.payload["doc_id"] == "held" for c in chunks):
+            return real(chunks)
+        calls.append(len(chunks))
+        err = fail(chunks)
+        if err is not None:
+            raise err
+        return real(chunks)
+
+    store._upsert = upsert
+    gate = Gate(store)
+    results: dict[str, BaseException | None] = {}
+
+    async def write(doc: str, base: int) -> None:
+        try:
+            await store.upsert_chunks([_chunk(base + k, doc, k) for k in range(3)])
+            results[doc] = None
+        except Exception as exc:  # noqa: BLE001 -- recorded for the test
+            results[doc] = exc
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(store.upsert_chunks, [_chunk(9000, "held", 0)])
+        await gate.wait_started()
+        for n in range(8):
+            tg.start_soon(write, f"doc-{n}", n * 10)
+        for _ in range(20):
+            await anyio.sleep(0)
+        gate.open()
+    return [results[f"doc-{n}"] for n in range(8)], calls
+
+
+async def test_a_bad_document_fails_alone(tmp_path):
+    from nextcloud_mcp_server.vector.store.lance.store import (
+        SPLIT_MAX_EXTRA_COMMITS,
+    )
+
+    store = _split_store(tmp_path)
+    await store.ensure_ready()
+
+    def fail(chunks):
+        if any(c.payload["doc_id"] == "doc-5" for c in chunks):
+            return ValueError("bad rows")
+        return None
+
+    results, calls = await _eight_documents(store, fail)
+    assert [r is None for r in results] == [True] * 5 + [False] + [True] * 2
+    assert isinstance(results[5], ValueError)
+    assert len(calls) - 1 <= SPLIT_MAX_EXTRA_COMMITS
+    ids = {c.id for c in await store.get_chunks(list(range(100)))}
+    assert ids == {n * 10 + k for n in range(8) if n != 5 for k in range(3)}
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError("Too many concurrent writers"),
+        OSError("storage is down"),
+    ],
+)
+async def test_a_store_error_fails_the_group_without_a_split(tmp_path, error):
+    store = _split_store(tmp_path)
+    await store.ensure_ready()
+    results, calls = await _eight_documents(store, lambda _c: error)
+    assert all(r is error for r in results)
+    assert len(calls) == 1
+
+
+async def test_a_commit_conflict_error_is_not_split(tmp_path):
+    from lance.commit import CommitConflictError
+
+    store = _split_store(tmp_path)
+    await store.ensure_ready()
+    error = CommitConflictError("lost")
+    results, calls = await _eight_documents(store, lambda _c: error)
+    assert all(r is error for r in results)
+    assert len(calls) == 1
+
+
+async def test_a_split_where_every_op_fails_stops_at_the_limit(tmp_path):
+    from nextcloud_mcp_server.vector.store.lance.store import (
+        SPLIT_MAX_EXTRA_COMMITS,
+    )
+
+    store = _split_store(tmp_path)
+    await store.ensure_ready()
+    errors: list[ValueError] = []
+
+    def fail(_chunks):
+        errors.append(ValueError(f"bad {len(errors)}"))
+        return errors[-1]
+
+    before = (
+        REGISTRY.get_sample_value(
+            "mcp_vector_store_split_commits_total", {"store": "lance"}
+        )
+        or 0.0
+    )
+    results, calls = await _eight_documents(store, fail)
+    assert len(calls) - 1 <= SPLIT_MAX_EXTRA_COMMITS
+    assert all(isinstance(r, ValueError) for r in results)
+    after = REGISTRY.get_sample_value(
+        "mcp_vector_store_split_commits_total", {"store": "lance"}
+    )
+    assert after == before + len(calls) - 1
+
+
+def test_store_errors_are_classified():
+    from lance.commit import CommitConflictError
+
+    from nextcloud_mcp_server.vector.store.lance.commit_store import ClaimLost
+    from nextcloud_mcp_server.vector.store.lance.store import (
+        WriteRaceError,
+        is_store_error,
+    )
+
+    for exc in (
+        OSError("io"),
+        TimeoutError(),
+        CommitConflictError("x"),
+        ClaimLost("x"),
+        WriteRaceError("x"),
+        KeyboardInterrupt(),
+    ):
+        assert is_store_error(exc)
+    assert not is_store_error(ValueError("rows"))
+    assert not is_store_error(TypeError("rows"))

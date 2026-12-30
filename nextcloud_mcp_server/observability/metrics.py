@@ -447,6 +447,11 @@ vector_store_batches_total = Counter(
     "Lance write batches of the vector store, by why they committed",
     ["store", "reason"],  # min_rows | max_wait | all_waiting | unmarked | cancelled
 )
+vector_store_split_commits_total = Counter(
+    "mcp_vector_store_split_commits_total",
+    "Extra Lance commits made to isolate the failing operations of an upsert",
+    ["store"],
+)
 vector_store_search_duration_seconds = Histogram(
     "mcp_vector_store_search_duration_seconds",
     "Duration of one vector store search",
