@@ -958,10 +958,12 @@ answers from the target.
 - **Second due check.** A scheduled run reads the last success again after it
   takes the claim and stops (skipped) when another replica finished a run
   meanwhile. The command does not check.
-- **No write lock.** Maintenance never holds the batching writer. Writes keep
-  committing; a write that conflicts with a compaction or an index update is
-  retried by Lance's own conflict retries, or fails with an error to its
-  caller.
+- **Write lock only for the upkeep's last compaction attempt.** The daily run
+  never holds the batching writer: writes keep committing, and a write that
+  conflicts with a compaction is retried by Lance's own conflict retries, or
+  fails with an error to its caller. Its compaction has no row budget, so a
+  hold could not be bounded. Only the upkeep during imports (§11, *Conflicts*)
+  holds this process's writer, for its compaction's last attempt only.
 - **Read retry.** A read that opened a version whose files the cleanup has
   just removed fails with Lance's "not found" error. On a quiet table the
   version just replaced can already be older than the retention. Such a read
@@ -1043,11 +1045,42 @@ answers from the target.
     and the schedule) waits for an upkeep's claim, polling every 5 seconds for
     up to one claim length, instead of skipping. It still skips at once on
     another `maintain()` run's claim.
-  - *Conflicts.* The steps run in a worker thread, never under the writer's
-    lock, so writes never wait for them. A step that loses a commit conflict
-    to a write is repeated up to 3 times; when it still conflicts, the upkeep
-    ends with a WARNING (`conflict`) and nothing is half-applied. Writes keep
-    their own conflict handling, so a write that races the upkeep succeeds.
+  - *Conflicts.* The steps run in a worker thread. On pylance 15.0.0 a
+    compaction planned before a write committed loses to a delete or a matched
+    update (`merge_insert` of an existing id) of a row in a fragment it
+    rewrites, a retryable commit conflict, but not to an append. During an
+    import this process's own writes made every attempt lose. So the
+    compaction's first 2 attempts run beside the writes, and its last (3rd)
+    attempt runs inside this store's `Writer.exclusive`: no batch of this
+    process commits while it reads, rewrites and commits. The runner takes the
+    writer's `anyio.Lock` on the event loop that drives the writer (the
+    worker's own loop, through `anyio.from_thread.run`); the writer refuses a
+    hold from another loop's thread. Writes submitted meanwhile wait in the
+    queue, within the waiting and size limits of §8, and commit after it in
+    their order; a caller cancelled while waiting still has its write
+    committed. A running Lance compaction cannot be stopped from Python, so
+    the hold is bounded by its source rows: `UPKEEP_HOLD_MAX_SOURCE_ROWS`
+    (200,000, as the unheld attempts) as `max_source_rows` and
+    `target_rows_per_fragment` with the hard budget. A write committed by
+    another process (API server, scanner, a second worker) during the held
+    attempt still makes it lose: the upkeep ends with a WARNING (`conflict`),
+    nothing is half-applied, and no write of either process fails.
+    `optimize_indices` does not conflict with deletes, matched updates or
+    appends on pylance 15.0.0 (on rows in indexed and unindexed fragments),
+    so the index update is never held, keeps its own 3 attempts, and runs
+    also after a lost compaction (the result stays `conflict`). Object storage
+    and the `postgres` commit store use the same conflict resolver; they were
+    not tried.
+  - *Hold length.* The held attempt alone at its 200,000-row bound took
+    about 7 s (6.8 s) on a local disk with pylance 15.0.0
+    (`scripts/measure_upkeep_memory.py`, `held_seconds`); an unheld attempt
+    on object storage took 10 to 16 s on dev. Documents already wait behind
+    the parse gate during the upkeep, and both are far below
+    `INGEST_DOING_MAX_SECONDS` (1800 s by default). A hold longer than
+    60 seconds (`UPKEEP_HOLD_WARN_SECONDS`) logs a WARNING. After the held
+    attempt, one INFO line reports `hold_seconds`, `rows_compacted` and
+    `writes_waited`, and the histogram
+    `mcp_vector_store_upkeep_write_hold_seconds{store}` records the seconds.
   - *Parse gate.* No upkeep runs while a PDF is parsed in the same process.
     The runner closes the parse gate (`document_processors/_isolation.py`),
     so new parses and page slices wait before they ask for a slot. It then
@@ -1085,9 +1118,11 @@ answers from the target.
   - *Metrics.* `mcp_vector_store_fragments` and
     `mcp_vector_store_unindexed_rows` (set at each check and after the daily
     run), and `mcp_vector_store_upkeep_runs_total{result}` with `done`,
-    `skipped`, `busy`, `conflict` or `failed`. Each upkeep logs one INFO line
-    with the fragments, rows compacted and unindexed rows before and after,
-    and its duration.
+    `skipped`, `busy`, `conflict` or `failed`, and
+    `mcp_vector_store_upkeep_write_hold_seconds` (see *Hold length*). Each
+    upkeep logs one INFO line with the fragments, rows compacted and
+    unindexed rows before and after, the gate wait, `hold_seconds` (`-`
+    without a held attempt) and its duration.
 
 ### 12. Lance's own log lines
 

@@ -5,8 +5,12 @@ Builds a synthetic local table with the store's own schema and its scalar
 and full-text indexes, all created empty as the store creates them. It then
 appends ``--rows`` rows in fragments of ``--fragment-rows`` rows and runs one
 upkeep (``maintenance.upkeep_steps``) in a child process with
-``LANCE_DEFAULT_IO_BUFFER_SIZE`` at 256 MiB. It prints one JSON line with the
-child's peak RSS, its run time, the row count and the Lance version.
+``LANCE_DEFAULT_IO_BUFFER_SIZE`` at 256 MiB. The child first runs the held
+last compaction attempt alone (``maintenance.held_compaction`` at
+``UPKEEP_HOLD_MAX_SOURCE_ROWS``) and reports its length as ``held_seconds``
+and ``held_rows``: how long that attempt holds this process's writes. It
+prints one JSON line with the child's peak RSS, its run time, the held
+attempt, the row count and the Lance version.
 
 Not collected by pytest and not run in CI (a unit test runs it at a tiny row
 count). Usage::
@@ -94,6 +98,8 @@ def child(path: str) -> None:
 
     store = _store(path)
     before = m.table_state(store._ds())
+    held = m.HoldStats()
+    m.held_compaction(store, stats=held)
     m.upkeep_steps(store)
     after = m.table_state(store._ds())
     print(
@@ -104,6 +110,9 @@ def child(path: str) -> None:
                 "rows_compacted": after.rows_gone_since(before),
                 "unindexed_before": before.unindexed_rows,
                 "unindexed_after": after.unindexed_rows,
+                "held_seconds": held.seconds,
+                "held_rows": held.rows,
+                "held_max_source_rows": m.UPKEEP_HOLD_MAX_SOURCE_ROWS,
             }
         )
     )
