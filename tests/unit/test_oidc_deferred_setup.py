@@ -353,6 +353,29 @@ def test_shutdown_cancels_retrying_setup_without_waiting_out_backoff(
     assert discovery.requests == 1  # the background attempt never came
 
 
+def test_shutdown_cancels_the_bruteforce_allowlist_loop(
+    env, fake_verifier, monkeypatch
+):
+    """Deck #2853 AC-5: the lifespan cancels the scope the loop hands back."""
+    env()
+    scopes: list[anyio.CancelScope] = []
+
+    async def fake_loop(host, interval, *, task_status=anyio.TASK_STATUS_IGNORED):
+        with anyio.CancelScope() as scope:
+            scopes.append(scope)
+            task_status.started(scope)
+            await anyio.sleep_forever()
+
+    monkeypatch.setattr(app_module, "bruteforce_allowlist_loop", fake_loop)
+    started = time.monotonic()
+    with running_app(Discovery(status=200)) as client:
+        assert client.get("/health/live").status_code == 200
+        assert len(scopes) == 1
+        assert not scopes[0].cancel_called
+    assert scopes[0].cancel_called
+    assert time.monotonic() - started < 15
+
+
 # --- MULTI_USER_BASIC hybrid ------------------------------------------------
 
 

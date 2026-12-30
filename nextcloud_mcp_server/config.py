@@ -230,6 +230,9 @@ _DEFAULTS: dict[str, Any] = {
     "vector_ram_hnsw_overhead_factor": 1.5,
     "vector_sync_user_poll_interval": 60,
     "health_ready_refresh_interval": 15,
+    # Seconds between checks of Nextcloud's brute-force allowlist (Deck #2853).
+    # No rejecting validator: a value below 60 is raised to 60 by the loop.
+    "nextcloud_bruteforce_check_interval": 900,
     # Orphan-sweep at Pod startup (card #101). When True, delete any
     # placeholders carrying a different / absent ``instance_id`` before
     # the scanner's first cycle, so a Pod restart mid-batch doesn't
@@ -1497,6 +1500,9 @@ class Settings:
     # (app.py): keeps the Nextcloud/Qdrant snapshot warm off the probe path so
     # /health/ready never does external I/O (Deck #302).
     health_ready_refresh_interval: int = 15  # seconds
+    # Cadence of the brute-force allowlist check (capabilities.py). Values below
+    # 60 are raised to 60 when the loop starts, with one warning.
+    nextcloud_bruteforce_check_interval: int = 900  # seconds
     # System tag marking files for hybrid (dense + BM25 sparse) indexing. The
     # scanner indexes files carrying this tag and verify-on-read gates results
     # on current membership (ADR-019), so an untagged file drops out of search

@@ -359,6 +359,12 @@ The server exposes two Kubernetes probe endpoints:
 HEALTH_READY_REFRESH_INTERVAL=15
 ```
 
+```dotenv
+# Seconds between checks of Nextcloud's brute-force allowlist, multi-user modes only
+# (default: 900, minimum: 60). See "Nextcloud brute-force protection" below.
+NEXTCLOUD_BRUTEFORCE_CHECK_INTERVAL=900
+```
+
 The probe reports each dependency under `checks` (`ok` / `embedded` / `pending` / `error: ...`); a non-`ok` dependency no longer flips the overall `status` to `not_ready`.
 
 ---
@@ -2974,9 +2980,29 @@ occ config:app:set bruteForce whitelist_1 --value=203.0.113.5/32
 ```
 
 Nextcloud then no longer slows down password guessing through this server, so keep
-`/api/v1/users/` restricted as described above. In multi-user deployments the server
-logs at startup whether its address is on the allowlist. It also warns when brute-force
-protection is switched off in Nextcloud, because Nextcloud does not report that.
+`/api/v1/users/` restricted as described above.
+
+In multi-user deployments (OAuth, Login Flow v2 or multi-user BasicAuth) the server
+checks whether its address is on the allowlist: once at startup, then every
+`NEXTCLOUD_BRUTEFORCE_CHECK_INTERVAL` seconds (default 900, minimum 60; a lower value
+is raised to 60 with a warning). The check asks Nextcloud's capabilities endpoint
+without a login. Each check sets the gauge
+`mcp_nextcloud_bruteforce_allowlist_state{state}` on the metrics port to 1 on the
+current state and 0 on the other two:
+
+| `state` | Meaning |
+|---|---|
+| `allowlisted` | Nextcloud reports this server's address on the allowlist |
+| `not_allowlisted` | Nextcloud reports it is not on the allowlist |
+| `unknown` | The check failed (no connection, timeout, non-2xx answer, unreadable or unexpected answer), or Nextcloud does not report the allowlist |
+
+The server logs only on a change of state (and at the first check): INFO for
+`allowlisted`, WARNING for `not_allowlisted` and for `unknown` (with the reason).
+
+Nextcloud reports the allowlist whether or not brute-force protection is switched on.
+With protection off and no entry, the state is therefore `not_allowlisted`; adding the
+entry is harmless then. Nextcloud 26 and older do not report the allowlist, so the
+state there is always `unknown`.
 
 ### Prefer a CIDR over `*`
 

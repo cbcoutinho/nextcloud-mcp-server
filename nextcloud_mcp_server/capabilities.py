@@ -1,7 +1,7 @@
 """Reads what a Nextcloud instance advertises on its OCS capabilities endpoint.
 
 Three consumers share one cached lookup of ``/ocs/v2.php/cloud/capabilities``
-(``warn_unless_allowlisted`` makes its own, unauthenticated, at startup):
+(``bruteforce_allowlist_loop`` makes its own, unauthenticated, on a timer):
 
 **Link form.** ``core["mod-rewrite-working"]`` says whether browser links to
 app pages must leave out ``/index.php`` (``mod_rewrite_working``, used by
@@ -37,12 +37,15 @@ from collections import OrderedDict
 from collections.abc import Callable
 from typing import Any, Protocol
 
+import anyio
+import anyio.abc
 from mcp.server.mcpserver.exceptions import ToolError
 from packaging.version import InvalidVersion, Version
 
 from nextcloud_mcp_server.config import cfg_bool
 from nextcloud_mcp_server.context import get_client
 from nextcloud_mcp_server.http import nextcloud_httpx_client
+from nextcloud_mcp_server.observability.metrics import set_bruteforce_allowlist_state
 from nextcloud_mcp_server.request_context import current_context
 
 logger = logging.getLogger(__name__)
@@ -83,37 +86,105 @@ def _capabilities_block(payload: Any) -> dict | None:
     return caps if isinstance(caps, dict) else None
 
 
-async def warn_unless_allowlisted(nextcloud_host: str | None) -> None:
-    """Log whether Nextcloud's brute-force protection exempts this server.
+#: Lowest accepted ``NEXTCLOUD_BRUTEFORCE_CHECK_INTERVAL``, in seconds.
+MIN_BRUTEFORCE_CHECK_INTERVAL = 60
 
-    Nextcloud answers for the address the request comes from, without a login.
-    Never raises: it runs in the server's own task group.
+_NOT_ALLOWLISTED_TEXT = (
+    "Nextcloud's brute-force allowlist does not include this server's "
+    "address. Failed logins by some users can make Nextcloud answer 429 "
+    "to all of them. See 'Nextcloud brute-force protection' in "
+    "docs/configuration.md"
+)
+
+
+def bruteforce_check_interval(value: int | float) -> float:
+    """``value`` raised to the minimum, with one warning when it was lower."""
+    if value < MIN_BRUTEFORCE_CHECK_INTERVAL:
+        logger.warning(
+            "NEXTCLOUD_BRUTEFORCE_CHECK_INTERVAL=%s is below the minimum; "
+            "using %s seconds",
+            value,
+            MIN_BRUTEFORCE_CHECK_INTERVAL,
+        )
+        return MIN_BRUTEFORCE_CHECK_INTERVAL
+    return value
+
+
+async def _bruteforce_allowlist_state(nextcloud_host: str) -> tuple[str, str]:
+    """One check: ``(state, reason)``, ``state`` as in the C1 gauge.
+
+    Nextcloud answers for the address the request comes from, without a login,
+    so the request carries no credentials. Every failure is ``unknown``.
     """
-    if not nextcloud_host:
-        return
     try:
         async with nextcloud_httpx_client(timeout=10.0) as client:
             response = await client.get(
                 f"{nextcloud_host.rstrip('/')}/ocs/v2.php/cloud/capabilities",
                 params={"format": "json"},
             )
-            response.raise_for_status()
-            block = (_capabilities_block(response.json()) or {}).get("bruteforce")
-    except Exception:  # noqa: BLE001 - advisory only
-        logger.warning(
-            "Could not check Nextcloud's brute-force allowlist", exc_info=True
-        )
-        return
-    allowlisted = block.get("allow-listed") if isinstance(block, dict) else None
-    if allowlisted is True:
+    except Exception as exc:  # noqa: BLE001 - connection error, timeout, ...
+        return "unknown", f"request failed ({type(exc).__name__}: {exc})"
+    if not response.is_success:
+        return "unknown", f"HTTP {response.status_code}"
+    try:
+        payload = response.json()
+    except ValueError:
+        return "unknown", "the answer is not JSON"
+    caps = _capabilities_block(payload)
+    if caps is None:
+        return "unknown", "the answer has no capabilities block"
+    block = caps.get("bruteforce")
+    if not isinstance(block, dict):
+        return "unknown", "Nextcloud does not report a bruteforce capability"
+    if "allow-listed" not in block:
+        return "unknown", "Nextcloud does not report allow-listed"
+    value = block["allow-listed"]
+    if value is True:
+        return "allowlisted", ""
+    if value is False:
+        return "not_allowlisted", ""
+    return "unknown", f"allow-listed is not a boolean ({value!r})"
+
+
+def _log_bruteforce_state(state: str, reason: str) -> None:
+    if state == "allowlisted":
         logger.info("Nextcloud's brute-force allowlist includes this server")
-    elif allowlisted is False:
-        logger.warning(
-            "Nextcloud's brute-force allowlist does not include this server's "
-            "address. Failed logins by some users can make Nextcloud answer 429 "
-            "to all of them. See 'Nextcloud brute-force protection' in "
-            "docs/configuration.md"
-        )
+    elif state == "not_allowlisted":
+        logger.warning(_NOT_ALLOWLISTED_TEXT)
+    else:
+        logger.warning("Could not check Nextcloud's brute-force allowlist: %s", reason)
+
+
+async def bruteforce_allowlist_loop(
+    nextcloud_host: str,
+    interval: int | float,
+    *,
+    task_status: anyio.abc.TaskStatus[anyio.CancelScope] = anyio.TASK_STATUS_IGNORED,
+) -> None:
+    """Check Nextcloud's brute-force allowlist now, then every ``interval`` s.
+
+    Each round sets the ``mcp_nextcloud_bruteforce_allowlist_state`` gauge and
+    logs only at the first round and when the state changes. Reports its own
+    ``CancelScope`` through ``task_status`` so the lifespan can stop it at
+    shutdown (the task group waits for, not cancels, its children). A failing
+    round counts as ``unknown`` and never ends the loop.
+    """
+    interval = bruteforce_check_interval(interval)
+    last: str | None = None
+    with anyio.CancelScope() as scope:
+        task_status.started(scope)
+        while True:
+            try:
+                state, reason = await _bruteforce_allowlist_state(nextcloud_host)
+            except anyio.get_cancelled_exc_class():
+                raise
+            except Exception as exc:  # noqa: BLE001 - never let the loop die
+                state, reason = "unknown", f"check failed ({type(exc).__name__})"
+            set_bruteforce_allowlist_state(state)
+            if state != last:
+                _log_bruteforce_state(state, reason)
+                last = state
+            await anyio.sleep(interval)
 
 
 def _parse_enabled_doc_types(payload: Any) -> frozenset[str] | None:
