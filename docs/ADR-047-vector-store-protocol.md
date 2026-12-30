@@ -954,6 +954,17 @@ answers from the target.
   between leaves every listed version openable, and the next run removes the
   files. In the other order the store would list versions that can no longer
   be opened.
+- **One index segment.** Every index update, in the daily run and in the
+  upkeep, passes `num_indices_to_merge` above any possible count, so the new
+  rows and all segments of an index become one segment, without retraining.
+  By default pylance 15.0.0 mostly adds a vector index segment per update, and it
+  does not compact fragments that belong to different segments together: each
+  update then left a small file and a segment behind for good, and a search
+  reads every segment. Measured on a local disk with 1,024 dimensions, 6,000
+  rows and 12 rounds of 400 more: 13 files and 13 segments without the merge,
+  2 files and 1 segment with it, at the same total update time. The merge
+  rewrites the vector index (about 128 bytes per row with `IVF_PQ`); at
+  200,000 rows an update took 0.3 s instead of 0.1 s.
 - **One cut-off per run.** The cut-off (now minus `LANCE_VERSION_RETENTION`)
   is taken once, before the version rows are removed. Each
   `cleanup_old_versions` call gets `older_than` = now minus that cut-off, because

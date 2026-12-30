@@ -222,6 +222,46 @@ def test_upkeep_reads_no_more_rows_than_its_bound(tmp_path, db):
     assert store._ds().count_rows() == 30
 
 
+def _vector_segments(store: LanceVectorStore) -> int:
+    (index,) = [i for i in store._ds().describe_indices() if "dense" in i.field_names]
+    return len(index.segments)
+
+
+def test_upkeeps_keep_one_vector_segment_and_few_fragments(tmp_path, db):
+    store = _indexed_table(tmp_path / "t", [300])
+    store.vector_index_type = "IVF_FLAT"
+    store.vector_index_partitions = 2
+    store.build_vector_index()
+    for r in range(5):
+        for b in range(3):
+            first = 1_000 + 100 * r + 10 * b
+            asyncio.run(store.upsert_chunks([_chunk(first + j) for j in range(4)]))
+        assert m.upkeep(store, db, KEY, sleep=_no_sleep) is m.UpkeepResult.DONE
+    ds = store._ds()
+    assert _vector_segments(store) == 1
+    assert len(ds.get_fragments()) <= 2
+    assert m.table_state(ds).unindexed_rows == 0
+    assert ds.count_rows() == 360
+
+
+def test_daily_run_merges_the_segments_a_table_already_has(tmp_path):
+    store = _indexed_table(tmp_path / "t", [300])
+    store.vector_index_type = "IVF_FLAT"
+    store.vector_index_partitions = 2
+    store.build_vector_index()
+    for r in range(3):
+        first = 1_000 + 10 * r
+        asyncio.run(store.upsert_chunks([_chunk(first + j) for j in range(4)]))
+        store._ds().optimize.optimize_indices(num_indices_to_merge=0)
+    assert _vector_segments(store) == 4
+    # The first run merges the segments, so the second can compact the files.
+    for _ in range(2):
+        m.run_steps(store, m.timedelta(days=1), sleep=_no_sleep)
+    assert _vector_segments(store) == 1
+    assert len(store._ds().get_fragments()) == 1
+    assert store._ds().count_rows() == 312
+
+
 # --- claim (AC-5) -----------------------------------------------------------
 
 
