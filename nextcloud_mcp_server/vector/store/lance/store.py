@@ -40,10 +40,8 @@ import lance
 import pyarrow as pa
 from lance.commit import CommitConflictError
 from lance.query import (
-    BooleanQuery,
     FullTextOperator,
     MatchQuery,
-    Occur,
     PhraseQuery,
 )
 
@@ -465,15 +463,30 @@ def _split_full_text(node: Filter | None) -> tuple[Filter | None, Filter | None]
     return None, node
 
 
+def _full_text_leaves(node: Filter) -> tuple[Filter, ...]:
+    """The single-leaf nodes of a full-text node (``_is_full_text``): the
+    children of an ``Or``, or the node itself."""
+    return node.children if isinstance(node, Or) else (node,)
+
+
 def _full_text_query(node: Filter) -> Any:
-    if isinstance(node, Or):
-        # Any child matches: SHOULD clauses of one boolean query.
-        return BooleanQuery(
-            [(Occur.SHOULD, _full_text_query(c)) for c in node.children]
-        )
+    """A single-leaf Lance full-text query for a ``Phrase`` or ``TextMatch``.
+
+    Workaround for lance-format/lance#11258, seen on pylance 15.0.0: a
+    compound ``BooleanQuery`` with ``prefilter=True`` shares one prefilter
+    stream across its leaves, and loses matches when the filter mixes a part
+    an index can answer with one it cannot and the scan has ``order_by`` (or
+    a fragment is not in the full-text index). So an ``Or`` is refused here
+    and ``_list`` runs one scan per leaf instead. Remove this refusal (and
+    build a ``BooleanQuery`` of ``Occur.SHOULD`` clauses again) once a stable
+    pylance release with the fix is pinned.
+    """
     if isinstance(node, Phrase):
         return PhraseQuery(node.text, _text_column(node.field))
-    assert isinstance(node, TextMatch)
+    if not isinstance(node, TextMatch):
+        raise TypeError(
+            f"single-leaf full-text query expected, got {type(node).__name__}"
+        )
     return MatchQuery(
         node.text, _text_column(node.field), operator=FullTextOperator.AND
     )
@@ -1850,26 +1863,45 @@ class LanceVectorStore:
             parts.append(self._sql(filter, ds))
         if cursor is not None:
             parts.append(f"id >= {_quote(encode_id(cursor))}")
-        scan: dict[str, Any] = {}
-        if full_text is not None:
+        columns = self._read_columns(ds, with_vectors=with_vectors, fields=fields)
+        where = " AND ".join(parts) or None
+
+        def scan(**full_text_scan: Any) -> list[dict[str, Any]]:
+            # Lance sorts by id and stops after limit + 1 rows (one to tell
+            # whether a next page exists), instead of every match in Python.
+            return (
+                ds.scanner(
+                    columns=columns,
+                    filter=where,
+                    order_by=["id"],
+                    limit=limit + 1,
+                    **full_text_scan,
+                )
+                .to_table()
+                .to_pylist()
+            )
+
+        if full_text is None:
+            rows = scan()
+        else:
             # A phrase or word filter under the top-level And runs as Lance's
-            # own full-text query, the rest as its filter, in one scan.
-            scan = {
-                "full_text_query": _full_text_query(full_text),
-                "prefilter": True,
-                # Rows only, no _score: keeps Lance from warning on every page.
-                "disable_scoring_autoprojection": True,
-            }
-        # Lance sorts by id and stops after limit + 1 rows (one to tell
-        # whether a next page exists), instead of every match in Python.
-        table = ds.scanner(
-            columns=self._read_columns(ds, with_vectors=with_vectors, fields=fields),
-            filter=" AND ".join(parts) or None,
-            order_by=["id"],
-            limit=limit + 1,
-            **scan,
-        ).to_table()
-        rows = table.to_pylist()
+            # own full-text query, the rest as its filter. An Or of several
+            # leaves runs one scan per leaf, merged by id here: workaround for
+            # lance-format/lance#11258 (seen on pylance 15.0.0), where one
+            # BooleanQuery with a prefilter loses matches (see
+            # _full_text_query). Return to one BooleanQuery scan once a
+            # stable pylance release with the fix is pinned.
+            merged: dict[Any, dict[str, Any]] = {}
+            for leaf in _full_text_leaves(full_text):
+                for row in scan(
+                    full_text_query=_full_text_query(leaf),
+                    prefilter=True,
+                    # Rows only, no _score: keeps Lance from warning on every
+                    # page.
+                    disable_scoring_autoprojection=True,
+                ):
+                    merged.setdefault(row["id"], row)
+            rows = [merged[k] for k in sorted(merged)][: limit + 1]
         page, rest = rows[:limit], rows[limit:]
         return ChunkPage(
             chunks=[
