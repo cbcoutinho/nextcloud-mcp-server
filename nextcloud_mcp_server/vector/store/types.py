@@ -197,8 +197,11 @@ class SearchRequest:
     ``score_threshold`` applies to the score the method returns: the cosine
     score for dense search, the fused score for hybrid search. The image
     cosine floor of hybrid search is ``image_score_threshold``, separate.
-    ``group_by_document`` returns at most ``group_size`` hits per ``doc_id``
-    and ``limit`` counts documents rather than chunks.
+    ``group_by_document`` returns at most ``group_size`` hits per document,
+    keyed by ``(doc_type, doc_id)`` (``doc_id`` is not unique across types),
+    and ``limit`` counts documents rather than chunks. Qdrant groups on one
+    payload field, so with a top-level ``AnyOf("doc_type", ...)`` of two or
+    more types it runs one grouped query per type and merges them by score.
     """
 
     filter: Filter | None = None
@@ -218,7 +221,8 @@ class SearchHit:
 @dataclass(frozen=True)
 class SearchResult:
     """Hits ranked best first. When grouped, ``groups`` maps each document's
-    ``doc_id`` to its hits (in rank order) and ``hits`` is their flattening."""
+    ``(doc_type, doc_id)`` to its hits (in rank order) and ``hits`` is their
+    flattening."""
 
     hits: list[SearchHit]
     groups: dict[Any, list[SearchHit]] | None = None

@@ -448,7 +448,7 @@ def build_base_filter_conditions(
         conditions.append(Eq("doc_type", types[0]))
     elif types:
         # One store query for every requested type: the filter is part of the
-        # query, so ranking runs once across all of them (ADR-047 §14).
+        # query, so ranking runs once across all of them (ADR-047 §13).
         conditions.append(AnyOf("doc_type", tuple(types)))
 
     # ``Range`` treats ``None`` bounds as open-ended, so the same condition serves

@@ -1,4 +1,4 @@
-"""Several doc_types on Qdrant (ADR-047 §14): one ungrouped query, one grouped
+"""Several doc_types on Qdrant (ADR-047 §13): one ungrouped query, one grouped
 query per type (``query_points_groups`` groups on one payload field)."""
 
 from unittest.mock import patch

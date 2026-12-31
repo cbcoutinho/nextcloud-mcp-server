@@ -607,7 +607,7 @@ async def unified_search(request: Request) -> JSONResponse:
         # Request extra results to handle offset
         search_limit = limit + offset
         # The budget an UNRERANKED request would have used: every request runs
-        # one store query (the requested doc_types are one filter, ADR-047 §14),
+        # one store query (the requested doc_types are one filter, ADR-047 §13),
         # so it is the page depth. total_found is capped back to this so
         # enabling reranking cannot change it.
         unreranked_budget = search_limit
@@ -635,7 +635,7 @@ async def unified_search(request: Request) -> JSONResponse:
             # caller; see access_filter.build_ownership_filter.
             roots = scope.share_root_ids
             # One store query for every requested type: the type filter is part
-            # of the query, so ranking runs once across all of them (ADR-047 §14).
+            # of the query, so ranking runs once across all of them (ADR-047 §13).
             results = await search_algo.search(
                 query=query,
                 user_id=user_id,
@@ -1065,7 +1065,7 @@ async def vector_search(request: Request) -> JSONResponse:
         # deeper candidate pool than the caller's limit. This endpoint always
         # searches chunks (grouped=False) and has no offset, so the floor is
         # simply `limit` — which is also what it retrieves when rerank is off.
-        # Several `doc_types` are one store query (ADR-047 §14), so this depth
+        # Several `doc_types` are one store query (ADR-047 §13), so this depth
         # is fetched once, not per type.
         retrieval_limit = (
             effective_pool_size(settings, floor=limit, grouped=False)
@@ -1080,7 +1080,7 @@ async def vector_search(request: Request) -> JSONResponse:
             # Narrow the owner branch to the subtrees actually shared with the
             # caller; see access_filter.build_ownership_filter.
             roots = scope.share_root_ids
-            # One store query for every requested type (ADR-047 §14).
+            # One store query for every requested type (ADR-047 §13).
             results = await search_algo.search(
                 query=query,
                 user_id=user_id,

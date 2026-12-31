@@ -162,7 +162,7 @@ async def _retrieve_candidates(
     """The unverified candidate pool for one search.
 
     ``doc_types=None`` is a cross-app query; a list is ONE query filtered to
-    those types (ADR-047 §14), ranked once across all of them by relevance, so
+    those types (ADR-047 §13), ranked once across all of them by relevance, so
     a type with few or weak matches gets no top slot of its own.
 
     ADR-019: the caller over-fetches to absorb ghost-record drops during
@@ -656,12 +656,13 @@ async def nc_semantic_search(  # NOSONAR(S107)
                 "answer from, 'document' when you want to enumerate "
                 "sources. Note 'document' improves result diversity, not "
                 "recall: a document whose best chunk ranks too low to be "
-                "retrieved is absent under both settings. Caveat when "
-                "combined with the default doc_types=None (search all "
-                "types): grouping keys on the numeric document id, which "
-                "is not unique across types, so a note and a file that "
-                "happen to share an id can be merged into one result. "
-                "Pass an explicit doc_types (e.g. ['file']) to avoid this."
+                "retrieved is absent under both settings. Grouping keys on "
+                "(doc_type, document id) when doc_types names several "
+                "types, so a note and a file that share an id stay two "
+                "results. Caveat with the default doc_types=None (search "
+                "all types): a note and a file that share an id can be "
+                "merged into one result; pass explicit doc_types (e.g. "
+                "['note', 'file']) to avoid this."
             ),
         ),
     ] = "chunk",
@@ -760,7 +761,7 @@ async def nc_semantic_search(  # NOSONAR(S107)
     Args:
         query: Natural language or keyword search query
         limit: Maximum number of results to return (default: 10)
-        doc_types: Document types to search (e.g., ["note", "file", "deck_card", "news_item", "mail_message", "collective_page"]). None = search all indexed types (default)
+        doc_types: Document types to search (e.g., ["note", "file", "deck_card", "news_item", "mail_message", "collective_page"]). None = search all indexed types (default). Several types are one query, ranked once across them by relevance only: a type with few or weak matches gets no reserved slot
         score_threshold: Minimum fusion score. NOT a relevance percentage —
             the fused score is a rank artifact, not a calibrated measure.
             With RRF the top result scores about 2/VECTOR_SEARCH_RRF_K

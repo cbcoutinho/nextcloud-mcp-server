@@ -472,7 +472,7 @@ class QdrantVectorStore:
 
         ``query_points_groups`` groups on one payload field, so a grouped request
         whose filter allows two or more ``doc_type`` values runs one grouped
-        query per type, concurrently, merged by score (ADR-047 §14).
+        query per type, concurrently, merged by score (ADR-047 §13).
         """
         types = _doc_types_of(request.filter) if request.group_by_document else None
         if types is None:

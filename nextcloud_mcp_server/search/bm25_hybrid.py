@@ -312,10 +312,10 @@ class BM25HybridSearchAlgorithm(SearchAlgorithm):
             # REORDER the head, so this must track ``limit`` exactly.
             limit=limit if grouped else limit * 2,
             score_threshold=score_threshold,
-            # doc_id is the per-document key. Caveat: it is NOT unique across
-            # doc_types (a note 42 and a file 42 share an id), so a cross-app
-            # grouped search can collapse two such documents into one group.
-            # The tool layer's per-doc_type loop is unaffected.
+            # The per-document key is (doc_type, doc_id): doc_id alone is not
+            # unique across types (a note 42 and a file 42 share an id). Lance
+            # groups on both; Qdrant runs one grouped query per requested type
+            # (ADR-047 §13). With no type filter Qdrant still groups on doc_id.
             group_by_document=grouped,
             group_size=1,
         )

@@ -69,7 +69,7 @@ def test_total_is_every_match_and_pages_do_not_overlap():
 
 
 def test_several_doc_types_are_one_query_not_cut_to_a_candidate_budget():
-    # One store query for both types (ADR-047 §14); every match is counted.
+    # One store query for both types (ADR-047 §13); every match is counted.
     search = AsyncMock(side_effect=lambda **kw: _docs(300, "note") + _docs(300, "file"))
     pages = [
         _post(

@@ -594,7 +594,7 @@ async def test_generated_filters_match_on_qdrant_and_lance(node):
     assert await stores["lance"].count(node) == len(found["qdrant"])
 
 
-# --- several doc_types in one query (ADR-047 §14) -----------------------------
+# --- several doc_types in one query (ADR-047 §13) -----------------------------
 
 _TYPES = ("note", "file", "deck_card", "calendar")
 

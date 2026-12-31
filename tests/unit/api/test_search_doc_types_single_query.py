@@ -1,4 +1,4 @@
-"""Several doc_types are ONE ``search_algo.search`` call (ADR-047 §14), on
+"""Several doc_types are ONE ``search_algo.search`` call (ADR-047 §13), on
 POST /api/v1/search, /api/v1/vector-viz/search and the MCP tool's candidate
 retrieval; results are ranked once across the types, by relevance only."""
 

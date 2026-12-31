@@ -304,7 +304,7 @@ def test_response_granularity_defaults_to_chunk():
 
 
 def test_total_found_is_not_changed_by_rerank_for_doc_types():
-    """Several doc_types are one store query (ADR-047 §14), so the doc_types
+    """Several doc_types are one store query (ADR-047 §13), so the doc_types
     path shares the single-query budget: reranking changes order, not
     total_found, for callers who filter by type too."""
 

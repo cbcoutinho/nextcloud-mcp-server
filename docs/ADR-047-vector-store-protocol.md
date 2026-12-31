@@ -93,7 +93,8 @@ compares generated filter trees on Qdrant and Lance.
 dense search, the fused score for hybrid search. The image cosine floor
 (`IMAGE_SEARCH_SCORE_THRESHOLD`, ADR-042) is the separate
 `image_score_threshold` on the image ranking. `group_by_document` groups on
-`doc_id` and counts documents, not chunks, against `limit`.
+`(doc_type, doc_id)` and counts documents, not chunks, against `limit`
+(see §13).
 
 ### 4. Capabilities
 
@@ -1281,6 +1282,43 @@ parse is logged at WARNING on `lance`. Find them in Loki with
   unhandled exception) the pipe is drained before logging shuts down; a
   process killed with SIGKILL or by the OOM killer loses the lines not read
   yet.
+
+### 13. Several document types in one query
+
+`/api/v1/search`, `/api/v1/vector-viz/search` and `nc_semantic_search` used to
+call `search_algo.search` once per requested `doc_type`, one after the other,
+then sort the merged list by score and cut it. Each type's results carried
+RRF scores computed within that type's own ranking, so the best hit of every
+type scored about `1/(k+1)` and the merge interleaved the types by rank: a
+type with few or weakly matching documents still got a top slot.
+
+Now every caller makes one call with the list (`doc_types=[...]`). The shared
+filter builder (`build_base_filter_conditions`) emits `Eq("doc_type", t)` for
+one type and `AnyOf("doc_type", types)` for two or more; empty strings are
+dropped. The type filter is part of the store query, before ranking, so
+nothing outside the requested types is returned, and results are ranked once,
+across all requested types, by relevance only, the same as `doc_types=None`.
+No slot is reserved for any type. Dense-only (cosine) scores were already
+comparable across types, so dense rankings change little; hybrid (RRF)
+rankings change the most. The MCP tool's consent narrowing turns
+`doc_types=None` into a list of allowed types, so it takes this path too.
+
+- **Budgets.** With one query the over-fetch budget of `/api/v1/search` is the
+  page depth (`unreranked_budget = limit + offset`) for every request; the
+  per-type 2x cap is gone. `vector_search` fetches its depth once, not per
+  type.
+- **Exact search** with several types is one query too. It keeps its stable
+  `(doc_type, title, id)` order and `offset` paging, and `total_found` counts
+  every match.
+- **Grouping key.** `doc_id` is not unique across types (a note 42 and a file
+  42 share it), so `group_by_document` groups on `(doc_type, doc_id)`, and
+  `SearchResult.groups` is keyed by that pair. Lance groups client-side on the
+  pair. Qdrant's `query_points_groups` groups on one payload field, so a
+  grouped request whose filter holds a top-level `AnyOf("doc_type", ...)` of
+  two or more types runs one grouped query per type, concurrently (an anyio
+  task group), merged by each group's best score and cut to `limit`. An
+  ungrouped request is a single query. A grouped request with no type filter
+  still groups on `doc_id` on Qdrant.
 
 ## Generalisation table
 
