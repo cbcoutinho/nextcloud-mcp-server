@@ -925,11 +925,18 @@ re-rank, an earlier IVF_PQ benchmark lost recall (recall@10 fell from 1.0 at
 patching the scan call.
 
 **Preload.** After `ensure_ready`, store creation calls `prewarm_index` in a
-fixed order, whatever order `describe_indices()` gives: `keyword` (every
-hybrid search uses it), the dense vector index when one exists, `excerpt`
-(with positions) and `file_path`. Each call has its own `try`: a failure is
-logged at WARNING with the column, kind, error class and first line, and the
-next index is still loaded; one line names the loaded and missing indexes.
+fixed priority order, whatever order `describe_indices()` gives: the dense
+vector index when one exists, `keyword` (both used by every hybrid search),
+`excerpt` (with positions) and `file_path` (both used only by `search_exact`).
+It warms only the indexes the size-based cache rule of §13 accepts, the same
+rule and the same estimates as the index watcher: a skipped index gets one
+WARNING, counts in `vector_store_index_warmups_total{result="skipped_too_large"}`
+and has its identity recorded, so the watcher does not evaluate it again until
+it changes. It is never prewarmed, so neither the attempt nor the memory a
+failed load keeps is paid, and searches still read it from storage on use.
+Each call has its own `try`: a failure is logged at WARNING with the column,
+kind, error class and first line, and the next index is still loaded; one
+line names the loaded, the skipped and the failed indexes.
 The scalar `BTREE` indexes of filter columns are not preloaded and load pages
 on first use. `prewarm_index` blocks and
 cannot be cancelled, so it runs in its own thread and the wait is bounded by
@@ -944,7 +951,7 @@ so the server answers `/health/live` and requests (with a cold cache) while
 it runs. `/health/ready` reads the store's in-memory `preload_state` (no store
 call) and answers 503 with `checks.lance_preload = "pending"` until the
 preload ends: `done` (every index loaded), `partial` (some loaded, some
-not), `failed` (none loaded) or `timed_out`, each of them ready; Qdrant
+failed or skipped), `failed` (none loaded) or `timed_out`, each of them ready; Qdrant
 readiness is unchanged.
 
 **Metrics** (`observability/metrics.py`, no tenant, user, collection or
@@ -1628,8 +1635,8 @@ rankings change the most. The MCP tool's consent narrowing turns
   turns it off; the ingest worker, `preload=False`, never starts it). A cycle
   opens the latest version, reads `describe_indices()` and compares each
   preload index's identity (name plus segment UUIDs) with the one last warmed.
-  A new or changed index is warmed with `prewarm_index`, one at a time in
-  `_PRELOAD_ORDER`, and a vector index also fills the partition cache. This
+  A new or changed index that the size-based cache rule accepts is warmed
+  with `prewarm_index`, one at a time in `_PRELOAD_ORDER`, and a vector index also fills the partition cache. This
   works the same for a full build and an index update, from any process and
   with either commit method. One INFO line names the indexes loaded; the
   counter `vector_store_index_warmups_total{store, result}` counts `done`,
@@ -1640,24 +1647,55 @@ rankings change the most. The MCP tool's consent narrowing turns
   warm-up lock for its whole run; a cycle that finds it taken does nothing, so
   the watcher never warms an index next to a preload that is still running
   (readiness and `preload_state` are unchanged).
-- **Size-based cache rule.** The watcher warms a changed index when its
-  estimated cache weight plus those of the other *current* preload indexes
-  (same version) is at most `LANCE_INDEX_CACHE_SIZE_BYTES`. The cache's current
-  fill plays no part: the LRU also holds replaced index versions and pushes
-  them out as the new index loads, so a cache full of them never stops a
-  warm-up. When the estimate does not fit, one WARNING names the index, its
-  estimate and the setting, and the index is not tried again until it changes.
-- **The measure.** The on-disk size comes from `describe_indices()` (already
-  read): `total_size_bytes`, or the sum of the segments' `size_bytes`. The
-  cache weighs much more than that (about 6 to 7 times on pylance 15.0.0), so
-  the estimate is the on-disk size times the cache growth per on-disk byte
-  the store last measured when it warmed an index of the same field (startup
-  preload or watcher), never below 1. Before any measure,
-  `lance_settings.DEFAULT_INDEX_CACHE_RATIO` (8) is used (decided by the
-  owner, Q-4 option A: err on the side of skipping a field's first index,
-  corrected after one measured warm-up). With no size at all,
-  the cache growth measured for that field's previous version is used; with
-  neither, the index is warmed and an INFO line says its size was unknown.
+- **Size-based cache rule.** One function (`_plan_warmups`) decides for the
+  startup preload and the watcher. It walks the current preload indexes (same
+  version) in priority order, the vector index, `keyword`, `excerpt`,
+  `file_path`, and keeps the sum of the estimates accepted so far. An index is
+  accepted when its estimate plus that sum is at most
+  `LANCE_INDEX_CACHE_SIZE_BYTES`; otherwise it is skipped and its estimate is
+  not added. An index of unknown size is accepted, adds nothing, and an INFO
+  line says its size was unknown. In the watcher the unchanged indexes count
+  at their place in the order, and a changed index is warmed only when it is
+  accepted, so a vector index that fits on its own is never skipped because
+  of the text indexes. The cache's current fill plays no part: the LRU also
+  holds replaced index versions and pushes them out as the new index loads,
+  so a cache full of them never stops a warm-up. A skipped index gets one
+  WARNING naming it (column and kind), its estimate, the sum before it and the
+  setting with its value, and is not tried again until it changes. The skip is
+  not corrected while the process runs: a ratio is measured only when an index
+  is warmed (accepted, Q-1).
+- **The measure.** One estimate per index, the same in both paths.
+  - Vector index: `estimate_index_cache_bytes` from the index stats, the
+    estimate the narrow-filter rule uses (cached per index name and segment
+    UUIDs). For 10 million chunks (1,024 partitions, 1,024 dimensions, 128
+    sub-vectors) it gives about 3.5 GB, against 3.4 GB counted by Lance in the
+    2026-12-31 benchmark. When the stats cannot be read or lack a field (an
+    IVF_FLAT index), the disk-size rule below applies with
+    `lance_settings.DEFAULT_VECTOR_INDEX_CACHE_RATIO` (8); a failed read never
+    fails the preload.
+  - Full-text indexes: the on-disk size from `describe_indices()`
+    (`total_size_bytes`, or the sum of the segments' `size_bytes`) times the
+    cache growth per on-disk byte this process measured when it warmed an
+    index of the same field, never below 1, else
+    `lance_settings.DEFAULT_TEXT_INDEX_CACHE_RATIO` (3, decided with Q-1). With
+    no size, the growth last measured for that field; with neither, the index
+    is warmed with the INFO line above. Measured ratios live in memory only.
+  - The defaults come from one index per fresh process (2026-12-31, server
+    0.311.0, pylance 15.0.0, 9 GB cache, one segment per index; Lance's index
+    cache growth over `total_size_bytes`): full-text indexes 5.0 to 5.5 at
+    10,000 chunks, 2.6 to 2.8 at 1 million, 1.9 to 2.1 at 10 million; the
+    vector index 15 at 10,000 and 5.0 at 1 million (not measured at 10
+    million in this setup). The earlier single default of 8 over-estimated the
+    text indexes 3 to 4 times from 1 million chunks up, so at 1 million chunks
+    with a 2 GB cap it skipped `excerpt` although all four indexes fit.
+  - Cost of the text default 3: at 10 million chunks with a 10 GB cap it
+    skips `excerpt` (vector, `keyword` and `file_path` about 6.2 GB plus about
+    5.3 GB) although Lance counted all four at about 9 GB, so `exact` searches
+    read `excerpt` from storage; hybrid search is not affected. At 10,000
+    chunks it is too low, by a few MB per index. Worked out from the
+    per-index table, not measured as a whole run: at 10 million chunks with a
+    4 GB cap the vector index loads and `keyword` and `excerpt` are skipped;
+    `file_path` lands near the cap.
 
 ## Generalisation table
 
