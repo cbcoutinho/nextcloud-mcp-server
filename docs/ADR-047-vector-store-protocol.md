@@ -1323,7 +1323,21 @@ answers from the target.
     | local | 2,000 | 40 | 140 / 140 | 130 / 140 | 177 / 140 | 18 / 25 | 18 / 24 | 257 / 0.38 / 0.33 |
     | local | 20,000 | 5 | 36 / 41 | 20 / 40 | 31 / 40 | 21 / 25 | 20 / 41 | 83 / 0.97 / 0.23 |
     | local | 20,000 | 40 | 147 / 151 | 131 / 150 | 179 / 151 | 25 / 27 | 25 / 27 | 258 / 1.17 / 0.41 |
-    <!-- moto results: see the next table -->
+
+    With `--moto` (in-process S3 server, `--ways today,no_index,refresh`,
+    `--steps 5,40`; Lance counts fewer, larger reads on S3), reads / seconds
+    per operation:
+
+    | rows | files | today upsert / delete | `no_index` | `refresh` | refresh's own reads / MB / s |
+    |---:|---:|---|---|---|---|
+    | 2,000 | 5 | 11 / 18 (0.35 / 0.43 s) | 9 / 18 | 6 / 13 (0.22 / 0.42 s) | 43 / 0.29 / 1.19 |
+    | 2,000 | 40 | 49 / 55 (1.45 / 1.60 s) | 47 / 55 | 8 / 13 (0.37 / 0.42 s) | 231 / 1.24 / 6.78 |
+    | 20,000 | 5 | 19 / 20 (0.48 / 0.49 s) | 9 / 20 | 14 / 15 (0.64 / 0.45 s) | 48 / 1.26 / 1.46 |
+    | 20,000 | 40 | 57 / 57 (1.42 / 1.41 s) | 47 / 57 | 16 / 17 (0.81 / 0.55 s) | 236 / 2.22 / 7.20 |
+
+    The full default run (five ways, three steps, two sizes) took over ten
+    minutes on moto, whose requests are slower than local files; on real
+    object storage `--steps` and `--ways` keep it short.
 
     Reading: without the refresh, both operations grow by about 3 reads per
     unindexed file, whichever upsert is used: `use_index(False)` saves
@@ -1336,7 +1350,10 @@ answers from the target.
     document, so a refresh every 2,000 unindexed rows (about 40-100 writer
     commits at the import's batch sizes) pays for itself many times over,
     and at 10 s checks it runs far less often than the commits it speeds
-    up. The 2,000-row default stands on the local and moto results.
+    up. On moto a stale upsert plus delete cost about 3 s at 40 files
+    against under 1 s with the refresh, and a refresh of 40 files' rows cost
+    about 7 s: it pays for itself after about three documents. The 2,000-row
+    default stands on the local and moto results.
     The unit test `test_reads_stay_bounded_once_the_refresh_has_run` holds
     the same property through the store's writer: 8-17 reads with the
     refresh, 50-95 at 40 files without it.
