@@ -129,6 +129,9 @@ def install_list_tools_marker(mcp: Any) -> None:
     manager = mcp._tool_manager
     original = manager.list_tools
 
+    # Keep the wrapped function's name: callers and tests identify the
+    # installed scope filter by it.
+    @wraps(original)
     def list_tools_marked():
         return mark_confirmed_tools(original(), request_opted_in())
 
@@ -182,7 +185,11 @@ def write_resolver(
         try:
             message = await build(*args, **kwargs)
         except Exception:
-            logger.info("Not asking for %s: its target cannot be read", tool_name)
+            logger.info(
+                "Not asking for %s: its target cannot be read",
+                tool_name,
+                exc_info=True,
+            )
             return _not_asked()
         return Elicit(message, WriteConfirmation)
 
