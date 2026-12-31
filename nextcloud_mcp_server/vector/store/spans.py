@@ -18,6 +18,8 @@ from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from typing import Any, ParamSpec, TypeVar
 
+from opentelemetry import context as otel_context
+from opentelemetry import trace as otel_trace
 from opentelemetry.trace import Status, StatusCode
 
 from nextcloud_mcp_server.observability import tracing
@@ -82,6 +84,63 @@ def store_span(
                 raise
     finally:
         _in_call.reset(token)
+
+
+class _SiblingSpans:
+    """Store spans opened side by side under one parent (see
+    :func:`sibling_store_spans`)."""
+
+    def __init__(self, tracer: Any, store: Any, parent: Any) -> None:
+        self._tracer = tracer
+        self._store = store
+        self._parent = parent
+        self.spans: list[Any] = []
+
+    def open(self, operation: str, attributes: dict[str, Any] | None = None) -> Any:
+        """A ``vector_store.<operation>`` span under the parent, not made
+        current; None without a tracer or inside another store call."""
+        if self._tracer is None:
+            return None
+        span = self._tracer.start_span(
+            f"vector_store.{operation}", context=self._parent
+        )
+        span.set_attribute("vector_store.backend", backend_name(self._store))
+        if operation == "delete":
+            span.set_attribute("vector_store.purpose", _purpose.get() or "other")
+        for key, value in (attributes or {}).items():
+            span.set_attribute(key, value)
+        self.spans.append(span)
+        return span
+
+    def context(self, span: Any) -> Any:
+        """The trace context of ops under ``span`` (None: the current)."""
+        if span is None:
+            return None
+        return otel_trace.set_span_in_context(span, self._parent)
+
+    @staticmethod
+    def fail(span: Any, exc: BaseException) -> None:
+        if span is not None:
+            span.set_status(Status(StatusCode.ERROR, type(exc).__name__))
+
+
+@contextmanager
+def sibling_store_spans(store: Any) -> Generator[_SiblingSpans]:
+    """Open several store spans as siblings under the current span (a
+    document write's ``upsert`` and ``delete``, ADR-047 §8) and suppress
+    nested store spans inside, as :func:`store_span` does. The spans end
+    on exit."""
+    tracer = tracing.get_tracer()
+    if _in_call.get():
+        tracer = None
+    spans = _SiblingSpans(tracer, store, otel_context.get_current())
+    token = _in_call.set(True)
+    try:
+        yield spans
+    finally:
+        _in_call.reset(token)
+        for span in spans.spans:
+            span.end()
 
 
 def store_call(

@@ -63,7 +63,7 @@ from nextcloud_mcp_server.vector.store.lance.keyword import (
     Bm25Params,
     keyword_tokens,
 )
-from nextcloud_mcp_server.vector.store.spans import store_call
+from nextcloud_mcp_server.vector.store.spans import sibling_store_spans, store_call
 from nextcloud_mcp_server.vector.store.types import (
     And,
     AnyOf,
@@ -71,6 +71,7 @@ from nextcloud_mcp_server.vector.store.types import (
     ChunkId,
     ChunkPage,
     ChunkRecord,
+    DocumentWriteResult,
     Eq,
     Filter,
     Fusion,
@@ -783,6 +784,13 @@ class LanceVectorStore:
             await self._run(self._writable)
         await self._writer.submit(op)
 
+    async def _submit_many(self, ops: list[batching.Op]) -> None:
+        """Queue checked writes together and wait until all are done (each
+        keeps its own ``error``)."""
+        if not self._write_checked:
+            await self._run(self._writable)
+        await self._writer.submit_many(ops)
+
     def _before_commit(self, kind: str, operations: int) -> None:
         """Called in the commit thread before each Lance commit (tests)."""
 
@@ -881,8 +889,9 @@ class LanceVectorStore:
                 cause = next(
                     (f for f in failed if batching.conflicts(f, op, known)), None
                 )
-                if cause is not None:
-                    op.error, op.done = cause.error, True
+                error = cause.error if cause is not None else _follow_error(op)
+                if error is not None:
+                    op.error, op.done = error, True
                     failed.append(op)
                 else:
                     pending.append(op)
@@ -1770,6 +1779,83 @@ class LanceVectorStore:
             .execute(table)
         )
 
+    async def write_document(
+        self,
+        upserts: Sequence[Sequence[ChunkRecord]],
+        cleanup: Filter | None,
+        *,
+        attributes: dict[str, Any] | None = None,
+    ) -> DocumentWriteResult:
+        """A document's upsert calls and its cleanup delete, queued together
+        (ADR-047 §8): one writer batch when they fit in one.
+
+        ``upserts`` are the chunk slices (one op each, as ``upsert_chunks``
+        builds it); ``cleanup`` is the delete's filter (as ``delete_where``)
+        or None. The delete follows every upsert: when one fails, it is not
+        committed. Raises the first failed upsert's error; the delete's own
+        outcome is in the result. Opens the ``vector_store.upsert`` and
+        ``vector_store.delete`` spans of the two calls it replaces, as
+        siblings under the current span (``attributes`` go on the upsert's).
+        """
+        ups: list[batching.Op] = []
+        for chunks in upserts:
+            if not chunks:
+                continue
+            id_docs = {encode_id(c.id): str(c.payload.get("doc_id")) for c in chunks}
+            ups.append(
+                batching.Op(
+                    batching.UPSERT,
+                    list(chunks),
+                    rows=len(chunks),
+                    ids=frozenset(id_docs),
+                    docs=frozenset(id_docs.values()),
+                    id_docs=id_docs,
+                )
+            )
+        delete: batching.Op | None = None
+        if cleanup is not None:
+            _check_filter(cleanup)
+            scope = batching.doc_scope(cleanup)
+            delete = batching.Op(
+                batching.DELETE,
+                ("filter", cleanup),
+                rows=1,
+                docs=scope or frozenset(),
+                doc_scoped=scope is not None,
+                barrier=scope is None,
+                follows=tuple(ups),
+            )
+        ops = ups + ([delete] if delete is not None else [])
+        if not ops:
+            return DocumentWriteResult(delete="none")
+        with sibling_store_spans(self) as spans:
+            up_span = spans.open("upsert", attributes) if ups else None
+            del_span = spans.open("delete") if delete is not None else None
+            for op in ups:
+                op.trace_ctx = spans.context(up_span)
+            if delete is not None:
+                delete.trace_ctx = spans.context(del_span)
+            try:
+                await self._submit_many(ops)
+            except BaseException as exc:
+                spans.fail(up_span, exc)
+                spans.fail(del_span, exc)
+                raise
+            up_error = next((op.error for op in ups if op.error is not None), None)
+            if up_error is not None:
+                spans.fail(up_span, up_error)
+            if delete is not None and delete.error is not None:
+                spans.fail(del_span, delete.error)
+        if up_error is not None:
+            raise up_error
+        if delete is None:
+            return DocumentWriteResult(delete="none")
+        if delete.error is not None:
+            return DocumentWriteResult(
+                delete="failed", error=batching.as_error(delete.error)
+            )
+        return DocumentWriteResult(delete="done")
+
     @store_call("delete")
     async def delete_documents(self, doc_ids: Sequence[Any]) -> None:
         if doc_ids:
@@ -2544,6 +2630,18 @@ def _check_changes(changes: dict[str, Any]) -> None:
     for key in changes:
         if key in _RESERVED or key == "payload":
             raise ValueError(f"{key!r} is not a payload field")
+
+
+def _follow_error(op: batching.Op) -> BaseException | None:
+    """The error of the first op ``op`` follows that failed, or one when a
+    followed op is not done yet (a guard: arrival order and ``plan``
+    commit it first)."""
+    for followed in op.follows:
+        if followed.error is not None:
+            return followed.error
+        if not followed.done:
+            return RuntimeError("Lance write: a followed operation is not committed")
+    return None
 
 
 def _check_filter(node: Filter) -> None:
