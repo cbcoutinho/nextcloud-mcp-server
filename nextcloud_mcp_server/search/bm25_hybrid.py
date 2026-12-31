@@ -27,6 +27,7 @@ from nextcloud_mcp_server.vector.store.factory import (
     image_search_ready,
 )
 from nextcloud_mcp_server.vector.store.protocol import VectorStore
+from nextcloud_mcp_server.vector.store.spans import backend_name, store_span
 from nextcloud_mcp_server.vector.store.types import (
     Filter,
     Fusion,
@@ -84,12 +85,6 @@ def search_method_label(fusion: str) -> str:
     """
     safe = fusion if fusion in VALID_FUSIONS else VALID_FUSIONS[0]
     return f"bm25_hybrid_{safe}"
-
-
-def _backend(store: Any) -> str:
-    """The store's name for the ``vector_store.backend`` span attribute."""
-    name = getattr(store, "name", None)
-    return name if isinstance(name, str) else "unknown"
 
 
 class BM25HybridSearchAlgorithm(SearchAlgorithm):
@@ -324,10 +319,10 @@ class BM25HybridSearchAlgorithm(SearchAlgorithm):
             group_by_document=grouped,
             group_size=1,
         )
-        with trace_operation(
-            "vector_store.search",
-            attributes={
-                "vector_store.backend": _backend(store),
+        with store_span(
+            "search",
+            store,
+            {
                 "vector_store.search.kind": "hybrid",
                 # Must track what is actually requested: the grouped request
                 # asks for exactly ``limit`` groups while the chunk request
@@ -492,7 +487,7 @@ class BM25HybridSearchAlgorithm(SearchAlgorithm):
         with trace_operation("search.get_vector_store") as span:
             store = await get_vector_store()
             if span is not None:
-                span.set_attribute("vector_store.backend", _backend(store))
+                span.set_attribute("vector_store.backend", backend_name(store))
 
         sparse_query = SparseVector(
             indices=tuple(sparse_embedding["indices"]),

@@ -47,6 +47,7 @@ from nextcloud_mcp_server.vector.store import (
     all_of,
 )
 from nextcloud_mcp_server.vector.store.factory import get_vector_store
+from nextcloud_mcp_server.vector.store.spans import step_span
 
 logger = logging.getLogger(__name__)
 
@@ -378,6 +379,7 @@ async def _refresh_claimed(
     )
 
 
+@step_span("claim_shared_version")
 async def claim_shared_version(
     doc_id: str,
     doc_type: str,
@@ -600,6 +602,7 @@ async def set_folder_ancestors(
     await _set_payload(changes, _document_filter(doc_id, doc_type, real_only=True))
 
 
+@step_span("claim_existing_index")
 async def claim_existing_index(
     doc_id: str,
     doc_type: str,
@@ -735,6 +738,7 @@ async def claim_existing_index(
     return True
 
 
+@step_span("release_document")
 async def release_document_for_user(
     doc_id: str,
     doc_type: str,

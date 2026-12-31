@@ -116,6 +116,7 @@ from nextcloud_mcp_server.vector.store.factory import (
     image_vector_ready,
 )
 from nextcloud_mcp_server.vector.store.protocol import VectorStore
+from nextcloud_mcp_server.vector.store.spans import delete_purpose, store_span
 from nextcloud_mcp_server.vector.store.types import (
     DEFAULT_UPSERT_BATCH_ROWS,
     ChunkRecord,
@@ -457,13 +458,14 @@ async def prune_stale_chunks(
     if kept_chunks <= 0:
         return
     try:
-        await store.delete_where(
-            all_of(
-                Eq("doc_id", doc_id),
-                Eq("doc_type", doc_type),
-                Range("chunk_index", gte=kept_chunks),
+        with delete_purpose("prune"):
+            await store.delete_where(
+                all_of(
+                    Eq("doc_id", doc_id),
+                    Eq("doc_type", doc_type),
+                    Range("chunk_index", gte=kept_chunks),
+                )
             )
-        )
         record_qdrant_operation("delete", "success")
     except Exception as e:  # noqa: BLE001 — never fail a successful index
         # Metered, not just logged: swallowing the error is what keeps a
@@ -642,7 +644,8 @@ async def _drop_stale_image_point(
     if not _image_point_drop_due(doc_task, content_type):
         return
     try:
-        await store.delete_chunks([payload_keys.image_point_id(doc_task.doc_id)])
+        with delete_purpose("image"):
+            await store.delete_chunks([payload_keys.image_point_id(doc_task.doc_id)])
     except Exception:  # noqa: BLE001
         # Best-effort: raising would retry the whole document and pay for its
         # embeddings again, or be suppressed by a dead-letter marker already
@@ -908,12 +911,6 @@ def combined_cleanup_delete(store: object) -> bool:
     return flag is True
 
 
-def _backend(store: Any) -> str:
-    """The store's name for the ``vector_store.backend`` span attribute."""
-    name = getattr(store, "name", None)
-    return name if isinstance(name, str) else "unknown"
-
-
 async def _upsert_points(
     store: VectorStore, points: list[ChunkRecord], trace_attributes: dict[str, Any]
 ) -> None:
@@ -921,11 +918,11 @@ async def _upsert_points(
     (ADR-047 §4): each call is at least one commit, so a store with slow
     commits asks for more rows. Raises when a call fails."""
     batch_size = upsert_batch_rows(store)
-    with trace_operation(
-        "vector_store.upsert",
-        attributes={
+    with store_span(
+        "upsert",
+        store,
+        {
             **trace_attributes,
-            "vector_store.backend": _backend(store),
             "vector_store.point_count": len(points),
             "vector_store.batch_size": batch_size,
             "vector_store.batches": -(-len(points) // batch_size) if points else 0,
@@ -1044,7 +1041,8 @@ async def write_document_points(
     if selection is None:
         return
     try:
-        await store.delete_where(selection)
+        with delete_purpose("cleanup"):
+            await store.delete_where(selection)
         record_qdrant_operation("delete", "success")
     except Exception:  # noqa: BLE001 — never fail a successful index
         # Same reasoning as prune_stale_chunks: the upsert already landed, the

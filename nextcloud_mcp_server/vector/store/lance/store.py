@@ -62,6 +62,7 @@ from nextcloud_mcp_server.vector.store.lance.keyword import (
     Bm25Params,
     keyword_tokens,
 )
+from nextcloud_mcp_server.vector.store.spans import store_call
 from nextcloud_mcp_server.vector.store.types import (
     And,
     AnyOf,
@@ -1585,6 +1586,7 @@ class LanceVectorStore:
 
     # --- writes ----------------------------------------------------------
 
+    @store_call("upsert")
     async def upsert_chunks(self, chunks: Sequence[ChunkRecord]) -> None:
         if not chunks:
             return
@@ -1615,10 +1617,12 @@ class LanceVectorStore:
             .execute(table)
         )
 
+    @store_call("delete")
     async def delete_documents(self, doc_ids: Sequence[Any]) -> None:
         if doc_ids:
             await self.delete_where(AnyOf("doc_id", tuple(doc_ids)))
 
+    @store_call("delete")
     async def delete_where(self, filter: Filter) -> None:
         _check_filter(filter)
         scope = batching.doc_scope(filter)
@@ -1633,6 +1637,7 @@ class LanceVectorStore:
             )
         )
 
+    @store_call("delete")
     async def delete_chunks(self, ids: Sequence[ChunkId]) -> None:
         if not ids:
             return
@@ -1656,6 +1661,7 @@ class LanceVectorStore:
             retry_timeout=self.write_retry_timeout,
         )
 
+    @store_call("update_payloads")
     async def update_payloads(self, updates: Sequence[PayloadUpdate]) -> None:
         if not updates:
             return
@@ -1928,6 +1934,7 @@ class LanceVectorStore:
 
     # --- reads -----------------------------------------------------------
 
+    @store_call("get_chunks")
     async def get_chunks(
         self,
         ids: Sequence[ChunkId],
@@ -1952,6 +1959,7 @@ class LanceVectorStore:
         }
         return [found[k] for k in (encode_id(i) for i in ids) if k in found]
 
+    @store_call("list_chunks")
     async def list_chunks(
         self,
         filter: Filter | None = None,
@@ -2018,6 +2026,7 @@ class LanceVectorStore:
             next_cursor=decode_id(rest[0]["id"]) if rest else None,
         )
 
+    @store_call("count")
     async def count(self, filter: Filter | None = None, *, exact: bool = True) -> int:
         # count_rows is always exact; ``exact`` only matters to Qdrant.
         del exact
@@ -2178,6 +2187,7 @@ class LanceVectorStore:
                 )
             depth *= 2
 
+    @store_call("search", search_kind="dense")
     async def search_dense(
         self, vector: Sequence[float], request: SearchRequest
     ) -> SearchResult:
@@ -2200,6 +2210,7 @@ class LanceVectorStore:
             depth,
         )
 
+    @store_call("search", search_kind="keyword")
     async def search_keyword(
         self, sparse: SparseVector, request: SearchRequest
     ) -> SearchResult:
@@ -2219,6 +2230,7 @@ class LanceVectorStore:
             ds, request, lambda k: self._keyword_ranking(ds, sparse, where, k), depth
         )
 
+    @store_call("search", search_kind="hybrid")
     async def search_hybrid(
         self,
         request: SearchRequest,
@@ -2268,6 +2280,7 @@ class LanceVectorStore:
             depth *= max(request.group_size, 1) * 2
         return self._finish(ds, request, fused, depth)
 
+    @store_call("search", search_kind="exact")
     async def search_exact(
         self,
         query: str,

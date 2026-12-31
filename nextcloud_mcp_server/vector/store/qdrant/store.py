@@ -26,6 +26,7 @@ from nextcloud_mcp_server.vector.store.qdrant.client import (
     _ensure_payload_indexes,
     get_collection_or_none,
 )
+from nextcloud_mcp_server.vector.store.spans import store_call
 from nextcloud_mcp_server.vector.store.types import (
     And,
     AnyOf,
@@ -277,6 +278,7 @@ class QdrantVectorStore:
 
     # --- writes ----------------------------------------------------------
 
+    @store_call("upsert")
     async def upsert_chunks(self, chunks: Sequence[ChunkRecord]) -> None:
         if not chunks:
             return
@@ -286,10 +288,12 @@ class QdrantVectorStore:
             wait=True,
         )
 
+    @store_call("delete")
     async def delete_documents(self, doc_ids: Sequence[Any]) -> None:
         if doc_ids:
             await self.delete_where(AnyOf(DOC_ID, tuple(doc_ids)))
 
+    @store_call("delete")
     async def delete_where(self, filter: Filter) -> None:
         await self.client.delete(
             collection_name=self.collection,
@@ -297,6 +301,7 @@ class QdrantVectorStore:
             wait=True,
         )
 
+    @store_call("delete")
     async def delete_chunks(self, ids: Sequence[ChunkId]) -> None:
         if not ids:
             return
@@ -306,6 +311,7 @@ class QdrantVectorStore:
             wait=True,
         )
 
+    @store_call("update_payloads")
     async def update_payloads(self, updates: Sequence[PayloadUpdate]) -> None:
         if not updates:
             return
@@ -327,6 +333,7 @@ class QdrantVectorStore:
 
     # --- reads -----------------------------------------------------------
 
+    @store_call("get_chunks")
     async def get_chunks(
         self,
         ids: Sequence[ChunkId],
@@ -344,6 +351,7 @@ class QdrantVectorStore:
         )
         return [_from_point(p) for p in points]
 
+    @store_call("list_chunks")
     async def list_chunks(
         self,
         filter: Filter | None = None,
@@ -371,6 +379,7 @@ class QdrantVectorStore:
             ),
         )
 
+    @store_call("count")
     async def count(self, filter: Filter | None = None, *, exact: bool = True) -> int:
         result = await self.client.count(
             collection_name=self.collection,
@@ -407,6 +416,7 @@ class QdrantVectorStore:
         )
         return SearchResult(hits=[_hit(p) for p in response.points])
 
+    @store_call("search", search_kind="dense")
     async def search_dense(
         self, vector: Sequence[float], request: SearchRequest
     ) -> SearchResult:
@@ -417,6 +427,7 @@ class QdrantVectorStore:
             query_filter=_chunk_filter(request.filter),
         )
 
+    @store_call("search", search_kind="keyword")
     async def search_keyword(
         self, sparse: SparseVector, request: SearchRequest
     ) -> SearchResult:
@@ -429,6 +440,7 @@ class QdrantVectorStore:
             query_filter=_chunk_filter(request.filter),
         )
 
+    @store_call("search", search_kind="hybrid")
     async def search_hybrid(
         self,
         request: SearchRequest,
@@ -484,6 +496,7 @@ class QdrantVectorStore:
             query_filter=models.Filter(must_not=[_HIDE_MARKERS]),
         )
 
+    @store_call("search", search_kind="exact")
     async def search_exact(
         self,
         query: str,
