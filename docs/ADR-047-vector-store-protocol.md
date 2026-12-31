@@ -294,7 +294,10 @@ caller that would drive waits on the deadline or until a new operation or a
 finished commit wakes it, then checks again; it also re-checks at least every
 0.25 s, because a document that leaves flight without a write, or starts to
 wait for a prepare slot, wakes no one. `LANCE_WRITE_MAX_WAIT=0` is the
-old behaviour. `LANCE_WRITE_QUEUE_MAX_ROWS` bounds the queued rows: a marked
+old behaviour. Each batch is traced as a `vector_store.lance.batch` span of
+its own, linked from every document's `vector_store.lance.commit_wait`: see
+[Vector Store Spans](observability.md#vector-store-spans).
+`LANCE_WRITE_QUEUE_MAX_ROWS` bounds the queued rows: a marked
 operation that would exceed it waits before it is queued until a commit
 frees room; a single larger operation is admitted alone into an empty queue,
 and unmarked operations are never held back, so the scanner never waits
