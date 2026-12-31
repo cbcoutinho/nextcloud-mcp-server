@@ -657,3 +657,41 @@ async def test_grouping_keeps_same_doc_id_of_two_types_apart(store, kind):
     assert ("note", "42") in result.groups
     assert ("file", "42") in result.groups
     assert len(result.groups) == 4
+
+
+async def test_a_weak_lone_note_is_ranked_across_types_not_pinned(store):
+    """Q-1, relevance only: in one hybrid query over two types, a note that
+    matches weakly ranks below every better file; a per-type RRF merge would
+    have given it the top fused score of its own ranking."""
+    files = [
+        ChunkRecord(
+            id=200 + i,
+            payload={
+                "doc_id": f"f{i}",
+                "doc_type": "file",
+                "user_id": "dana",
+                "excerpt": f"kite file {i}",
+            },
+            dense=(0.0, 0.0, 0.1 * (i % 3), 1.0),
+            sparse=SparseVector((9,), (1.0 - 0.01 * i,)),
+        )
+        for i in range(12)
+    ]
+    note = ChunkRecord(
+        id=300,
+        payload={
+            "doc_id": "n1",
+            "doc_type": "note",
+            "user_id": "dana",
+            "excerpt": "kite note",
+        },
+        dense=(1.0, 0.0, 0.0, 0.05),
+        sparse=SparseVector((9, 8), (0.05, 1.0)),
+    )
+    await store.upsert_chunks([*files, note])
+    request = SearchRequest(filter=_two_types(), limit=10)
+    result = await store.search_hybrid(
+        request, dense=(0.0, 0.0, 0.0, 1.0), sparse=SparseVector((9,), (1.0,))
+    )
+    assert len(result.hits) == 10
+    assert {h.payload["doc_type"] for h in result.hits} == {"file"}
