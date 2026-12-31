@@ -278,3 +278,27 @@ def test_backend_name_is_always_a_string():
 def test_unknown_delete_purpose_is_refused():
     with pytest.raises(ValueError), delete_purpose("invented"):
         pass
+
+
+async def test_pca_retrieve_vectors_carries_the_backend(exporter, override):
+    """AC-11: ``search.pca_retrieve_vectors`` on a recording store."""
+    from nextcloud_mcp_server.vector.visualization import (  # noqa: PLC0415
+        compute_pca_coordinates,
+    )
+
+    class Store:
+        name = "lance"
+
+        @store_call("get_chunks")
+        async def get_chunks(self, ids, **kwargs):
+            return []
+
+    override(Store())
+    results = [SimpleNamespace(point_id=i) for i in (1, 2)]
+    await compute_pca_coordinates(results, [0.0] * DIM)
+    spans = {s.name: s for s in exporter.get_finished_spans()}
+    pca = spans["search.pca_retrieve_vectors"]
+    assert pca.attributes["vector_store.backend"] == "lance"
+    get = spans["vector_store.get_chunks"]
+    assert get.parent.span_id == pca.context.span_id
+    assert get.attributes["vector_store.backend"] == "lance"
