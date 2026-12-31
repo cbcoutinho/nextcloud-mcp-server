@@ -678,7 +678,8 @@ class LanceVectorStore:
             metadata_cache_size_bytes=metadata_cache_size_bytes,
         )
         self._index_cache_size_bytes = index_cache_size_bytes
-        # Partition count of a built vector index, by its segment uuids.
+        # Partition count and cache estimate of a built vector index, by its
+        # name and segment uuids.
         self._index_info_by_key: dict[tuple[str, ...], tuple[int, int | None]] = {}
         # Allowed-row counts by (table version, filter SQL): a new version is a
         # new key, so a cached count is never stale (ADR-047 §13).
