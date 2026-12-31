@@ -77,12 +77,30 @@ call per sync batch or per set of share-state changes, not one per document.
 is what Qdrant's `must_not` does today, and text chunks rely on it: they carry
 no `vector_kind`, and every text read excludes images with
 `Not(Eq("vector_kind", "image"))`. In SQL, `field != value` drops null rows,
-so a SQL store (Lance) must generate a null-safe form. Lance writes
-`NOT COALESCE(<inner>, FALSE)`: an inner result that is unknown because a
-field is null counts as "no match", so the negation keeps the row. This is
-right for any inner filter, nested `And`, `Or` and `Not` included; a guard
-such as `field IS NULL OR ...` for every field below the `Not` is not, as it
-keeps a row that matches through another field. The conformance suite asserts
+so a SQL store (Lance) must generate a null-safe form. Lance writes one of
+two forms:
+
+- **Plain form**, for a `Not` whose direct child is an `Eq` or `AnyOf` on a
+  non-list typed column (scalar or text):
+  `` (`col` IS NULL OR `col` NOT IN (<literals>)) ``, with the literals `Eq`
+  writes (JSON text on scalar columns, plain text on text columns). A `Not`
+  over an `AnyOf` with no values is `TRUE`. With one field tested, the null
+  guard has the same truth table as the general form (null: kept; a listed
+  value: dropped; any other value: kept) and is never NULL itself. Unlike
+  `COALESCE(...)`, a BTREE answers it whole, so `count_rows` and the search
+  prefilter read no column data for it; the image exclusion of every text
+  read takes this form.
+- **General form**, for every other `Not` (a list column's `array_has`, `And`,
+  `Or`, `Not`, `Range`, `IsEmpty`, `TextMatch`, `Phrase`):
+  `NOT COALESCE(<inner>, FALSE)`. An inner result that is unknown because a
+  field is null counts as "no match", so the negation keeps the row. This is
+  right for any inner filter, nested `And`, `Or` and `Not` included; a guard
+  such as `field IS NULL OR ...` for every field below the `Not` is not, as
+  it keeps a row that matches through another field. The rule applies at any
+  depth: in `Not(Not(Eq(...)))` the outer `Not` takes this form and the inner
+  one the plain form.
+
+The conformance suite asserts
 that text rows without `vector_kind` stay in the result, checks negations of
 several conditions and double negations on rows that lack some fields, and
 compares generated filter trees on Qdrant and Lance.
@@ -767,7 +785,7 @@ compound full-text query (`BooleanQuery`, `BoostQuery`) with `prefilter=True`
 shares one prefilter stream across its leaves, so it returns too few rows, and
 different rows from run to run, when the filter mixes a part an index can
 answer (a bitmap or BTREE equality) with one it cannot (any `COALESCE(...)`,
-such as the `Not` translation of §2, or `length(...)`), and the scan has
+such as the general `Not` form of §2, or `length(...)`), and the scan has
 `order_by` or some fragment is not yet in the full-text index. `_list` always
 sets `order_by`, so a fully indexed table is affected too. A single-leaf query
 is not. The fix is upstream in
@@ -780,6 +798,15 @@ stable pylance release with the fix (a 15.x backport or 16+) is pinned, `_list`
 returns to one `BooleanQuery` scan, guarded by the exact-search and
 single-leaf tests in `tests/unit/vector/store/test_lance_exact_per_leaf.py`. We
 do not move to a beta or release candidate for it.
+
+The image exclusion no longer contains `COALESCE` (the plain form of §2), so
+the access filter without shared roots, path or date filters is answered from
+indexes alone. Other filters still mix indexed and non-indexed parts: the
+general `Not` form (a `Not` on a list column or over `And`/`Or`/`Not`), a
+`Range` (`TRY_CAST(... AS DOUBLE)`), `IsEmpty` on a list column
+(`array_length(...) = 0`, used by the shared-roots branch of the ownership
+filter) and full-text nodes. The per-child scans stay for them, and the guard
+tests use a list-column `Not` to keep the mix.
 
 ### 9. Part 2b: Lance on S3-compatible storage
 

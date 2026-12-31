@@ -467,6 +467,14 @@ def _literal(field: str, value: Any) -> str:
     return "NULL" if value is None else _quote(_json(value))
 
 
+def _in_literals(field: str, values: tuple[Any, ...]) -> str:
+    """The ``IN`` list of a non-list column: plain text on text fields,
+    JSON text on scalar fields."""
+    return ", ".join(
+        _quote(str(v)) if field in TEXT_FIELDS else _quote(_json(v)) for v in values
+    )
+
+
 def _column(field: str) -> str:
     if field not in TYPED_FIELDS:
         raise UnsupportedByStore(f"filter on field {field!r}", "lance")
@@ -1099,6 +1107,10 @@ class LanceVectorStore:
                 return "(" + " AND ".join(self._sql(c, ds) for c in children) + ")"
             case Or(children=children):
                 return "(" + " OR ".join(self._sql(c, ds) for c in children) + ")"
+            case Not(child=Eq(field=key, value=value)) if key not in LIST_FIELDS:
+                return self._not_in(key, (value,))
+            case Not(child=AnyOf(field=key, values=values)) if key not in LIST_FIELDS:
+                return self._not_in(key, tuple(values)) if values else "TRUE"
             case Not(child=child):
                 # Null-safe (ADR-047 §2): an unknown inner result counts as
                 # "no match", so rows missing the tested fields stay in.
@@ -1115,10 +1127,17 @@ class LanceVectorStore:
                 )
                 + ")"
             )
-        literals = ", ".join(
-            _quote(str(v)) if key in TEXT_FIELDS else _quote(_json(v)) for v in values
-        )
-        return f"{column} IN ({literals})"
+        return f"{column} IN ({_in_literals(key, values)})"
+
+    def _not_in(self, key: str, values: tuple[Any, ...]) -> str:
+        """``Not`` over one ``Eq``/``AnyOf`` on a non-list column (ADR-047 §2).
+
+        The per-field null guard has the truth table of ``NOT COALESCE(..)``
+        here, as only one field is tested, and a BTREE answers it whole, so
+        ``count_rows`` and the search prefilter read no column data.
+        """
+        column = _column(key)
+        return f"({column} IS NULL OR {column} NOT IN ({_in_literals(key, values)}))"
 
     def _fts_ids(self, ds: lance.LanceDataset, query: Any) -> str:
         rows = ds.to_table(columns=["id", "_score"], full_text_query=query).column("id")
