@@ -30,7 +30,7 @@ import math
 import re
 import threading
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -243,7 +243,7 @@ def _commit_span(
     rows: int | None,
     split: bool,
     round: int | None,
-) -> Iterator[Any]:
+) -> Generator[Any]:
     """The ``vector_store.lance.commit`` span of one Lance commit: counts
     only, and an error status with the exception type (set by the caller),
     never its message."""
