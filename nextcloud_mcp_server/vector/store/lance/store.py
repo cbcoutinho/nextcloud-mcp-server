@@ -35,7 +35,7 @@ from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import anyio
 import anyio.to_thread
@@ -99,6 +99,22 @@ logger = logging.getLogger(__name__)
 def _index_identity(idx: Any) -> tuple[str, ...]:
     """An index's name plus its segment UUIDs: changes on a build or update."""
     return (idx.name, *(str(getattr(s, "uuid", "")) for s in idx.segments))
+
+
+class _Fit(NamedTuple):
+    """One index in the fit plan: its estimate, the sum of the estimates
+    accepted before it, and whether it fits (ADR-047 §13)."""
+
+    field: str
+    want: str
+    idx: Any
+    estimate: int | None
+    total: int
+    accepted: bool
+
+    @property
+    def label(self) -> str:
+        return f"{self.field} ({self.want})"
 
 
 def _index_disk_size(idx: Any) -> int | None:
@@ -1498,17 +1514,19 @@ class LanceVectorStore:
         """True once the preload finished, failed or reached its limit."""
         return self.preload_state != "pending"
 
-    # Preload order: every hybrid search uses ``keyword``, then the vector
-    # index, then the other full-text indexes.
+    # Fit priority and preload order (ADR-047 §13): the vector index, then
+    # ``keyword`` (both used by every hybrid search), then the full-text
+    # indexes only ``search_exact`` uses.
     _PRELOAD_ORDER: tuple[tuple[str, str], ...] = (
-        ("keyword", "INVERTED"),
         ("dense", "IVF"),
+        ("keyword", "INVERTED"),
         ("excerpt", "INVERTED"),
         ("file_path", "INVERTED"),
     )
 
     def _preload(self) -> tuple[list[str], list[str]]:
-        """Warm the search indexes in a fixed order; return (loaded, missing).
+        """Warm the search indexes that fit, in priority order; return
+        (loaded, missing), where missing holds the failed and the skipped.
 
         Each index is warmed on its own: a failure is logged and the next
         index is still loaded. Holds ``_warm_lock`` so no watcher cycle warms
@@ -1520,29 +1538,36 @@ class LanceVectorStore:
     def _preload_locked(self) -> tuple[list[str], list[str]]:
         ds = self._ds()
         loaded: list[str] = []
-        missing: list[str] = []
-        for field, want, idx in self._current_preload_indexes(ds):
-            label = f"{field} ({want})"
+        failed: list[str] = []
+        skipped: list[str] = []
+        for fit in self._plan_warmups(ds, self._current_preload_indexes(ds)):
+            if not fit.accepted:
+                self._skip_too_large(fit)
+                skipped.append(fit.label)
+                continue
+            if fit.estimate is None:
+                logger.info("Lance index %s: size unknown, warming it", fit.label)
             try:
-                self._prewarm(ds, field, want, idx)
+                self._prewarm(ds, fit.field, fit.want, fit.idx)
             except Exception as exc:  # noqa: BLE001 -- logged, next index
                 first = (str(exc).splitlines() or [""])[0]
                 logger.warning(
                     "Lance index preload of %s failed: %s: %s",
-                    label,
+                    fit.label,
                     type(exc).__name__,
                     first,
                 )
-                missing.append(label)
+                failed.append(fit.label)
             else:
-                loaded.append(label)
+                loaded.append(fit.label)
         logger.info(
-            "Lance index preload: loaded %s; missing %s",
+            "Lance index preload: loaded %s; skipped (too large) %s; failed %s",
             ", ".join(loaded) or "none",
-            ", ".join(missing) or "none",
+            ", ".join(skipped) or "none",
+            ", ".join(failed) or "none",
         )
         self._log_cache_size()
-        return loaded, missing
+        return loaded, failed + skipped
 
     def _prewarm(self, ds: lance.LanceDataset, field: str, want: str, idx: Any):
         """Warm one index, record its identity and measure its cache weight."""
@@ -1560,13 +1585,70 @@ class LanceVectorStore:
             if size:
                 self._cache_ratio[field] = max(growth / size, 1.0)
 
-    def _estimate(self, field: str, idx: Any) -> int | None:
-        """The cache weight an index is expected to take (ADR-047 §13)."""
+    def _estimate(
+        self, ds: lance.LanceDataset, field: str, want: str, idx: Any
+    ) -> int | None:
+        """The cache weight an index is expected to take (ADR-047 §13).
+
+        A vector index: the stats estimate of the narrow-filter rule. Else,
+        or when its stats cannot be read or lack a field: disk size times the
+        ratio this process measured for the field, else the kind's default;
+        with no disk size, the growth last measured for the field.
+        """
+        if want == "IVF":
+            try:
+                stats_estimate = self._index_info(ds, idx)[1]
+            except Exception:  # noqa: BLE001 -- unreadable stats: disk size
+                logger.debug(
+                    "Lance index stats unreadable for %s; estimating from disk size",
+                    idx.name,
+                    exc_info=True,
+                )
+                stats_estimate = None
+            if stats_estimate is not None:
+                return stats_estimate
+            default = lance_options.DEFAULT_VECTOR_INDEX_CACHE_RATIO
+        else:
+            default = lance_options.DEFAULT_TEXT_INDEX_CACHE_RATIO
         size = _index_disk_size(idx)
         if size is None:
             return self._cache_growth.get(field)
-        ratio = self._cache_ratio.get(field, lance_options.DEFAULT_INDEX_CACHE_RATIO)
-        return int(size * ratio)
+        return int(size * self._cache_ratio.get(field, default))
+
+    def _plan_warmups(self, ds: lance.LanceDataset, current: list[tuple]) -> list[_Fit]:
+        """The one fit rule of the preload and the watcher (ADR-047 §13).
+
+        Greedy in priority order: an index is accepted when its estimate plus
+        the estimates of the indexes accepted before it is at most
+        ``LANCE_INDEX_CACHE_SIZE_BYTES``; a skipped index adds nothing. An
+        index of unknown size is accepted and adds nothing.
+        """
+        cap = self._index_cache_size_bytes
+        total = 0
+        plan: list[_Fit] = []
+        for field, want, idx in current:
+            estimate = self._estimate(ds, field, want, idx)
+            accepted = estimate is None or total + estimate <= cap
+            plan.append(_Fit(field, want, idx, estimate, total, accepted))
+            if accepted and estimate is not None:
+                total += estimate
+        return plan
+
+    def _skip_too_large(self, fit: _Fit) -> None:
+        """Record a skipped index (not retried until it changes), log one
+        WARNING and count it."""
+        self._warmed[fit.field] = _index_identity(fit.idx)
+        logger.warning(
+            "Lance index %s not warmed: estimated %d bytes plus %d bytes of the "
+            "indexes accepted before it exceeds LANCE_INDEX_CACHE_SIZE_BYTES=%d",
+            fit.label,
+            fit.estimate,
+            fit.total,
+            self._index_cache_size_bytes,
+        )
+        metrics.vector_store_index_warmups_total.labels(
+            store=self.name, result="skipped_too_large"
+        ).inc()
 
     def _current_preload_indexes(self, ds: lance.LanceDataset) -> list[tuple]:
         found: dict[tuple[str, str], Any] = {}
@@ -1604,28 +1686,20 @@ class LanceVectorStore:
         ]
         if not changed:
             return []
-        cap = self._index_cache_size_bytes
-        # Only the current indexes count: replaced versions' entries are
-        # pushed out by the LRU as the new index loads.
-        total = sum(self._estimate(f, i) or 0 for f, _, i in current)
+        # Only the current indexes count, the unchanged ones at their place in
+        # the priority order: replaced versions' entries are pushed out by the
+        # LRU as the new index loads.
+        changed_fields = {c[0] for c in changed}
         loaded: list[str] = []
         counter = metrics.vector_store_index_warmups_total
-        for field, want, idx in changed:
-            label = f"{field} ({want})"
-            estimate = self._estimate(field, idx)
-            if estimate is not None and total > cap:
-                self._warmed[field] = _index_identity(idx)
-                logger.warning(
-                    "Lance index %s not warmed: estimated %d bytes with the other "
-                    "current indexes (%d) exceeds LANCE_INDEX_CACHE_SIZE_BYTES=%d",
-                    label,
-                    estimate,
-                    total,
-                    cap,
-                )
-                counter.labels(store=self.name, result="skipped_too_large").inc()
+        for fit in self._plan_warmups(ds, current):
+            if fit.field not in changed_fields:
                 continue
-            if estimate is None:
+            field, want, idx, label = fit.field, fit.want, fit.idx, fit.label
+            if not fit.accepted:
+                self._skip_too_large(fit)
+                continue
+            if fit.estimate is None:
                 logger.info("Lance index %s: size unknown, warming it", label)
             try:
                 self._prewarm(ds, field, want, idx)

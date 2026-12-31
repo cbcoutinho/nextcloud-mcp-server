@@ -122,10 +122,10 @@ async def test_an_index_built_by_another_store_is_warmed_once(tmp_path, monkeypa
 
 def test_too_large_is_skipped_once_with_one_warning(fake, caplog):
     s, ds, cache = fake
-    ds.indexes = [_index("kw", "keyword", "INVERTED", "a", total=CAP // 4)]
+    ds.indexes = [_index("kw", "keyword", "INVERTED", "a", total=CAP // 2)]
     skipped = _count("skipped_too_large")
     with caplog.at_level(logging.WARNING):
-        # Default ratio 8: CAP / 4 * 8 = 2 * CAP > CAP.
+        # Default text ratio 3: CAP / 2 * 3 = 1.5 * CAP > CAP.
         assert s.watch_indexes_once() == []
         assert s.watch_indexes_once() == []
     assert ds.warmed == []
@@ -138,17 +138,21 @@ def test_too_large_is_skipped_once_with_one_warning(fake, caplog):
 def test_estimate_uses_the_measured_ratio_and_segment_sum(fake):
     s, ds, cache = fake
     idx = _index("kw", "keyword", "INVERTED", "a", total=100)
-    assert s._estimate("keyword", idx) == 100 * lance_options.DEFAULT_INDEX_CACHE_RATIO
-    s._cache_ratio["keyword"] = 3.0
-    assert s._estimate("keyword", idx) == 300
+    assert (
+        s._estimate(ds, "keyword", "INVERTED", idx)
+        == 100 * lance_options.DEFAULT_TEXT_INDEX_CACHE_RATIO
+        == 300
+    )
+    s._cache_ratio["keyword"] = 3.5
+    assert s._estimate(ds, "keyword", "INVERTED", idx) == 350
     by_segments = _index(
         "kw", "keyword", "INVERTED", "b", total=None, segment_sizes=(40, 60)
     )
-    assert s._estimate("keyword", by_segments) == 300
+    assert s._estimate(ds, "keyword", "INVERTED", by_segments) == 350
     unknown = _index("kw", "keyword", "INVERTED", "c")
-    assert s._estimate("keyword", unknown) is None
+    assert s._estimate(ds, "keyword", "INVERTED", unknown) is None
     s._cache_growth["keyword"] = 1234
-    assert s._estimate("keyword", unknown) == 1234
+    assert s._estimate(ds, "keyword", "INVERTED", unknown) == 1234
 
 
 def test_ratio_is_measured_at_warm_up_and_never_below_one(fake):
