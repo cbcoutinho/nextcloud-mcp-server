@@ -151,6 +151,10 @@ _PROVIDER_STATES = {
     "note 77 is indexed but no passage has offsets 1..43": _serve_note(_NOTE_42),
     # Deck card #895: deck_get_cards_by_due_date rows carry doc_type and url.
     "a deck card with a due date exists": _no_setup,
+    # Deck card #2925: nc_notes_create_note asks a client that declares
+    # nextcloud-mcp/confirm-writes, then creates the note (the fake client's
+    # create_note) after an accept.
+    "a new note can be created": _no_setup,
 }
 
 # The one Deck board behind "a deck card with a due date exists": card 314,
@@ -234,6 +238,18 @@ def _fake_client() -> MagicMock:
         return {"id": note_id, **_current_note}
 
     client.notes.get_note = AsyncMock(side_effect=get_note)
+    client.notes.create_note = AsyncMock(
+        return_value={
+            "id": 78,
+            "title": "Packing list",
+            "content": "Tent and stove",
+            "category": "Trips",
+            "etag": "e78",
+            "modified": 1767225600,
+            "favorite": False,
+            "readonly": False,
+        }
+    )
     boards, stacks = _due_board()
     client.deck.get_boards = AsyncMock(return_value=boards)
     client.deck.get_stacks = AsyncMock(return_value=stacks)
@@ -249,7 +265,13 @@ def provider_url() -> Iterator[str]:
     from nextcloud_mcp_server.apps.record_viewer import tools as rv  # noqa: PLC0415
     from nextcloud_mcp_server.config import Settings  # noqa: PLC0415
     from nextcloud_mcp_server.errors import NextcloudMCPServer  # noqa: PLC0415
-    from nextcloud_mcp_server.server import deck  # noqa: PLC0415
+    from nextcloud_mcp_server.server import (
+        deck,  # noqa: PLC0415
+        notes,  # noqa: PLC0415
+    )
+    from nextcloud_mcp_server.server.confirm_writes import (  # noqa: PLC0415
+        install_list_tools_marker,
+    )
     from nextcloud_mcp_server.vector.store.qdrant import (  # noqa: PLC0415
         QdrantVectorStore,
     )
@@ -275,6 +297,7 @@ def provider_url() -> Iterator[str]:
         # deck_get_cards_by_due_date reads the fake board, and its rows get
         # card links under a fixed browser base (doc_type needs none).
         patch.object(deck, "get_client", AsyncMock(return_value=client)),
+        patch.object(notes, "get_client", AsyncMock(return_value=client)),
         patch(
             "nextcloud_mcp_server.astrolabe_links.get_settings",
             return_value=MagicMock(nextcloud_browser_url=_BROWSER_BASE),
@@ -298,6 +321,8 @@ def provider_url() -> Iterator[str]:
             ),
         )
         deck.configure_deck_tools(mcp)
+        notes.configure_notes_tools(mcp)
+        install_list_tools_marker(mcp)
         app = mcp.streamable_http_app(stateless_http=True, json_response=True)
         # Bound here and handed to uvicorn, so no other process can take the
         # port between picking it and serving on it.

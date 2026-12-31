@@ -141,6 +141,15 @@ def nc(mocker):
     mocker.patch.object(deck_mod, "get_client", get)
     # deck_create_card checks optional-field support first; not under test.
     mocker.patch.object(deck_mod, "_require_card_fields_supported", AsyncMock())
+    # BasicAuth deployment: no token passes the scope checks.
+    mocker.patch(
+        "nextcloud_mcp_server.auth.scope_authorization.get_settings",
+        return_value=MagicMock(
+            enable_login_flow=False,
+            enable_offline_access=False,
+            oidc_resource_server_id=None,
+        ),
+    )
     return client
 
 
@@ -161,7 +170,9 @@ class Asker:
     async def __call__(self, context, params):
         self.asked.append(params)
         if self.action == "accept":
-            return types.ElicitResult(action="accept", content={"confirm": self.confirm})
+            return types.ElicitResult(
+                action="accept", content={"confirm": self.confirm}
+            )
         return types.ElicitResult(action=self.action)
 
 
