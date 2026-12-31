@@ -68,6 +68,7 @@ async def _script_calls(bench, case, *, image_dim):
     )
     marker = {"created_by": bench.MARKER, "case": case}
     await bench.create_bench_collection(client, "c", args, marker)
+    await bench.configure_bench_collection(client, "c", args)
     await bench.create_excerpt_index(client, "c", case)
     client.update_collection.assert_not_awaited()
     return _calls(client), marker
@@ -114,6 +115,7 @@ async def test_deployed_settings_are_applied_on_top(bench):
         dim=8, image_dim=None, quantization="int8", hnsw_on_disk=True
     )
     await bench.create_bench_collection(client, "c", args, {})
+    await bench.configure_bench_collection(client, "c", args)
     updates = [c.kwargs for c in client.update_collection.await_args_list]
     assert updates[0]["quantization_config"].scalar.always_ram is True
     assert updates[0]["quantization_config"].scalar.type.value == "int8"
@@ -275,6 +277,79 @@ def test_paths_outside_the_given_directory_are_refused(bench, tmp_path):
         bench.working_set(str(cgroup))
 
 
-def test_only_http_urls_are_fetched(bench):
+def _fill_args(bench, *extra: str) -> argparse.Namespace:
+    args = bench.parse_args(
+        ["--case", "absent", "--chunks", "3", "--settle-seconds", "0", *extra]
+    )
+    args.chunk_chars = 200
+    return args
+
+
+async def test_a_setup_failure_in_all_drops_the_new_collection(bench, mocker):
+    mocker.patch(
+        "nextcloud_mcp_server.vector.store.qdrant.client.get_collection_or_none",
+        return_value=None,
+    )
+    client = AsyncMock()
+    client.update_collection.side_effect = RuntimeError("quantization refused")
+    args = _fill_args(bench, "--quantization", "int8")
+    with pytest.raises(RuntimeError):
+        await bench.fill_case(client, args, "absent", "bench_excerpt_x", 20)
+    client.create_collection.assert_awaited_once()
+    client.delete_collection.assert_awaited_once_with(collection_name="bench_excerpt_x")
+
+
+async def test_a_refused_create_deletes_nothing(bench, mocker):
+    from qdrant_client.http.exceptions import UnexpectedResponse
+
+    mocker.patch(
+        "nextcloud_mcp_server.vector.store.qdrant.client.get_collection_or_none",
+        return_value=None,
+    )
+    client = AsyncMock()
+    client.create_collection.side_effect = UnexpectedResponse(
+        409, "Conflict", b"exists", {}
+    )
     with pytest.raises(bench.BenchError):
-        bench.server_info("file:///etc/passwd")
+        await bench.fill_case(client, _fill_args(bench), "absent", "taken", 20)
+    client.delete_collection.assert_not_awaited()
+
+
+async def test_wait_green_gives_up_after_its_timeout(bench):
+    from qdrant_client import models
+
+    client = AsyncMock()
+    client.get_collection.return_value.status = models.CollectionStatus.YELLOW
+    with pytest.raises(bench.BenchError, match="still"):
+        await bench.wait_green(client, "c", 0)
+
+
+async def test_unreadable_metrics_warn_and_report_null(bench, capsys):
+    client = AsyncMock()
+    client.http.service_api.metrics.side_effect = ConnectionError("refused")
+    assert await bench.read_gauges(client) == dict.fromkeys(bench.GAUGES)
+    assert "/metrics could not be read" in capsys.readouterr().err
+
+
+async def test_metrics_gauges_are_read_through_the_client(bench):
+    client = AsyncMock()
+    client.http.service_api.metrics.return_value = (
+        '# HELP x\nmemory_resident_bytes 1234\nmemory_allocated_bytes{a="b"} 56\n'
+    )
+    assert await bench.read_gauges(client) == {
+        "memory_resident_bytes": 1234.0,
+        "memory_allocated_bytes": 56.0,
+    }
+
+
+async def test_a_failed_search_keeps_its_message(bench, mocker, capsys):
+    mocker.patch(
+        "nextcloud_mcp_server.vector.store.qdrant.QdrantVectorStore.search_exact",
+        side_effect=ValueError("strict mode: no index for excerpt"),
+    )
+    exact = await bench.exact_search(AsyncMock(), "c", "a b c", 1)
+    assert exact == {
+        "error": "ValueError",
+        "message": "strict mode: no index for excerpt",
+    }
+    assert "exact search failed" in capsys.readouterr().err

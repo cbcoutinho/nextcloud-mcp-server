@@ -122,6 +122,9 @@ async def test_all_three_cases_report_and_clean_up(client, bench):
             assert exact["matches"] >= 1
             assert exact["cold_seconds"] > 0
             assert exact["cold_after_restart"] is False
+    # ``absent`` is a full scan, which every server answers: a refused phrase
+    # search there means the search itself is broken, not the index.
+    assert "error" not in reports[2]["exact"], reports[2]["exact"]
     by_case = {r["case"]: r["settings"]["excerpt_index"] for r in reports}
     assert by_case["in-memory"]["phrase_matching"] is True
     assert by_case["in-memory"].get("on_disk") is not True

@@ -69,7 +69,9 @@ it is not confirmed. The jemalloc gauges of ``/metrics`` (``resident``,
 on-disk index is read through, so ``on-disk`` looks cheaper in them than in
 the working set. Use the working set for the rule, and the cold
 ``exact.cold_seconds`` of the ``search`` phase for the cost of the on-disk
-index.
+index. ``disk_bytes_per_chunk`` sums apparent file sizes (as
+``du --apparent-size``), so sparse or preallocated files count at their full
+length: fine for comparing the cases, not an exact block count.
 
 Text: pseudo-words from a fixed syllable list, a vocabulary that grows by
 Heaps' law ``V = K * n^beta`` (``--heaps-k``, ``--heaps-beta``), a Zipf-like
@@ -86,7 +88,6 @@ a tiny size).
 from __future__ import annotations
 
 import argparse
-import asyncio
 import json
 import math
 import os
@@ -95,8 +96,6 @@ import secrets
 import statistics
 import sys
 import time
-import urllib.parse
-import urllib.request
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -114,7 +113,7 @@ _CONSONANTS = "bdfgklmnprstvz"
 _VOWELS = "aeiou"
 # Every syllable is one consonant and one vowel, so a concatenation parses
 # back in one way only and distinct syllable sequences are distinct words.
-SYLLABLES = tuple(c + v for c in _CONSONANTS for v in _VOWELS)
+SYLLABLES = [c + v for c in _CONSONANTS for v in _VOWELS]
 
 
 class BenchError(Exception):
@@ -356,13 +355,8 @@ def excerpt_index_for(case: str):
 async def create_bench_collection(
     client, name: str, args, marker: dict[str, Any]
 ) -> None:
-    """Create the collection and its payload indexes; refuse an existing one."""
-    from qdrant_client import models
+    """Create the collection; refuse an existing one (Qdrant refuses it too)."""
     from qdrant_client.http.exceptions import UnexpectedResponse
-
-    from nextcloud_mcp_server.vector.store.qdrant.client import (
-        _ensure_payload_indexes,
-    )
 
     try:
         await client.create_collection(
@@ -372,6 +366,16 @@ async def create_bench_collection(
         )
     except UnexpectedResponse as e:
         raise BenchError(f"collection {name!r} could not be created: {e}") from e
+
+
+async def configure_bench_collection(client, name: str, args) -> None:
+    """The deployed settings, when asked for, and the server's payload indexes."""
+    from qdrant_client import models
+
+    from nextcloud_mcp_server.vector.store.qdrant.client import (
+        _ensure_payload_indexes,
+    )
+
     if args.quantization == "int8":
         await client.update_collection(
             collection_name=name,
@@ -419,20 +423,14 @@ def marker_of(info) -> dict[str, Any] | None:
 # --- measurements -----------------------------------------------------------
 
 
-def _http_get(url: str) -> bytes:
-    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
-        raise BenchError(f"--url must be http or https, not {url!r}")
-    request = urllib.request.Request(url)
-    key = os.environ.get("QDRANT_API_KEY")
-    if key:
-        request.add_header("api-key", key)
-    with urllib.request.urlopen(request, timeout=30) as response:  # noqa: S310
-        return response.read()
+def _warn(message: str) -> None:
+    print(f"bench_excerpt_index: warning: {message}", file=sys.stderr, flush=True)
 
 
-def server_info(url: str) -> dict[str, Any]:
-    body = json.loads(_http_get(url.rstrip("/") + "/"))
-    return {"version": body.get("version") or "", "commit": body.get("commit")}
+async def server_info(client) -> dict[str, Any]:
+    """``GET /`` through the Qdrant client: version and commit."""
+    info = await client.info()
+    return {"version": info.version or "", "commit": info.commit}
 
 
 def parse_gauges(text: str) -> dict[str, float | None]:
@@ -450,11 +448,14 @@ def parse_gauges(text: str) -> dict[str, float | None]:
     return found
 
 
-def read_gauges(url: str) -> dict[str, float | None]:
+async def read_gauges(client) -> dict[str, float | None]:
+    """``GET /metrics`` through the Qdrant client; all ``None`` when it fails."""
     try:
-        return parse_gauges(_http_get(url.rstrip("/") + "/metrics").decode())
-    except OSError:
+        text = await client.http.service_api.metrics()
+    except Exception as e:  # noqa: BLE001 - missing gauges are reported as null
+        _warn(f"/metrics could not be read ({type(e).__name__}: {e}); gauges are null")
         return dict.fromkeys(GAUGES)
+    return parse_gauges(text if isinstance(text, str) else str(text))
 
 
 def _inside(base_dir: str, *parts: str) -> Path:
@@ -498,8 +499,8 @@ def disk_bytes(storage_dir: str | None, name: str) -> int | None:
     return total
 
 
-def baseline(args) -> dict[str, Any]:
-    gauges = read_gauges(args.url)
+async def baseline(client, args) -> dict[str, Any]:
+    gauges = await read_gauges(client)
     return {
         "resident_bytes": gauges["memory_resident_bytes"],
         "allocated_bytes": gauges["memory_allocated_bytes"],
@@ -507,8 +508,10 @@ def baseline(args) -> dict[str, Any]:
     }
 
 
-def memory_report(args, base: dict[str, Any], chunks: int) -> dict[str, Any]:
-    gauges = read_gauges(args.url)
+async def memory_report(
+    client, args, base: dict[str, Any], chunks: int
+) -> dict[str, Any]:
+    gauges = await read_gauges(client)
     ws = working_set(args.cgroup_dir)
 
     def per_chunk(now, before):
@@ -531,14 +534,21 @@ def memory_report(args, base: dict[str, Any], chunks: int) -> dict[str, Any]:
     }
 
 
-async def wait_green(client, name: str) -> Any:
+async def wait_green(client, name: str, timeout: float) -> Any:
+    """Wait for the optimizers to finish; a ``BenchError`` after ``timeout``."""
+    import anyio
     from qdrant_client import models
 
+    deadline = time.monotonic() + timeout
     while True:
         info = await client.get_collection(name)
         if info.status == models.CollectionStatus.GREEN:
             return info
-        await asyncio.sleep(1)
+        if time.monotonic() >= deadline:
+            raise BenchError(
+                f"collection {name!r} is still {info.status} after {timeout:g} s"
+            )
+        await anyio.sleep(1)
 
 
 def excerpt_params(info) -> dict[str, Any] | None:
@@ -575,7 +585,8 @@ async def exact_search(client, name: str, phrase: str, warm: int) -> dict[str, A
         cold, matches = await once()
         times = [(await once())[0] for _ in range(warm)]
     except Exception as e:  # noqa: BLE001 - a refused search is a result
-        return {"error": type(e).__name__}
+        _warn(f"exact search failed: {type(e).__name__}: {e}")
+        return {"error": type(e).__name__, "message": str(e)[:500]}
     return {
         "phrase_words": PHRASE_WORDS,
         "matches": matches,
@@ -607,6 +618,7 @@ def _settings(args, overlap: int) -> dict[str, Any]:
 
 async def fill_case(client, args, case: str, name: str, overlap: int) -> dict:
     """Create, fill, index, settle and measure one case's collection."""
+    import anyio
     from qdrant_client import models
 
     from nextcloud_mcp_server.vector.store.qdrant.client import (
@@ -615,7 +627,7 @@ async def fill_case(client, args, case: str, name: str, overlap: int) -> dict:
 
     if await get_collection_or_none(client, name) is not None:
         raise BenchError(f"collection {name!r} exists; refusing to touch it")
-    base = baseline(args)
+    base = await baseline(client, args)
     corpus = Corpus(args.seed, args.chunk_chars, overlap, args.heaps_k, args.heaps_beta)
     marker = {
         "created_by": MARKER,
@@ -625,8 +637,10 @@ async def fill_case(client, args, case: str, name: str, overlap: int) -> dict:
         "baseline": base,
     }
     await create_bench_collection(client, name, args, marker)
-    state: dict[str, Any] = {"created": True, "name": name}
+    state: dict[str, Any] = {"name": name}
+    # From here on the collection is ours: a failure in ``all`` drops it.
     try:
+        await configure_bench_collection(client, name, args)
         vector_rng = random.Random(args.seed + 2)
         phrase = None
         batch: list[Any] = []
@@ -653,9 +667,9 @@ async def fill_case(client, args, case: str, name: str, overlap: int) -> dict:
         started = time.perf_counter()
         await create_excerpt_index(client, name, case)
         build_seconds = time.perf_counter() - started
-        info = await wait_green(client, name)
+        info = await wait_green(client, name, args.green_timeout)
         if args.settle_seconds:
-            await asyncio.sleep(args.settle_seconds)
+            await anyio.sleep(args.settle_seconds)
         state.update(
             phrase=phrase,
             marker=marker,
@@ -671,7 +685,7 @@ async def fill_case(client, args, case: str, name: str, overlap: int) -> dict:
                 "fill_seconds": fill_seconds,
                 "index_build_seconds": build_seconds,
             },
-            memory=memory_report(args, base, args.chunks),
+            memory=await memory_report(client, args, base, args.chunks),
             disk=disk_bytes(args.storage_dir, name),
         )
         # The search phase needs these; the marker is the collection's own.
@@ -685,7 +699,6 @@ async def fill_case(client, args, case: str, name: str, overlap: int) -> dict:
             },
         )
     except BaseException:
-        state["failed"] = True
         if args.phase == "all" and not args.keep:
             await delete_collection(client, name)
         raise
@@ -767,13 +780,11 @@ async def search_phase(client, args, server: dict) -> dict:
             "excerpt_index": excerpt_params(info),
         },
         corpus=marker.get("corpus", {}),
-        memory=memory_report(args, marker["baseline"], chunks),
+        memory=await memory_report(client, args, marker["baseline"], chunks),
         disk=disk_bytes(args.storage_dir, args.collection),
         exact=exact,
         shared_server=False,
     )
-    if not args.keep:
-        await delete_collection(client, args.collection)
     return report
 
 
@@ -817,14 +828,18 @@ async def run(args) -> list[dict]:
     overlap = min(settings.document_chunk_overlap, args.chunk_chars - 1)
     cases = args.case or list(CASES)
     _check_phase_args(args, cases)
-    server = server_info(args.url)
     client = AsyncQdrantClient(
         url=args.url, api_key=os.environ.get("QDRANT_API_KEY"), timeout=600
     )
     reports: list[dict] = []
     try:
+        server = await server_info(client)
         if args.phase == "search":
+            # Print the measurements before the delete, so a failed delete
+            # does not lose them.
             _emit(await search_phase(client, args, server), reports)
+            if not args.keep:
+                await delete_collection(client, args.collection)
             return reports
         shared = len(cases) > 1
         for case in cases:
@@ -860,6 +875,12 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--heaps-beta", type=float, default=0.49)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--settle-seconds", type=float, default=60.0)
+    parser.add_argument(
+        "--green-timeout",
+        type=float,
+        default=3600.0,
+        help="seconds to wait for the collection to turn green before failing",
+    )
     parser.add_argument("--warm-queries", type=int, default=20)
     parser.add_argument("--storage-dir", default=None)
     parser.add_argument("--cgroup-dir", default=None)
@@ -876,7 +897,9 @@ def parse_args(argv: list[str] | None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> list[dict]:
     args = parse_args(argv)
     try:
-        return asyncio.run(run(args))
+        import anyio
+
+        return anyio.run(run, args)
     except BenchError as e:
         print(f"bench_excerpt_index: {e}", file=sys.stderr)
         raise SystemExit(2) from e
