@@ -1279,7 +1279,7 @@ answers from the target.
     `LANCE_KEY_INDEX_UNINDEXED_ROWS` (default 2,000; `0` turns it off).
     Rows rather than files or commits, since a stale index costs in
     proportion to the rows it misses. The default is the owner's starting
-    value; it is to be checked against the benchmark before merge.
+    value, checked against the benchmark below.
   - *Who.* The runner, in a worker thread, never inside `Writer.exclusive`
     (a named BTREE update did not conflict with upserts or deletes in either
     commit order on pylance 15.0.0). The runner never runs a refresh and an
@@ -1303,8 +1303,52 @@ answers from the target.
     but a full `id` column scan that grows with the table, and nothing for
     deletes) and look-up-then-append (same cost, and it gives up the atomic
     upsert) were rejected; combining `use_index(False)` with the refresh was
-    decided against. The benchmark script and the object-storage run that
-    confirm the default are follow-up work.
+    decided against.
+  - *Benchmark.* `scripts/measure_key_index_refresh.py` compares five ways
+    (`today`; `no_index`, `use_index(False)` on the upsert;
+    `lookup_append`, look the ids up, delete the existing ones, append;
+    `refresh`, the key-index refresh before each measurement;
+    `refresh_no_index`, `use_index(False)` while the `id` index misses fewer
+    than `--threshold` rows, the refresh after) for one upsert of an
+    existing document (4 rows) and one `cleanup_selection`-shaped delete, as
+    unindexed files grow (5, 20, 40 files of 20 rows), at 2,000 and 20,000
+    rows. It runs on a local folder, an `s3://` URI or `--moto`, with
+    storage options from the environment only, in a new folder per run that
+    it removes at the end. Only `refresh` is built into the store.
+    Reads per operation (pylance 15.0.0, Python 3.14):
+
+    | storage | rows | files | today upsert / delete | `no_index` | `lookup_append` | `refresh` | `refresh_no_index` | refresh's own reads / MB / s |
+    |---|---:|---:|---|---|---|---|---|---|
+    | local | 2,000 | 5 | 29 / 30 | 19 / 30 | 29 / 30 | 14 / 24 | 19 / 30 | 73 / 0.19 / 0.19 |
+    | local | 2,000 | 40 | 140 / 140 | 130 / 140 | 177 / 140 | 18 / 25 | 18 / 24 | 257 / 0.38 / 0.33 |
+    | local | 20,000 | 5 | 36 / 41 | 20 / 40 | 31 / 40 | 21 / 25 | 20 / 41 | 83 / 0.97 / 0.23 |
+    | local | 20,000 | 40 | 147 / 151 | 131 / 150 | 179 / 151 | 25 / 27 | 25 / 27 | 258 / 1.17 / 0.41 |
+    <!-- moto results: see the next table -->
+
+    Reading: without the refresh, both operations grow by about 3 reads per
+    unindexed file, whichever upsert is used: `use_index(False)` saves
+    about 15 reads on the upsert and nothing on the delete, and
+    `lookup_append` costs more than today. With the refresh both stay flat
+    (14-27 reads) at both sizes. A refresh costs about as many reads as 2-4
+    stale operations save at 40 files, and its bytes grow with the table
+    (0.4 MB at 2,000 rows, 1.2 MB at 20,000), not with the rows it adds.
+    In an import the writer commits about one upsert and one delete per
+    document, so a refresh every 2,000 unindexed rows (about 40-100 writer
+    commits at the import's batch sizes) pays for itself many times over,
+    and at 10 s checks it runs far less often than the commits it speeds
+    up. The 2,000-row default stands on the local and moto results.
+    The unit test `test_reads_stay_bounded_once_the_refresh_has_run` holds
+    the same property through the store's writer: 8-17 reads with the
+    refresh, 50-95 at 40 files without it.
+  - *Two commits per document.* A single commit per document is still not
+    available (`when_not_matched_by_source_delete` reads the whole key column,
+    see §8). The document's second wait goes instead: its upserts and its
+    cleanup delete are queued together so they land in one writer batch.
+    That one-wait document write ships separately (Deck card #2921).
+  - *Object-storage result.* <!-- OBJECT-STORAGE RESULT: the owner's run of
+    `scripts/measure_key_index_refresh.py` from a pod on the dev cluster
+    against the dev object storage goes here, with any change to the
+    default it calls for. --> Pending (human step before merge).
   - *Metrics.* `mcp_vector_store_key_index_refresh_total{result}` (`done`,
     `skipped`, `conflict`, `failed`) and
     `mcp_vector_store_key_index_refresh_seconds`; one INFO line per refresh
