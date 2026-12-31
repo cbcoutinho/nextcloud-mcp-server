@@ -2055,7 +2055,7 @@ class LanceVectorStore:
         vector: Sequence[float],
         where: str | None,
         k: int,
-    ) -> list[tuple[str, int, float]]:
+    ) -> list[tuple[int, int, float]]:
         # No ``<column> IS NOT NULL``: it would read the whole vector column.
         # A row without a vector never matches: the flat KNN skips null
         # distances and the index holds no such row. ``allowed`` may count
@@ -2082,17 +2082,19 @@ class LanceVectorStore:
                 nearest["refine_factor"] = max(
                     1, math.ceil(self.search_candidates / nearest["k"])
                 )
+        # No ``id`` column: rankings key on the row id (valid for this ``ds``)
+        # and ``_hits`` reads ``id`` once, for the final hits (ADR-047 §13).
         table = ds.to_table(
-            columns=["id", "_distance"],
+            columns=["_distance"],
             nearest=nearest,
             filter=where,
             prefilter=True,
             with_row_id=True,
+            disable_scoring_autoprojection=True,
         )
         return [
-            (i, r, 1.0 - float(d))
-            for i, r, d in zip(
-                table.column("id").to_pylist(),
+            (r, r, 1.0 - float(d))
+            for r, d in zip(
                 table.column("_rowid").to_pylist(),
                 table.column("_distance").to_pylist(),
                 strict=True,
@@ -2138,35 +2140,37 @@ class LanceVectorStore:
 
     def _keyword_ranking(
         self, ds: lance.LanceDataset, sparse: SparseVector, where: str | None, k: int
-    ) -> list[tuple[str, int, float]]:
+    ) -> list[tuple[int, int, float]]:
         text = keyword_tokens(sparse, self._params())
         if not text:
             return []
         table = ds.to_table(
-            columns=["id", "_score"],
+            columns=["_score"],
             full_text_query=MatchQuery(text, "keyword"),
             filter=where,
             prefilter=True,
             limit=k,
             with_row_id=True,
+            disable_scoring_autoprojection=True,
         )
+        rows = table.column("_rowid").to_pylist()
         return list(
             zip(
-                table.column("id").to_pylist(),
-                table.column("_rowid").to_pylist(),
+                rows,
+                rows,
                 (float(s) for s in table.column("_score").to_pylist()),
                 strict=True,
             )
         )
 
     def _hits(
-        self, ds: lance.LanceDataset, ranked: list[tuple[str, int, float]]
+        self, ds: lance.LanceDataset, ranked: list[tuple[int, int, float]]
     ) -> list[SearchHit]:
         """Fetch ranked rows by row id on the ``ds`` that ranked them (a row
         id is valid for that version only), reading ``id``, ``payload`` and
         ``excerpt``. The scan does not keep the order of the row ids, so the
-        rows are put back in rank order here; a row that is missing or whose
-        ``id`` is not the ranked one is dropped."""
+        rows are put back in rank order here; a missing row is dropped. The
+        rankings carry the row id only; ``id`` is read here, once."""
         if not ranked:
             return []
         where = "_rowid IN (" + ", ".join(str(int(r)) for _, r, _ in ranked) + ")"
@@ -2175,12 +2179,14 @@ class LanceVectorStore:
         )
         rows = {r["_rowid"]: r for r in table.to_pylist()}
         hits = []
-        for i, r, s in ranked:
+        for _, r, s in ranked:
             row = rows.get(r)
-            if row is None or row["id"] != i:
+            if row is None:
                 continue
             record = self._record(row, with_vectors=False, fields=None)
-            hits.append(SearchHit(id=decode_id(i), score=s, payload=record.payload))
+            hits.append(
+                SearchHit(id=decode_id(row["id"]), score=s, payload=record.payload)
+            )
         return hits
 
     def _finish(self, ds, request: SearchRequest, rank, depth: int) -> SearchResult:
@@ -2282,7 +2288,7 @@ class LanceVectorStore:
         ds = self._ds()
         where = self._where(request.filter, ds)
 
-        def fused(depth: int) -> list[tuple[str, int, float]]:
+        def fused(depth: int) -> list[tuple[int, int, float]]:
             # The dense ranking runs in one extra thread while the keyword
             # ranking runs here, both on the same ``ds`` (one version). The
             # thread cannot be cancelled, so it is always joined before an
@@ -2312,16 +2318,15 @@ class LanceVectorStore:
             if "error" in box:
                 raise box["error"]
             rankings = [keyword] if dense is None else [box["dense"], keyword]
-            # Both rankings ran on the same ``ds``: an id has one row id.
-            scores: dict[str, float] = {}
-            row_ids: dict[str, int] = {}
+            # Both rankings ran on the same ``ds``, so a row id is one row:
+            # fusion keys on it. Ties are ordered by row id.
+            scores: dict[int, float] = {}
             for ranking in rankings:
-                for rank, (chunk_id, row_id, _score) in enumerate(ranking):
-                    scores[chunk_id] = scores.get(chunk_id, 0.0) + 1.0 / (k + rank + 1)
-                    row_ids[chunk_id] = row_id
+                for rank, (_, row_id, _score) in enumerate(ranking):
+                    scores[row_id] = scores.get(row_id, 0.0) + 1.0 / (k + rank + 1)
             return [
-                (i, row_ids[i], s)
-                for i, s in sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
+                (r, r, s)
+                for r, s in sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
             ]
 
         depth = prefetch_limit or request.limit * 2

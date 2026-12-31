@@ -1335,6 +1335,12 @@ rankings change the most. The MCP tool's consent narrowing turns
   `(table version, filter SQL)`. A depth doubling in `_finish` and a repeated
   search on the same version reuse the count; a new commit is a new version
   and therefore a new key, so the cache never serves a stale count.
+- **Rankings without `id` (Lance).** `_dense_ranking` and `_keyword_ranking`
+  request only `_distance` / `_score` with `with_row_id=True` (and
+  `disable_scoring_autoprojection=True`). Fusion keys on the row id, which is
+  valid because both rankings use the same `ds`; ties are ordered by row id.
+  `_hits` reads `id` once, for the final hits only, so a fused result holds
+  each row once.
 
 ## Generalisation table
 

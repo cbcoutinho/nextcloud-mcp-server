@@ -161,3 +161,28 @@ async def test_allowed_row_count_is_cached_by_version(tmp_path, monkeypatch):
     await s.search_dense((1.0, 0.0, 0.0, 0.0), grouped)
     assert len(calls) == 2
     assert calls[1] > calls[0]
+
+
+async def test_rankings_request_no_id_column(store, monkeypatch):
+    import lance
+
+    seen = []
+    real = lance.LanceDataset.to_table
+
+    def spy(self, *args, **kwargs):
+        if "nearest" in kwargs or "full_text_query" in kwargs:
+            seen.append(list(kwargs.get("columns") or []))
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(lance.LanceDataset, "to_table", spy)
+    result = await store.search_hybrid(
+        SearchRequest(limit=10),
+        dense=(1.0, 0.0, 0.0, 0.0),
+        sparse=SparseVector((1,), (1.0,)),
+    )
+
+    assert sorted(map(tuple, seen)) == [("_distance",), ("_score",)]
+    # Fixed invented table; the order the store returned before the change
+    # (checked against the ranking that read the id column).
+    assert [h.id for h in result.hits] == [2, 1, 3]
+    assert len({h.id for h in result.hits}) == len(result.hits)
