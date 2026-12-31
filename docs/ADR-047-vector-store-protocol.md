@@ -1255,6 +1255,61 @@ answers from the target.
     unindexed rows before and after, the gate wait, `hold_seconds` (`-`
     without a held attempt) and its duration.
 
+- **Key-index refresh during imports** (Deck card #2909). The writer's
+  commits slowed as rows stayed out of the indexes between upkeeps:
+  `merge_insert("id")` reads every row the `id` index does not cover, and a
+  cleanup delete scans the unindexed rows for each predicate column whose
+  BTREE is behind.
+  - *Which indexes.* `maintenance.WRITE_PATH_INDEX_COLUMNS` names the
+    write-path indexes: the BTREE on `id` and those on every column the write
+    path's delete predicates name (`doc_id`, `doc_type`, `user_id`,
+    `is_placeholder`, `vector_kind`, `chunk_index`, `dead_letter`). They are
+    found by column through `describe_indices()`; a column with no BTREE is
+    skipped. Full-text, LABEL_LIST and vector indexes are never refreshed
+    here. A unit test derives the columns of every delete predicate through
+    `filter_fields` and fails when one gains a column the list lacks.
+  - *What runs.* One `optimize_indices(index_names=…,
+    num_indices_to_merge=MERGE_ALL_SEGMENTS)`: no compaction, no version
+    cleanup, no build, no maintenance success recorded. Each refreshed BTREE
+    stays one segment.
+  - *Trigger.* The `id` index's unindexed rows (live rows minus its
+    `num_rows_indexed`, one manifest read), checked by the `UpkeepRunner` at
+    most every `KEY_INDEX_CHECK_SECONDS` (10 s) after a commit notification,
+    separately from the upkeep's 60-second check. A refresh starts at
+    `LANCE_KEY_INDEX_UNINDEXED_ROWS` (default 2,000; `0` turns it off).
+    Rows rather than files or commits, since a stale index costs in
+    proportion to the rows it misses. The default is the owner's starting
+    value; it is to be checked against the benchmark before merge.
+  - *Who.* The runner, in a worker thread, never inside `Writer.exclusive`
+    (a named BTREE update did not conflict with upserts or deletes in either
+    commit order on pylance 15.0.0). The runner never runs a refresh and an
+    upkeep at the same time; when both are due the upkeep goes first, since
+    its index update covers the write-path indexes.
+  - *Conflicts.* A named update does conflict (retryably) with
+    `compact_files` and a full `optimize_indices`, in both orders. So a
+    refresh takes the table's claim with an `upkeep:` owner (`maintain()`
+    waits for it as for an upkeep), skips at once when the claim is held,
+    and after a commit conflict tries once more, then ends `conflict` until
+    the next trigger. It never fails a write.
+  - *Cost.* Measured locally (pylance 15.0.0, small synthetic tables): with
+    the `id` and `doc_id` indexes current an upsert read 12-14 objects and a
+    `doc_id` delete 8-11; without them both grew from about 66 to about 158
+    reads as unindexed files went from 10 to 40. A `cleanup_selection`-shaped
+    delete needed about 210 reads until `doc_type` and `chunk_index` were
+    refreshed too (22 after). A refresh's request count stayed constant (62)
+    as the table grew, but its bytes grow with the table (a BTREE update
+    rewrites the index): about 0.2 MB at 10,000 indexed rows and 4 MB at
+    300,000. Alternatives: `use_index(False)` on the upsert (about 65 reads,
+    but a full `id` column scan that grows with the table, and nothing for
+    deletes) and look-up-then-append (same cost, and it gives up the atomic
+    upsert) were rejected; combining `use_index(False)` with the refresh was
+    decided against. The benchmark script and the object-storage run that
+    confirm the default are follow-up work.
+  - *Metrics.* `mcp_vector_store_key_index_refresh_total{result}` (`done`,
+    `skipped`, `conflict`, `failed`) and
+    `mcp_vector_store_key_index_refresh_seconds`; one INFO line per refresh
+    with the rows indexed and the seconds, no tenant data.
+
 ### 12. Lance's own log lines
 
 pylance installs a Rust logger at `import lance` whose line format cannot be

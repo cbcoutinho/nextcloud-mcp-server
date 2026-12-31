@@ -441,6 +441,8 @@ def _runner(tmp_path, db, clock, runs: list[Any], **settings: Any) -> m.UpkeepRu
         "lance_upkeep_small_fragments": 4,
         "lance_upkeep_unindexed_rows": 50,
         "lance_upkeep_min_interval": "10m",
+        # The key-index refresh has its own runner tests.
+        "lance_key_index_unindexed_rows": 0,
     }
     s = _settings(tmp_path / "t", **{**defaults, **settings})
 

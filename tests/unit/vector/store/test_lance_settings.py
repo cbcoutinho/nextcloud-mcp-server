@@ -277,3 +277,18 @@ def test_upkeep_vector_build_cap_default_and_explicit(
     assert settings.lance_upkeep_vector_build_max_rows_value() == default
     explicit = Settings(**base, lance_upkeep_vector_build_max_rows="50000")
     assert explicit.lance_upkeep_vector_build_max_rows_value() == 50_000
+
+
+def test_key_index_unindexed_rows_default_and_off(tmp_path):
+    s = _lance(lance_table_uri=str(tmp_path / "t"))
+    assert s.lance_key_index_unindexed_rows_value() == 2_000
+    off = _lance(lance_table_uri=str(tmp_path / "t"), lance_key_index_unindexed_rows=0)
+    assert off.lance_key_index_unindexed_rows_value() == 0
+
+
+@pytest.mark.parametrize("value", [-1, "many", True])
+def test_invalid_key_index_unindexed_rows_stops_startup(tmp_path, value):
+    with pytest.raises(ValueError, match="LANCE_KEY_INDEX_UNINDEXED_ROWS"):
+        _lance(
+            lance_table_uri=str(tmp_path / "t"), lance_key_index_unindexed_rows=value
+        )
