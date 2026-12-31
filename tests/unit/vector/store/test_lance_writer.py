@@ -5,6 +5,7 @@ commit thread before each Lance commit, and the gate blocks there until the
 test releases it. All data is invented.
 """
 
+import functools
 import tempfile
 import threading
 import time
@@ -970,3 +971,53 @@ async def test_a_cancelled_group_is_committed_in_order(store):
     assert kinds.index("upsert") < kinds.index("delete")
     assert await _ids(store) == {100, 101, 1000, 1001}
     assert store._writer.queued_ops() == 0
+
+
+async def test_a_failed_cleanup_keeps_the_other_documents_rows(
+    store, monkeypatch, caplog
+):
+    """A failed cleanup delete is logged and metered, not raised; another
+    document of the same batch keeps its rows, and the document's next
+    write removes the placeholder that stayed."""
+    import logging
+
+    from nextcloud_mcp_server.vector import processor
+
+    # An invented placeholder row of d1, which d1's cleanup delete removes.
+    await store.upsert_chunks([_doc_chunk(150, "d1", 0, is_placeholder=True)])
+    task = SimpleNamespace(doc_id="d1", doc_type="file", user_id="alice")
+    write = functools.partial(
+        processor.write_document_points,
+        store,
+        task,
+        [_doc_chunk(100, "d1", 0)],
+        kept_chunks=1,
+        content_type=None,
+        image_written=True,
+    )
+    real_delete = store._delete_many
+
+    def refused(ops):
+        raise OSError("invented delete failure")
+
+    monkeypatch.setattr(store, "_delete_many", refused)
+    labels = {"operation": "delete", "status": "error"}
+    before = REGISTRY.get_sample_value("mcp_qdrant_operations_total", labels) or 0.0
+    gate = Gate(store)
+    with caplog.at_level(logging.WARNING, logger=processor.logger.name):
+        async with anyio.create_task_group() as tg:
+            tg.start_soon(store.upsert_chunks, [_chunk(1000, "held")])
+            await gate.wait_started()
+            tg.start_soon(store.upsert_chunks, [_doc_chunk(200, "d2", 0)])
+            tg.start_soon(write)
+            await _settle()
+            gate.open()
+    after = REGISTRY.get_sample_value("mcp_qdrant_operations_total", labels) or 0.0
+    assert after == before + 1
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert await _ids(store) == {100, 150, 200, 1000}
+
+    monkeypatch.setattr(store, "_delete_many", real_delete)
+    await write()
+    assert await _ids(store) == {100, 200, 1000}
