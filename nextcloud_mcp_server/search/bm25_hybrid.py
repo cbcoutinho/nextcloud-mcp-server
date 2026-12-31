@@ -2,7 +2,7 @@
 store's native fusion (RRF or DBSF), through the ``VectorStore`` protocol."""
 
 import logging
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 import anyio
@@ -363,6 +363,7 @@ class BM25HybridSearchAlgorithm(SearchAlgorithm):
         limit: int = 10,
         doc_type: str | None = None,
         *,
+        doc_types: Sequence[str] | None = None,
         accessible_owners: list[str] | None = None,
         modified_after: int | None = None,
         modified_before: int | None = None,
@@ -466,6 +467,7 @@ class BM25HybridSearchAlgorithm(SearchAlgorithm):
             "user_id": user_id,
             "accessible_owners": accessible_owners,
             "doc_type": doc_type,
+            "doc_types": doc_types,
             "modified_after": modified_after,
             "modified_before": modified_before,
             "path_prefix": path_prefix,

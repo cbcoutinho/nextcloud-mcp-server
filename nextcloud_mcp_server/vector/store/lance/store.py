@@ -2172,7 +2172,8 @@ class LanceVectorStore:
             hits = self._hits(ds, ranked)
             groups: dict[Any, list[SearchHit]] = {}
             for hit in hits:
-                doc = hit.payload.get("doc_id")
+                # doc_id is not unique across types (ADR-047 §14).
+                doc = (hit.payload.get("doc_type"), hit.payload.get("doc_id"))
                 bucket = groups.get(doc)
                 if bucket is None:
                     if len(groups) >= request.limit:

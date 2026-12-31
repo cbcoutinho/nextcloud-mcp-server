@@ -261,9 +261,10 @@ async def test_dense_search_groups_by_document(store):
     )
     result = await store.search_dense((1.0, 0.0, 0.0, 0.0), request)
     assert result.groups is not None
-    assert set(result.groups) == {"1", "2", "3"}
+    # Keyed by (doc_type, doc_id); these fixture rows carry no doc_type.
+    assert set(result.groups) == {(None, "1"), (None, "2"), (None, "3")}
     assert all(len(hits) == 1 for hits in result.groups.values())
-    assert result.groups["1"][0].id == 1
+    assert result.groups[(None, "1")][0].id == 1
 
 
 async def test_keyword_search(store):
@@ -317,7 +318,7 @@ async def test_hybrid_fused_threshold_and_grouping(store):
         k=60,
     )
     assert grouped.groups is not None
-    assert len(grouped.groups["1"]) == 1
+    assert len(grouped.groups[(None, "1")]) == 1
 
 
 async def test_hybrid_image_score_threshold(store):
@@ -591,3 +592,68 @@ async def test_generated_filters_match_on_qdrant_and_lance(node):
     }
     assert found["lance"] == found["qdrant"], node
     assert await stores["lance"].count(node) == len(found["qdrant"])
+
+
+# --- several doc_types in one query (ADR-047 §14) -----------------------------
+
+_TYPES = ("note", "file", "deck_card", "calendar")
+
+
+def _typed_rows() -> list[ChunkRecord]:
+    """Invented chunks of four types, all matching the same query; a note and a
+    file share ``doc_id`` "42"."""
+    rows = []
+    for n, doc_type in enumerate(_TYPES):
+        for j in range(2):
+            rows.append(
+                ChunkRecord(
+                    id=100 + n * 10 + j,
+                    payload={
+                        "doc_id": "42" if j == 0 and n < 2 else f"{doc_type}-{j}",
+                        "doc_type": doc_type,
+                        "user_id": "dana",
+                        "acl_principals": [],
+                        "excerpt": f"lantern festival {doc_type} {j}",
+                        "file_path": f"/Typed/{doc_type}-{j}.md",
+                        "chunk_index": 0,
+                    },
+                    dense=(0.0, 0.0, 0.0, 1.0 - 0.1 * n - 0.01 * j),
+                    sparse=SparseVector((9,), (1.0 - 0.1 * n,)),
+                )
+            )
+    return rows
+
+
+def _two_types() -> Filter:
+    return all_of(Eq("user_id", "dana"), AnyOf("doc_type", ("note", "file")))
+
+
+@pytest.mark.parametrize("kind", ["dense", "keyword", "hybrid"])
+async def test_several_doc_types_return_only_those_types(store, kind):
+    await store.upsert_chunks(_typed_rows())
+    request = SearchRequest(filter=_two_types(), limit=50)
+    dense, sparse = (0.0, 0.0, 0.0, 1.0), SparseVector((9,), (1.0,))
+    if kind == "dense":
+        result = await store.search_dense(dense, request)
+    elif kind == "keyword":
+        result = await store.search_keyword(sparse, request)
+    else:
+        result = await store.search_hybrid(request, dense=dense, sparse=sparse)
+    types = {h.payload["doc_type"] for h in result.hits}
+    assert types == {"note", "file"}
+    assert len(result.hits) == 4
+
+
+@pytest.mark.parametrize("kind", ["dense", "hybrid"])
+async def test_grouping_keeps_same_doc_id_of_two_types_apart(store, kind):
+    await store.upsert_chunks(_typed_rows())
+    request = SearchRequest(filter=_two_types(), limit=10, group_by_document=True)
+    dense, sparse = (0.0, 0.0, 0.0, 1.0), SparseVector((9,), (1.0,))
+    if kind == "dense":
+        result = await store.search_dense(dense, request)
+    else:
+        result = await store.search_hybrid(request, dense=dense, sparse=sparse)
+    assert result.groups is not None
+    assert ("note", "42") in result.groups
+    assert ("file", "42") in result.groups
+    assert len(result.groups) == 4
