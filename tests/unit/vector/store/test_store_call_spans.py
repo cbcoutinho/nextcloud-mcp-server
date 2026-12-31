@@ -302,3 +302,91 @@ async def test_pca_retrieve_vectors_carries_the_backend(exporter, override):
     get = spans["vector_store.get_chunks"]
     assert get.parent.span_id == pca.context.span_id
     assert get.attributes["vector_store.backend"] == "lance"
+
+
+def _children(spans, parent) -> list:
+    return sorted(
+        (s for s in spans if s.parent and s.parent.span_id == parent.context.span_id),
+        key=lambda s: s.start_time,
+    )
+
+
+async def test_document_write_upsert_and_delete_wait_for_one_batch(
+    lance_store, exporter, override
+):
+    """Deck card #2921: sibling upsert and cleanup delete spans, one batch."""
+    override(lance_store)
+    await _index_one_document(lance_store)
+    spans = _under_document(exporter)
+    root = next(
+        s
+        for s in exporter.get_finished_spans()
+        if s.name == "vector_sync.process_document"
+    )
+    (upsert,) = [s for s in spans if s.name == "vector_store.upsert"]
+    (delete,) = [s for s in spans if s.name == "vector_store.delete"]
+    assert not [s for s in spans if s.name == "vector_store.write_document"]
+    assert upsert.parent.span_id == root.context.span_id
+    assert delete.parent.span_id == root.context.span_id
+    for key in (
+        "vector_store.backend",
+        "vector_store.point_count",
+        "vector_store.batch_size",
+        "vector_store.batches",
+    ):
+        assert key in upsert.attributes
+    assert upsert.attributes["vector_store.point_count"] == 3
+    assert delete.attributes["vector_store.purpose"] == "cleanup"
+    links = set()
+    for parent in (upsert, delete):
+        children = _children(spans, parent)
+        assert [s.name for s in children] == [
+            "vector_store.lance.queue_wait",
+            "vector_store.lance.commit_wait",
+        ]
+        queue, commit = children
+        assert queue.end_time == commit.start_time
+        covered = commit.end_time - queue.start_time
+        assert covered >= 0.95 * (parent.end_time - parent.start_time)
+        links |= {link.context.span_id for link in commit.links}
+    batches = [
+        s for s in exporter.get_finished_spans() if s.name == "vector_store.lance.batch"
+    ]
+    assert len(links) == 1
+    assert links == {b.context.span_id for b in batches}
+    _assert_clean(spans)
+
+
+async def test_a_failed_document_upsert_fails_both_spans_with_the_type(
+    lance_store, exporter, override
+):
+    """Deck card #2921: a failed upsert stops the delete; both spans fail."""
+    override(lance_store)
+    task = SimpleNamespace(doc_id=DOC, doc_type="file", user_id=INVENTED_USER)
+    bad = ChunkRecord(
+        id=9,
+        payload=_chunk(9).payload,
+        dense=(1.0, 2.0),  # the wrong dimension
+        sparse=SparseVector((9,), (1.0,)),
+    )
+    with pytest.raises(Exception):  # noqa: B017,PT011 -- any Lance error
+        with trace_operation("vector_sync.process_document"):
+            await processor.write_document_points(
+                lance_store,
+                task,
+                [bad],
+                kept_chunks=1,
+                content_type="application/pdf",
+                image_written=False,
+            )
+    spans = _under_document(exporter)
+    for name in ("vector_store.upsert", "vector_store.delete"):
+        (span,) = [s for s in spans if s.name == name]
+        assert span.status.status_code.name == "ERROR"
+        description = span.status.description or ""
+        assert description and " " not in description
+        assert DOC not in description
+    _assert_clean(spans)
+    for span in spans:
+        for value in (span.attributes or {}).values():
+            assert DOC not in str(value)
