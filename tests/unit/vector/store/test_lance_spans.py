@@ -272,3 +272,45 @@ async def test_no_span_without_a_tracer(store):
     await store.upsert_chunks([_chunk(1, "301")])
     await store.delete_where(Eq("doc_id", "301"))
     assert await store.count() == 0
+
+
+async def test_prepare_slot_wait_is_a_child_of_the_document_span(exporter, monkeypatch):
+    monkeypatch.setattr(write_pacing, "_limiter", None)
+    monkeypatch.setattr(write_pacing, "_limiter_slots", None)
+    first_in = anyio.Event()
+    release = anyio.Event()
+
+    async def first():
+        with trace_operation("vector_sync.process_document", {"doc": "1"}):
+            async with write_pacing.prepare_slot(1, 5.0):
+                first_in.set()
+                await release.wait()
+
+    async def second():
+        await first_in.wait()
+        with trace_operation("vector_sync.process_document", {"doc": "2"}):
+            async with write_pacing.prepare_slot(1, 5.0):
+                pass
+
+    async with anyio.create_task_group() as tg:
+        tg.start_soon(first)
+        tg.start_soon(second)
+        await first_in.wait()
+        await anyio.sleep(0.1)
+        release.set()
+    docs = {
+        s.attributes["doc"]: s for s in _named(exporter, "vector_sync.process_document")
+    }
+    waits = _named(exporter, "vector_sync.prepare_slot_wait")
+    [waited] = [w for w in waits if w.parent.span_id == docs["2"].context.span_id]
+    assert waited.attributes["vector_sync.prepare_slot.outcome"] == "acquired"
+    assert waited.attributes["vector_sync.prepare_slot.slots"] == 1
+    assert waited.end_time - waited.start_time >= 0.05e9
+    async with write_pacing.prepare_slot(None, 1.0):
+        pass
+    assert (
+        _named(exporter, "vector_sync.prepare_slot_wait")[-1].attributes[
+            "vector_sync.prepare_slot.outcome"
+        ]
+        == "unlimited"
+    )
