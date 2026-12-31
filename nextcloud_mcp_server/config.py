@@ -306,6 +306,7 @@ _DEFAULTS: dict[str, Any] = {
     "lance_upkeep_small_fragments": 32,
     "lance_upkeep_unindexed_rows": 10_000,
     "lance_upkeep_min_interval": "10m",
+    "lance_key_index_unindexed_rows": 2_000,
     # None: 50,000 in the API server when it runs the upkeep, else 200,000.
     "lance_upkeep_vector_build_max_rows": None,
     # Qdrant
@@ -1621,6 +1622,7 @@ class Settings:
         self.lance_index_build_max_rows_value()
         self.lance_upkeep_small_fragments_value()
         self.lance_upkeep_unindexed_rows_value()
+        self.lance_key_index_unindexed_rows_value()
         self.lance_upkeep_min_interval_seconds()
         self.lance_upkeep_vector_build_max_rows_value()
         dsn = self.lance_version_store_url()
@@ -1784,6 +1786,12 @@ class Settings:
             "LANCE_UPKEEP_UNINDEXED_ROWS", self.lance_upkeep_unindexed_rows
         )
 
+    def lance_key_index_unindexed_rows_value(self) -> int:
+        """LANCE_KEY_INDEX_UNINDEXED_ROWS; ValueError when invalid."""
+        return _upkeep_count(
+            "LANCE_KEY_INDEX_UNINDEXED_ROWS", self.lance_key_index_unindexed_rows
+        )
+
     def lance_upkeep_min_interval_seconds(self) -> int:
         """LANCE_UPKEEP_MIN_INTERVAL in seconds (0 = off); ValueError when invalid."""
         return lance_options.parse_duration(
@@ -1902,6 +1910,9 @@ class Settings:
     lance_upkeep_small_fragments: int | str = 32
     lance_upkeep_unindexed_rows: int | str = 10_000
     lance_upkeep_min_interval: str | int = "10m"
+    # Key-index refresh during imports (ADR-047 §11): the write-path BTREEs
+    # are updated once the ``id`` index misses this many rows (0 = off).
+    lance_key_index_unindexed_rows: int | str = 2_000
     # The upkeep builds a missing vector index on a table of at most this
     # many rows (0 = it never builds); above it the daily job builds.
     lance_upkeep_vector_build_max_rows: int | str | None = None

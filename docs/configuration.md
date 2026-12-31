@@ -781,6 +781,7 @@ runs these steps, in this order:
 | `LANCE_MAINTENANCE_INTERVAL` | `1d` | How often the in-process schedule runs; `0` turns it off. |
 | `LANCE_UPKEEP_SMALL_FRAGMENTS` | `32` | Small fragments (under 50,000 live rows) that start an upkeep during imports; `0` turns this trigger off. See *Upkeep during imports* below. |
 | `LANCE_UPKEEP_UNINDEXED_ROWS` | `10000` | Rows not yet in the scalar and full-text indexes that start an upkeep; `0` turns this trigger off. |
+| `LANCE_KEY_INDEX_UNINDEXED_ROWS` | `2000` | Rows the `id` index misses that start a key-index refresh (only the write-path BTREEs, checked at most every 10 s); `0` turns it off. Runs in the upkeep's runner, so `LANCE_UPKEEP_MIN_INTERVAL=0` turns it off too. |
 | `LANCE_UPKEEP_MIN_INTERVAL` | `10m` | The shortest time between two upkeeps of one process, in the duration format below; `0` turns the upkeep off. |
 | `LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS` | `200000` in the worker, `50000` in the API server | The largest table the upkeep builds a missing vector index on; `0` turns the upkeep's build off. The lower default applies where the API server runs the upkeep (no `INGEST_QUEUE=postgres`). See *Upkeep during imports* below. |
 | `LANCE_INDEX_BUILD_MAX_ROWS` | `1000000` | The largest table `vector-store maintain` builds indexes on; `0` turns its builds off. See *Index builds of the command* below. |

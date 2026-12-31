@@ -1341,6 +1341,201 @@ answers from the target.
     unindexed rows before and after, the gate wait, `hold_seconds` (`-`
     without a held attempt) and its duration.
 
+- **Key-index refresh during imports** (Deck card #2909). The writer's
+  commits slowed as rows stayed out of the indexes between upkeeps:
+  `merge_insert("id")` reads every row the `id` index does not cover, and a
+  cleanup delete scans the unindexed rows for each predicate column whose
+  BTREE is behind.
+  - *Which indexes.* `maintenance.WRITE_PATH_INDEX_COLUMNS` names the
+    write-path indexes: the BTREE on `id` and those on every column the write
+    path's delete predicates name (`doc_id`, `doc_type`, `user_id`,
+    `is_placeholder`, `vector_kind`, `chunk_index`, `dead_letter`). They are
+    found by column through `describe_indices()`; a column with no BTREE is
+    skipped. Full-text, LABEL_LIST and vector indexes are never refreshed
+    here. A unit test derives the columns of every delete predicate through
+    `filter_fields` and fails when one gains a column the list lacks.
+  - *What runs.* One `optimize_indices(index_names=…,
+    num_indices_to_merge=MERGE_ALL_SEGMENTS)`: no compaction, no version
+    cleanup, no build, no maintenance success recorded. Each refreshed BTREE
+    stays one segment.
+  - *Trigger.* The `id` index's unindexed rows (live rows minus its
+    `num_rows_indexed`, one manifest read), checked by the `UpkeepRunner` at
+    most every `KEY_INDEX_CHECK_SECONDS` (10 s) after a commit notification,
+    separately from the upkeep's 60-second check. A refresh starts at
+    `LANCE_KEY_INDEX_UNINDEXED_ROWS` (default 2,000; `0` turns it off).
+    Rows rather than files or commits, since a stale index costs in
+    proportion to the rows it misses. The default is the owner's starting
+    value, checked against the benchmark below.
+  - *Who.* The runner, in a worker thread, never inside `Writer.exclusive`
+    (a named BTREE update did not conflict with upserts or deletes in either
+    commit order on pylance 15.0.0). The runner never runs a refresh and an
+    upkeep at the same time; when both are due the upkeep goes first, since
+    its index update covers the write-path indexes.
+  - *Conflicts.* A named update does conflict (retryably) with
+    `compact_files` and a full `optimize_indices`, in both orders. So a
+    refresh takes the table's claim with an `upkeep:` owner (`maintain()`
+    waits for it as for an upkeep), skips at once when the claim is held,
+    and after a commit conflict tries once more, then ends `conflict` until
+    the next trigger. It never fails a write.
+  - *Cost.* Measured locally (pylance 15.0.0, small synthetic tables): with
+    the `id` and `doc_id` indexes current an upsert read 12-14 objects and a
+    `doc_id` delete 8-11; without them both grew from about 66 to about 158
+    reads as unindexed files went from 10 to 40. A `cleanup_selection`-shaped
+    delete needed about 210 reads until `doc_type` and `chunk_index` were
+    refreshed too (22 after). A refresh's request count stayed constant (62)
+    as the table grew, but its bytes grow with the table (a BTREE update
+    rewrites the index): about 0.2 MB at 10,000 indexed rows and 4 MB at
+    300,000. Alternatives: `use_index(False)` on the upsert (about 65 reads,
+    but a full `id` column scan that grows with the table, and nothing for
+    deletes) and look-up-then-append (same cost, and it gives up the atomic
+    upsert) were rejected; combining `use_index(False)` with the refresh was
+    decided against.
+  - *Benchmark.* `scripts/measure_key_index_refresh.py` compares five ways
+    (`today`; `no_index`, `use_index(False)` on the upsert;
+    `lookup_append`, look the ids up, delete the existing ones, append;
+    `refresh`, the key-index refresh before each measurement;
+    `refresh_no_index`, `use_index(False)` while the `id` index misses fewer
+    than `--threshold` rows, the refresh after) for one upsert of an
+    existing document (4 rows) and one `cleanup_selection`-shaped delete, as
+    unindexed files grow (5, 20, 40 files of 20 rows), at 2,000 and 20,000
+    rows. It runs on a local folder, an `s3://` URI or `--moto`, with
+    storage options from the environment only, in a new folder per run whose
+    keys it removes at the end (with boto3 on `s3://`, page by page, so no
+    folder marker stays behind). On `s3://` it passes a no-op `commit_lock`
+    to every `lance.write_dataset` and `lance.dataset`, so Lance commits with
+    a plain `PUT` instead of `If-None-Match: *` (which some object storage
+    answers with 501). That is safe only because the script is the single
+    writer of each new table in its own folder; the store does not do this.
+    It reports MB read and MB written as separate columns; in the two tables
+    below the refresh's MB is read plus written together.
+    Reads per operation (pylance 15.0.0, Python 3.14):
+
+    | storage | rows | files | today upsert / delete | `no_index` | `lookup_append` | `refresh` | `refresh_no_index` | refresh's own reads / MB / s |
+    |---|---:|---:|---|---|---|---|---|---|
+    | local | 2,000 | 5 | 29 / 30 | 19 / 30 | 29 / 30 | 14 / 24 | 19 / 30 | 73 / 0.19 / 0.19 |
+    | local | 2,000 | 40 | 140 / 140 | 130 / 140 | 177 / 140 | 18 / 25 | 18 / 24 | 257 / 0.38 / 0.33 |
+    | local | 20,000 | 5 | 36 / 41 | 20 / 40 | 31 / 40 | 21 / 25 | 20 / 41 | 83 / 0.97 / 0.23 |
+    | local | 20,000 | 40 | 147 / 151 | 131 / 150 | 179 / 151 | 25 / 27 | 25 / 27 | 258 / 1.17 / 0.41 |
+
+    With `--moto` (in-process S3 server, `--ways today,no_index,refresh`,
+    `--steps 5,40`; Lance counts fewer, larger reads on S3), reads / seconds
+    per operation:
+
+    | rows | files | today upsert / delete | `no_index` | `refresh` | refresh's own reads / MB / s |
+    |---:|---:|---|---|---|---|
+    | 2,000 | 5 | 11 / 18 (0.35 / 0.43 s) | 9 / 18 | 6 / 13 (0.22 / 0.42 s) | 43 / 0.29 / 1.19 |
+    | 2,000 | 40 | 49 / 55 (1.45 / 1.60 s) | 47 / 55 | 8 / 13 (0.37 / 0.42 s) | 231 / 1.24 / 6.78 |
+    | 20,000 | 5 | 19 / 20 (0.48 / 0.49 s) | 9 / 20 | 14 / 15 (0.64 / 0.45 s) | 48 / 1.26 / 1.46 |
+    | 20,000 | 40 | 57 / 57 (1.42 / 1.41 s) | 47 / 57 | 16 / 17 (0.81 / 0.55 s) | 236 / 2.22 / 7.20 |
+
+    At the 2,000-row default (local, `--steps 5,40,100 --rows-per-file 20`,
+    so 100 unindexed files hold 2,000 rows; `--threshold 1000`, so
+    `refresh_no_index` refreshes once, at 100 files, over all 2,000 rows),
+    reads per operation and the refresh's own cost:
+
+    | rows | files | today upsert / delete | `no_index` | `lookup_append` | `refresh` | `refresh_no_index` | refresh of 2,000 rows: reads / MB read / MB written / s |
+    |---:|---:|---|---|---|---|---|---|
+    | 2,000 | 100 | 320 / 320 | 310 / 320 | 417 / 320 | 18 / 26 | 18 / 25 | 1,134 / 0.60 / 0.20 / 0.16 |
+    | 20,000 | 100 | 327 / 330 | 311 / 331 | 419 / 331 | 25 / 27 | 25 / 27 | 1,144 / 0.99 / 0.60 / 0.18 |
+
+    A stale upsert plus delete at 2,000 unindexed rows costs about 640-660
+    reads, against about 45-52 with the indexes current, so a refresh of
+    those 2,000 rows (about 1,140 reads, under 1 MB each way) pays for itself
+    in reads after about two documents (in seconds it takes longer, see the
+    object-storage result below). The refresh's reads grow with the rows it
+    adds (73 at 100 rows, about 420 at 700, about 700 at 1,200, about 1,140
+    at 2,000), its bytes with the table.
+
+    The full default run (five ways, three steps, two sizes) took over ten
+    minutes on moto, whose requests are slower than local files; on real
+    object storage `--steps` and `--ways` keep it short.
+
+    Reading: without the refresh, both operations grow by about 3 reads per
+    unindexed file, whichever upsert is used: `use_index(False)` saves
+    about 15 reads on the upsert and nothing on the delete (with real-size
+    vectors it also avoids the full-row reads, see the object-storage result
+    below), and
+    `lookup_append` costs more than today. With the refresh both stay flat
+    (14-27 reads) at both sizes. A refresh costs about as many reads as 2-4
+    stale operations save at 40 files, and its bytes grow with the table
+    (0.4 MB at 2,000 rows, 1.2 MB at 20,000), not with the rows it adds.
+    In an import the writer commits about one upsert and one delete per
+    document, so a refresh every 2,000 unindexed rows (about 40-100 writer
+    commits at the import's batch sizes) saves far more reads than it
+    costs, and at 10 s checks it runs far less often than the commits it
+    speeds up. On moto a stale upsert plus delete cost about 3 s at 40 files
+    against under 1 s with the refresh, and a refresh of 40 files' rows cost
+    about 7 s. On real object storage the gain in seconds is smaller (about
+    2 s per upsert plus delete), so a refresh pays for itself in seconds
+    after about four such pairs of commits (object-storage result below).
+    The unit test `test_reads_stay_bounded_once_the_refresh_has_run` holds
+    the same property through the store's writer: 8-17 reads with the
+    refresh, 50-95 at 40 files without it.
+  - *Two commits per document.* A single commit per document is still not
+    available (`when_not_matched_by_source_delete` reads the whole key column,
+    see §8). The document's second wait goes instead: its upserts and its
+    cleanup delete are queued together so they land in one writer batch.
+    That one-wait document write ships separately (Deck card #2921).
+  - *Object-storage result.* The owner ran the script from a pod on the
+    dev cluster against the dev object storage, through the storage
+    gateway. The 2,000-row default stays.
+
+    Run A, the script as it is (16-dimensional vectors), `--sizes
+    2000,20000 --steps 5,20,40 --rows-per-file 50 --ways
+    today,no_index,refresh`, one measurement each. Reads for upsert /
+    delete:
+
+    | rows | unindexed rows | today | `no_index` | `refresh` | refresh's own reads / s |
+    |---:|---:|---|---|---|---|
+    | 2,000 | 250 | 11 / 18 | 9 / 18 | 6 / 13 | 43 / 7.8 |
+    | 2,000 | 1,000 | 29 / 35 | 27 / 35 | 8 / 13 | 111 / 7.1 |
+    | 2,000 | 2,000 | 51 / 57 | 49 / 57 | 9 / 13 | 142 / 10.4 |
+    | 20,000 | 250 | 19 / 20 | 9 / 20 | 14 / 15 | 48 / 7.1 |
+    | 20,000 | 1,000 | 37 / 37 | 27 / 37 | 16 / 17 | 116 / 15.2 |
+    | 20,000 | 2,000 | 59 / 59 | 49 / 59 | 17 / 16 | 149 / 12.4 |
+
+    The seconds per operation in run A (about 1.4 to 4.6, one outlier of
+    18) are not usable for a comparison: single measurements, and other
+    traffic was running during the first part.
+
+    Run B, vectors of real size (a copy of the script with `DIM = 1024`),
+    `--sizes 2000 --steps 4,5,6,7,8 --rows-per-file 500`, so 2,000 to 4,000
+    unindexed rows in few files, as the batched writer leaves them. No other
+    heavy traffic on the tenant. The `refresh` way refreshes before each
+    measurement.
+
+    | | today | `no_index` | `refresh` |
+    |---|---:|---:|---:|
+    | upsert MB read, at 2,000 → 4,000 unindexed rows | 8.75 → 17.39 | 0.37 → 0.73 | 0.22 → 0.32 |
+    | upsert reads | 18 → 40 | 16 → 37 | 6 → 14 |
+    | delete reads | 25 → 45 | 25 → 45 | 13 → 13 |
+    | upsert s, median of 5 | 3.6 | 3.1 | 3.2 |
+    | delete s, median of 5 | 3.1 | 2.7 | 2.4 |
+    | upsert plus delete s, median of 5 | 7.5 | 5.7 | 5.3 |
+
+    The refresh itself took 7.8 s (median, 7.2 to 9.2) with 32 to 57 reads.
+
+    Reading:
+    - *Cause confirmed.* Today an upsert reads every unindexed row
+      completely, about 4.3 KB per row at 1,024 dimensions, so its MB grow
+      in step with the unindexed rows. With the refresh it stays below
+      0.4 MB.
+    - *In seconds the gain at 2,000 to 4,000 rows is modest:* about 2 s per
+      upsert plus delete. A refresh pays for itself after about four such
+      pairs of commits, not two. Most of a commit's time here is a fixed
+      cost that no index changes.
+    - *`no_index` also avoids the full-row reads*, which small vectors
+      hide, and was about as fast as `refresh` here. It still scans the
+      whole `id` column, which grows with the table, and does nothing for
+      the delete. That is why the refresh stays the choice.
+    - *Not shown by this run:* the effect on a whole import, and tables
+      above 20,000 rows. The import is the post-deploy check of this
+      change.
+  - *Metrics.* `mcp_vector_store_key_index_refresh_total{result}` (`done`,
+    `skipped`, `conflict`, `failed`) and
+    `mcp_vector_store_key_index_refresh_seconds`; one INFO line per refresh
+    with the rows indexed and the seconds, no tenant data.
+
 ### 12. Lance's own log lines
 
 pylance installs a Rust logger at `import lance` whose line format cannot be

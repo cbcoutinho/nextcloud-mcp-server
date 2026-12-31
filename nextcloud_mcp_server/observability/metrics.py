@@ -430,6 +430,17 @@ vector_store_upkeep_runs_total = Counter(
     "Lance upkeep runs of the vector store during imports",
     ["store", "result"],  # result: done | skipped | busy | conflict | failed
 )
+vector_store_key_index_refresh_total = Counter(
+    "mcp_vector_store_key_index_refresh_total",
+    "Lance key-index refreshes (the write-path BTREEs) during imports",
+    ["store", "result"],  # result: done | skipped | conflict | failed
+)
+vector_store_key_index_refresh_seconds = Histogram(
+    "mcp_vector_store_key_index_refresh_seconds",
+    "Seconds of one Lance key-index refresh",
+    ["store"],
+    buckets=(0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120),
+)
 vector_store_vector_index_missing = Gauge(
     "mcp_vector_store_vector_index_missing",
     "1 when the Lance table has more rows than an exact scan serves and no "
