@@ -206,3 +206,24 @@ def test_api_lifespan_still_preloads(real_store):
         assert lance_pkg._store is not None
         assert lance_pkg._store.preload_state == "done"
     assert warmed, "the API server loads the indexes at start"
+
+
+def test_preload_with_skipped_text_indexes_is_ready(lance_env, monkeypatch, tmp_path):
+    """A store whose preload skipped the text indexes (cap of the vector
+    index alone) ends ``partial`` and reports ready (ADR-047 §13)."""
+    from tests.unit.vector.store import test_lance_index_fit as fit  # noqa: PLC0415
+
+    ds = fit._FakeDs(fit._indexes(text_disk=10), stats=fit.VECTOR_STATS)
+    store = fit._fake(tmp_path, monkeypatch, ds, cap=fit.VECTOR)
+    assert fit._preload(store) == "partial"
+    assert ds.warmed == ["vec"]
+
+    async def opened_store(**_kwargs):
+        lance_pkg._store = store
+        return store
+
+    monkeypatch.setattr(lance_pkg, "get_lance_store", opened_store)
+    with running_app(Discovery(status=404)) as client:
+        response = _ready(client)
+    assert response.status_code == 200, response.text
+    assert response.json()["checks"]["lance_preload"] == "partial"
