@@ -618,11 +618,70 @@ Query tokens are built the same way, so a repeated query word counts more.
 **Search method.** Before a dense ranking the store counts the rows the
 user filter allows (no `IS NOT NULL` on the vector column, which would read
 the whole column; a row without a vector never matches, because the flat KNN
-skips null distances and the index holds no such row). At or below `LANCE_EXACT_SCAN_MAX_ROWS` (default 1000,
-provisional until measured on object storage) it scans exactly; above it, it
-uses the vector index with `prefilter=True` and
-`minimum_nprobes=LANCE_NPROBES`, or scans when there is no
-index, because an approximate index can miss rows under a narrow prefilter.
+skips null distances and the index holds no such row). Then:
+
+- No IVF index on the vector column (always so for a table of at most
+  `LANCE_EXACT_SCAN_MAX_ROWS` live rows, which gets no index): exact scan.
+- An index, and more than `LANCE_EXACT_SCAN_MAX_ROWS` allowed rows: the index
+  with `prefilter=True` and `minimum_nprobes=LANCE_NPROBES`.
+- An index, at most `LANCE_EXACT_SCAN_MAX_ROWS` allowed rows (a narrow
+  filter), and the vector index fits the index cache: the index with
+  `minimum_nprobes` set to the built index's partition count (every
+  partition), with the re-rank of `LANCE_SEARCH_CANDIDATES` as for wide
+  filters. This holds for `LANCE_NPROBES=auto` and for an explicit value.
+- A narrow filter, and the index does not fit: exact scan.
+
+The index *fits* when its estimated cache count is at most
+`LANCE_INDEX_CACHE_SIZE_BYTES`, the whole cap, with no headroom. The estimate
+comes from `index_stats`, which the store reads anyway for the partition
+count, summed over the index segments: per partition twice the PQ codebook
+(2^nbits × dimension × 4 bytes) plus 64 KiB, and per indexed row its PQ code
+plus an 8-byte row id. pylance 15.0.0 counts about 36 KB per partition on top
+of codebook and codes, so the estimate is never below Lance's count; a unit
+test checks it against `session.index_cache_size_bytes()` after
+`prewarm_index` (at most 1.5 times it). Stats that cannot be read, or that
+lack a field (an IVF_FLAT index has no PQ codebook), count as not fitting.
+The estimate is cached with the partition count per index name and segment
+UUIDs, so a search makes no extra read and a rebuilt index is estimated
+afresh; the first estimate of each index logs one INFO line with the
+estimate, the cap and the narrow-filter method. The choice never depends on
+what the cache holds at the moment, so concurrent searches choose alike.
+
+Why: under a narrow prefilter Lance 15 searches `minimum_nprobes` partitions
+and goes on only while it has fewer than k allowed rows, so a partial probe
+stops at k hits and misses the user's rows in the partitions it skipped. An
+exact scan is correct but on object storage costs one read per allowed
+vector. Probing every partition is correct too (rows not yet indexed are
+scored on the fly) and fast, but only while every partition stays in the
+cache; an index larger than the cache is evicted in part and read again.
+
+Measured on 2026-12-31 with server 0.311.0 and pylance 15.0.0, the table on
+B2 object storage through a storage gateway with `LANCE_COMMIT=postgres`, a
+pod of 2 CPU and a 4 GiB limit, 1 million public Wikipedia chunks of 1024
+dimensions, IVF_PQ `auto` (256 partitions, 52 searched for wide filters),
+warm hybrid search, 4 searches at once, a user with about 500 chunks
+(target: median ≤ 3 s, p95 ≤ 10 s, max ≤ 20 s):
+
+| Method, index cache | Hybrid median / p95 / max | Vector recall@10 |
+|---|---|---|
+| Exact scan, 512 MB | median 5.46 s | 1.0 |
+| Exact scan, 2 GB | median 4.07 s | 1.0 |
+| Exact scan, 2 GB, during a bulk load | 3.89 / 7.87 / 8.34 s | 1.0 |
+| All 256 partitions, 512 MB, during a bulk load | 16.3 / 16.9 / 17.2 s (12 searches) | 0.992 |
+| All 256 partitions, 768 MB, during a bulk load | 1.16 / 2.70 / 3.38 s (120 searches) | 0.998 |
+| All 256 partitions, 2 GB, during a bulk load | 0.85 / 1.19 / 1.65 s | 0.999 |
+
+The all-partition runs used 40 re-rank candidates and ran from another pod
+during a bulk load, so their times are pessimistic. With 2 GB the preload
+loaded all four indexes (Lance counted 1,481 MB); with 512 MB only the vector
+index loaded and the full-text indexes were read from storage; with 768 MB
+two of the text indexes did not preload, and searches were still fast. The
+estimate for this index is about 690 MB (657 MiB), so the all-partition path turns fast
+between 512 MB and 768 MB, in line with the rule: the default 512 MiB keeps
+the exact scan for this table, and a cache of 768 MB or more switches it.
+Not measured: caches between 512 MB and 768 MB (the exact switching point),
+table sizes other than 1 million, and the all-partition path without a
+concurrent bulk load.
 
 **Index builds.** The indexes of a table with rows are built by the command
 `nextcloud-mcp-server vector-store build-index [--only vector|text]`, a

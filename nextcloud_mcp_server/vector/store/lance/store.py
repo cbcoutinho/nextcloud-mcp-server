@@ -253,6 +253,37 @@ _batch_stats: contextvars.ContextVar[dict[str, int] | None] = contextvars.Contex
 )
 
 
+# Lance 15 counts a few tens of KB per cached IVF_PQ partition beyond the
+# codebook and the codes (about 36 KB measured); the allowance keeps the
+# estimate at or above Lance's own count (test_lance_narrow_filter.py).
+PARTITION_CACHE_ALLOWANCE_BYTES = 64 * 1024
+
+
+def estimate_index_cache_bytes(stats: Any) -> int | None:
+    """Estimate Lance's index cache count for an IVF_PQ index, or ``None``.
+
+    Summed over the segments of ``ds.stats.index_stats(name)``: per partition
+    about twice the PQ codebook (2^nbits x dimension x 4 bytes) plus an
+    allowance, and per indexed row its code plus an 8-byte row id. ``None``
+    when a field is missing (an IVF_FLAT index, or stats of another shape).
+    """
+    try:
+        total = 0
+        for seg in stats["segments"]:
+            sub = seg["sub_index"]
+            nbits = int(sub["nbits"])
+            dimension = int(sub["dimension"])
+            code_bytes = math.ceil(int(sub["num_sub_vectors"]) * nbits / 8)
+            partitions = int(seg["num_partitions"])
+            rows = sum(int(p["size"]) for p in seg["partitions"])
+            codebook = (2**nbits) * dimension * 4
+            total += partitions * (2 * codebook + PARTITION_CACHE_ALLOWANCE_BYTES)
+            total += rows * (code_bytes + 8)
+        return total
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
 def _count(result: Any, key: str) -> int | None:
     """A row count from what ``merge_insert(...).execute()`` or ``delete``
     returned (a dict in pylance), or None."""
@@ -648,8 +679,9 @@ class LanceVectorStore:
             metadata_cache_size_bytes=metadata_cache_size_bytes,
         )
         self._index_cache_size_bytes = index_cache_size_bytes
-        # Partition count of a built vector index, by its segment uuids.
-        self._partitions_by_index: dict[tuple[str, ...], int] = {}
+        # Partition count and cache estimate of a built vector index, by its
+        # name and segment uuids.
+        self._index_info_by_key: dict[tuple[str, ...], tuple[int, int | None]] = {}
         # Allowed-row counts by (table version, filter SQL): a new version is a
         # new key, so a cached count is never stale (ADR-047 §13).
         self._allowed_counts: OrderedDict[tuple[int, str | None], int] = OrderedDict()
@@ -2300,11 +2332,21 @@ class LanceVectorStore:
             "metric": "cosine",
         }
         index = self._vector_index(ds, column)
-        if allowed <= self.exact_scan_max_rows or index is None:
+        if index is None:
             nearest["use_index"] = False
-        else:
+        elif allowed > self.exact_scan_max_rows:
             nearest["use_index"] = True
             nearest["minimum_nprobes"] = self._nprobes(ds, index)
+        else:
+            # A narrow filter: a partial probe stops at k allowed rows and
+            # misses the ones in the partitions it skipped, so probe every
+            # partition, but only when the whole index stays in the cache.
+            # Otherwise each probe reads from storage: scan exactly.
+            partitions = self._narrow_filter_partitions(ds, index)
+            nearest["use_index"] = partitions is not None
+            if partitions is not None:
+                nearest["minimum_nprobes"] = partitions
+        if nearest["use_index"]:
             if self.search_candidates > 0:
                 # Full vectors re-rank at least this many index candidates;
                 # refine_factor=1 still re-ranks the k results when k is as
@@ -2360,13 +2402,63 @@ class LanceVectorStore:
 
     def _index_partitions(self, ds: lance.LanceDataset, index: Any) -> int:
         """The partition count of the built index (not of the setting)."""
+        return self._index_info(ds, index)[0]
+
+    def _index_info(self, ds: lance.LanceDataset, index: Any) -> tuple[int, int | None]:
+        """Partition count and cache estimate of the built index, read once.
+
+        Cached by index name and segment UUIDs, so a rebuilt or merged index
+        is read afresh and a search makes no extra storage read. The
+        estimate is ``None`` when the stats lack a field it needs.
+        """
         key = (index.name, *(str(getattr(s, "uuid", "")) for s in index.segments))
-        known = self._partitions_by_index.get(key)
+        known = self._index_info_by_key.get(key)
         if known is None:
             stats = ds.stats.index_stats(index.name)
-            known = max(int(s["num_partitions"]) for s in stats["segments"])
-            self._partitions_by_index[key] = known
+            partitions = max(int(s["num_partitions"]) for s in stats["segments"])
+            known = (partitions, estimate_index_cache_bytes(stats))
+            self._index_info_by_key[key] = known
+            self._log_narrow_filter_method(index.name, known[1])
         return known
+
+    def _narrow_filter_partitions(
+        self, ds: lance.LanceDataset, index: Any
+    ) -> int | None:
+        """Every partition when the index fits the cache, else ``None``.
+
+        Depends only on the index stats and the cap, never on what the
+        cache holds now, so concurrent searches all choose the same way.
+        """
+        try:
+            partitions, estimate = self._index_info(ds, index)
+        except Exception:  # noqa: BLE001 - unreadable stats: exact scan
+            logger.debug(
+                "Lance index stats unreadable for %s", index.name, exc_info=True
+            )
+            return None
+        if estimate is None or estimate > self._index_cache_size_bytes:
+            return None
+        return partitions
+
+    def _log_narrow_filter_method(self, name: str, estimate: int | None) -> None:
+        cap = self._index_cache_size_bytes
+        if estimate is not None and estimate <= cap:
+            logger.info(
+                "Lance vector index %s: cache estimate %d of %d bytes "
+                "(LANCE_INDEX_CACHE_SIZE_BYTES); narrow filters probe every partition",
+                name,
+                estimate,
+                cap,
+            )
+        else:
+            logger.info(
+                "Lance vector index %s: cache estimate %s of %d bytes does not "
+                "fit LANCE_INDEX_CACHE_SIZE_BYTES; narrow filters scan exactly "
+                "(raise LANCE_INDEX_CACHE_SIZE_BYTES to probe every partition)",
+                name,
+                "unknown" if estimate is None else str(estimate),
+                cap,
+            )
 
     def _keyword_ranking(
         self, ds: lance.LanceDataset, sparse: SparseVector, where: str | None, k: int
