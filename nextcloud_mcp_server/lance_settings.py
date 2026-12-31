@@ -31,6 +31,13 @@ COMMIT_MODES: tuple[str, ...] = ("auto", "conditional", "postgres")
 DEFAULT_INDEX_CACHE_SIZE_BYTES = 512 * 1024 * 1024
 DEFAULT_METADATA_CACHE_SIZE_BYTES = 64 * 1024 * 1024
 DEFAULT_PRELOAD_TIMEOUT_SECONDS = 120
+# The API server's index watcher (ADR-047 §13): seconds between checks for a
+# new or updated index to warm; 0 turns it off.
+DEFAULT_INDEX_WATCH_SECONDS = 60
+# Cache weight per on-disk index byte, used for a field the store has never
+# warmed (Q-4 default; pylance 15 measured about 6 to 7). Replaced by the
+# ratio the store measures at its first warm-up of that field.
+DEFAULT_INDEX_CACHE_RATIO = 8.0
 # 0 keeps today's behaviour: the search asks ``nearest`` for exactly ``k``.
 # Provisional index defaults (ADR-047 §8), measured on about 100,000 chunks.
 DEFAULT_SEARCH_CANDIDATES = 40

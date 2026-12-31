@@ -94,6 +94,23 @@ from nextcloud_mcp_server.vector.store.types import (
 
 logger = logging.getLogger(__name__)
 
+
+def _index_identity(idx: Any) -> tuple[str, ...]:
+    """An index's name plus its segment UUIDs: changes on a build or update."""
+    return (idx.name, *(str(getattr(s, "uuid", "")) for s in idx.segments))
+
+
+def _index_disk_size(idx: Any) -> int | None:
+    """``total_size_bytes``, else the sum of the segments' ``size_bytes``."""
+    total = getattr(idx, "total_size_bytes", None)
+    if total is not None:
+        return int(total)
+    sizes = [getattr(s, "size_bytes", None) for s in idx.segments]
+    if not sizes or any(v is None for v in sizes):
+        return None
+    return sum(int(v) for v in sizes if v is not None)
+
+
 # Entries of the allowed-row count cache (ADR-047 §13). A constant, not a
 # setting: each entry is two ints and a filter string.
 _ALLOWED_COUNT_CACHE_SIZE = 256
@@ -636,6 +653,13 @@ class LanceVectorStore:
         # new key, so a cached count is never stale (ADR-047 §13).
         self._allowed_counts: OrderedDict[tuple[int, str | None], int] = OrderedDict()
         self._allowed_counts_lock = threading.Lock()
+        # Index watcher state (ADR-047 §13), by preload field: the identity
+        # last warmed (or skipped), the cache growth per on-disk byte and the
+        # cache growth last measured.
+        self._warmed: dict[str, tuple[str, ...]] = {}
+        self._cache_ratio: dict[str, float] = {}
+        self._cache_growth: dict[str, int] = {}
+        self._watch_stop = threading.Event()
         self.collection = collection
         self.bm25_params = bm25_params
         self.dense_dimension = dense_dimension
@@ -1446,26 +1470,12 @@ class LanceVectorStore:
         index is still loaded.
         """
         ds = self._ds()
-        found: dict[tuple[str, str], str] = {}
-        for idx in ds.describe_indices():
-            if len(idx.field_names) != 1:
-                continue
-            kind = str(idx.index_type).upper()
-            for field, want in self._PRELOAD_ORDER:
-                if idx.field_names[0] == field and want in kind:
-                    found.setdefault((field, want), idx.name)
         loaded: list[str] = []
         missing: list[str] = []
-        for field, want in self._PRELOAD_ORDER:
-            name = found.get((field, want))
-            if name is None:
-                continue
+        for field, want, idx in self._current_preload_indexes(ds):
             label = f"{field} ({want})"
             try:
-                if want == "IVF":
-                    ds.prewarm_index(name)
-                else:
-                    ds.prewarm_index(name, with_position=field == "excerpt")
+                self._prewarm(ds, field, want, idx)
             except Exception as exc:  # noqa: BLE001 -- logged, next index
                 first = (str(exc).splitlines() or [""])[0]
                 logger.warning(
@@ -1484,6 +1494,122 @@ class LanceVectorStore:
         )
         self._log_cache_size()
         return loaded, missing
+
+    def _prewarm(self, ds: lance.LanceDataset, field: str, want: str, idx: Any):
+        """Warm one index, record its identity and measure its cache weight."""
+        name = idx.name
+        before = int(self.session.index_cache_size_bytes())
+        if want == "IVF":
+            ds.prewarm_index(name)
+        else:
+            ds.prewarm_index(name, with_position=field == "excerpt")
+        growth = max(int(self.session.index_cache_size_bytes()) - before, 0)
+        self._warmed[field] = _index_identity(idx)
+        if growth > 0:
+            self._cache_growth[field] = growth
+            size = _index_disk_size(idx)
+            if size:
+                self._cache_ratio[field] = max(growth / size, 1.0)
+
+    def _estimate(self, field: str, idx: Any) -> int | None:
+        """The cache weight an index is expected to take (ADR-047 §13)."""
+        size = _index_disk_size(idx)
+        if size is None:
+            return self._cache_growth.get(field)
+        ratio = self._cache_ratio.get(field, lance_options.DEFAULT_INDEX_CACHE_RATIO)
+        return int(size * ratio)
+
+    def _current_preload_indexes(self, ds: lance.LanceDataset) -> list[tuple]:
+        found: dict[tuple[str, str], Any] = {}
+        for idx in ds.describe_indices():
+            if len(idx.field_names) != 1:
+                continue
+            kind = str(idx.index_type).upper()
+            for field, want in self._PRELOAD_ORDER:
+                if idx.field_names[0] == field and want in kind:
+                    found.setdefault((field, want), idx)
+        return [
+            (field, want, found[(field, want)])
+            for field, want in self._PRELOAD_ORDER
+            if (field, want) in found
+        ]
+
+    def watch_indexes_once(self) -> list[str]:
+        """One watcher cycle: warm each new or changed preload index that fits
+        the cache; return the labels it loaded. Never searches, never changes
+        ``preload_state``, and does not log the 90% cache WARNING."""
+        ds = self._ds()
+        current = self._current_preload_indexes(ds)
+        changed = [
+            c for c in current if self._warmed.get(c[0]) != _index_identity(c[2])
+        ]
+        if not changed:
+            return []
+        cap = self._index_cache_size_bytes
+        # Only the current indexes count: replaced versions' entries are
+        # pushed out by the LRU as the new index loads.
+        total = sum(self._estimate(f, i) or 0 for f, _, i in current)
+        loaded: list[str] = []
+        counter = metrics.vector_store_index_warmups_total
+        for field, want, idx in changed:
+            label = f"{field} ({want})"
+            estimate = self._estimate(field, idx)
+            if estimate is not None and total > cap:
+                self._warmed[field] = _index_identity(idx)
+                logger.warning(
+                    "Lance index %s not warmed: estimated %d bytes with the other "
+                    "current indexes (%d) exceeds LANCE_INDEX_CACHE_SIZE_BYTES=%d",
+                    label,
+                    estimate,
+                    total,
+                    cap,
+                )
+                counter.labels(store=self.name, result="skipped_too_large").inc()
+                continue
+            if estimate is None:
+                logger.info("Lance index %s: size unknown, warming it", label)
+            try:
+                self._prewarm(ds, field, want, idx)
+                if want == "IVF":
+                    self._index_partitions(ds, idx)
+            except Exception as exc:  # noqa: BLE001 -- logged, retried on change
+                self._warmed[field] = _index_identity(idx)
+                first = (str(exc).splitlines() or [""])[0]
+                logger.warning(
+                    "Lance index warm-up of %s failed: %s: %s",
+                    label,
+                    type(exc).__name__,
+                    first,
+                )
+                counter.labels(store=self.name, result="failed").inc()
+            else:
+                loaded.append(label)
+                counter.labels(store=self.name, result="done").inc()
+        if loaded:
+            logger.info("Lance index warm-up: loaded %s", ", ".join(loaded))
+        return loaded
+
+    def start_index_watcher(self, interval_seconds: float) -> threading.Thread | None:
+        """Run ``watch_indexes_once`` every ``interval_seconds`` in one daemon
+        thread (API server only); 0 starts nothing."""
+        if interval_seconds <= 0:
+            return None
+        stop = self._watch_stop
+
+        def loop() -> None:
+            while not stop.wait(interval_seconds):
+                try:
+                    self.watch_indexes_once()
+                except Exception as exc:  # noqa: BLE001 -- next cycle
+                    logger.warning(
+                        "Lance index watcher cycle failed: %s: %s",
+                        type(exc).__name__,
+                        (str(exc).splitlines() or [""])[0],
+                    )
+
+        thread = threading.Thread(target=loop, name="lance-index-watch", daemon=True)
+        thread.start()
+        return thread
 
     def _log_cache_size(self) -> None:
         """Log the index cache's size (Lance's own count) against its cap."""

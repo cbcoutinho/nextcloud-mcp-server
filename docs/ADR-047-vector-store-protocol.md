@@ -1341,6 +1341,38 @@ rankings change the most. The MCP tool's consent narrowing turns
   valid because both rankings use the same `ds`; ties are ordered by row id.
   `_hits` reads `id` once, for the final hits only, so a fused result holds
   each row once.
+- **Index watcher (Lance, API server only).** Startup preload alone left the
+  first search after an index build or update (done by another process) to
+  load the new index. The process that preloads now also starts one daemon
+  thread that runs a cycle every `LANCE_INDEX_WATCH_SECONDS` (default 60, `0`
+  turns it off; the ingest worker, `preload=False`, never starts it). A cycle
+  opens the latest version, reads `describe_indices()` and compares each
+  preload index's identity (name plus segment UUIDs) with the one last warmed.
+  A new or changed index is warmed with `prewarm_index`, one at a time in
+  `_PRELOAD_ORDER`, and a vector index also fills the partition cache. This
+  works the same for a full build and an index update, from any process and
+  with either commit method. One INFO line names the indexes loaded; the
+  counter `vector_store_index_warmups_total{store, result}` counts `done`,
+  `failed` and `skipped_too_large`. A failure is logged at WARNING (column,
+  kind, error class, first line) and is retried only when the index changes
+  again. The watcher never changes `preload_state` and does not repeat the
+  90% cache WARNING of the startup preload.
+- **Size-based cache rule.** The watcher warms a changed index when its
+  estimated cache weight plus those of the other *current* preload indexes
+  (same version) is at most `LANCE_INDEX_CACHE_SIZE_BYTES`. The cache's current
+  fill plays no part: the LRU also holds replaced index versions and pushes
+  them out as the new index loads, so a cache full of them never stops a
+  warm-up. When the estimate does not fit, one WARNING names the index, its
+  estimate and the setting, and the index is not tried again until it changes.
+- **The measure.** The on-disk size comes from `describe_indices()` (already
+  read): `total_size_bytes`, or the sum of the segments' `size_bytes`. The
+  cache weighs much more than that (about 6 to 7 times on pylance 15.0.0), so
+  the estimate is the on-disk size times the cache growth per on-disk byte
+  the store last measured when it warmed an index of the same field (startup
+  preload or watcher), never below 1. Before any measure,
+  `lance_settings.DEFAULT_INDEX_CACHE_RATIO` (8) is used. With no size at all,
+  the cache growth measured for that field's previous version is used; with
+  neither, the index is warmed and an INFO line says its size was unknown.
 
 ## Generalisation table
 
