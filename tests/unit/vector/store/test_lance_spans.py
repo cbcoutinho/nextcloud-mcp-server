@@ -267,7 +267,8 @@ async def test_commit_rows_by_kind(store, exporter):
     assert commit.attributes["vector_store.rows"] == 3
 
 
-async def test_no_span_without_a_tracer(store):
+async def test_no_span_without_a_tracer(store, monkeypatch):
+    monkeypatch.setattr(tracing, "_tracer", None)
     assert tracing.get_tracer() is None
     await store.upsert_chunks([_chunk(1, "301")])
     await store.delete_where(Eq("doc_id", "301"))
