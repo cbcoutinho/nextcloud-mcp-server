@@ -1599,7 +1599,11 @@ class LanceVectorStore:
             try:
                 stats_estimate = self._index_info(ds, idx)[1]
             except Exception:  # noqa: BLE001 -- unreadable stats: disk size
-                logger.debug("Lance index stats unreadable for %s", idx.name)
+                logger.debug(
+                    "Lance index stats unreadable for %s; estimating from disk size",
+                    idx.name,
+                    exc_info=True,
+                )
                 stats_estimate = None
             if stats_estimate is not None:
                 return stats_estimate

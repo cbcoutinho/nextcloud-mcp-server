@@ -236,7 +236,7 @@ def _field_of(store, name):
     }[name]
 
 
-async def test_preload_loads_keyword_before_dense_and_ends_done(tmp_path, monkeypatch):
+async def test_preload_loads_dense_before_keyword_and_ends_done(tmp_path, monkeypatch):
     store = await _indexed_default_store(tmp_path)
     warmed: list[str] = []
     original = lance.LanceDataset.prewarm_index
@@ -248,7 +248,7 @@ async def test_preload_loads_keyword_before_dense_and_ends_done(tmp_path, monkey
     monkeypatch.setattr(lance.LanceDataset, "prewarm_index", spy)
     await store.preload(60)
     assert store.preload_state == "done"
-    assert warmed == ["keyword", "dense", "excerpt", "file_path"]
+    assert warmed == ["dense", "keyword", "excerpt", "file_path"]
 
 
 async def test_first_filtered_search_after_preload_loads_no_partition(
@@ -305,7 +305,7 @@ async def test_one_failing_index_leaves_the_others_loaded(
     monkeypatch.setattr(lance.LanceDataset, "prewarm_index", flaky)
     with caplog.at_level(logging.INFO, logger=store_logger()):
         await store.preload(60)
-    assert warmed == ["keyword", "dense", "file_path"]
+    assert warmed == ["dense", "keyword", "file_path"]
     assert store.preload_state == "partial"
     assert store.preload_done  # /health/ready: ready for every state but pending
     failed = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
@@ -314,7 +314,7 @@ async def test_one_failing_index_leaves_the_others_loaded(
         for m in failed
     ), failed
     summary = [
-        r.getMessage() for r in caplog.records if "missing excerpt" in r.getMessage()
+        r.getMessage() for r in caplog.records if "failed excerpt" in r.getMessage()
     ]
     assert len(summary) == 1, caplog.text
 
