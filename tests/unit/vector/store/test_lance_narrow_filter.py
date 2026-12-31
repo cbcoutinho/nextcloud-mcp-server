@@ -190,7 +190,7 @@ async def test_all_partition_recall_against_an_exact_scan(tmp_path):
     for q in queries:
         exact = (
             ds.to_table(
-                columns=["id"],
+                columns=["_distance"],
                 nearest={
                     "column": "dense",
                     "q": list(q),
@@ -200,14 +200,16 @@ async def test_all_partition_recall_against_an_exact_scan(tmp_path):
                 },
                 filter=where,
                 prefilter=True,
+                with_row_id=True,
             )
-            .column("id")
+            .column("_rowid")
             .to_pylist()
         )
-        got = [i for i, _r, _s in store._dense_ranking(ds, "dense", q, where, 10)]
+        # Rankings key on the Lance row id (ids are read once, for the hits).
+        got = [r for r, _r, _s in store._dense_ranking(ds, "dense", q, where, 10)]
         few = (
             ds.to_table(
-                columns=["id"],
+                columns=["_distance"],
                 nearest={
                     "column": "dense",
                     "q": list(q),
@@ -219,8 +221,9 @@ async def test_all_partition_recall_against_an_exact_scan(tmp_path):
                 },
                 filter=where,
                 prefilter=True,
+                with_row_id=True,
             )
-            .column("id")
+            .column("_rowid")
             .to_pylist()
         )
         full.append(_recall(got, exact))
