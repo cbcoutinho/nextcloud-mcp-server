@@ -369,3 +369,167 @@ async def test_requests_during_a_run_are_dropped(tmp_path, db, clock, fake_state
     runner.request()
     assert await runner.step() is m.UpkeepResult.DONE
     assert not runner.key_requested and not runner.requested
+
+
+# --- reads stay bounded once the refresh has run (Requirement 7, AC-1) ------
+
+
+async def _write_reads(store, doc: str) -> tuple[int, int]:
+    """The reads of an upsert of existing ids and of a ``cleanup_selection``
+    delete of ``doc``, each on the dataset the writer commits to."""
+    from tests.unit.vector.store.test_lance_store import (  # noqa: PLC0415
+        _doc_chunks,
+        _task,
+    )
+
+    used: list[Any] = []
+    real = store._writable
+
+    def recording():
+        ds = real()
+        ds.io_stats_incremental()  # reset: count this operation only
+        used.append(ds)
+        return ds
+
+    store._writable = recording
+    try:
+        await store.upsert_chunks(_doc_chunks(doc, 4, etag="again"))
+        upsert = sum(ds.io_stats_incremental().read_iops for ds in used)
+        used.clear()
+        await store.delete_where(
+            cleanup_selection(_task(doc), kept_chunks=2, drop_image=True)
+        )
+        delete = sum(ds.io_stats_incremental().read_iops for ds in used)
+    finally:
+        store._writable = real
+    return upsert, delete
+
+
+async def _grown_store(path, files: int):
+    """An indexed base of 50 documents, then ``files`` small commits of new
+    documents through the store's writer, which no index covers yet."""
+    from tests.unit.vector.store.test_lance_store import (  # noqa: PLC0415
+        _doc_chunks,
+        _store,
+    )
+
+    store = _store(path)
+    await store.ensure_ready()
+    base = [c for d in range(50) for c in _doc_chunks(f"b{d}", 4)]
+    await store.upsert_chunks(base)
+    store._ds().optimize.optimize_indices()
+    for f in range(files):
+        await store.upsert_chunks(_doc_chunks(f"n{f}", 4))
+    return store
+
+
+READ_BOUND = 25  # measured: 8-17 with the refresh; 50-95 at 40 files without
+
+
+async def test_reads_stay_bounded_once_the_refresh_has_run(tmp_path, db):
+    seen = []
+    for files in (5, 20, 40):
+        store = await _grown_store(tmp_path / f"t{files}", files)
+        stale = await _write_reads(store, "b1")
+        assert (
+            m.key_index_refresh(store, db, KEY, sleep=_no_sleep) is m.UpkeepResult.DONE
+        )
+        fresh = await _write_reads(store, "b2")
+        seen.append((files, stale, fresh))
+        assert max(fresh) <= READ_BOUND, seen
+    # Without the refresh the reads grow with the unindexed files, past the
+    # bound: the same assertion on the stale numbers fails.
+    stale_at_40 = seen[-1][1]
+    assert min(stale_at_40) > READ_BOUND, seen
+    assert seen[-1][1][1] > seen[0][1][1], seen
+
+
+# --- no write lost under concurrent refreshes (Requirement 6, AC-2) ---------
+
+
+def _writes():
+    """Operations on disjoint documents, so their result does not depend on
+    their order: upserts (new and existing ids), a ``cleanup_selection``
+    delete, ``delete_chunks`` and payload updates by id and by filter."""
+    from nextcloud_mcp_server.vector.store import Eq, PayloadUpdate  # noqa: PLC0415
+    from tests.unit.vector.store.test_lance_store import (  # noqa: PLC0415
+        _doc_chunks,
+        _task,
+    )
+
+    return [
+        *(lambda s, d=d: s.upsert_chunks(_doc_chunks(f"n{d}", 4)) for d in range(8)),
+        *(
+            lambda s, d=d: s.upsert_chunks(_doc_chunks(f"b{d}", 4, etag="new"))
+            for d in range(4)
+        ),
+        lambda s: s.delete_where(
+            cleanup_selection(_task("b5"), kept_chunks=2, drop_image=True)
+        ),
+        lambda s: s.delete_chunks([c.id for c in _doc_chunks("b6", 2)]),
+        lambda s: s.update_payloads(
+            [
+                PayloadUpdate(
+                    {"etag": "patched"}, ids=tuple(c.id for c in _doc_chunks("b7", 4))
+                )
+            ]
+        ),
+        lambda s: s.update_payloads(
+            [PayloadUpdate({"etag": "filtered"}, filter=Eq("doc_id", "b8"))]
+        ),
+        lambda s: s.delete_where(Eq("doc_id", "b9")),
+    ]
+
+
+def _final_rows(store) -> list[tuple]:
+    from tests.unit.vector.store.test_lance_store import _rows  # noqa: PLC0415
+
+    return [(r["id"], r["doc_id"], r["chunk_index"], r["etag"]) for r in _rows(store)]
+
+
+async def test_concurrent_refreshes_lose_no_write(tmp_path, db):
+    import threading  # noqa: PLC0415
+
+    expected_store = await _grown_store(tmp_path / "one_by_one", 6)
+    for write in _writes():
+        await write(expected_store)
+
+    store = await _grown_store(tmp_path / "concurrent", 6)
+    stop = threading.Event()
+    refreshes: list[m.UpkeepResult] = []
+    upkeep_errors: list[BaseException] = []
+
+    def refresh_loop() -> None:
+        while not stop.is_set() or not refreshes:
+            refreshes.append(m.key_index_refresh(store, db, KEY, sleep=_no_sleep))
+
+    def upkeep_loop() -> None:
+        for _ in range(3):
+            try:
+                m.upkeep_steps(store, sleep=_no_sleep, small_rows=1_000)
+            except Exception as exc:  # noqa: BLE001 -- only conflicts may end it
+                if not m.is_commit_conflict(exc):
+                    upkeep_errors.append(exc)
+
+    threads = [
+        threading.Thread(target=refresh_loop),
+        threading.Thread(target=upkeep_loop),
+    ]
+    for t in threads:
+        t.start()
+    try:
+        # No write raises: gather re-raises the first error.
+        await asyncio.gather(*(write(store) for write in _writes()))
+    finally:
+        stop.set()
+        for t in threads:
+            t.join(timeout=120)
+
+    assert not upkeep_errors
+    assert refreshes
+    assert set(refreshes) <= {
+        m.UpkeepResult.DONE,
+        m.UpkeepResult.CONFLICT,
+        m.UpkeepResult.SKIPPED,
+    }
+    assert _final_rows(store) == _final_rows(expected_store)
