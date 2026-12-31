@@ -67,7 +67,7 @@ async def _script_calls(bench, case, *, image_dim):
         dim=1024, image_dim=image_dim, quantization="none", hnsw_on_disk=False
     )
     marker = {"created_by": bench.MARKER, "case": case}
-    await bench.create_bench_collection(client, "c", case, args, marker)
+    await bench.create_bench_collection(client, "c", args, marker)
     await bench.create_excerpt_index(client, "c", case)
     client.update_collection.assert_not_awaited()
     return _calls(client), marker
@@ -113,7 +113,7 @@ async def test_deployed_settings_are_applied_on_top(bench):
     args = argparse.Namespace(
         dim=8, image_dim=None, quantization="int8", hnsw_on_disk=True
     )
-    await bench.create_bench_collection(client, "c", "absent", args, {})
+    await bench.create_bench_collection(client, "c", args, {})
     updates = [c.kwargs for c in client.update_collection.await_args_list]
     assert updates[0]["quantization_config"].scalar.always_ram is True
     assert updates[0]["quantization_config"].scalar.type.value == "int8"
@@ -262,3 +262,19 @@ def test_fill_refuses_more_than_one_case(bench, capsys, mocker):
         bench.main(["--phase", "fill"])
     assert raised.value.code != 0
     assert "exactly one --case" in capsys.readouterr().err
+
+
+def test_paths_outside_the_given_directory_are_refused(bench, tmp_path):
+    (tmp_path / "collections").mkdir()
+    with pytest.raises(bench.BenchError):
+        bench.disk_bytes(str(tmp_path), "../..")
+    cgroup = tmp_path / "cg"
+    cgroup.mkdir()
+    (cgroup / "memory.current").symlink_to(tmp_path / "elsewhere")
+    with pytest.raises(bench.BenchError):
+        bench.working_set(str(cgroup))
+
+
+def test_only_http_urls_are_fetched(bench):
+    with pytest.raises(bench.BenchError):
+        bench.server_info("file:///etc/passwd")

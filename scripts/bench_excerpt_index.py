@@ -95,9 +95,11 @@ import secrets
 import statistics
 import sys
 import time
+import urllib.parse
 import urllib.request
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 CASES = ("in-memory", "on-disk", "absent")
@@ -352,7 +354,7 @@ def excerpt_index_for(case: str):
 
 
 async def create_bench_collection(
-    client, name: str, case: str, args, marker: dict[str, Any]
+    client, name: str, args, marker: dict[str, Any]
 ) -> None:
     """Create the collection and its payload indexes; refuse an existing one."""
     from qdrant_client import models
@@ -418,6 +420,8 @@ def marker_of(info) -> dict[str, Any] | None:
 
 
 def _http_get(url: str) -> bytes:
+    if urllib.parse.urlsplit(url).scheme not in ("http", "https"):
+        raise BenchError(f"--url must be http or https, not {url!r}")
     request = urllib.request.Request(url)
     key = os.environ.get("QDRANT_API_KEY")
     if key:
@@ -453,14 +457,27 @@ def read_gauges(url: str) -> dict[str, float | None]:
         return dict.fromkeys(GAUGES)
 
 
+def _inside(base_dir: str, *parts: str) -> Path:
+    """``base_dir/parts`` resolved, refused when it leaves ``base_dir``.
+
+    The directories come from the command line, so a ``..`` part or a symlink
+    out of the directory is refused rather than followed.
+    """
+    base = Path(base_dir).resolve()
+    target = base.joinpath(*parts).resolve()
+    if target != base and base not in target.parents:
+        raise BenchError(f"{target} is outside {base}; refusing to read it")
+    return target
+
+
 def working_set(cgroup_dir: str | None) -> int | None:
     """cgroup v2 ``memory.current`` minus ``inactive_file`` (as cAdvisor)."""
     if not cgroup_dir:
         return None
-    with open(os.path.join(cgroup_dir, "memory.current")) as f:
+    with _inside(cgroup_dir, "memory.current").open() as f:
         current = int(f.read().strip())
     inactive = 0
-    with open(os.path.join(cgroup_dir, "memory.stat")) as f:
+    with _inside(cgroup_dir, "memory.stat").open() as f:
         for line in f:
             key, _, value = line.partition(" ")
             if key == "inactive_file":
@@ -472,7 +489,7 @@ def disk_bytes(storage_dir: str | None, name: str) -> int | None:
     if not storage_dir:
         return None
     total = 0
-    for root, _dirs, files in os.walk(os.path.join(storage_dir, "collections", name)):
+    for root, _dirs, files in os.walk(_inside(storage_dir, "collections", name)):
         for file in files:
             try:
                 total += os.lstat(os.path.join(root, file)).st_size
@@ -573,7 +590,7 @@ async def exact_search(client, name: str, phrase: str, warm: int) -> dict[str, A
 # --- phases -----------------------------------------------------------------
 
 
-def _settings(args, info, overlap: int) -> dict[str, Any]:
+def _settings(args, overlap: int) -> dict[str, Any]:
     return {
         "dim": args.dim,
         "image_dim": args.image_dim,
@@ -607,7 +624,7 @@ async def fill_case(client, args, case: str, name: str, overlap: int) -> dict:
         "seed": args.seed,
         "baseline": base,
     }
-    await create_bench_collection(client, name, case, args, marker)
+    await create_bench_collection(client, name, args, marker)
     state: dict[str, Any] = {"created": True, "name": name}
     try:
         vector_rng = random.Random(args.seed + 2)
@@ -644,7 +661,7 @@ async def fill_case(client, args, case: str, name: str, overlap: int) -> dict:
             marker=marker,
             info=info,
             settings={
-                **_settings(args, info, overlap),
+                **_settings(args, overlap),
                 "excerpt_index": excerpt_params(info),
             },
             corpus={
@@ -676,7 +693,7 @@ async def fill_case(client, args, case: str, name: str, overlap: int) -> dict:
 
 
 def _report(
-    args, case: str, phase: str, name: str, chunks: int, server: dict, **rest
+    case: str, phase: str, name: str, chunks: int, server: dict, **rest
 ) -> dict:
     import qdrant_client
 
@@ -713,25 +730,93 @@ def _emit(report: dict, reports: list[dict]) -> None:
     reports.append(report)
 
 
-async def run(args) -> list[dict]:
-    from qdrant_client import AsyncQdrantClient
-
-    from nextcloud_mcp_server.config import get_settings
-    from nextcloud_mcp_server.vector.store.qdrant.client import (
-        get_collection_or_none,
-    )
-
-    settings = get_settings()
-    if args.chunk_chars is None:
-        args.chunk_chars = settings.document_chunk_size
-    overlap = min(settings.document_chunk_overlap, args.chunk_chars - 1)
-    cases = args.case or list(CASES)
+def _check_phase_args(args, cases: list[str]) -> None:
     if args.phase == "fill" and len(cases) != 1:
         raise BenchError("--phase fill takes exactly one --case")
     if args.phase == "search" and not args.collection:
         raise BenchError("--phase search needs --collection")
     if args.phase != "search" and args.collection and len(cases) != 1:
         raise BenchError("--collection names one collection: give one --case")
+
+
+async def search_phase(client, args, server: dict) -> dict:
+    """Search a collection the fill phase left, after the operator's restart."""
+    from nextcloud_mcp_server.vector.store.qdrant.client import (
+        get_collection_or_none,
+    )
+
+    info = await get_collection_or_none(client, args.collection)
+    marker = marker_of(info) if info is not None else None
+    if marker is None:
+        raise BenchError(
+            f"collection {args.collection!r} has no {MARKER} marker; refusing"
+        )
+    chunks = int(marker["chunks"])
+    exact = await exact_search(
+        client, args.collection, marker["phrase"], args.warm_queries
+    )
+    exact["cold_after_restart"] = True
+    report = _report(
+        marker["case"],
+        "search",
+        args.collection,
+        chunks,
+        server,
+        settings={
+            **marker.get("settings", {}),
+            "excerpt_index": excerpt_params(info),
+        },
+        corpus=marker.get("corpus", {}),
+        memory=memory_report(args, marker["baseline"], chunks),
+        disk=disk_bytes(args.storage_dir, args.collection),
+        exact=exact,
+        shared_server=False,
+    )
+    if not args.keep:
+        await delete_collection(client, args.collection)
+    return report
+
+
+async def fill_phase(
+    client, args, case: str, overlap: int, server: dict, shared: bool
+) -> dict:
+    """Fill one case; in ``all`` also search it and drop it."""
+    name = args.collection or (f"{args.prefix}{case}_{secrets.token_hex(4)}")
+    state = await fill_case(client, args, case, name, overlap)
+    exact: dict[str, Any] | None = None
+    if args.phase == "all":
+        try:
+            exact = await exact_search(client, name, state["phrase"], args.warm_queries)
+            exact["cold_after_restart"] = False
+        finally:
+            if not args.keep:
+                await delete_collection(client, name)
+    return _report(
+        case,
+        args.phase,
+        name,
+        args.chunks,
+        server,
+        settings=state["settings"],
+        corpus=state["corpus"],
+        memory=state["memory"],
+        disk=state["disk"],
+        exact=exact,
+        shared_server=shared,
+    )
+
+
+async def run(args) -> list[dict]:
+    from qdrant_client import AsyncQdrantClient
+
+    from nextcloud_mcp_server.config import get_settings
+
+    settings = get_settings()
+    if args.chunk_chars is None:
+        args.chunk_chars = settings.document_chunk_size
+    overlap = min(settings.document_chunk_overlap, args.chunk_chars - 1)
+    cases = args.case or list(CASES)
+    _check_phase_args(args, cases)
     server = server_info(args.url)
     client = AsyncQdrantClient(
         url=args.url, api_key=os.environ.get("QDRANT_API_KEY"), timeout=600
@@ -739,66 +824,11 @@ async def run(args) -> list[dict]:
     reports: list[dict] = []
     try:
         if args.phase == "search":
-            info = await get_collection_or_none(client, args.collection)
-            marker = marker_of(info) if info is not None else None
-            if marker is None:
-                raise BenchError(
-                    f"collection {args.collection!r} has no {MARKER} marker; refusing"
-                )
-            chunks = int(marker["chunks"])
-            exact = await exact_search(
-                client, args.collection, marker["phrase"], args.warm_queries
-            )
-            exact["cold_after_restart"] = True
-            report = _report(
-                args,
-                marker["case"],
-                "search",
-                args.collection,
-                chunks,
-                server,
-                settings={
-                    **marker.get("settings", {}),
-                    "excerpt_index": excerpt_params(info),
-                },
-                corpus=marker.get("corpus", {}),
-                memory=memory_report(args, marker["baseline"], chunks),
-                disk=disk_bytes(args.storage_dir, args.collection),
-                exact=exact,
-                shared_server=False,
-            )
-            if not args.keep:
-                await delete_collection(client, args.collection)
-            _emit(report, reports)
+            _emit(await search_phase(client, args, server), reports)
             return reports
         shared = len(cases) > 1
         for case in cases:
-            name = args.collection or (f"{args.prefix}{case}_{secrets.token_hex(4)}")
-            state = await fill_case(client, args, case, name, overlap)
-            exact: dict[str, Any] | None = None
-            if args.phase == "all":
-                try:
-                    exact = await exact_search(
-                        client, name, state["phrase"], args.warm_queries
-                    )
-                    exact["cold_after_restart"] = False
-                finally:
-                    if not args.keep:
-                        await delete_collection(client, name)
-            report = _report(
-                args,
-                case,
-                args.phase,
-                name,
-                args.chunks,
-                server,
-                settings=state["settings"],
-                corpus=state["corpus"],
-                memory=state["memory"],
-                disk=state["disk"],
-                exact=exact,
-                shared_server=shared,
-            )
+            report = await fill_phase(client, args, case, overlap, server, shared)
             _emit(report, reports)
         return reports
     finally:
