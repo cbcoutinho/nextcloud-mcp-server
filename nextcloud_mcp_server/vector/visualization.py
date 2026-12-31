@@ -51,7 +51,11 @@ async def compute_pca_coordinates(
 
     # Batch retrieve vectors from the store
     with trace_operation(
-        "search.pca_retrieve_vectors", {"pca.num_point_ids": len(point_ids)}
+        "search.pca_retrieve_vectors",
+        {
+            "pca.num_point_ids": len(point_ids),
+            "vector_store.backend": getattr(store, "name", "unknown"),
+        },
     ):
         records = await store.get_chunks(
             point_ids,

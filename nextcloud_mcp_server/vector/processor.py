@@ -908,6 +908,12 @@ def combined_cleanup_delete(store: object) -> bool:
     return flag is True
 
 
+def _backend(store: Any) -> str:
+    """The store's name for the ``vector_store.backend`` span attribute."""
+    name = getattr(store, "name", None)
+    return name if isinstance(name, str) else "unknown"
+
+
 async def _upsert_points(
     store: VectorStore, points: list[ChunkRecord], trace_attributes: dict[str, Any]
 ) -> None:
@@ -916,11 +922,13 @@ async def _upsert_points(
     commits asks for more rows. Raises when a call fails."""
     batch_size = upsert_batch_rows(store)
     with trace_operation(
-        "vector_sync.qdrant_upsert",
+        "vector_store.upsert",
         attributes={
             **trace_attributes,
-            "vector_sync.point_count": len(points),
-            "vector_sync.batch_size": batch_size,
+            "vector_store.backend": _backend(store),
+            "vector_store.point_count": len(points),
+            "vector_store.batch_size": batch_size,
+            "vector_store.batches": -(-len(points) // batch_size) if points else 0,
         },
     ):
         for batch_start in range(0, len(points), batch_size):

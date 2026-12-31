@@ -86,6 +86,12 @@ def search_method_label(fusion: str) -> str:
     return f"bm25_hybrid_{safe}"
 
 
+def _backend(store: Any) -> str:
+    """The store's name for the ``vector_store.backend`` span attribute."""
+    name = getattr(store, "name", None)
+    return name if isinstance(name, str) else "unknown"
+
+
 class BM25HybridSearchAlgorithm(SearchAlgorithm):
     """
     Hybrid search combining dense semantic vectors with BM25 sparse vectors.
@@ -319,8 +325,10 @@ class BM25HybridSearchAlgorithm(SearchAlgorithm):
             group_size=1,
         )
         with trace_operation(
-            "search.qdrant_query",
+            "vector_store.search",
             attributes={
+                "vector_store.backend": _backend(store),
+                "vector_store.search.kind": "hybrid",
                 # Must track what is actually requested: the grouped request
                 # asks for exactly ``limit`` groups while the chunk request
                 # over-fetches 2x.
@@ -481,8 +489,10 @@ class BM25HybridSearchAlgorithm(SearchAlgorithm):
         )
 
         # Execute hybrid search through the configured store (ADR-047)
-        with trace_operation("search.get_qdrant_client"):
+        with trace_operation("search.get_vector_store") as span:
             store = await get_vector_store()
+            if span is not None:
+                span.set_attribute("vector_store.backend", _backend(store))
 
         sparse_query = SparseVector(
             indices=tuple(sparse_embedding["indices"]),

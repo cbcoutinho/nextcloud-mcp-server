@@ -455,8 +455,9 @@ vector_store_write_queue_rows = Gauge(
 )
 vector_store_commit_rows = Histogram(
     "mcp_vector_store_commit_rows",
-    "Rows in one Lance upsert commit of the vector store",
-    ["store"],
+    "Rows in one Lance commit of the vector store: rows sent (upsert) or "
+    "rows Lance deleted (delete)",
+    ["store", "kind"],  # upsert | delete
     buckets=(1, 5, 10, 50, 100, 200, 500, 1000, 2000, 5000),
 )
 vector_store_batches_total = Counter(
