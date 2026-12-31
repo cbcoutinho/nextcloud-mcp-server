@@ -68,14 +68,31 @@ def test_total_is_every_match_and_pages_do_not_overlap():
     assert {r["relevance_source"] for r in pages[0]["results"]} == {"exact_match"}
 
 
-def test_several_doc_types_are_not_cut_to_a_candidate_budget():
-    # The ranked doc_types loop caps the merged list at 2 x (limit + offset).
-    search = AsyncMock(side_effect=lambda **kw: _docs(300, kw["doc_type"]))
-    body = _post(
-        {"query": "Jane Doe", "limit": 10, "doc_types": ["file", "note"]}, search
-    ).json()
+def test_several_doc_types_are_one_query_not_cut_to_a_candidate_budget():
+    # One store query for both types (ADR-047 §13); every match is counted.
+    search = AsyncMock(side_effect=lambda **kw: _docs(300, "note") + _docs(300, "file"))
+    pages = [
+        _post(
+            {
+                "query": "Jane Doe",
+                "limit": 10,
+                "offset": o,
+                "doc_types": ["note", "file"],
+            },
+            search,
+        ).json()
+        for o in (0, 300)
+    ]
 
-    assert body["total_found"] == 600
+    assert search.await_count == 2  # one per page, not one per type
+    for call in search.await_args_list:
+        assert call.kwargs["doc_types"] == ["note", "file"]
+        assert "doc_type" not in call.kwargs
+    assert [p["total_found"] for p in pages] == [600, 600]
+    # Stable (doc_type, title, id) order: files first, then notes.
+    assert [r["doc_type"] for r in pages[0]["results"]] == ["file"] * 10
+    assert [r["doc_type"] for r in pages[1]["results"]] == ["note"] * 10
+    assert [r["id"] for r in pages[1]["results"]] == [str(i) for i in range(10)]
 
 
 def test_an_offset_past_the_end_is_an_empty_page_with_the_true_total():

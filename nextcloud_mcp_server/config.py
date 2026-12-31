@@ -292,6 +292,7 @@ _DEFAULTS: dict[str, Any] = {
     "lance_index_cache_size_bytes": 512 * 1024 * 1024,
     "lance_metadata_cache_size_bytes": 64 * 1024 * 1024,
     "lance_preload_timeout_seconds": 120,
+    "lance_index_watch_seconds": 60,
     "lance_search_candidates": 40,
     "lance_write_batch_max_rows": 1000,
     "lance_write_max_wait": "10s",
@@ -1646,6 +1647,8 @@ class Settings:
             ("LANCE_PRELOAD_TIMEOUT_SECONDS", self.lance_preload_timeout_seconds),
         ):
             lance_options.check_positive(name, value)
+        if self.lance_index_watch_seconds < 0:
+            raise ValueError("LANCE_INDEX_WATCH_SECONDS must be 0 or more")
         self.lance_write_retry_timeout_seconds = _positive_number(
             "LANCE_WRITE_RETRY_TIMEOUT_SECONDS", self.lance_write_retry_timeout_seconds
         )
@@ -1869,6 +1872,9 @@ class Settings:
     lance_index_cache_size_bytes: int = 512 * 1024 * 1024
     lance_metadata_cache_size_bytes: int = 64 * 1024 * 1024
     lance_preload_timeout_seconds: int = 120
+    # Seconds between the API server's checks for a new or updated index to
+    # warm in the background (ADR-047 §13); 0 turns the watcher off.
+    lance_index_watch_seconds: int = 60
     # Candidates the dense search re-ranks with full vectors; 0 = off.
     lance_search_candidates: int = 40
     # Rows one upsert call holds on Lance (Capabilities.upsert_batch_rows).

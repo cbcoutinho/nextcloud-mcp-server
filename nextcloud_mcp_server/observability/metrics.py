@@ -376,6 +376,12 @@ qdrant_operations_total = Counter(
 # or document labels. Exported by the Lance store; Qdrant has no commits.
 # Counted once per Lance commit, not per store call: the writer batches
 # calls (ADR-047 §8).
+# One per background warm-up of a new or updated index (ADR-047 §13).
+vector_store_index_warmups_total = Counter(
+    "mcp_vector_store_index_warmups_total",
+    "Background warm-ups of a new or updated vector store index",
+    ["store", "result"],  # result: done | failed | skipped_too_large
+)
 vector_store_commits_total = Counter(
     "mcp_vector_store_commits_total",
     "Lance commits of the vector store, counted once per commit",

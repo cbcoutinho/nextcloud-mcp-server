@@ -93,7 +93,8 @@ compares generated filter trees on Qdrant and Lance.
 dense search, the fused score for hybrid search. The image cosine floor
 (`IMAGE_SEARCH_SCORE_THRESHOLD`, ADR-042) is the separate
 `image_score_threshold` on the image ranking. `group_by_document` groups on
-`doc_id` and counts documents, not chunks, against `limit`.
+`(doc_type, doc_id)` and counts documents, not chunks, against `limit`
+(see §13).
 
 ### 4. Capabilities
 
@@ -1281,6 +1282,102 @@ parse is logged at WARNING on `lance`. Find them in Loki with
   unhandled exception) the pipe is drained before logging shuts down; a
   process killed with SIGKILL or by the OOM killer loses the lines not read
   yet.
+
+### 13. Several document types in one query
+
+`/api/v1/search`, `/api/v1/vector-viz/search` and `nc_semantic_search` used to
+call `search_algo.search` once per requested `doc_type`, one after the other,
+then sort the merged list by score and cut it. Each type's results carried
+RRF scores computed within that type's own ranking, so the best hit of every
+type scored about `1/(k+1)` and the merge interleaved the types by rank: a
+type with few or weakly matching documents still got a top slot.
+
+Now every caller makes one call with the list (`doc_types=[...]`). The shared
+filter builder (`build_base_filter_conditions`) emits `Eq("doc_type", t)` for
+one type and `AnyOf("doc_type", types)` for two or more; empty strings are
+dropped. The type filter is part of the store query, before ranking, so
+nothing outside the requested types is returned, and results are ranked once,
+across all requested types, by relevance only, the same as `doc_types=None`.
+No slot is reserved for any type. Dense-only (cosine) scores were already
+comparable across types, so dense rankings change little; hybrid (RRF)
+rankings change the most. The MCP tool's consent narrowing turns
+`doc_types=None` into a list of allowed types, so it takes this path too.
+
+- **Budgets.** With one query the over-fetch budget of `/api/v1/search` is the
+  page depth (`unreranked_budget = limit + offset`) for every request; the
+  per-type 2x cap is gone. `vector_search` fetches its depth once, not per
+  type.
+- **Exact search** with several types is one query too. It keeps its stable
+  `(doc_type, title, id)` order and `offset` paging, and `total_found` counts
+  every match.
+- **Grouping key.** `doc_id` is not unique across types (a note 42 and a file
+  42 share it), so `group_by_document` groups on `(doc_type, doc_id)`, and
+  `SearchResult.groups` is keyed by that pair. Lance groups client-side on the
+  pair. Qdrant's `query_points_groups` groups on one payload field, so a
+  grouped request whose filter holds a top-level `AnyOf("doc_type", ...)` of
+  two or more types runs one grouped query per type, concurrently (an anyio
+  task group), merged by each group's best score and cut to `limit`. An
+  ungrouped request is a single query. A grouped request with no type filter
+  still groups on `doc_id` on Qdrant.
+- **Parallel rankings on one version (Lance).** In `_search_hybrid` the dense
+  ranking of one `fused(depth)` call runs in one extra thread while the
+  keyword ranking runs in the search's worker thread, both on the same
+  `LanceDataset` object (one `self._ds()` open, so both report the same
+  `ds.version` and a row id means one row). The extra thread cannot be
+  cancelled, so it is always joined first; when either ranking raises, the
+  search raises that exception and never returns a fusion of one ranking. The
+  `_run` retry on a removed file still covers the whole search. Each search
+  uses at most one extra thread; concurrent searches stay bounded by anyio's
+  worker thread limit.
+- **Allowed-row count cache (Lance).** `_dense_ranking` still counts the rows
+  the filter allows (it caps `k` and chooses between an exact scan and the
+  index), but through a bounded LRU of 256 entries keyed by
+  `(table version, filter SQL)`. A depth doubling in `_finish` and a repeated
+  search on the same version reuse the count; a new commit is a new version
+  and therefore a new key, so the cache never serves a stale count.
+- **Rankings without `id` (Lance).** `_dense_ranking` and `_keyword_ranking`
+  request only `_distance` / `_score` with `with_row_id=True` (and
+  `disable_scoring_autoprojection=True`). Fusion keys on the row id, which is
+  valid because both rankings use the same `ds`; ties are ordered by row id.
+  `_hits` reads `id` once, for the final hits only, so a fused result holds
+  each row once.
+- **Index watcher (Lance, API server only).** Startup preload alone left the
+  first search after an index build or update (done by another process) to
+  load the new index. The process that preloads now also starts one daemon
+  thread that runs a cycle every `LANCE_INDEX_WATCH_SECONDS` (default 60, `0`
+  turns it off; the ingest worker, `preload=False`, never starts it). A cycle
+  opens the latest version, reads `describe_indices()` and compares each
+  preload index's identity (name plus segment UUIDs) with the one last warmed.
+  A new or changed index is warmed with `prewarm_index`, one at a time in
+  `_PRELOAD_ORDER`, and a vector index also fills the partition cache. This
+  works the same for a full build and an index update, from any process and
+  with either commit method. One INFO line names the indexes loaded; the
+  counter `vector_store_index_warmups_total{store, result}` counts `done`,
+  `failed` and `skipped_too_large`. A failure is logged at WARNING (column,
+  kind, error class, first line) and is retried only when the index changes
+  again. The watcher never changes `preload_state` and does not repeat the
+  90% cache WARNING of the startup preload. The startup preload holds one
+  warm-up lock for its whole run; a cycle that finds it taken does nothing, so
+  the watcher never warms an index next to a preload that is still running
+  (readiness and `preload_state` are unchanged).
+- **Size-based cache rule.** The watcher warms a changed index when its
+  estimated cache weight plus those of the other *current* preload indexes
+  (same version) is at most `LANCE_INDEX_CACHE_SIZE_BYTES`. The cache's current
+  fill plays no part: the LRU also holds replaced index versions and pushes
+  them out as the new index loads, so a cache full of them never stops a
+  warm-up. When the estimate does not fit, one WARNING names the index, its
+  estimate and the setting, and the index is not tried again until it changes.
+- **The measure.** The on-disk size comes from `describe_indices()` (already
+  read): `total_size_bytes`, or the sum of the segments' `size_bytes`. The
+  cache weighs much more than that (about 6 to 7 times on pylance 15.0.0), so
+  the estimate is the on-disk size times the cache growth per on-disk byte
+  the store last measured when it warmed an index of the same field (startup
+  preload or watcher), never below 1. Before any measure,
+  `lance_settings.DEFAULT_INDEX_CACHE_RATIO` (8) is used (decided by the
+  owner, Q-4 option A: err on the side of skipping a field's first index,
+  corrected after one measured warm-up). With no size at all,
+  the cache growth measured for that field's previous version is used; with
+  neither, the index is warmed and an INFO line says its size was unknown.
 
 ## Generalisation table
 
