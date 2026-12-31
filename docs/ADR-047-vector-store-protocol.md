@@ -1356,7 +1356,10 @@ rankings change the most. The MCP tool's consent narrowing turns
   `failed` and `skipped_too_large`. A failure is logged at WARNING (column,
   kind, error class, first line) and is retried only when the index changes
   again. The watcher never changes `preload_state` and does not repeat the
-  90% cache WARNING of the startup preload.
+  90% cache WARNING of the startup preload. The startup preload holds one
+  warm-up lock for its whole run; a cycle that finds it taken does nothing, so
+  the watcher never warms an index next to a preload that is still running
+  (readiness and `preload_state` are unchanged).
 - **Size-based cache rule.** The watcher warms a changed index when its
   estimated cache weight plus those of the other *current* preload indexes
   (same version) is at most `LANCE_INDEX_CACHE_SIZE_BYTES`. The cache's current
@@ -1370,7 +1373,9 @@ rankings change the most. The MCP tool's consent narrowing turns
   the estimate is the on-disk size times the cache growth per on-disk byte
   the store last measured when it warmed an index of the same field (startup
   preload or watcher), never below 1. Before any measure,
-  `lance_settings.DEFAULT_INDEX_CACHE_RATIO` (8) is used. With no size at all,
+  `lance_settings.DEFAULT_INDEX_CACHE_RATIO` (8) is used (decided by the
+  owner, Q-4 option A: err on the side of skipping a field's first index,
+  corrected after one measured warm-up). With no size at all,
   the cache growth measured for that field's previous version is used; with
   neither, the index is warmed and an INFO line says its size was unknown.
 

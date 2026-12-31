@@ -48,6 +48,7 @@ from nextcloud_mcp_server.search.access_filter import (
     AccessibleScope,
     FolderLookupError,
     FolderNotFoundError,
+    doc_types_name_no_type,
     list_accessible_owners,
     list_accessible_scope,
     normalize_path_prefixes,
@@ -636,6 +637,9 @@ async def unified_search(request: Request) -> JSONResponse:
             roots = scope.share_root_ids
             # One store query for every requested type: the type filter is part
             # of the query, so ranking runs once across all of them (ADR-047 §13).
+            # A list naming no type (``[""]``) allows none: no store search.
+            if isinstance(doc_types, list) and doc_types_name_no_type(doc_types):
+                return []
             results = await search_algo.search(
                 query=query,
                 user_id=user_id,
@@ -1080,7 +1084,10 @@ async def vector_search(request: Request) -> JSONResponse:
             # Narrow the owner branch to the subtrees actually shared with the
             # caller; see access_filter.build_ownership_filter.
             roots = scope.share_root_ids
-            # One store query for every requested type (ADR-047 §13).
+            # One store query for every requested type (ADR-047 §13). A list
+            # naming no type (``[""]``) allows none: no store search.
+            if isinstance(doc_types, list) and doc_types_name_no_type(doc_types):
+                return []
             results = await search_algo.search(
                 query=query,
                 user_id=user_id,

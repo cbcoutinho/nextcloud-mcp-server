@@ -2,6 +2,7 @@
 background (ADR-047 §13). Cycles are called directly: no sleeps."""
 
 import logging
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -246,3 +247,32 @@ async def test_only_the_preloading_api_server_starts_a_watcher(
     await lance_pkg._create_store(preload=preload)
 
     assert started == expected
+
+
+def test_a_cycle_during_the_startup_preload_warms_nothing(fake):
+    s, ds, cache = fake
+    ds.indexes = [_index("kw", "keyword", "INVERTED", "a", total=1)]
+    started, release = threading.Event(), threading.Event()
+    real = ds.prewarm_index
+
+    def blocking(name, **kwargs):
+        real(name, **kwargs)
+        started.set()
+        assert release.wait(10)
+
+    ds.prewarm_index = blocking
+    watcher = s.start_preload(timeout_seconds=30)
+    assert started.wait(10)
+    ds.prewarm_index = real
+    # The preload holds the warm-up; the cycle loads nothing a second time.
+    assert s.watch_indexes_once() == []
+    assert ds.warmed == ["kw"]
+    assert s.preload_state == "pending"
+
+    release.set()
+    watcher.join(10)
+    assert s.preload_state == "done"
+    # After the preload a changed index is warmed as usual.
+    ds.indexes = [_index("kw2", "keyword", "INVERTED", "b", total=1)]
+    assert s.watch_indexes_once() == ["keyword (INVERTED)"]
+    assert ds.warmed == ["kw", "kw2"]

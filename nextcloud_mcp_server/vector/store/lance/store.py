@@ -660,6 +660,9 @@ class LanceVectorStore:
         self._cache_ratio: dict[str, float] = {}
         self._cache_growth: dict[str, int] = {}
         self._watch_stop = threading.Event()
+        # Held by the startup preload for its whole run: a watcher cycle that
+        # finds it taken does nothing, so one warm-up runs at a time.
+        self._warm_lock = threading.Lock()
         self.collection = collection
         self.bm25_params = bm25_params
         self.dense_dimension = dense_dimension
@@ -1467,8 +1470,13 @@ class LanceVectorStore:
         """Warm the search indexes in a fixed order; return (loaded, missing).
 
         Each index is warmed on its own: a failure is logged and the next
-        index is still loaded.
+        index is still loaded. Holds ``_warm_lock`` so no watcher cycle warms
+        an index next to it.
         """
+        with self._warm_lock:
+            return self._preload_locked()
+
+    def _preload_locked(self) -> tuple[list[str], list[str]]:
         ds = self._ds()
         loaded: list[str] = []
         missing: list[str] = []
@@ -1537,7 +1545,17 @@ class LanceVectorStore:
     def watch_indexes_once(self) -> list[str]:
         """One watcher cycle: warm each new or changed preload index that fits
         the cache; return the labels it loaded. Never searches, never changes
-        ``preload_state``, and does not log the 90% cache WARNING."""
+        ``preload_state``, and does not log the 90% cache WARNING. While the
+        startup preload still runs, the cycle does nothing: the next one sees
+        what the preload warmed."""
+        if not self._warm_lock.acquire(blocking=False):
+            return []
+        try:
+            return self._watch_indexes_locked()
+        finally:
+            self._warm_lock.release()
+
+    def _watch_indexes_locked(self) -> list[str]:
         ds = self._ds()
         current = self._current_preload_indexes(ds)
         changed = [

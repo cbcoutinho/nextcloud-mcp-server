@@ -371,6 +371,18 @@ def normalize_doc_types(
     return merged
 
 
+def doc_types_name_no_type(doc_types: Iterable[str] | None) -> bool:
+    """True for a non-empty ``doc_types`` list that names no type (``[""]``).
+
+    Such a list allows no type, so a search returns nothing without asking the
+    store, as the old per-type loop did. ``None`` and ``[]`` mean "all types".
+    """
+    if doc_types is None:
+        return False
+    items = list(doc_types)
+    return bool(items) and not normalize_doc_types(doc_types=items)
+
+
 def build_base_filter_conditions(
     user_id: str,
     accessible_owners: list[str] | None = None,

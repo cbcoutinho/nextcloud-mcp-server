@@ -98,6 +98,35 @@ def test_vector_search_runs_one_query_for_three_types():
     assert {r["doc_type"] for r in body["results"]} == set(_TYPES)
 
 
+_ENDPOINTS = [
+    ("/api/v1/search", unified_search, {}),
+    ("/api/v1/vector-viz/search", vector_search, {"include_pca": False}),
+]
+
+
+@pytest.mark.parametrize(("path", "endpoint", "extra"), _ENDPOINTS)
+def test_a_list_naming_no_type_returns_nothing_without_a_store_search(
+    path, endpoint, extra
+):
+    body, search = _post(
+        path, endpoint, {"query": "q", "limit": 20, "doc_types": [""], **extra}
+    )
+
+    assert search.await_count == 0
+    assert body["results"] == []
+
+
+@pytest.mark.parametrize(("path", "endpoint", "extra"), _ENDPOINTS)
+def test_an_empty_list_still_means_every_type(path, endpoint, extra):
+    body, search = _post(
+        path, endpoint, {"query": "q", "limit": 20, "doc_types": [], **extra}
+    )
+
+    assert search.await_count == 1
+    assert not search.await_args.kwargs["doc_types"]
+    assert {r["doc_type"] for r in body["results"]} == set(_ALL)
+
+
 async def test_mcp_candidates_one_query_after_consent_narrowing():
     # No requested type, but the admin allow-set turns None into a list.
     narrowed = _consent_narrowed_doc_types(None, frozenset(_TYPES))
