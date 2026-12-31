@@ -70,6 +70,24 @@ only some of the ids, for example from a `deck_card` result of
   extra requests. Only the named board is searched; a card that is on neither
   its active nor its archived stacks is an error naming the card and board.
 
+### Confirmed writes (clients that opt in)
+
+`deck_create_card`, `deck_update_card` and `deck_create_card_comment` ask for confirmation **only** when the client opts in by declaring the
+client extension `nextcloud-mcp/confirm-writes` (the Nextcloud Assistant in
+Astrolabe does). For such a request:
+
+- `tools/list` marks these tools with
+  `_meta["nextcloud-mcp/confirmation"] = "elicitation"`;
+- each call asks one form-mode question (a single boolean `confirm`) naming the
+  card (board, list and card title) and showing the new content (the first 2,000 characters), and writes
+  only after an accept with `confirm: true`;
+- any other answer, or a client that opted in but cannot answer a form, returns
+  an error starting `Not changed:` and writes nothing.
+
+Every other client, including one that supports elicitation but does not opt
+in, gets the usual behaviour: no question, same arguments, same result. See
+ADR-043 §4.
+
 ### Deck Resources
 | Resource | Description |
 |----------|-------------|

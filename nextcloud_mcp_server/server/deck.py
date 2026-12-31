@@ -2,15 +2,17 @@ import logging
 from collections.abc import Generator
 from contextlib import contextmanager
 from datetime import datetime, timezone
-from typing import Final, Literal, cast
+from typing import Annotated, Final, Literal, cast
 
 import anyio
 from httpx2 import HTTPStatusError, RequestError
+from mcp.server.elicitation import ElicitationResult
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import (
     ResourceNotFoundError,
     ToolError,
 )
+from mcp.server.mcpserver.resolve import Resolve
 from mcp.shared.exceptions import MCPError
 from mcp.types import INTERNAL_ERROR, ToolAnnotations
 from nextcloud_client import NextcloudClient
@@ -71,6 +73,12 @@ from nextcloud_mcp_server.models.deck import (
 )
 from nextcloud_mcp_server.observability.metrics import instrument_tool
 from nextcloud_mcp_server.request_context import current_context
+from nextcloud_mcp_server.server.confirm_writes import (
+    WriteConfirmation,
+    confirmed_write,
+    cut_content,
+    write_resolver,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1677,9 +1685,109 @@ async def deck_delete_stack(
     )
 
 
+def _confirmation(tool: str, build):
+    return Resolve(write_resolver("deck.write", tool, build))
+
+
+async def _board_and_list(ctx: Context, board_id: int, stack_id: int) -> str:
+    client = await get_client(ctx)
+    board = await client.deck.get_board(board_id)
+    stack = await client.deck.get_stack(board_id, stack_id)
+    return f"Board: {board.title}\nList: {stack.title}\n"
+
+
+async def _ask_create_card(
+    ctx: Context,
+    board_id: int,
+    stack_id: int,
+    title: str,
+    description: str | None,
+    duedate: str | None,
+    startdate: str | None,
+    color: str | None,
+) -> str:
+    lines = [f"Title: {title}"]
+    for label, value in (
+        ("Due date", duedate),
+        ("Start date", startdate),
+        ("Color", color),
+    ):
+        if value is not None:
+            lines.append(f"{label}: {value}")
+    if description is not None:
+        lines.append(f"\nDescription:\n{cut_content(description)}")
+    return (
+        "Create Card: create a new card?\n"
+        + await _board_and_list(ctx, board_id, stack_id)
+        + "\n".join(lines)
+    )
+
+
+def _shown(value: object) -> str:
+    if value == "":
+        return "(cleared)"
+    if isinstance(value, str):
+        return cut_content(value)
+    return str(value)
+
+
+async def _ask_update_card(
+    ctx: Context,
+    board_id: int,
+    stack_id: int,
+    card_id: int,
+    title: str | None,
+    description: str | None,
+    type: str | None,
+    owner: str | None,
+    order: int | None,
+    duedate: str | None,
+    archived: bool | None,
+    done: str | None,
+    startdate: str | None,
+    color: str | None,
+) -> str:
+    where = await _board_and_list(ctx, board_id, stack_id)
+    client = await get_client(ctx)
+    card = await client.deck.get_card(board_id, stack_id, card_id)
+    changes = []
+    for label, field, value in (
+        ("Title", "title", title),
+        ("Description", "description", description),
+        ("Type", "type", type),
+        ("Owner", "owner", owner),
+        ("Order", "order", order),
+        ("Due date", "duedate", duedate),
+        ("Archived", "archived", archived),
+        ("Done", "done", done),
+        ("Start date", "startdate", startdate),
+        ("Color", "color", color),
+    ):
+        if value is not None and value != getattr(card, field, None):
+            changes.append(f"{label}: {_shown(value)}")
+    body = "\n".join(changes) if changes else "No field changes."
+    return (
+        "Update Card: change this card?\n"
+        + where
+        + f"Card: {card.title}\n"
+        + f"\nChanges:\n{body}"
+    )
+
+
+async def _ask_create_card_comment(ctx: Context, card_id: int, message: str) -> str:
+    client = await get_client(ctx)
+    card = await client.deck.get_card_by_id(card_id)
+    return (
+        "Comment on Card: post this comment?\n"
+        f"Card: {card.title}\n"
+        f"\nComment:\n{cut_content(message)}"
+    )
+
+
 @require_scopes("deck.write")
 @with_links
 @instrument_tool
+@confirmed_write()
 async def deck_create_card(
     ctx: Context,
     board_id: int,
@@ -1691,6 +1799,10 @@ async def deck_create_card(
     duedate: str | None = None,
     startdate: str | None = None,
     color: str | None = None,
+    confirmation: Annotated[
+        ElicitationResult[WriteConfirmation],
+        _confirmation("deck_create_card", _ask_create_card),
+    ] = None,  # type: ignore[assignment]  # ty: ignore[invalid-parameter-default]
 ) -> CreateCardResponse:
     """Create a new card in a Nextcloud Deck stack
 
@@ -1728,6 +1840,7 @@ async def deck_create_card(
 @require_scopes("deck.write")
 @with_links
 @instrument_tool
+@confirmed_write()
 async def deck_update_card(
     ctx: Context,
     board_id: int,
@@ -1743,6 +1856,10 @@ async def deck_update_card(
     done: str | None = None,
     startdate: str | None = None,
     color: str | None = None,
+    confirmation: Annotated[
+        ElicitationResult[WriteConfirmation],
+        _confirmation("deck_update_card", _ask_update_card),
+    ] = None,  # type: ignore[assignment]  # ty: ignore[invalid-parameter-default]
 ) -> CardOperationResponse:
     """Update a Nextcloud Deck card
 
@@ -2251,12 +2368,17 @@ async def deck_get_card_comments(
 
 @require_scopes("deck.write")
 @instrument_tool
+@confirmed_write()
 async def deck_create_card_comment(
     ctx: Context,
     card_id: int,
     message: str,
     parent_id: int | None = None,
     overflow: CommentOverflow = "error",
+    confirmation: Annotated[
+        ElicitationResult[WriteConfirmation],
+        _confirmation("deck_create_card_comment", _ask_create_card_comment),
+    ] = None,  # type: ignore[assignment]  # ty: ignore[invalid-parameter-default]
 ) -> CardCommentResponse:
     """Create a comment on a Nextcloud Deck card.
 
