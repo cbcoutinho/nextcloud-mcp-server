@@ -55,6 +55,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx2
 import pytest
 import uvicorn
 from nextcloud_client.models.deck import (
@@ -153,9 +154,57 @@ _PROVIDER_STATES = {
     "a deck card with a due date exists": _no_setup,
     # Deck card #2925: nc_notes_create_note asks a client that declares
     # nextcloud-mcp/confirm-writes, then creates the note (the fake client's
-    # create_note) after an accept.
+    # create_note) after an accept. The test replaces this handler with
+    # _ask_new_note, which needs the running server.
     "a new note can be created": _no_setup,
 }
+
+# The arguments astrolabe's pact sends: requestState is sealed to them.
+_NEW_NOTE = {
+    "title": "Weekend hike plan",
+    "content": "Pack water and a map.",
+    "category": "",
+}
+
+
+def _ask_new_note(provider_url: str) -> dict[str, str]:
+    """Ask the create-note question and return its sealed ``requestState``.
+
+    The value differs on every ask, so the pact's repeated call takes it from
+    this provider state instead of from its own example.
+    """
+    response = httpx2.post(
+        f"{provider_url}/mcp",
+        headers={
+            "Accept": "application/json, text/event-stream",
+            "MCP-Protocol-Version": "2026-07-28",
+            "Mcp-Method": "tools/call",
+            "Mcp-Name": "nc_notes_create_note",
+        },
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "nc_notes_create_note",
+                "arguments": _NEW_NOTE,
+                "_meta": {
+                    "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+                    "io.modelcontextprotocol/clientCapabilities": {
+                        "elicitation": {"form": {}},
+                        "extensions": {"nextcloud-mcp/confirm-writes": {}},
+                    },
+                    "io.modelcontextprotocol/clientInfo": {
+                        "name": "provider-state",
+                        "version": "0",
+                    },
+                },
+            },
+        },
+    )
+    response.raise_for_status()
+    return {"newNoteRequestState": response.json()["result"]["requestState"]}
+
 
 # The one Deck board behind "a deck card with a due date exists": card 314,
 # due on a fixed past date, so both the consumer's call (``due_before``
@@ -354,7 +403,11 @@ def provider_url() -> Iterator[str]:
 def test_verify_astrolabe_mcp_jsonrpc_pact(provider_url: str) -> None:
     """The server honours every /mcp interaction astrolabe published."""
     verifier = Verifier(PROVIDER_NAME).add_transport(url=provider_url)
-    verifier.state_handler(_PROVIDER_STATES, teardown=False)
+    verifier.state_handler(
+        _PROVIDER_STATES
+        | {"a new note can be created": lambda **_: _ask_new_note(provider_url)},
+        teardown=False,
+    )
 
     if _LOCAL_PACT_DIR:  # an explicit local pact wins over the broker
         # A state without a handler fails here, naming them all, before the
