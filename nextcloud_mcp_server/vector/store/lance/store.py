@@ -30,6 +30,7 @@ import math
 import re
 import threading
 import time
+from collections import OrderedDict
 from collections.abc import Callable, Generator, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta
@@ -92,6 +93,10 @@ from nextcloud_mcp_server.vector.store.types import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Entries of the allowed-row count cache (ADR-047 §13). A constant, not a
+# setting: each entry is two ints and a filter string.
+_ALLOWED_COUNT_CACHE_SIZE = 256
 
 # The commit method recorded in every table's schema metadata at creation.
 # Writes to a table that records no method, or another one, are refused.
@@ -627,6 +632,10 @@ class LanceVectorStore:
         self._index_cache_size_bytes = index_cache_size_bytes
         # Partition count of a built vector index, by its segment uuids.
         self._partitions_by_index: dict[tuple[str, ...], int] = {}
+        # Allowed-row counts by (table version, filter SQL): a new version is a
+        # new key, so a cached count is never stale (ADR-047 §13).
+        self._allowed_counts: OrderedDict[tuple[int, str | None], int] = OrderedDict()
+        self._allowed_counts_lock = threading.Lock()
         self.collection = collection
         self.bm25_params = bm25_params
         self.dense_dimension = dense_dimension
@@ -2051,7 +2060,7 @@ class LanceVectorStore:
         # A row without a vector never matches: the flat KNN skips null
         # distances and the index holds no such row. ``allowed`` may count
         # such rows, which only raises the cap on ``k``.
-        allowed = ds.count_rows(where) if where else ds.count_rows()
+        allowed = self._allowed_rows(ds, where)
         if allowed == 0:
             return []
         nearest: dict[str, Any] = {
@@ -2089,6 +2098,21 @@ class LanceVectorStore:
                 strict=True,
             )
         ]
+
+    def _allowed_rows(self, ds: lance.LanceDataset, where: str | None) -> int:
+        """``count_rows(where)`` on ``ds``, cached by (version, filter SQL)."""
+        key = (ds.version, where)
+        with self._allowed_counts_lock:
+            known = self._allowed_counts.get(key)
+            if known is not None:
+                self._allowed_counts.move_to_end(key)
+                return known
+        allowed = ds.count_rows(where) if where else ds.count_rows()
+        with self._allowed_counts_lock:
+            self._allowed_counts[key] = allowed
+            while len(self._allowed_counts) > _ALLOWED_COUNT_CACHE_SIZE:
+                self._allowed_counts.popitem(last=False)
+        return allowed
 
     def _vector_index(self, ds: lance.LanceDataset, column: str) -> Any | None:
         for idx in ds.describe_indices():
@@ -2259,11 +2283,35 @@ class LanceVectorStore:
         where = self._where(request.filter, ds)
 
         def fused(depth: int) -> list[tuple[str, int, float]]:
-            rankings = [self._keyword_ranking(ds, sparse, where, depth)]
+            # The dense ranking runs in one extra thread while the keyword
+            # ranking runs here, both on the same ``ds`` (one version). The
+            # thread cannot be cancelled, so it is always joined before an
+            # error of either ranking is raised: never a one-sided fusion.
+            box: dict[str, Any] = {}
+            worker: threading.Thread | None = None
             if dense is not None:
-                rankings.insert(
-                    0, self._dense_ranking(ds, "dense", dense, where, depth)
+                ctx = contextvars.copy_context()
+
+                def run_dense() -> None:
+                    try:
+                        box["dense"] = ctx.run(
+                            self._dense_ranking, ds, "dense", dense, where, depth
+                        )
+                    except BaseException as exc:  # re-raised by the caller
+                        box["error"] = exc
+
+                worker = threading.Thread(
+                    target=run_dense, name="lance-dense-ranking", daemon=True
                 )
+                worker.start()
+            try:
+                keyword = self._keyword_ranking(ds, sparse, where, depth)
+            finally:
+                if worker is not None:
+                    worker.join()
+            if "error" in box:
+                raise box["error"]
+            rankings = [keyword] if dense is None else [box["dense"], keyword]
             # Both rankings ran on the same ``ds``: an id has one row id.
             scores: dict[str, float] = {}
             row_ids: dict[str, int] = {}

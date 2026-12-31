@@ -1319,6 +1319,22 @@ rankings change the most. The MCP tool's consent narrowing turns
   task group), merged by each group's best score and cut to `limit`. An
   ungrouped request is a single query. A grouped request with no type filter
   still groups on `doc_id` on Qdrant.
+- **Parallel rankings on one version (Lance).** In `_search_hybrid` the dense
+  ranking of one `fused(depth)` call runs in one extra thread while the
+  keyword ranking runs in the search's worker thread, both on the same
+  `LanceDataset` object (one `self._ds()` open, so both report the same
+  `ds.version` and a row id means one row). The extra thread cannot be
+  cancelled, so it is always joined first; when either ranking raises, the
+  search raises that exception and never returns a fusion of one ranking. The
+  `_run` retry on a removed file still covers the whole search. Each search
+  uses at most one extra thread; concurrent searches stay bounded by anyio's
+  worker thread limit.
+- **Allowed-row count cache (Lance).** `_dense_ranking` still counts the rows
+  the filter allows (it caps `k` and chooses between an exact scan and the
+  index), but through a bounded LRU of 256 entries keyed by
+  `(table version, filter SQL)`. A depth doubling in `_finish` and a repeated
+  search on the same version reuse the count; a new commit is a new version
+  and therefore a new key, so the cache never serves a stale count.
 
 ## Generalisation table
 
