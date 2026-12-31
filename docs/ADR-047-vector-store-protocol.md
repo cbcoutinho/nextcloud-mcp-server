@@ -315,9 +315,15 @@ indexed while its rows wait; a crash while rows wait leaves the job in
 counts, waiting included. A live job's time in `doing` has three parts: its
 preparation (bounded by the parse and OCR timeouts, plus fetch and
 embedding); at most one wait for room in the writer's queue; and two commits
-(upsert and combined delete), each after at most one wait of
-`LANCE_WRITE_MAX_WAIT` and at most `LANCE_WRITE_RETRY_TIMEOUT_SECONDS` of
-conflict retries. `INGEST_PREPARE_SLOTS` limits the documents of a process
+(upsert and combined delete), queued together and each with at most
+`LANCE_WRITE_RETRY_TIMEOUT_SECONDS` of conflict retries. A document that fits
+in one upsert call normally waits for one batch, so for at most one wait of
+`LANCE_WRITE_MAX_WAIT` (Deck card #2921). A document larger than the batch
+cap still waits for two batches or more: its upserts above the cap form
+batches of their own, and its delete joins the batch of its last upsert or
+the next one. The startup check below keeps its 2 × `LANCE_WRITE_MAX_WAIT`
+for that reason: it bounds the common case of a large document, not only the
+one-batch case. `INGEST_PREPARE_SLOTS` limits the documents of a process
 that prepare at once; the slot is taken before a job's first fetch and store
 write and released before its store writes (a document that claims an
 existing index releases it before its placeholder delete), and a job waiting for it does not
@@ -399,13 +405,15 @@ updates commit once per id-selected group of one field set and once per group
 of filter-selected updates.
 
 **Two commits per document write.** A store that states
-`Capabilities.combined_cleanup_delete` (Lance) writes a document with two
-store calls (Deck card #2825), so at most two commits:
+`Capabilities.combined_cleanup_delete` (Lance) provides
+`write_document(upserts, cleanup)`, and the document write calls it without
+checking: the flag is that contract. It writes a document with one call that
+queues its upserts and one cleanup delete together (Deck cards #2825 and
+#2921), so at most two commits, normally in one writer batch:
 
-1. `upsert_chunks` with all of the document's points, the image point
-   included: one call when they fit in `upsert_batch_rows`, else today's
-   slices.
-2. After every upsert returned, one `delete_where` whose filter is an `Or`
+1. The upserts of all of the document's points, the image point included:
+   one op when they fit in `upsert_batch_rows`, else one op per slice.
+2. One delete, queued right behind them, whose filter is an `Or`
    of the clauses due: this user's placeholder of the document (always), the
    image point (`doc_id`, `doc_type = file`, `vector_kind = image`) when the
    write had no image vector for an image file while image vectors are on,
@@ -419,7 +427,25 @@ store calls (Deck card #2825), so at most two commits:
    not the table: with up-to-date indexes and a warm session, its reads do
    not grow with the row count (`test_lance_store.py`).
 
-The upsert goes first. A failed upsert raises and deletes nothing. A crash or
+The upsert goes first. `Writer.submit_many` admits the document's ops as
+one (their rows summed against `LANCE_WRITE_QUEUE_MAX_ROWS`; alone they are
+always admitted into an empty queue) and appends them with no other caller's
+op in between. Callers that may wait are admitted in arrival order: while one
+waits for room, later ones wait behind it even when they would fit, so a large
+document is not overtaken again and again; ops that may not wait go in at
+once, and a caller cancelled while it waits gives up its place. The delete
+names its upserts (`Op.follows`): `_commit_groups` does not commit it when
+any of them failed, in the same batch or an earlier one (an upsert above the
+batch cap forms a batch of its own), after `_split_upsert` failed its half,
+or after a store error stopped the batch; it fails with that error. When the
+document's last upsert fills a batch, `take_batch` takes the delete with it,
+one row over `LANCE_WRITE_BATCH_MAX_ROWS`; an upsert above the cap still
+forms a batch alone. Two versions of one document written at once can no
+longer interleave ("upsert A, upsert B, delete A, delete B" lost B's chunks
+from A's count on): each version's ops are adjacent and `plan` keeps one
+document's ops in order, so the version queued last wins, whole. A stale
+version queued last still wins, as before. A failed upsert raises and deletes
+nothing. A crash or
 a failed delete in between leaves old rows next to new ones, never a
 document without rows. A failed delete is logged and metered as a failed
 delete, and does not fail the document. The leftovers are removed later as

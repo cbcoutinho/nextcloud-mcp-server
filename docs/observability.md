@@ -451,9 +451,9 @@ vector_sync.process_document                      (document trace)
 ├── vector_store.upsert                           point_count, batch_size, batches
 │   ├── vector_store.lance.queue_wait             batch.reason
 │   └── vector_store.lance.commit_wait            ──link──▶ vector_store.lance.batch
-└── vector_store.delete  purpose=cleanup
+└── vector_store.delete  purpose=cleanup          (overlaps the upsert in time)
     ├── vector_store.lance.queue_wait
-    └── vector_store.lance.commit_wait            ──link──▶ vector_store.lance.batch
+    └── vector_store.lance.commit_wait            ──link──▶ the same vector_store.lance.batch
 
 vector_store.lance.batch                          (a trace of its own)
 ├── vector_store.lance.commit  kind=upsert        operations, rows, rows_inserted, rows_updated
@@ -517,6 +517,11 @@ it nests under the commit span, so a span there could land in a wrong trace.
 
 1. Compare `queue_wait` and `commit_wait` under `vector_store.upsert` (and the
    cleanup `vector_store.delete`). Together they cover the op with no gap.
+   The upsert and the cleanup delete are queued together by one
+   `write_document` call (Deck card #2921): they start together and wait for
+   the same batch, so both `commit_wait`s link to one `vector_store.lance.batch`.
+   A document larger than the batch cap shows the delete linked to the batch
+   of its last upsert, or the next one.
 2. A long `queue_wait` means the op waited for its batch: see the reason
    (`max_wait` is `LANCE_WRITE_MAX_WAIT`, an upkeep hold shows as a long wait
    too).

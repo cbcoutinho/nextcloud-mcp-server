@@ -8,9 +8,10 @@ on a core install without the ``semantic`` extra
 from __future__ import annotations
 
 import enum
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 ChunkId = str | int
 Scalar = str | int | float | bool
@@ -172,8 +173,33 @@ class Capabilities:
     upsert_batch_rows: int = DEFAULT_UPSERT_BATCH_ROWS
     # A document write may upsert first and then clean up with one
     # ``delete_where`` of an ``Or`` (ADR-047 §8). A store whose commits are
-    # slow states it, so a document write costs two commits, not four.
+    # slow states it, so a document write costs two commits, not four. A
+    # store stating it provides ``write_document(upserts, cleanup)``
+    # (:class:`DocumentWriter`), which queues the upserts and the delete
+    # together; the document write calls it without checking.
     combined_cleanup_delete: bool = False
+
+
+@dataclass(frozen=True)
+class DocumentWriteResult:
+    """The cleanup delete's outcome of ``write_document``: ``done``,
+    ``failed`` (with ``error``) or ``none`` (no cleanup was given)."""
+
+    delete: str
+    error: Exception | None = None
+
+
+@runtime_checkable
+class DocumentWriter(Protocol):
+    """A store that states ``combined_cleanup_delete`` (ADR-047 §8)."""
+
+    async def write_document(
+        self,
+        upserts: Sequence[Sequence[ChunkRecord]],
+        cleanup: Filter | None,
+        *,
+        attributes: dict[str, Any] | None = None,
+    ) -> DocumentWriteResult: ...
 
 
 class UnsupportedByStore(Exception):
