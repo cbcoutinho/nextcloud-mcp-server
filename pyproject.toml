@@ -19,7 +19,9 @@ dependencies = [
     # some other dependency happened to pull it in — the accident that broke
     # #1285 when the resolver stopped doing so. Declared explicitly so the
     # install closure no longer depends on a transitive coincidence.
-    "anyio>=4.0", # structured concurrency, used throughout
+    # Structured concurrency, used throughout. Upper bound bumped by Renovate one
+    # minor at a time: 4.17 changed when a cancelled thread frees its limiter slot.
+    "anyio>=4.0,<4.17",
     "uvicorn>=0.30", # cli.py serves the ASGI app
     "cryptography>=42.0", # auth/storage.py token encryption
     "packaging>=24.0", # capabilities.py compares advertised app versions
