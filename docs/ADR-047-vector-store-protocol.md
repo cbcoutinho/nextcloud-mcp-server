@@ -1355,7 +1355,8 @@ answers from the target.
     A stale upsert plus delete at 2,000 unindexed rows costs about 640-660
     reads, against about 45-52 with the indexes current, so a refresh of
     those 2,000 rows (about 1,140 reads, under 1 MB each way) pays for itself
-    after about two documents. The refresh's reads grow with the rows it
+    in reads after about two documents (in seconds it takes longer, see the
+    object-storage result below). The refresh's reads grow with the rows it
     adds (73 at 100 rows, about 420 at 700, about 700 at 1,200, about 1,140
     at 2,000), its bytes with the table.
 
@@ -1365,21 +1366,22 @@ answers from the target.
 
     Reading: without the refresh, both operations grow by about 3 reads per
     unindexed file, whichever upsert is used: `use_index(False)` saves
-    about 15 reads on the upsert and nothing on the delete, and
+    about 15 reads on the upsert and nothing on the delete (with real-size
+    vectors it also avoids the full-row reads, see the object-storage result
+    below), and
     `lookup_append` costs more than today. With the refresh both stay flat
     (14-27 reads) at both sizes. A refresh costs about as many reads as 2-4
     stale operations save at 40 files, and its bytes grow with the table
     (0.4 MB at 2,000 rows, 1.2 MB at 20,000), not with the rows it adds.
     In an import the writer commits about one upsert and one delete per
     document, so a refresh every 2,000 unindexed rows (about 40-100 writer
-    commits at the import's batch sizes) pays for itself many times over,
-    and at 10 s checks it runs far less often than the commits it speeds
-    up. On moto a stale upsert plus delete cost about 3 s at 40 files
+    commits at the import's batch sizes) saves far more reads than it
+    costs, and at 10 s checks it runs far less often than the commits it
+    speeds up. On moto a stale upsert plus delete cost about 3 s at 40 files
     against under 1 s with the refresh, and a refresh of 40 files' rows cost
-    about 7 s: it pays for itself after about three documents. The 2,000-row
-    default stands on the local and moto results, including the local run
-    at 2,000 unindexed rows above; it has not yet been measured on object
-    storage at that size (human step below).
+    about 7 s. On real object storage the gain in seconds is smaller (about
+    2 s per upsert plus delete), so a refresh pays for itself in seconds
+    after about four such pairs of commits (object-storage result below).
     The unit test `test_reads_stay_bounded_once_the_refresh_has_run` holds
     the same property through the store's writer: 8-17 reads with the
     refresh, 50-95 at 40 files without it.
@@ -1388,10 +1390,61 @@ answers from the target.
     see §8). The document's second wait goes instead: its upserts and its
     cleanup delete are queued together so they land in one writer batch.
     That one-wait document write ships separately (Deck card #2921).
-  - *Object-storage result.* <!-- OBJECT-STORAGE RESULT: the owner's run of
-    `scripts/measure_key_index_refresh.py` from a pod on the dev cluster
-    against the dev object storage goes here, with any change to the
-    default it calls for. --> Pending (human step before merge).
+  - *Object-storage result.* The owner ran the script from a pod on the
+    dev cluster against the dev object storage, through the storage
+    gateway. The 2,000-row default stays.
+
+    Run A, the script as it is (16-dimensional vectors), `--sizes
+    2000,20000 --steps 5,20,40 --rows-per-file 50 --ways
+    today,no_index,refresh`, one measurement each. Reads for upsert /
+    delete:
+
+    | rows | unindexed rows | today | `no_index` | `refresh` | refresh's own reads / s |
+    |---:|---:|---|---|---|---|
+    | 2,000 | 250 | 11 / 18 | 9 / 18 | 6 / 13 | 43 / 7.8 |
+    | 2,000 | 1,000 | 29 / 35 | 27 / 35 | 8 / 13 | 111 / 7.1 |
+    | 2,000 | 2,000 | 51 / 57 | 49 / 57 | 9 / 13 | 142 / 10.4 |
+    | 20,000 | 250 | 19 / 20 | 9 / 20 | 14 / 15 | 48 / 7.1 |
+    | 20,000 | 1,000 | 37 / 37 | 27 / 37 | 16 / 17 | 116 / 15.2 |
+    | 20,000 | 2,000 | 59 / 59 | 49 / 59 | 17 / 16 | 149 / 12.4 |
+
+    The seconds per operation in run A (about 1.4 to 4.6, one outlier of
+    18) are not usable for a comparison: single measurements, and other
+    traffic was running during the first part.
+
+    Run B, vectors of real size (a copy of the script with `DIM = 1024`),
+    `--sizes 2000 --steps 4,5,6,7,8 --rows-per-file 500`, so 2,000 to 4,000
+    unindexed rows in few files, as the batched writer leaves them. No other
+    heavy traffic on the tenant. The `refresh` way refreshes before each
+    measurement.
+
+    | | today | `no_index` | `refresh` |
+    |---|---:|---:|---:|
+    | upsert MB read, at 2,000 → 4,000 unindexed rows | 8.75 → 17.39 | 0.37 → 0.73 | 0.22 → 0.32 |
+    | upsert reads | 18 → 40 | 16 → 37 | 6 → 14 |
+    | delete reads | 25 → 45 | 25 → 45 | 13 → 13 |
+    | upsert s, median of 5 | 3.6 | 3.1 | 3.2 |
+    | delete s, median of 5 | 3.1 | 2.7 | 2.4 |
+    | upsert plus delete s, median of 5 | 7.5 | 5.7 | 5.3 |
+
+    The refresh itself took 7.8 s (median, 7.2 to 9.2) with 32 to 57 reads.
+
+    Reading:
+    - *Cause confirmed.* Today an upsert reads every unindexed row
+      completely, about 4.3 KB per row at 1,024 dimensions, so its MB grow
+      in step with the unindexed rows. With the refresh it stays below
+      0.4 MB.
+    - *In seconds the gain at 2,000 to 4,000 rows is modest:* about 2 s per
+      upsert plus delete. A refresh pays for itself after about four such
+      pairs of commits, not two. Most of a commit's time here is a fixed
+      cost that no index changes.
+    - *`no_index` also avoids the full-row reads*, which small vectors
+      hide, and was about as fast as `refresh` here. It still scans the
+      whole `id` column, which grows with the table, and does nothing for
+      the delete. That is why the refresh stays the choice.
+    - *Not shown by this run:* the effect on a whole import, and tables
+      above 20,000 rows. The import is the post-deploy check of this
+      change.
   - *Metrics.* `mcp_vector_store_key_index_refresh_total{result}` (`done`,
     `skipped`, `conflict`, `failed`) and
     `mcp_vector_store_key_index_refresh_seconds`; one INFO line per refresh
