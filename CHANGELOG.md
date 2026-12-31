@@ -5,6 +5,13 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## [0.314.0](https://github.com/cbcoutinho/nextcloud-mcp-server/compare/v0.313.0...v0.314.0) (2026-12-31)
+
+
+### Features
+
+* **lance:** one greedy fit rule for the index preload and watcher, vector index first ([#2354](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/2354)) ([2ff5127](https://github.com/cbcoutinho/nextcloud-mcp-server/commit/2ff5127741453fe7b4e3533395086debf3233d38))
+
 ## [0.313.0](https://github.com/cbcoutinho/nextcloud-mcp-server/compare/v0.312.0...v0.313.0) (2026-12-31)
 
 
