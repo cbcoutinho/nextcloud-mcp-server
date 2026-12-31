@@ -239,6 +239,39 @@ def test_disk_bytes_sums_the_collection_directory(bench, tmp_path):
     assert bench.disk_bytes(None, "c") is None
 
 
+def test_a_missing_collection_directory_is_an_error_not_zero(bench, tmp_path):
+    (tmp_path / "collections").mkdir()
+    with pytest.raises(bench.BenchError, match="collections/c"):
+        bench.disk_bytes(str(tmp_path), "c")
+
+
+def test_a_bad_gauge_value_warns_and_is_null(bench, capsys):
+    gauges = bench.parse_gauges("memory_resident_bytes NaNx\n")
+    assert gauges["memory_resident_bytes"] is None
+    assert "memory_resident_bytes" in capsys.readouterr().err
+
+
+async def test_search_refuses_the_marker_of_an_unfinished_fill(bench, mocker):
+    info = mocker.Mock()
+    info.config.metadata = {
+        "created_by": bench.MARKER,
+        "case": "absent",
+        "chunks": 3,
+        "seed": 1,
+        "baseline": {},
+    }
+    mocker.patch(
+        "nextcloud_mcp_server.vector.store.qdrant.client.get_collection_or_none",
+        return_value=info,
+    )
+    client = AsyncMock()
+    args = bench.parse_args(["--phase", "search", "--collection", "bench_excerpt_x"])
+    with pytest.raises(bench.BenchError, match="phrase"):
+        await bench.search_phase(client, args, {"version": "v", "commit": None})
+    client.delete_collection.assert_not_awaited()
+    client.scroll.assert_not_awaited()
+
+
 def test_help_covers_the_run_at_scale_and_the_rule(bench, capsys):
     with pytest.raises(SystemExit):
         bench.main(["--help"])

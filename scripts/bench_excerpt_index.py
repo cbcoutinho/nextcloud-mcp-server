@@ -21,7 +21,9 @@ Phases (``--phase``):
 - ``all`` (default): fill, settle, measure, search, delete. "Cold" is the
   first search after the build, not after a restart.
 - ``fill``: one ``--case`` only. Fills, settles, measures and keeps the
-  collection; the line names it (``collection``).
+  collection; the line names it (``collection``). A ``fill`` that fails
+  also keeps what it created: ``search`` refuses that collection, so delete
+  it by hand (or drop the throwaway server).
 - ``search``: ``--collection NAME`` from a ``fill`` line, run after the
   operator restarted the server. Measures again against the baseline stored
   in the marker, runs the cold and warm searches, then deletes the
@@ -108,6 +110,8 @@ PHRASE_WORDS = 3
 CODE_SHARE = 0.05
 SPARSE_TERMS = 100
 BATCH = 256
+# Written to the marker at the end of a fill; ``search`` needs all of them.
+SEARCH_KEYS = ("case", "chunks", "baseline", "phrase", "settings", "corpus")
 GAUGES = ("memory_resident_bytes", "memory_allocated_bytes")
 _CONSONANTS = "bdfgklmnprstvz"
 _VOWELS = "aeiou"
@@ -444,7 +448,7 @@ def parse_gauges(text: str) -> dict[str, float | None]:
             try:
                 found[name] = float(value)
             except ValueError:
-                pass
+                _warn(f"/metrics gauge {name} has no number ({value!r}); it is null")
     return found
 
 
@@ -489,13 +493,22 @@ def working_set(cgroup_dir: str | None) -> int | None:
 def disk_bytes(storage_dir: str | None, name: str) -> int | None:
     if not storage_dir:
         return None
+    directory = _inside(storage_dir, "collections", name)
+    if not directory.is_dir():
+        # A wrong --storage-dir would otherwise report 0 bytes, which reads
+        # like a result.
+        raise BenchError(
+            f"--storage-dir has no collections/{name} directory: {directory}"
+        )
     total = 0
-    for root, _dirs, files in os.walk(_inside(storage_dir, "collections", name)):
+    for root, _dirs, files in os.walk(directory):
         for file in files:
+            path = os.path.join(root, file)
             try:
-                total += os.lstat(os.path.join(root, file)).st_size
-            except OSError:
-                pass
+                total += os.lstat(path).st_size
+            except OSError as e:
+                # Qdrant's optimizer can remove a segment file mid-walk.
+                _warn(f"skipped {path} in the disk size ({type(e).__name__}: {e})")
     return total
 
 
@@ -700,7 +713,9 @@ async def fill_case(client, args, case: str, name: str, overlap: int) -> dict:
         )
     except BaseException:
         if args.phase == "all" and not args.keep:
-            await delete_collection(client, name)
+            # Shielded, so that the cleanup also runs on a cancellation (Ctrl-C).
+            with anyio.CancelScope(shield=True):
+                await delete_collection(client, name)
         raise
     return state
 
@@ -764,6 +779,12 @@ async def search_phase(client, args, server: dict) -> dict:
         raise BenchError(
             f"collection {args.collection!r} has no {MARKER} marker; refusing"
         )
+    missing = [key for key in SEARCH_KEYS if key not in marker]
+    if missing:
+        raise BenchError(
+            f"collection {args.collection!r} is from a fill that did not finish"
+            f" (its marker lacks {', '.join(missing)}); refusing"
+        )
     chunks = int(marker["chunks"])
     exact = await exact_search(
         client, args.collection, marker["phrase"], args.warm_queries
@@ -792,6 +813,8 @@ async def fill_phase(
     client, args, case: str, overlap: int, server: dict, shared: bool
 ) -> dict:
     """Fill one case; in ``all`` also search it and drop it."""
+    import anyio
+
     name = args.collection or (f"{args.prefix}{case}_{secrets.token_hex(4)}")
     state = await fill_case(client, args, case, name, overlap)
     exact: dict[str, Any] | None = None
@@ -801,7 +824,8 @@ async def fill_phase(
             exact["cold_after_restart"] = False
         finally:
             if not args.keep:
-                await delete_collection(client, name)
+                with anyio.CancelScope(shield=True):
+                    await delete_collection(client, name)
     return _report(
         case,
         args.phase,
