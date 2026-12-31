@@ -22,6 +22,7 @@ a marker row, so no marker ever appears in a read, a count or a search.
 
 from __future__ import annotations
 
+import contextvars
 import dataclasses
 import json
 import logging
@@ -29,7 +30,8 @@ import math
 import re
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -44,9 +46,12 @@ from lance.query import (
     MatchQuery,
     PhraseQuery,
 )
+from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
 
 from nextcloud_mcp_server import lance_settings as lance_options
-from nextcloud_mcp_server.observability import metrics
+from nextcloud_mcp_server.observability import metrics, tracing
+from nextcloud_mcp_server.observability.tracing import trace_operation
 from nextcloud_mcp_server.vector.store.lance import probe as probe_mod
 from nextcloud_mcp_server.vector.store.lance import writer as batching
 from nextcloud_mcp_server.vector.store.lance.commit_store import (
@@ -57,6 +62,7 @@ from nextcloud_mcp_server.vector.store.lance.keyword import (
     Bm25Params,
     keyword_tokens,
 )
+from nextcloud_mcp_server.vector.store.spans import store_call
 from nextcloud_mcp_server.vector.store.types import (
     And,
     AnyOf,
@@ -215,6 +221,54 @@ class DimensionMismatch(ValueError):
 class WriteRaceError(RuntimeError):
     """A filter-selected payload update gave up: other commits kept landing
     between its read and its commit (``LANCE_WRITE_CONFLICT_ROUNDS``)."""
+
+
+# The commits and conflicts of the batch being committed in this thread
+# (the ``vector_store.lance.batch`` span's counts).
+_batch_stats: contextvars.ContextVar[dict[str, int] | None] = contextvars.ContextVar(
+    "lance_batch_stats", default=None
+)
+
+
+def _count(result: Any, key: str) -> int | None:
+    """A row count from what ``merge_insert(...).execute()`` or ``delete``
+    returned (a dict in pylance), or None."""
+    value = result.get(key) if isinstance(result, dict) else getattr(result, key, None)
+    return value if isinstance(value, int) else None
+
+
+@contextmanager
+def _commit_span(
+    kind: str,
+    operations: int,
+    rows: int | None,
+    split: bool,
+    round: int | None,
+) -> Generator[Any]:
+    """The ``vector_store.lance.commit`` span of one Lance commit: counts
+    only, and an error status with the exception type (set by the caller),
+    never its message."""
+    tracer = tracing.get_tracer()
+    if tracer is None:
+        yield None
+        return
+    attributes: dict[str, Any] = {
+        "vector_store.backend": "lance",
+        "vector_store.commit.kind": kind,
+        "vector_store.operations": operations,
+        "vector_store.commit.split": split,
+    }
+    if rows is not None:
+        attributes["vector_store.rows"] = rows
+    if round is not None:
+        attributes["vector_store.commit.round"] = round
+    with tracer.start_as_current_span(
+        "vector_store.lance.commit",
+        attributes=attributes,
+        record_exception=False,
+        set_status_on_exception=False,
+    ) as span:
+        yield span
 
 
 def is_commit_conflict(exc: BaseException) -> bool:
@@ -696,30 +750,65 @@ class LanceVectorStore:
     def _before_commit(self, kind: str, operations: int) -> None:
         """Called in the commit thread before each Lance commit (tests)."""
 
-    def _commit(self, kind: str, operations: int, fn, *args) -> Any:
-        """One Lance commit, with its metrics; returns what ``fn`` returns."""
-        self._before_commit(kind, operations)
+    def _commit(
+        self,
+        kind: str,
+        operations: int,
+        fn,
+        *args,
+        rows: int | None = None,
+        split: bool = False,
+        round: int | None = None,
+    ) -> Any:
+        """One Lance commit, with its metrics and its
+        ``vector_store.lance.commit`` span (a child of the batch span);
+        returns what ``fn`` returns."""
         metrics.vector_store_commit_operations.labels(store=self.name).observe(
             operations
         )
-        start = time.perf_counter()
-        try:
-            returned = fn(*args)
-        except BaseException as exc:
-            result = "conflict" if is_commit_conflict(exc) else "failed"
+        stats = _batch_stats.get()
+        if stats is not None:
+            stats["commits"] += 1
+        with _commit_span(kind, operations, rows, split, round) as span:
+            start = time.perf_counter()
+            try:
+                self._before_commit(kind, operations)
+                returned = fn(*args)
+            except BaseException as exc:
+                result = "conflict" if is_commit_conflict(exc) else "failed"
+                if stats is not None and result == "conflict":
+                    stats["conflicts"] += 1
+                metrics.vector_store_commits_total.labels(
+                    store=self.name, result=result
+                ).inc()
+                if span is not None:
+                    span.set_attribute("vector_store.commit.result", result)
+                    span.set_status(Status(StatusCode.ERROR, type(exc).__name__))
+                raise
+            finally:
+                metrics.vector_store_commit_duration_seconds.labels(
+                    store=self.name
+                ).observe(time.perf_counter() - start)
+            # A call that keeps Lance's own retries does not report the
+            # conflicts it retried, so a commit that returned is ``success``.
             metrics.vector_store_commits_total.labels(
-                store=self.name, result=result
+                store=self.name, result="success"
             ).inc()
-            raise
-        finally:
-            metrics.vector_store_commit_duration_seconds.labels(
-                store=self.name
-            ).observe(time.perf_counter() - start)
-        # A call that keeps Lance's own retries does not report the
-        # conflicts it retried, so a commit that returned is ``success``.
-        metrics.vector_store_commits_total.labels(
-            store=self.name, result="success"
-        ).inc()
+            if kind == batching.DELETE:
+                deleted = _count(returned, "num_deleted_rows")
+                if deleted is not None:
+                    metrics.vector_store_commit_rows.labels(
+                        store=self.name, kind=batching.DELETE
+                    ).observe(deleted)
+                    if span is not None:
+                        span.set_attribute("vector_store.rows", deleted)
+            if span is not None:
+                for key in ("num_inserted_rows", "num_updated_rows"):
+                    value = _count(returned, key)
+                    if value is not None:
+                        span.set_attribute("vector_store.rows_" + key[4:-5], value)
+                span.set_attribute("vector_store.commit.result", "success")
+                span.set_status(Status(StatusCode.OK))
         return returned
 
     def _commit_batch(self, batch: list[batching.Op]) -> None:
@@ -733,6 +822,17 @@ class LanceVectorStore:
         that fail alone get the error; the later groups still commit, and
         a later operation that conflicts with a failed one fails with its
         error."""
+        stats = {"commits": 0, "conflicts": 0}
+        token = _batch_stats.set(stats)
+        try:
+            self._commit_groups(batch)
+        finally:
+            _batch_stats.reset(token)
+            span = trace.get_current_span()
+            span.set_attribute("vector_store.commits", stats["commits"])
+            span.set_attribute("vector_store.conflicts", stats["conflicts"])
+
+    def _commit_groups(self, batch: list[batching.Op]) -> None:
         groups = batching.plan(batch)
         known: dict[str, str] = {}
         for op in batch:
@@ -801,7 +901,7 @@ class LanceVectorStore:
             budget[0] -= 1
             metrics.vector_store_split_commits_total.labels(store=self.name).inc()
             try:
-                self._commit_group(batching.UPSERT, half)
+                self._commit_group(batching.UPSERT, half, split=True)
             except BaseException as exc:
                 sub = batching.as_error(exc)
                 if is_store_error(exc):
@@ -812,13 +912,17 @@ class LanceVectorStore:
                 op.done = True
         return failed
 
-    def _commit_group(self, kind: str, ops: list[batching.Op]) -> None:
+    def _commit_group(
+        self, kind: str, ops: list[batching.Op], *, split: bool = False
+    ) -> None:
         if kind == batching.UPSERT:
             chunks = [c for op in ops for c in op.args]
-            metrics.vector_store_commit_rows.labels(store=self.name).observe(
-                len(chunks)
+            metrics.vector_store_commit_rows.labels(
+                store=self.name, kind=batching.UPSERT
+            ).observe(len(chunks))
+            self._commit(
+                kind, len(ops), self._upsert, chunks, rows=len(chunks), split=split
             )
-            self._commit(kind, len(ops), self._upsert, chunks)
         elif kind == batching.DELETE:
             self._commit(kind, len(ops), self._delete_many, ops)
         elif kind == batching.UPDATE:
@@ -854,8 +958,11 @@ class LanceVectorStore:
         self._write_checked = True
 
     def _writable(self) -> lance.LanceDataset:
-        ds = self._ds()
-        self._check_writable(ds)
+        with trace_operation(
+            "vector_store.lance.open_table", {"vector_store.backend": self.name}
+        ):
+            ds = self._ds()
+            self._check_writable(ds)
         return ds
 
     def _columns(self, ds: lance.LanceDataset) -> set[str]:
@@ -1479,6 +1586,7 @@ class LanceVectorStore:
 
     # --- writes ----------------------------------------------------------
 
+    @store_call("upsert")
     async def upsert_chunks(self, chunks: Sequence[ChunkRecord]) -> None:
         if not chunks:
             return
@@ -1494,14 +1602,14 @@ class LanceVectorStore:
             )
         )
 
-    def _upsert(self, chunks: list[ChunkRecord]) -> None:
+    def _upsert(self, chunks: list[ChunkRecord]) -> Any:
         ds = self._writable()
         columns = self._columns(ds)
         # The last record of an id in one call wins.
         rows = {encode_id(c.id): self._row(c, columns) for c in chunks}
         schema = ds.schema
         table = pa.Table.from_pylist(list(rows.values()), schema=_without_meta(schema))
-        (
+        return (
             ds.merge_insert("id")
             .when_matched_update_all()
             .when_not_matched_insert_all()
@@ -1509,10 +1617,12 @@ class LanceVectorStore:
             .execute(table)
         )
 
+    @store_call("delete")
     async def delete_documents(self, doc_ids: Sequence[Any]) -> None:
         if doc_ids:
             await self.delete_where(AnyOf("doc_id", tuple(doc_ids)))
 
+    @store_call("delete")
     async def delete_where(self, filter: Filter) -> None:
         _check_filter(filter)
         scope = batching.doc_scope(filter)
@@ -1527,6 +1637,7 @@ class LanceVectorStore:
             )
         )
 
+    @store_call("delete")
     async def delete_chunks(self, ids: Sequence[ChunkId]) -> None:
         if not ids:
             return
@@ -1535,7 +1646,7 @@ class LanceVectorStore:
             batching.Op(batching.DELETE, ("ids", encoded), rows=len(ids), ids=encoded)
         )
 
-    def _delete_many(self, ops: list[batching.Op]) -> None:
+    def _delete_many(self, ops: list[batching.Op]) -> Any:
         """One ``delete`` for a group: its predicates, built now against
         the version the group is applied to."""
         ds = self._writable()
@@ -1545,11 +1656,12 @@ class LanceVectorStore:
             parts.append("id IN (" + ", ".join(_quote(i) for i in ids) + ")")
         parts += [self._sql(op.args[1], ds) for op in ops if op.args[0] == "filter"]
         # Idempotent: a repeat matches nothing and removes nothing more.
-        ds.delete(
+        return ds.delete(
             " OR ".join(f"({p})" for p in parts),
             retry_timeout=self.write_retry_timeout,
         )
 
+    @store_call("update_payloads")
     async def update_payloads(self, updates: Sequence[PayloadUpdate]) -> None:
         if not updates:
             return
@@ -1655,7 +1767,9 @@ class LanceVectorStore:
         rounds = max(1, self.write_conflict_rounds)
         for attempt in range(1, rounds + 1):
             try:
-                raced = commit(batching.UPDATE, operations, fn, self._ds(), *args)
+                raced = commit(
+                    batching.UPDATE, operations, fn, self._ds(), *args, round=attempt
+                )
             except BaseException as exc:
                 if attempt == rounds or not is_commit_conflict(exc):
                     raise
@@ -1820,6 +1934,7 @@ class LanceVectorStore:
 
     # --- reads -----------------------------------------------------------
 
+    @store_call("get_chunks")
     async def get_chunks(
         self,
         ids: Sequence[ChunkId],
@@ -1844,6 +1959,7 @@ class LanceVectorStore:
         }
         return [found[k] for k in (encode_id(i) for i in ids) if k in found]
 
+    @store_call("list_chunks")
     async def list_chunks(
         self,
         filter: Filter | None = None,
@@ -1910,6 +2026,7 @@ class LanceVectorStore:
             next_cursor=decode_id(rest[0]["id"]) if rest else None,
         )
 
+    @store_call("count")
     async def count(self, filter: Filter | None = None, *, exact: bool = True) -> int:
         # count_rows is always exact; ``exact`` only matters to Qdrant.
         del exact
@@ -2070,6 +2187,7 @@ class LanceVectorStore:
                 )
             depth *= 2
 
+    @store_call("search", search_kind="dense")
     async def search_dense(
         self, vector: Sequence[float], request: SearchRequest
     ) -> SearchResult:
@@ -2092,6 +2210,7 @@ class LanceVectorStore:
             depth,
         )
 
+    @store_call("search", search_kind="keyword")
     async def search_keyword(
         self, sparse: SparseVector, request: SearchRequest
     ) -> SearchResult:
@@ -2111,6 +2230,7 @@ class LanceVectorStore:
             ds, request, lambda k: self._keyword_ranking(ds, sparse, where, k), depth
         )
 
+    @store_call("search", search_kind="hybrid")
     async def search_hybrid(
         self,
         request: SearchRequest,
@@ -2160,6 +2280,7 @@ class LanceVectorStore:
             depth *= max(request.group_size, 1) * 2
         return self._finish(ds, request, fused, depth)
 
+    @store_call("search", search_kind="exact")
     async def search_exact(
         self,
         query: str,

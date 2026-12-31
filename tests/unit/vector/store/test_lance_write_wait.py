@@ -58,7 +58,7 @@ async def test_two_hundred_documents_share_few_commits(tmp_path):
     await store.ensure_ready()
     rows_before = (
         REGISTRY.get_sample_value(
-            "mcp_vector_store_commit_rows_sum", {"store": "lance"}
+            "mcp_vector_store_commit_rows_sum", {"store": "lance", "kind": "upsert"}
         )
         or 0.0
     )
@@ -95,7 +95,7 @@ async def test_two_hundred_documents_share_few_commits(tmp_path):
     assert new_fragments <= docs / 5
     # Rows per upsert commit are recorded: every upserted row once.
     rows_after = REGISTRY.get_sample_value(
-        "mcp_vector_store_commit_rows_sum", {"store": "lance"}
+        "mcp_vector_store_commit_rows_sum", {"store": "lance", "kind": "upsert"}
     )
     assert rows_after == rows_before + docs * chunks
 

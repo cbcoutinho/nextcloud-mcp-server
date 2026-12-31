@@ -494,3 +494,36 @@ def test_rest_answers_422_for_dbsf_on_lance(monkeypatch, tmp_path):
         "operation": "search_hybrid(fusion=dbsf)",
         "store": "lance",
     }
+
+
+async def test_search_spans_carry_the_backend_and_kind(monkeypatch):
+    """Deck card #2891: store-neutral search span names."""
+    from opentelemetry.sdk.trace import TracerProvider
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import (
+        InMemorySpanExporter,
+    )
+
+    from nextcloud_mcp_server.observability import tracing
+
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider()
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr(tracing, "_tracer", provider.get_tracer(__name__))
+    _patch_deps(monkeypatch)
+    store = _RecordingStore()
+    set_vector_store_override(store)
+
+    await BM25HybridSearchAlgorithm().search("q", "alice", limit=3)
+
+    spans = {s.name: s for s in exporter.get_finished_spans()}
+    assert not [n for n in spans if "qdrant" in n]
+    assert spans["vector_store.search"].attributes["vector_store.backend"] == (
+        "recording"
+    )
+    assert spans["vector_store.search"].attributes["vector_store.search.kind"] == (
+        "hybrid"
+    )
+    assert spans["search.get_vector_store"].attributes["vector_store.backend"] == (
+        "recording"
+    )
