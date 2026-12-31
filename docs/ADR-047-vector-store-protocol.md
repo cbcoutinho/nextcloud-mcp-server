@@ -1313,8 +1313,15 @@ answers from the target.
     existing document (4 rows) and one `cleanup_selection`-shaped delete, as
     unindexed files grow (5, 20, 40 files of 20 rows), at 2,000 and 20,000
     rows. It runs on a local folder, an `s3://` URI or `--moto`, with
-    storage options from the environment only, in a new folder per run that
-    it removes at the end. Only `refresh` is built into the store.
+    storage options from the environment only, in a new folder per run whose
+    keys it removes at the end (with boto3 on `s3://`, page by page, so no
+    folder marker stays behind). On `s3://` it passes a no-op `commit_lock`
+    to every `lance.write_dataset` and `lance.dataset`, so Lance commits with
+    a plain `PUT` instead of `If-None-Match: *` (which some object storage
+    answers with 501). That is safe only because the script is the single
+    writer of each new table in its own folder; the store does not do this.
+    It reports MB read and MB written as separate columns; in the two tables
+    below the refresh's MB is read plus written together.
     Reads per operation (pylance 15.0.0, Python 3.14):
 
     | storage | rows | files | today upsert / delete | `no_index` | `lookup_append` | `refresh` | `refresh_no_index` | refresh's own reads / MB / s |
@@ -1335,6 +1342,23 @@ answers from the target.
     | 20,000 | 5 | 19 / 20 (0.48 / 0.49 s) | 9 / 20 | 14 / 15 (0.64 / 0.45 s) | 48 / 1.26 / 1.46 |
     | 20,000 | 40 | 57 / 57 (1.42 / 1.41 s) | 47 / 57 | 16 / 17 (0.81 / 0.55 s) | 236 / 2.22 / 7.20 |
 
+    At the 2,000-row default (local, `--steps 5,40,100 --rows-per-file 20`,
+    so 100 unindexed files hold 2,000 rows; `--threshold 1000`, so
+    `refresh_no_index` refreshes once, at 100 files, over all 2,000 rows),
+    reads per operation and the refresh's own cost:
+
+    | rows | files | today upsert / delete | `no_index` | `lookup_append` | `refresh` | `refresh_no_index` | refresh of 2,000 rows: reads / MB read / MB written / s |
+    |---:|---:|---|---|---|---|---|---|
+    | 2,000 | 100 | 320 / 320 | 310 / 320 | 417 / 320 | 18 / 26 | 18 / 25 | 1,134 / 0.60 / 0.20 / 0.16 |
+    | 20,000 | 100 | 327 / 330 | 311 / 331 | 419 / 331 | 25 / 27 | 25 / 27 | 1,144 / 0.99 / 0.60 / 0.18 |
+
+    A stale upsert plus delete at 2,000 unindexed rows costs about 640-660
+    reads, against about 45-52 with the indexes current, so a refresh of
+    those 2,000 rows (about 1,140 reads, under 1 MB each way) pays for itself
+    after about two documents. The refresh's reads grow with the rows it
+    adds (73 at 100 rows, about 420 at 700, about 700 at 1,200, about 1,140
+    at 2,000), its bytes with the table.
+
     The full default run (five ways, three steps, two sizes) took over ten
     minutes on moto, whose requests are slower than local files; on real
     object storage `--steps` and `--ways` keep it short.
@@ -1353,7 +1377,9 @@ answers from the target.
     up. On moto a stale upsert plus delete cost about 3 s at 40 files
     against under 1 s with the refresh, and a refresh of 40 files' rows cost
     about 7 s: it pays for itself after about three documents. The 2,000-row
-    default stands on the local and moto results.
+    default stands on the local and moto results, including the local run
+    at 2,000 unindexed rows above; it has not yet been measured on object
+    storage at that size (human step below).
     The unit test `test_reads_stay_bounded_once_the_refresh_has_run` holds
     the same property through the store's writer: 8-17 reads with the
     refresh, 50-95 at 40 files without it.

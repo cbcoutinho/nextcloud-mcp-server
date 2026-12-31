@@ -25,7 +25,10 @@ Storage options come from environment variables only, never from arguments:
 ``AWS_ACCESS_KEY_ID``, ``AWS_SECRET_ACCESS_KEY``, ``AWS_REGION`` and
 ``AWS_ENDPOINT_URL`` (plus any ``LANCE_STORAGE_<KEY>=<value>``, passed to
 Lance as ``<key>``). Each run writes below the given location in a new folder
-and removes only that folder at the end. The summary names the storage kind
+and removes only the keys below that folder at the end (with boto3 on
+``s3://``, so no folder marker is left behind). On ``s3://`` it commits
+without Lance's conditional writes (see ``_no_commit_lock``), so it also runs
+on object storage that answers ``If-None-Match`` with 501. The summary names the storage kind
 only (``local``, ``s3``, ``moto``): no bucket, host or credential.
 """
 
@@ -104,19 +107,45 @@ def _docs(prefix: str, n: int, rng: random.Random, etag: str = "a") -> pa.Table:
 @dataclass
 class Cost:
     reads: int = 0
-    mb: float = 0.0
+    read_mb: float = 0.0
+    written_mb: float = 0.0
     seconds: float = 0.0
 
 
-def _measure(uri: str, options: dict[str, str], op: Callable[[Any], Any]) -> Cost:
-    ds = lance.dataset(uri, storage_options=options)
+@contextmanager
+def _no_commit_lock(_version: int) -> Iterator[None]:
+    """A commit lock that does nothing.
+
+    Lance's own commit on S3 writes the manifest with ``If-None-Match: *``,
+    which some object storage answers with 501. Passing any ``commit_lock``
+    makes Lance commit with a plain ``PUT`` instead. A no-op lock is safe
+    only because this script is the single writer of each table: every
+    table is new, in the run's own folder, and written from this one
+    process, one operation at a time, so no two commits ever race.
+    """
+    yield
+
+
+def _lance_kwargs() -> dict[str, Any]:
+    kwargs: dict[str, Any] = {"storage_options": OPTIONS}
+    if REMOTE:
+        kwargs["commit_lock"] = _no_commit_lock
+    return kwargs
+
+
+def _measure(uri: str, op: Callable[[Any], Any]) -> Cost:
+    ds = lance.dataset(uri, **_lance_kwargs())
     ds.io_stats_incremental()
     started = time.perf_counter()
     op(ds)
     seconds = time.perf_counter() - started
     stats = ds.io_stats_incremental()
-    read_bytes = getattr(stats, "read_bytes", 0) + getattr(stats, "written_bytes", 0)
-    return Cost(int(stats.read_iops), read_bytes / 1e6, seconds)
+    return Cost(
+        int(stats.read_iops),
+        getattr(stats, "read_bytes", 0) / 1e6,
+        getattr(stats, "written_bytes", 0) / 1e6,
+        seconds,
+    )
 
 
 def _btree_names(ds: Any) -> list[str]:
@@ -159,7 +188,7 @@ def _lookup_append(rows: pa.Table) -> Callable[[Any], Any]:
         found = ds.to_table(columns=["id"], filter=f"id IN ({ids})").num_rows
         if found:
             ds.delete(f"id IN ({ids})")
-        lance.write_dataset(rows, ds.uri, mode="append", storage_options=OPTIONS)
+        lance.write_dataset(rows, ds.uri, mode="append", **_lance_kwargs())
 
     return run
 
@@ -175,6 +204,7 @@ def _cleanup_delete(doc: str) -> Callable[[Any], Any]:
 
 
 OPTIONS: dict[str, str] = {}
+REMOTE = False  # an ``s3://`` run: commit through ``_no_commit_lock``
 
 
 def run_way(
@@ -183,7 +213,7 @@ def run_way(
     rng = random.Random(size)
     uri = f"{root}/{way}-{size}.lance"
     base_docs = max(1, size // CHUNKS_PER_DOC)
-    ds = lance.write_dataset(_docs("b", base_docs, rng), uri, storage_options=OPTIONS)
+    ds = lance.write_dataset(_docs("b", base_docs, rng), uri, **_lance_kwargs())
     for column in BTREE_COLUMNS:
         ds.create_scalar_index(column, "BTREE")
     ds.create_scalar_index("text", "INVERTED")
@@ -197,16 +227,16 @@ def run_way(
                 _docs(f"n{files}-", docs_per_file, rng),
                 uri,
                 mode="append",
-                storage_options=OPTIONS,
+                **_lance_kwargs(),
             )
             files += 1
         refresh_cost: Cost | None = None
         use_index = way not in ("no_index",)
-        current = lance.dataset(uri, storage_options=OPTIONS)
+        current = lance.dataset(uri, **_lance_kwargs())
         if way == "refresh" or (
             way == "refresh_no_index" and id_unindexed(current) >= threshold
         ):
-            refresh_cost = _measure(uri, OPTIONS, refresh)
+            refresh_cost = _measure(uri, refresh)
         elif way == "refresh_no_index":
             use_index = False
         doc = f"b{probe % base_docs}"
@@ -217,12 +247,11 @@ def run_way(
         )
         upsert = _measure(
             uri,
-            OPTIONS,
             _lookup_append(rows)
             if way == "lookup_append"
             else _upsert(rows, use_index),
         )
-        delete = _measure(uri, OPTIONS, _cleanup_delete(doc))
+        delete = _measure(uri, _cleanup_delete(doc))
         results.append(
             {
                 "way": way,
@@ -240,39 +269,65 @@ def summary(kind: str, results: list[dict[str, Any]]) -> str:
     lines = [
         f"### Key-index refresh benchmark ({kind})",
         "",
-        "| rows | unindexed files | way | upsert reads | upsert MB | upsert s "
-        "| delete reads | delete MB | delete s | refresh reads | refresh MB "
-        "| refresh s |",
-        "|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| rows | unindexed files | way "
+        "| upsert reads | upsert MB read | upsert MB written | upsert s "
+        "| delete reads | delete MB read | delete MB written | delete s "
+        "| refresh reads | refresh MB read | refresh MB written | refresh s |",
+        "|---:|---:|---|" + "---:|" * 12,
     ]
+
+    def cells(c: Cost | None) -> str:
+        if c is None:
+            return "- | - | - | -"
+        return f"{c.reads} | {c.read_mb:.2f} | {c.written_mb:.2f} | {c.seconds:.2f}"
+
     for r in results:
-        u, d, f = r["upsert"], r["delete"], r["refresh"]
-        tail = f"{f.reads} | {f.mb:.2f} | {f.seconds:.2f}" if f else "- | - | -"
         lines.append(
-            f"| {r['size']} | {r['files']} | {r['way']} | {u.reads} | {u.mb:.2f} "
-            f"| {u.seconds:.2f} | {d.reads} | {d.mb:.2f} | {d.seconds:.2f} | {tail} |"
+            f"| {r['size']} | {r['files']} | {r['way']} | {cells(r['upsert'])} "
+            f"| {cells(r['delete'])} | {cells(r['refresh'])} |"
         )
     return "\n".join(lines)
 
 
+def _s3_client() -> Any:
+    """A boto3 client for the same endpoint, region and addressing as Lance.
+
+    Keys are passed only when the environment sets them; otherwise boto3's
+    standard credential chain applies (web identity in a pod included).
+    """
+    import boto3  # noqa: PLC0415
+    from botocore.config import Config  # noqa: PLC0415
+
+    path_style = any(
+        OPTIONS.get(key, "").lower() == "false"
+        for key in ("virtual_hosted_style_request", "aws_virtual_hosted_style_request")
+    )
+    kwargs: dict[str, Any] = {
+        "config": Config(s3={"addressing_style": "path" if path_style else "auto"})
+    }
+    if OPTIONS.get("aws_endpoint"):
+        kwargs["endpoint_url"] = OPTIONS["aws_endpoint"]
+    if OPTIONS.get("aws_region"):
+        kwargs["region_name"] = OPTIONS["aws_region"]
+    if OPTIONS.get("aws_access_key_id"):
+        kwargs["aws_access_key_id"] = OPTIONS["aws_access_key_id"]
+        kwargs["aws_secret_access_key"] = OPTIONS.get("aws_secret_access_key")
+    return boto3.client("s3", **kwargs)
+
+
 def _remove(root: str) -> None:
+    """Remove the run's own folder, and nothing outside it."""
     if "://" not in root:
         shutil.rmtree(root, ignore_errors=True)
         return
-    import pyarrow.fs as pafs  # noqa: PLC0415
-
-    kwargs: dict[str, Any] = {}
-    if OPTIONS.get("aws_endpoint"):
-        endpoint = OPTIONS["aws_endpoint"]
-        kwargs["endpoint_override"] = endpoint.split("://", 1)[-1]
-        kwargs["scheme"] = endpoint.split("://", 1)[0]
-    if OPTIONS.get("aws_access_key_id"):
-        kwargs["access_key"] = OPTIONS["aws_access_key_id"]
-        kwargs["secret_key"] = OPTIONS.get("aws_secret_access_key")
-    if OPTIONS.get("aws_region"):
-        kwargs["region"] = OPTIONS["aws_region"]
-    fs = pafs.S3FileSystem(**kwargs)
-    fs.delete_dir(root.split("://", 1)[1])
+    bucket, _, prefix = root.split("://", 1)[1].partition("/")
+    prefix = prefix.rstrip("/") + "/"
+    client = _s3_client()
+    for page in client.get_paginator("list_objects_v2").paginate(
+        Bucket=bucket, Prefix=prefix
+    ):
+        for item in page.get("Contents", []):
+            client.delete_object(Bucket=bucket, Key=item["Key"])
 
 
 @contextmanager
@@ -283,12 +338,14 @@ def moto_bucket() -> Iterator[str]:
     server = ThreadedMotoServer(ip_address="127.0.0.1", port=0, verbose=False)
     server.start()
     _, port = server.get_host_and_port()
-    os.environ.update(
-        AWS_ACCESS_KEY_ID="test-key",
-        AWS_SECRET_ACCESS_KEY="test-secret",
-        AWS_REGION="us-east-1",
-        AWS_ENDPOINT_URL=f"http://127.0.0.1:{port}",
-    )
+    env = {
+        "AWS_ACCESS_KEY_ID": "test-key",
+        "AWS_SECRET_ACCESS_KEY": "test-secret",
+        "AWS_REGION": "us-east-1",
+        "AWS_ENDPOINT_URL": f"http://127.0.0.1:{port}",
+    }
+    saved = {name: os.environ.get(name) for name in env}
+    os.environ.update(env)
     import boto3  # noqa: PLC0415
 
     boto3.client(
@@ -298,6 +355,11 @@ def moto_bucket() -> Iterator[str]:
         yield "s3://bench/runs"
     finally:
         server.stop()
+        for name, value in saved.items():
+            if value is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = value
 
 
 def _ints(text: str) -> list[int]:
@@ -320,8 +382,9 @@ def main(argv: list[str] | None = None) -> str:
         parser.error(f"unknown ways {sorted(unknown)}" if unknown else "no location")
 
     def run(location: str, kind: str) -> str:
-        global OPTIONS  # noqa: PLW0603
-        OPTIONS = storage_options_from_env() if "://" in location else {}
+        global OPTIONS, REMOTE  # noqa: PLW0603
+        REMOTE = "://" in location
+        OPTIONS = storage_options_from_env() if REMOTE else {}
         root = f"{location.rstrip('/')}/key-index-bench-{uuid.uuid4().hex[:12]}"
         results: list[dict[str, Any]] = []
         try:
@@ -336,7 +399,10 @@ def main(argv: list[str] | None = None) -> str:
                         args.threshold,
                     )
         finally:
-            _remove(root)
+            try:
+                _remove(root)
+            except Exception as exc:  # keep the results and the first error
+                print(f"cleanup failed: {type(exc).__name__}", file=sys.stderr)
         return summary(kind, results)
 
     if args.moto:
