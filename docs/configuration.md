@@ -622,7 +622,7 @@ search answers 422 `unsupported_by_store`).
 | `LANCE_WRITE_CONFLICT_ROUNDS` | `5` | Commits one payload update step may make on Lance when other processes write the same table at the same time. A payload update whose values come from a read (a JSON payload key, or rows chosen by a filter) never replays its old values after a commit conflict: it reads again and commits anew, up to this many commits, and then fails its callers. Must be a positive integer. Ignored by Qdrant. |
 | `LANCE_WRITE_RETRY_TIMEOUT_SECONDS` | `120` | Seconds a Lance write that keeps Lance's own conflict retries (an upsert, a delete, a payload update of typed columns only) may spend retrying after commit conflicts with other processes. Lance always makes one attempt and starts no new one after this time; its own default of 30 s allows only a few attempts when commits are slow (for example a distant commit store database), and the write then fails with "Too many concurrent writers". Writes whose values come from a read are bounded by `LANCE_WRITE_CONFLICT_ROUNDS` instead. Must be a positive number; startup stops otherwise. Ignored by Qdrant. |
 | `LANCE_VECTOR_INDEX_TYPE` | `IVF_PQ` | One of `IVF_FLAT`, `IVF_PQ`, `IVF_SQ`, `IVF_RQ`, `IVF_HNSW_PQ`, `IVF_HNSW_SQ`. |
-| `LANCE_VECTOR_INDEX_PARTITIONS` | `auto` | IVF partitions of the vector index. `auto` is resolved from the table's row count when the index is built: the power of two nearest to rows / 3072, at least 16 and at most 4096 (32 for about 100,000 rows, 256 for about a million). A positive integer sets it. For `IVF_PQ` the number of sub-vectors is the largest divisor of the dimension that is at most dimension / 8 (128 for 1024 dimensions). Provisional, see *Index defaults*. |
+| `LANCE_VECTOR_INDEX_PARTITIONS` | `auto` | IVF partitions of the vector index. `auto` is resolved from the table's row count when the index is built: the power of two nearest to rows / 3072, at least 16 and at most 1024 (32 for about 100,000 rows, 256 for about a million, 1024 from about 5 million). A positive integer sets it, with no cap. For `IVF_PQ` the number of sub-vectors is the largest divisor of the dimension that is at most dimension / 8 (128 for 1024 dimensions). Provisional, see *Index defaults*. |
 | `LANCE_VECTOR_INDEX_NUM_BITS` | `8` | Bits per code, for the PQ and RQ types. |
 | `LANCE_VECTOR_INDEX_SAMPLE_RATE` | `64` | Training sample rate of the vector index. |
 | `LANCE_INDEX_CACHE_SIZE_BYTES` | `536870912` (512 MiB) | Index cache of the store's shared Lance session. Lance's own default is 6 GiB. After the preload the store logs the cap and the cache's size at INFO, and a WARNING naming this setting when the size reaches 90% of the cap. It also decides the narrow-filter method of `LANCE_EXACT_SCAN_MAX_ROWS`: every partition when the vector index's estimated cache count is at most this cap, the exact scan otherwise (logged once per index at INFO). The preload and the index watcher load an index only when it fits this cap together with the indexes before it (see `LANCE_PRELOAD_TIMEOUT_SECONDS`). The estimate of the vector index comes from its stats (about twice the PQ codebook per partition plus the codes; disk size × 8 without stats); a text index is its disk size × the ratio measured at its last load in this process, × 3 before that. The cap is Lance's count, not the process memory. See *Memory*. |
@@ -778,7 +778,17 @@ at a median of 1.16 s with recall@10 of 0.998 (ADR-047, *Search method*).
 rule, `LANCE_NPROBES=auto` and `LANCE_SEARCH_CANDIDATES=40` are provisional,
 until a quantization benchmark decides the final index type and compression.
 For about 100,000 chunks of 1024 dimensions (32 partitions, 7 searched, 40
-candidates) they measured recall@10 of 0.993; larger tables were not tested.
+candidates) they measured recall@10 of 0.993. `auto` partitions stop at 1024:
+at 10 million chunks (measured 2026-12-31, 1024 dimensions, S3-compatible
+storage, one pod with 7 to 8 CPUs and 13 GiB) 1024 partitions with `auto`
+nprobes (205) gave recall@10 of 0.98 to 0.985, and warm searches with a 4 GB
+cache, 4 at once, took a median of 1.71 s (p95 3.00 s) for vector search and
+1.80 s (p95 3.20 s) for hybrid search. Lance counts that index as about 3.6 GB
+of cache, against about 10 GB with 4096 partitions, and its training sample
+reads 65,536 rows instead of 262,144. Recall and search time with 4096
+partitions were not measured. A table already built with more partitions is
+not rebuilt on growth; an explicit `LANCE_VECTOR_INDEX_PARTITIONS` integer
+keeps any value.
 
 The numeric settings must be positive integers (`LANCE_SEARCH_CANDIDATES` may
 be `0`; `LANCE_NPROBES` and `LANCE_VECTOR_INDEX_PARTITIONS` may be `auto`). `LANCE_*` settings set while `VECTOR_BACKEND=qdrant` are ignored with
@@ -808,6 +818,7 @@ runs these steps, in this order:
 | `LANCE_UPKEEP_SMALL_FRAGMENTS` | `32` | Small fragments (under 50,000 live rows) that start an upkeep during imports; `0` turns this trigger off. See *Upkeep during imports* below. |
 | `LANCE_UPKEEP_UNINDEXED_ROWS` | `10000` | Rows not yet in the scalar and full-text indexes that start an upkeep; `0` turns this trigger off. |
 | `LANCE_KEY_INDEX_UNINDEXED_ROWS` | `2000` | Rows the `id` index misses that start a key-index refresh (only the write-path BTREEs, checked at most every 10 s); `0` turns it off. Runs in the upkeep's runner, so `LANCE_UPKEEP_MIN_INTERVAL=0` turns it off too. |
+| `LANCE_INDEX_BUILD_STALL_TIMEOUT` | `15m` | The stall watchdog of `vector-store build-index` and `vector-store maintain`, in the duration format below; `0` turns it off. The command ends with exit code 1 and one ERROR line when, for this long, neither the CPU time averaged over the whole window reached 5% of one core nor Lance reported a build progress event. A hung build was measured at 0.3 to 1% of one core. Invalid values stop the command with exit code 2. See *Stall watchdog of the commands*. |
 | `LANCE_UPKEEP_MIN_INTERVAL` | `10m` | The shortest time between two upkeeps of one process, in the duration format below; `0` turns the upkeep off. |
 | `LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS` | `200000` in the worker, `50000` in the API server | The largest table the upkeep builds a missing vector index on; `0` turns the upkeep's build off. The lower default applies where the API server runs the upkeep (no `INGEST_QUEUE=postgres`). See *Upkeep during imports* below. |
 | `LANCE_INDEX_BUILD_MAX_ROWS` | `1000000` | The largest table `vector-store maintain` builds indexes on; `0` turns its builds off. See *Index builds of the command* below. |
@@ -910,6 +921,41 @@ it is kept as given. The process that runs the in-process schedule and the
 upkeep (the worker with `INGEST_QUEUE=postgres`, otherwise the API server)
 sets the same default at its start and logs the value in effect; it then
 applies to that process's searches too. Other processes never set it.
+
+*Read threads of the commands.* The two commands also set `LANCE_IO_THREADS=8`
+in their own process when it is unset, and log the value in effect at INFO.
+With Lance's default (64 parallel reads on object storage) and 4096
+partitions, the vector build of a 10 million chunk table hung in 4 runs of 4;
+with 8 it finished in 4 of 4 (2026-12-31). This is a workaround, not a fix of
+the cause. Lance reads the variable on every call, not once per process, so
+the server and the worker keep Lance's default of 64: there it would also slow
+searches (one run at 1 million chunks had a vector median of 1.09 s with 8
+against 0.76 s with the default). A value set in the job's environment is kept
+as given; one that is not a positive integer stops the command with exit code
+2.
+
+*Stall watchdog of the commands.* A hung build raises nothing and never
+returns, so both commands run a watchdog from before the first Lance read.
+It samples the process's CPU time and counts as progress either CPU use of at
+least 5% of one core averaged over the whole trailing window of
+`LANCE_INDEX_BUILD_STALL_TIMEOUT`, or a progress event of Lance's index build
+in that window. Any smaller growth is not progress: the hung build measured
+0.3 to 1% of one core, from background threads. After a full window without
+progress it logs one ERROR line (the command, the last stage, the window, the
+CPU share measured, the threshold and the setting), and ends the process with
+exit code 1. The previous index stays, since the index commit is atomic; a
+stalled `maintain`'s claim lapses. How much CPU a healthy build uses while it
+waits on throttled reads is not measured: if the ERROR line ever shows a
+healthy build, raise the timeout.
+
+*Build memory.* Peak memory of the commands' builds, as measured:
+
+| Table | Build | Setup | Peak | Time |
+|---|---|---|---|---|
+| 1 million rows | vector index, 256 partitions | 2026-12-30, 256 MiB I/O buffer, default read threads, 1 core, synthetic 1024-dimension vectors with ids only; 1 run | 908 MB | 642 s |
+| 10 million rows | vector index, 1024 partitions | 2026-12-31, 1024 dimensions, S3-compatible storage, 7 to 8 CPUs, 13 GiB, 8 read threads; 2 runs | 2,292 to 2,671 MB | 556 to 1,836 s |
+| 10 million rows | vector index, 4096 partitions | same setup; 1 script run and 1 command run | 4,398 MB (script), at least 4.4 GB (command) | 2,181 s (script), 797 s (command) |
+| 10 million rows | text and filter indexes, one at a time | same setup, `LANCE_MEM_POOL_SIZE` 6 GB; 1 run (all at once failed with "Resources exhausted" under the default pool) | 5,088 MB | 572 s |
 
 *Upkeep during imports.* While documents are imported, the process that runs
 the schedule checks the table at most once a minute after its writes. When it

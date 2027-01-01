@@ -53,7 +53,7 @@ DEFAULT_NPROBES = AUTO
 DEFAULT_VECTOR_INDEX_PARTITIONS = AUTO
 _ROWS_PER_PARTITION = 3072
 _MIN_PARTITIONS = 16
-_MAX_PARTITIONS = 4096
+_MAX_PARTITIONS = 1024
 
 
 @dataclass(frozen=True)
@@ -132,7 +132,11 @@ def check_auto_or_positive(name: str, value: Any) -> None:
 
 
 def auto_partitions(rows: int) -> int:
-    """The power of two nearest to rows / 3072, within 16 and 4096."""
+    """The power of two nearest to rows / 3072, within 16 and 1024.
+
+    The cap keeps the index cache of a 10 million row table near 3.6 GB (about
+    10 GB with 4096) and the IVF training sample at 65,536 rows (ADR-047).
+    """
     target = rows / _ROWS_PER_PARTITION
     if target <= _MIN_PARTITIONS:
         return _MIN_PARTITIONS

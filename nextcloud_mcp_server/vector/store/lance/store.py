@@ -50,6 +50,7 @@ from lance.query import (
 from opentelemetry import trace
 from opentelemetry.trace import Status, StatusCode
 
+from nextcloud_mcp_server import build_watchdog
 from nextcloud_mcp_server import lance_settings as lance_options
 from nextcloud_mcp_server.observability import metrics, tracing
 from nextcloud_mcp_server.observability.tracing import trace_operation
@@ -1869,6 +1870,8 @@ class LanceVectorStore:
                 and d <= max(1, self.dense_dimension // 8)
             )
         kwargs["sample_rate"] = self.vector_index_sample_rate
+        # The commands' stall watchdog counts these events as progress.
+        kwargs["progress_callback"] = build_watchdog.progress_callback
         ds.create_index("dense", self.vector_index_type, **kwargs)
 
     # --- writes ----------------------------------------------------------

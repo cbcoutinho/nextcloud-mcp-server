@@ -50,6 +50,32 @@ def default_io_buffer() -> None:
     os.environ.setdefault(IO_BUFFER_ENV, str(COMMAND_IO_BUFFER_BYTES))
 
 
+IO_THREADS_ENV = "LANCE_IO_THREADS"
+COMMAND_IO_THREADS = 8
+
+
+def default_io_threads() -> str:
+    """Give this command's process 8 parallel Lance reads, unless set; the value.
+
+    Only the ``vector-store maintain`` and ``build-index`` commands call it.
+    With Lance's default (64 on object storage) and 4096 partitions, the
+    vector build on 10 million rows hung in every run measured; with 8 it
+    finished every time. That is a workaround, not a root-cause fix. Lance
+    reads the variable on every call, so the server and worker keep Lance's
+    default: there it would also limit searches. A value the operator set is
+    kept; one that is not a positive integer raises ``ValueError`` (Lance
+    would panic on it, or clamp 0 to 1 without a word).
+    """
+    value = os.environ.get(IO_THREADS_ENV)
+    if value is None:
+        os.environ[IO_THREADS_ENV] = str(COMMAND_IO_THREADS)
+        return str(COMMAND_IO_THREADS)
+    text = value.strip()
+    if not text.isdigit() or int(text) < 1:
+        raise ValueError(f"{IO_THREADS_ENV} must be a positive integer; got {value!r}")
+    return value
+
+
 class BuildError(RuntimeError):
     """A build that failed; the message says what failed and what to do."""
 

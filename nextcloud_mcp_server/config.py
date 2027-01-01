@@ -306,6 +306,7 @@ _DEFAULTS: dict[str, Any] = {
     "lance_upkeep_small_fragments": 32,
     "lance_upkeep_unindexed_rows": 10_000,
     "lance_upkeep_min_interval": "10m",
+    "lance_index_build_stall_timeout": "15m",
     "lance_key_index_unindexed_rows": 2_000,
     # None: 50,000 in the API server when it runs the upkeep, else 200,000.
     "lance_upkeep_vector_build_max_rows": None,
@@ -1624,6 +1625,7 @@ class Settings:
         self.lance_upkeep_unindexed_rows_value()
         self.lance_key_index_unindexed_rows_value()
         self.lance_upkeep_min_interval_seconds()
+        self.lance_index_build_stall_timeout_seconds()
         self.lance_upkeep_vector_build_max_rows_value()
         dsn = self.lance_version_store_url()
         if self.lance_commit == "postgres" and dsn is None:
@@ -1792,6 +1794,12 @@ class Settings:
             "LANCE_KEY_INDEX_UNINDEXED_ROWS", self.lance_key_index_unindexed_rows
         )
 
+    def lance_index_build_stall_timeout_seconds(self) -> int:
+        """LANCE_INDEX_BUILD_STALL_TIMEOUT in seconds (0 = off); ValueError when invalid."""
+        return lance_options.parse_duration(
+            "LANCE_INDEX_BUILD_STALL_TIMEOUT", self.lance_index_build_stall_timeout
+        )
+
     def lance_upkeep_min_interval_seconds(self) -> int:
         """LANCE_UPKEEP_MIN_INTERVAL in seconds (0 = off); ValueError when invalid."""
         return lance_options.parse_duration(
@@ -1910,6 +1918,8 @@ class Settings:
     lance_upkeep_small_fragments: int | str = 32
     lance_upkeep_unindexed_rows: int | str = 10_000
     lance_upkeep_min_interval: str | int = "10m"
+    # The stall watchdog of the index commands (0 = off, ADR-047 §8).
+    lance_index_build_stall_timeout: str | int = "15m"
     # Key-index refresh during imports (ADR-047 §11): the write-path BTREEs
     # are updated once the ``id`` index misses this many rows (0 = off).
     lance_key_index_unindexed_rows: int | str = 2_000

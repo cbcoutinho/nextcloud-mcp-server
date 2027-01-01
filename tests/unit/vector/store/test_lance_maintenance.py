@@ -1214,3 +1214,91 @@ def test_failed_build_check_keeps_the_recorded_success(tmp_path, monkeypatch, db
     key = m.table_key(m.location_of(settings))
     assert db.last_success(key) is not None
     assert db.take_claim(key, "next")
+
+
+# --- the commands' Lance read threads ------------------------------------------
+
+
+def _record_threads(monkeypatch) -> list[str | None]:
+    from nextcloud_mcp_server.vector.store.lance import build
+
+    seen: list[str | None] = []
+
+    def recording_open(settings):
+        seen.append(os.environ.get("LANCE_IO_THREADS"))
+        raise RuntimeError("stop here")
+
+    monkeypatch.setattr(build, "open_table", recording_open)
+    return seen
+
+
+def _run_command(monkeypatch, tmp_path, db_url, command):
+    settings = _settings(tmp_path)
+    monkeypatch.setattr(cli_mod, "get_settings", lambda: settings)
+    monkeypatch.setattr(cli_mod, "get_database_url", lambda: db_url)
+    return CliRunner().invoke(cli_mod.cli, ["vector-store", command])
+
+
+@pytest.mark.parametrize("command", ["maintain", "build-index"])
+@pytest.mark.parametrize(("operator", "expected"), [(None, "8"), ("16", "16")])
+def test_commands_set_the_read_threads_before_opening(
+    tmp_path, monkeypatch, db_url, command, operator, expected
+):
+    monkeypatch.delenv("LANCE_IO_THREADS", raising=False)
+    if operator is not None:
+        monkeypatch.setenv("LANCE_IO_THREADS", operator)
+    seen = _record_threads(monkeypatch)
+    result = _run_command(monkeypatch, tmp_path, db_url, command)
+    assert result.exit_code == 1  # the recording open stops the command
+    assert seen == [expected]
+
+
+@pytest.mark.parametrize("command", ["maintain", "build-index"])
+@pytest.mark.parametrize("operator", ["abc", "0", "-1"])
+def test_invalid_read_threads_stop_the_command(
+    tmp_path, monkeypatch, db_url, command, operator
+):
+    monkeypatch.setenv("LANCE_IO_THREADS", operator)
+    seen = _record_threads(monkeypatch)
+    result = _run_command(monkeypatch, tmp_path, db_url, command)
+    assert result.exit_code == 2
+    assert "LANCE_IO_THREADS" in result.output
+    assert seen == []  # stopped before the table is opened
+
+
+@pytest.mark.parametrize("command", ["maintain", "build-index"])
+def test_invalid_stall_timeout_stops_the_command(
+    tmp_path, monkeypatch, db_url, command
+):
+    seen = _record_threads(monkeypatch)
+    settings = _settings(tmp_path)
+    # Set after construction: the settings check would reject it earlier.
+    settings.lance_index_build_stall_timeout = "soon"
+    monkeypatch.setattr(cli_mod, "get_settings", lambda: settings)
+    monkeypatch.setattr(cli_mod, "get_database_url", lambda: db_url)
+    result = CliRunner().invoke(cli_mod.cli, ["vector-store", command])
+    assert result.exit_code == 2
+    assert "LANCE_INDEX_BUILD_STALL_TIMEOUT" in result.output
+    assert seen == []
+
+
+def test_upkeep_process_leaves_the_read_threads_alone(tmp_path, monkeypatch, db, clock):
+    monkeypatch.delenv("LANCE_IO_THREADS", raising=False)
+    m.default_io_buffer_here(_settings(tmp_path), worker=False)
+    assert "LANCE_IO_THREADS" not in os.environ
+    seen = _record_threads(monkeypatch)
+    sleeper = Sleeper(clock, 1)
+    with pytest.raises(Stop):
+        anyio.run(lambda: m.run_schedule(_settings(tmp_path), db, sleep=sleeper))
+    assert seen == [None]
+    assert "LANCE_IO_THREADS" not in os.environ
+
+
+@pytest.mark.parametrize("rows", [10_000_000, 100_000_000])
+def test_growth_never_rebuilds_an_index_above_the_auto_cap(rows):
+    store = SimpleNamespace(
+        vector_index_partitions="auto",
+        _vector_index=lambda ds, column: object(),
+        _index_partitions=lambda ds, index: 4096,
+    )
+    assert m.vector_build_reason(store, None, rows) is None
