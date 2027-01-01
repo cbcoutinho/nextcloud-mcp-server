@@ -1249,7 +1249,9 @@ def test_invalid_stall_timeout_stops_the_command(
     tmp_path, monkeypatch, db_url, command
 ):
     seen = _record_threads(monkeypatch)
-    settings = _settings(tmp_path, lance_index_build_stall_timeout="soon")
+    settings = _settings(tmp_path)
+    # Set after construction: the settings check would reject it earlier.
+    settings.lance_index_build_stall_timeout = "soon"
     monkeypatch.setattr(cli_mod, "get_settings", lambda: settings)
     monkeypatch.setattr(cli_mod, "get_database_url", lambda: db_url)
     result = CliRunner().invoke(cli_mod.cli, ["vector-store", command])
