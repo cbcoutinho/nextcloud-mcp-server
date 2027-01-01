@@ -292,3 +292,18 @@ def test_invalid_key_index_unindexed_rows_stops_startup(tmp_path, value):
         _lance(
             lance_table_uri=str(tmp_path / "t"), lance_key_index_unindexed_rows=value
         )
+
+
+def test_payload_rewrite_max_rows_default_and_off(tmp_path):
+    s = _lance(lance_table_uri=str(tmp_path / "t"))
+    assert s.lance_payload_rewrite_max_rows_value() == 1_000
+    off = _lance(lance_table_uri=str(tmp_path / "t"), lance_payload_rewrite_max_rows=0)
+    assert off.lance_payload_rewrite_max_rows_value() == 0
+
+
+@pytest.mark.parametrize("value", [-1, "many", True, 1.5])
+def test_invalid_payload_rewrite_max_rows_stops_startup(tmp_path, value):
+    with pytest.raises(ValueError, match="LANCE_PAYLOAD_REWRITE_MAX_ROWS"):
+        _lance(
+            lance_table_uri=str(tmp_path / "t"), lance_payload_rewrite_max_rows=value
+        )

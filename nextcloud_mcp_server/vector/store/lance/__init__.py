@@ -141,6 +141,7 @@ async def _create_store(*, preload: bool = True) -> LanceVectorStore:
         write_max_wait_seconds=float(settings.lance_write_max_wait_seconds()),
         write_min_rows=settings.lance_write_min_rows,
         write_queue_max_rows=settings.lance_write_queue_max_rows,
+        payload_rewrite_max_rows=settings.lance_payload_rewrite_max_rows_value(),
     )
     await store.ensure_ready()
     # In the background: the server answers while the indexes load, and

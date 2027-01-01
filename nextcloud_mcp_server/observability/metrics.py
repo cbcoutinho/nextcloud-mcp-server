@@ -441,6 +441,17 @@ vector_store_key_index_refresh_seconds = Histogram(
     ["store"],
     buckets=(0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120),
 )
+vector_store_list_index_update_total = Counter(
+    "mcp_vector_store_list_index_update_total",
+    "Lance list-index updates after a large in-place payload update",
+    ["store", "result"],  # result: done | skipped | conflict | failed
+)
+vector_store_list_index_update_seconds = Histogram(
+    "mcp_vector_store_list_index_update_seconds",
+    "Seconds of one Lance list-index update",
+    ["store"],
+    buckets=(0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120),
+)
 vector_store_vector_index_missing = Gauge(
     "mcp_vector_store_vector_index_missing",
     "1 when the Lance table has more rows than an exact scan serves and no "

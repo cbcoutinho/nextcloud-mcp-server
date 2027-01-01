@@ -31,11 +31,11 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Generator, Sequence
+from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 import anyio
 import anyio.to_thread
@@ -187,6 +187,10 @@ SCALAR_FIELDS: tuple[str, ...] = (
 TEXT_FIELDS: tuple[str, ...] = ("excerpt", "file_path")
 TYPED_FIELDS: tuple[str, ...] = SCALAR_FIELDS + LIST_FIELDS + TEXT_FIELDS
 """Every payload field a filter may name on Lance (Q-4 A)."""
+INDEXED_PAYLOAD_FIELDS: frozenset[str] = frozenset(TYPED_FIELDS)
+"""Payload fields whose column has a scalar or full-text index. An in-place
+column patch of one takes every fragment it touches out of that index
+(Lance v15.0.0 ``rewritten_physical_columns``, ADR-047 §11)."""
 
 VECTOR_INDEX_TYPES = lance_options.VECTOR_INDEX_TYPES
 
@@ -222,6 +226,19 @@ def _notify_upkeep() -> None:
     )
 
     maintenance.notify_commit()
+
+
+def _notify_list_indexes(changed: Iterable[str], mode: str) -> None:
+    """After an in-place payload patch of a list column, ask the upkeep
+    runner for one update of the list indexes it invalidated (ADR-047 §11)."""
+    columns = [c for c in LIST_FIELDS if c in changed]
+    if mode != "auto" or not columns:
+        return
+    from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415
+        maintenance,
+    )
+
+    maintenance.request_list_index_update(columns)
 
 
 def check_payload_format(ds: lance.LanceDataset, collection: str) -> None:
@@ -670,6 +687,7 @@ class LanceVectorStore:
         write_max_wait_seconds: float = 0.0,
         write_min_rows: int = 500,
         write_queue_max_rows: int | None = None,
+        payload_rewrite_max_rows: int = 1_000,
     ) -> None:
         # Each upsert call is at least one commit, which takes seconds on
         # object storage: the processor sends calls of this many rows.
@@ -735,6 +753,10 @@ class LanceVectorStore:
         self.write_batch_max_rows = write_batch_max_rows
         # Commits one read-derived update may make (ADR-047 §8).
         self.write_conflict_rounds = write_conflict_rounds
+        # A payload-update step that changes an indexed column and writes at
+        # most this many rows rewrites whole rows (LANCE_PAYLOAD_REWRITE_MAX_ROWS,
+        # ADR-047 §11); 0 = never.
+        self.payload_rewrite_max_rows = payload_rewrite_max_rows
         # Lance's own conflict retries stop after this long (ADR-047 §8,
         # LANCE_WRITE_RETRY_TIMEOUT_SECONDS); Lance's default is 30 s.
         self.write_retry_timeout = timedelta(seconds=write_retry_timeout_seconds)
@@ -2211,12 +2233,15 @@ class LanceVectorStore:
         table = pa.Table.from_pydict(source, schema=pa.schema(schema_fields))
         # Matched rows only: an id deleted meanwhile is not created again.
         builder = ds.merge_insert("id").when_matched_update_all()
+        mode = self._payload_write_mode(fieldset, table.num_rows)
+        builder = builder.write_mode(mode)
         if loose_keys:
             # ``payload`` comes from a read: never replayed (_read_derived).
             builder = builder.conflict_retries(0)
         else:
             builder = builder.retry_timeout(self.write_retry_timeout)
         builder.execute(table)
+        _notify_list_indexes(fieldset, mode)
 
     def _update_filters(
         self, ds: lance.LanceDataset, updates: list[PayloadUpdate]
@@ -2278,15 +2303,39 @@ class LanceVectorStore:
         schema = pa.schema([ds.schema.field(c) for c in columns])
         table = pa.Table.from_pylist(rows, schema=schema)
         # Rows and values come from a read: never replayed (_read_derived).
+        mode = self._payload_write_mode(changed, table.num_rows)
         (
             ds.merge_insert("id")
             .when_matched_update_all()
+            .write_mode(mode)
             .conflict_retries(0)
             .execute(table)
         )
+        _notify_list_indexes(changed, mode)
         # The handle now holds the new version: read + 1 unless another
         # commit landed in between (Lance rebased onto it).
         return ds.version != read_version + 1
+
+    def _payload_write_mode(
+        self, changed: Iterable[str], rows: int
+    ) -> Literal["auto", "rewrite_rows"]:
+        """``rewrite_rows`` for a step of at most ``payload_rewrite_max_rows``
+        rows that changes an indexed column, else ``auto``.
+
+        On pylance 15.0.0 a partial-schema ``merge_insert`` on the indexed
+        ``id`` patches the columns in place, and every fragment it touches
+        leaves each index over a patched column, however few of its rows
+        changed. ``rewrite_rows`` deletes the matched rows and writes them
+        whole into a new fragment (Lance fills in the columns the source
+        lacks), so the indexes miss only those rows. Larger steps keep the
+        in-place patch: rewriting their text and vectors costs too much
+        (ADR-047 §11)."""
+        if (
+            0 < rows <= self.payload_rewrite_max_rows
+            and not INDEXED_PAYLOAD_FIELDS.isdisjoint(changed)
+        ):
+            return "rewrite_rows"
+        return "auto"
 
     def _update_where(self, ds: lance.LanceDataset, update: PayloadUpdate) -> None:
         """A single filter update of ``excerpt`` alone: no read-derived
