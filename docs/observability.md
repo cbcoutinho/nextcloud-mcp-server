@@ -429,6 +429,136 @@ HTTP POST /messages
 - **OAuth**: `oauth.operation`, `oauth.method`
 - **Vector sync**: `vector_sync.operation`, `vector_sync.document_count`
 
+### Vector Store Spans
+
+Every call the vector sync makes on the store gets a `vector_store.<operation>`
+span, whatever the backend (Deck #2891). The spans come from one decorator on
+the store methods (`nextcloud_mcp_server/vector/store/spans.py`), so a new store
+gets them without any caller changing. A store method that calls another one
+opens one span, not two. Spans carry counts and the backend only: no document
+id beyond what the document's spans already carry, no user id, path, filter,
+SQL or text. A failed call sets an error status with the exception type and no
+message.
+
+**One document on Lance** (`VECTOR_BACKEND=lance`):
+
+```
+vector_sync.process_document                      (document trace)
+├── vector_sync.prepare_slot_wait                 slots, outcome
+├── vector_sync.claim_existing_index
+│   └── vector_store.list_chunks / count / get_chunks
+├── ... fetch, parse, embed ...
+├── vector_store.upsert                           point_count, batch_size, batches
+│   ├── vector_store.lance.queue_wait             batch.reason
+│   └── vector_store.lance.commit_wait            ──link──▶ vector_store.lance.batch
+└── vector_store.delete  purpose=cleanup          (overlaps the upsert in time)
+    ├── vector_store.lance.queue_wait
+    └── vector_store.lance.commit_wait            ──link──▶ the same vector_store.lance.batch
+
+vector_store.lance.batch                          (a trace of its own)
+├── vector_store.lance.commit  kind=upsert        operations, rows, rows_inserted, rows_updated
+│   └── vector_store.lance.open_table
+└── vector_store.lance.commit  kind=delete        operations, rows (deleted)
+    └── vector_store.lance.open_table
+```
+
+**One document on Qdrant** (`VECTOR_BACKEND=qdrant`):
+
+```
+vector_sync.process_document
+├── vector_sync.prepare_slot_wait
+├── vector_sync.claim_existing_index
+├── vector_store.delete  purpose=placeholder
+│   └── HTTP POST  (httpx client span)
+├── vector_store.upsert                           point_count, batch_size, batches
+│   └── HTTP PUT   (one per batch)
+├── vector_store.delete  purpose=image            (image files only)
+└── vector_store.delete  purpose=prune
+```
+
+Qdrant gets no request span of its own: the `httpx` client spans that already
+exist are the per-request subspans.
+
+**Spans and attributes**
+
+| Span | Attributes |
+|------|------------|
+| `vector_store.upsert`, `delete`, `update_payloads`, `get_chunks`, `list_chunks`, `count` | `vector_store.backend` (`lance`, `qdrant`) |
+| `vector_store.upsert` | `vector_store.point_count`, `vector_store.batch_size`, `vector_store.batches` |
+| `vector_store.delete` | `vector_store.purpose`: `cleanup`, `marker`, `placeholder`, `image`, `prune` (`other` outside these) |
+| `vector_store.search` | `vector_store.backend`, `vector_store.search.kind`: `dense`, `keyword`, `hybrid`, `exact`; hybrid also `query.*` |
+| `vector_sync.claim_shared_version`, `claim_existing_index`, `clear_dead_letter`, `release_document` | the domain step around its store calls |
+| `vector_sync.prepare_slot_wait` | `vector_sync.prepare_slot.slots`, `vector_sync.prepare_slot.outcome` (`acquired`, `deferred`, `unlimited`) |
+| `vector_store.lance.queue_wait` | from the op's arrival to the start of the batch that takes it; `vector_store.batch.reason` (`min_rows`, `max_wait`, `all_waiting`, `unmarked`, `cancelled`). Time behind `Writer.exclusive` (an upkeep hold) falls here. |
+| `vector_store.lance.commit_wait` | from the batch start until the op is done; one link to the batch span; error status with the exception type when the op failed |
+| `vector_store.lance.batch` | `vector_store.backend=lance`, `vector_store.batch.reason`, `vector_store.operations`, `vector_store.documents`, `vector_store.rows`, `vector_store.commits` (every Lance commit for the batch, split and conflict-round commits included), `vector_store.conflicts`; error status when any op failed |
+| `vector_store.lance.commit` | `vector_store.commit.kind` (`upsert`, `delete`, `update`, `metadata`), `vector_store.operations`, `vector_store.rows`, `vector_store.rows_inserted` / `rows_updated` (upsert), `vector_store.commit.split`, `vector_store.commit.round` (payload-update conflict rounds), `vector_store.commit.result` (`success`, `conflict`, `failed`) |
+| `search.pca_retrieve_vectors`, `search.get_vector_store` | `vector_store.backend` |
+
+**The shared batch.** On Lance one caller's task commits the ops of several
+documents in one batch, so the commit cannot be a child of every document. The
+batch span is the root of a trace of its own, and each document's
+`commit_wait` links to it: one link per span, so the SDK's limit of 128 links
+per span is never reached.
+
+**Sampling.** With a ratio sampler (`OTEL_TRACES_SAMPLER=traceidratio`), the
+document trace and the batch trace are sampled separately. A document's link
+can point to a batch trace that was not kept; the link is then a dead end, not
+an error.
+
+**Not visible.** Lance's own conflict retries inside `merge_insert` and
+`delete` (`retry_timeout`) do not reach our code, so `vector_store.commits` and
+`vector_store.conflicts` count only the commits and conflicts our code sees.
+The Postgres commit store's `create_table_version` (`LANCE_COMMIT=postgres`)
+gets no span: Lance calls it back from its own thread, and no test shows that
+it nests under the commit span, so a span there could land in a wrong trace.
+
+**Reading a slow document on Lance.**
+
+1. Compare `queue_wait` and `commit_wait` under `vector_store.upsert` (and the
+   cleanup `vector_store.delete`). Together they cover the op with no gap.
+   The upsert and the cleanup delete are queued together by one
+   `write_document` call (Deck card #2921): they start together and wait for
+   the same batch, so both `commit_wait`s link to one `vector_store.lance.batch`.
+   A document larger than the batch cap shows the delete linked to the batch
+   of its last upsert, or the next one.
+2. A long `queue_wait` means the op waited for its batch: see the reason
+   (`max_wait` is `LANCE_WRITE_MAX_WAIT`, an upkeep hold shows as a long wait
+   too).
+3. A long `commit_wait`: follow its link to `vector_store.lance.batch` and look
+   at its `vector_store.lance.commit` children: their rows, splits, rounds and
+   results, and the batch's `vector_store.conflicts`. Commit time is roughly
+   the same for few and many rows, so rows per commit decides the write speed
+   (`mcp_vector_store_commit_rows`).
+
+**Renamed spans.** The old names were replaced, with no duplicate spans:
+
+| Old name | New name |
+|----------|----------|
+| `vector_sync.qdrant_upsert` | `vector_store.upsert` |
+| `vector_sync.point_count`, `vector_sync.batch_size` (attributes) | `vector_store.point_count`, `vector_store.batch_size` |
+| `search.qdrant_query` | `vector_store.search` |
+| `search.get_qdrant_client` | `search.get_vector_store` |
+
+A span name contains `qdrant` or `lance` only when it runs for that store
+alone. Qdrant-named metrics keep their names for now.
+
+**Rows per commit.** `mcp_vector_store_commit_rows` has a `kind` label:
+`upsert` (the rows sent) or `delete` (the rows Lance deleted). It is recorded
+once per Lance commit, split commits included. A query that meant upsert rows
+adds `kind="upsert"`:
+
+```promql
+histogram_quantile(0.5, sum by (le) (rate(mcp_vector_store_commit_rows_bucket{kind="upsert"}[10m])))
+```
+
+**Example TraceQL** (invented values): documents whose Lance writes waited
+over two seconds for their batch:
+
+```
+{ name = "vector_store.lance.queue_wait" && duration > 2s && span.vector_store.batch.reason = "max_wait" }
+```
+
 ### Trace Context in Logs
 
 When tracing is enabled, all logs include `trace_id` and `span_id`:

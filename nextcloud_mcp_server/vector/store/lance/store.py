@@ -22,6 +22,7 @@ a marker row, so no marker ever appears in a read, a count or a search.
 
 from __future__ import annotations
 
+import contextvars
 import dataclasses
 import json
 import logging
@@ -29,10 +30,12 @@ import math
 import re
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections import OrderedDict
+from collections.abc import Callable, Generator, Sequence
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import anyio
 import anyio.to_thread
@@ -44,9 +47,12 @@ from lance.query import (
     MatchQuery,
     PhraseQuery,
 )
+from opentelemetry import trace
+from opentelemetry.trace import Status, StatusCode
 
 from nextcloud_mcp_server import lance_settings as lance_options
-from nextcloud_mcp_server.observability import metrics
+from nextcloud_mcp_server.observability import metrics, tracing
+from nextcloud_mcp_server.observability.tracing import trace_operation
 from nextcloud_mcp_server.vector.store.lance import probe as probe_mod
 from nextcloud_mcp_server.vector.store.lance import writer as batching
 from nextcloud_mcp_server.vector.store.lance.commit_store import (
@@ -57,6 +63,7 @@ from nextcloud_mcp_server.vector.store.lance.keyword import (
     Bm25Params,
     keyword_tokens,
 )
+from nextcloud_mcp_server.vector.store.spans import sibling_store_spans, store_call
 from nextcloud_mcp_server.vector.store.types import (
     And,
     AnyOf,
@@ -64,6 +71,7 @@ from nextcloud_mcp_server.vector.store.types import (
     ChunkId,
     ChunkPage,
     ChunkRecord,
+    DocumentWriteResult,
     Eq,
     Filter,
     Fusion,
@@ -86,6 +94,43 @@ from nextcloud_mcp_server.vector.store.types import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _index_identity(idx: Any) -> tuple[str, ...]:
+    """An index's name plus its segment UUIDs: changes on a build or update."""
+    return (idx.name, *(str(getattr(s, "uuid", "")) for s in idx.segments))
+
+
+class _Fit(NamedTuple):
+    """One index in the fit plan: its estimate, the sum of the estimates
+    accepted before it, and whether it fits (ADR-047 §13)."""
+
+    field: str
+    want: str
+    idx: Any
+    estimate: int | None
+    total: int
+    accepted: bool
+
+    @property
+    def label(self) -> str:
+        return f"{self.field} ({self.want})"
+
+
+def _index_disk_size(idx: Any) -> int | None:
+    """``total_size_bytes``, else the sum of the segments' ``size_bytes``."""
+    total = getattr(idx, "total_size_bytes", None)
+    if total is not None:
+        return int(total)
+    sizes = [getattr(s, "size_bytes", None) for s in idx.segments]
+    if not sizes or any(v is None for v in sizes):
+        return None
+    return sum(int(v) for v in sizes if v is not None)
+
+
+# Entries of the allowed-row count cache (ADR-047 §13). A constant, not a
+# setting: each entry is two ints and a filter string.
+_ALLOWED_COUNT_CACHE_SIZE = 256
 
 # The commit method recorded in every table's schema metadata at creation.
 # Writes to a table that records no method, or another one, are refused.
@@ -215,6 +260,85 @@ class DimensionMismatch(ValueError):
 class WriteRaceError(RuntimeError):
     """A filter-selected payload update gave up: other commits kept landing
     between its read and its commit (``LANCE_WRITE_CONFLICT_ROUNDS``)."""
+
+
+# The commits and conflicts of the batch being committed in this thread
+# (the ``vector_store.lance.batch`` span's counts).
+_batch_stats: contextvars.ContextVar[dict[str, int] | None] = contextvars.ContextVar(
+    "lance_batch_stats", default=None
+)
+
+
+# Lance 15 counts a few tens of KB per cached IVF_PQ partition beyond the
+# codebook and the codes (about 36 KB measured); the allowance keeps the
+# estimate at or above Lance's own count (test_lance_narrow_filter.py).
+PARTITION_CACHE_ALLOWANCE_BYTES = 64 * 1024
+
+
+def estimate_index_cache_bytes(stats: Any) -> int | None:
+    """Estimate Lance's index cache count for an IVF_PQ index, or ``None``.
+
+    Summed over the segments of ``ds.stats.index_stats(name)``: per partition
+    about twice the PQ codebook (2^nbits x dimension x 4 bytes) plus an
+    allowance, and per indexed row its code plus an 8-byte row id. ``None``
+    when a field is missing (an IVF_FLAT index, or stats of another shape).
+    """
+    try:
+        total = 0
+        for seg in stats["segments"]:
+            sub = seg["sub_index"]
+            nbits = int(sub["nbits"])
+            dimension = int(sub["dimension"])
+            code_bytes = math.ceil(int(sub["num_sub_vectors"]) * nbits / 8)
+            partitions = int(seg["num_partitions"])
+            rows = sum(int(p["size"]) for p in seg["partitions"])
+            codebook = (2**nbits) * dimension * 4
+            total += partitions * (2 * codebook + PARTITION_CACHE_ALLOWANCE_BYTES)
+            total += rows * (code_bytes + 8)
+        return total
+    except (KeyError, TypeError, ValueError):
+        return None
+
+
+def _count(result: Any, key: str) -> int | None:
+    """A row count from what ``merge_insert(...).execute()`` or ``delete``
+    returned (a dict in pylance), or None."""
+    value = result.get(key) if isinstance(result, dict) else getattr(result, key, None)
+    return value if isinstance(value, int) else None
+
+
+@contextmanager
+def _commit_span(
+    kind: str,
+    operations: int,
+    rows: int | None,
+    split: bool,
+    round: int | None,
+) -> Generator[Any]:
+    """The ``vector_store.lance.commit`` span of one Lance commit: counts
+    only, and an error status with the exception type (set by the caller),
+    never its message."""
+    tracer = tracing.get_tracer()
+    if tracer is None:
+        yield None
+        return
+    attributes: dict[str, Any] = {
+        "vector_store.backend": "lance",
+        "vector_store.commit.kind": kind,
+        "vector_store.operations": operations,
+        "vector_store.commit.split": split,
+    }
+    if rows is not None:
+        attributes["vector_store.rows"] = rows
+    if round is not None:
+        attributes["vector_store.commit.round"] = round
+    with tracer.start_as_current_span(
+        "vector_store.lance.commit",
+        attributes=attributes,
+        record_exception=False,
+        set_status_on_exception=False,
+    ) as span:
+        yield span
 
 
 def is_commit_conflict(exc: BaseException) -> bool:
@@ -571,8 +695,23 @@ class LanceVectorStore:
             metadata_cache_size_bytes=metadata_cache_size_bytes,
         )
         self._index_cache_size_bytes = index_cache_size_bytes
-        # Partition count of a built vector index, by its segment uuids.
-        self._partitions_by_index: dict[tuple[str, ...], int] = {}
+        # Partition count and cache estimate of a built vector index, by its
+        # name and segment uuids.
+        self._index_info_by_key: dict[tuple[str, ...], tuple[int, int | None]] = {}
+        # Allowed-row counts by (table version, filter SQL): a new version is a
+        # new key, so a cached count is never stale (ADR-047 §13).
+        self._allowed_counts: OrderedDict[tuple[int, str | None], int] = OrderedDict()
+        self._allowed_counts_lock = threading.Lock()
+        # Index watcher state (ADR-047 §13), by preload field: the identity
+        # last warmed (or skipped), the cache growth per on-disk byte and the
+        # cache growth last measured.
+        self._warmed: dict[str, tuple[str, ...]] = {}
+        self._cache_ratio: dict[str, float] = {}
+        self._cache_growth: dict[str, int] = {}
+        self._watch_stop = threading.Event()
+        # Held by the startup preload for its whole run: a watcher cycle that
+        # finds it taken does nothing, so one warm-up runs at a time.
+        self._warm_lock = threading.Lock()
         self.collection = collection
         self.bm25_params = bm25_params
         self.dense_dimension = dense_dimension
@@ -693,33 +832,75 @@ class LanceVectorStore:
             await self._run(self._writable)
         await self._writer.submit(op)
 
+    async def _submit_many(self, ops: list[batching.Op]) -> None:
+        """Queue checked writes together and wait until all are done (each
+        keeps its own ``error``)."""
+        if not self._write_checked:
+            await self._run(self._writable)
+        await self._writer.submit_many(ops)
+
     def _before_commit(self, kind: str, operations: int) -> None:
         """Called in the commit thread before each Lance commit (tests)."""
 
-    def _commit(self, kind: str, operations: int, fn, *args) -> Any:
-        """One Lance commit, with its metrics; returns what ``fn`` returns."""
-        self._before_commit(kind, operations)
+    def _commit(
+        self,
+        kind: str,
+        operations: int,
+        fn,
+        *args,
+        rows: int | None = None,
+        split: bool = False,
+        round: int | None = None,
+    ) -> Any:
+        """One Lance commit, with its metrics and its
+        ``vector_store.lance.commit`` span (a child of the batch span);
+        returns what ``fn`` returns."""
         metrics.vector_store_commit_operations.labels(store=self.name).observe(
             operations
         )
-        start = time.perf_counter()
-        try:
-            returned = fn(*args)
-        except BaseException as exc:
-            result = "conflict" if is_commit_conflict(exc) else "failed"
+        stats = _batch_stats.get()
+        if stats is not None:
+            stats["commits"] += 1
+        with _commit_span(kind, operations, rows, split, round) as span:
+            start = time.perf_counter()
+            try:
+                self._before_commit(kind, operations)
+                returned = fn(*args)
+            except BaseException as exc:
+                result = "conflict" if is_commit_conflict(exc) else "failed"
+                if stats is not None and result == "conflict":
+                    stats["conflicts"] += 1
+                metrics.vector_store_commits_total.labels(
+                    store=self.name, result=result
+                ).inc()
+                if span is not None:
+                    span.set_attribute("vector_store.commit.result", result)
+                    span.set_status(Status(StatusCode.ERROR, type(exc).__name__))
+                raise
+            finally:
+                metrics.vector_store_commit_duration_seconds.labels(
+                    store=self.name
+                ).observe(time.perf_counter() - start)
+            # A call that keeps Lance's own retries does not report the
+            # conflicts it retried, so a commit that returned is ``success``.
             metrics.vector_store_commits_total.labels(
-                store=self.name, result=result
+                store=self.name, result="success"
             ).inc()
-            raise
-        finally:
-            metrics.vector_store_commit_duration_seconds.labels(
-                store=self.name
-            ).observe(time.perf_counter() - start)
-        # A call that keeps Lance's own retries does not report the
-        # conflicts it retried, so a commit that returned is ``success``.
-        metrics.vector_store_commits_total.labels(
-            store=self.name, result="success"
-        ).inc()
+            if kind == batching.DELETE:
+                deleted = _count(returned, "num_deleted_rows")
+                if deleted is not None:
+                    metrics.vector_store_commit_rows.labels(
+                        store=self.name, kind=batching.DELETE
+                    ).observe(deleted)
+                    if span is not None:
+                        span.set_attribute("vector_store.rows", deleted)
+            if span is not None:
+                for key in ("num_inserted_rows", "num_updated_rows"):
+                    value = _count(returned, key)
+                    if value is not None:
+                        span.set_attribute("vector_store.rows_" + key[4:-5], value)
+                span.set_attribute("vector_store.commit.result", "success")
+                span.set_status(Status(StatusCode.OK))
         return returned
 
     def _commit_batch(self, batch: list[batching.Op]) -> None:
@@ -733,6 +914,17 @@ class LanceVectorStore:
         that fail alone get the error; the later groups still commit, and
         a later operation that conflicts with a failed one fails with its
         error."""
+        stats = {"commits": 0, "conflicts": 0}
+        token = _batch_stats.set(stats)
+        try:
+            self._commit_groups(batch)
+        finally:
+            _batch_stats.reset(token)
+            span = trace.get_current_span()
+            span.set_attribute("vector_store.commits", stats["commits"])
+            span.set_attribute("vector_store.conflicts", stats["conflicts"])
+
+    def _commit_groups(self, batch: list[batching.Op]) -> None:
         groups = batching.plan(batch)
         known: dict[str, str] = {}
         for op in batch:
@@ -745,8 +937,9 @@ class LanceVectorStore:
                 cause = next(
                     (f for f in failed if batching.conflicts(f, op, known)), None
                 )
-                if cause is not None:
-                    op.error, op.done = cause.error, True
+                error = cause.error if cause is not None else _follow_error(op)
+                if error is not None:
+                    op.error, op.done = error, True
                     failed.append(op)
                 else:
                     pending.append(op)
@@ -801,7 +994,7 @@ class LanceVectorStore:
             budget[0] -= 1
             metrics.vector_store_split_commits_total.labels(store=self.name).inc()
             try:
-                self._commit_group(batching.UPSERT, half)
+                self._commit_group(batching.UPSERT, half, split=True)
             except BaseException as exc:
                 sub = batching.as_error(exc)
                 if is_store_error(exc):
@@ -812,13 +1005,17 @@ class LanceVectorStore:
                 op.done = True
         return failed
 
-    def _commit_group(self, kind: str, ops: list[batching.Op]) -> None:
+    def _commit_group(
+        self, kind: str, ops: list[batching.Op], *, split: bool = False
+    ) -> None:
         if kind == batching.UPSERT:
             chunks = [c for op in ops for c in op.args]
-            metrics.vector_store_commit_rows.labels(store=self.name).observe(
-                len(chunks)
+            metrics.vector_store_commit_rows.labels(
+                store=self.name, kind=batching.UPSERT
+            ).observe(len(chunks))
+            self._commit(
+                kind, len(ops), self._upsert, chunks, rows=len(chunks), split=split
             )
-            self._commit(kind, len(ops), self._upsert, chunks)
         elif kind == batching.DELETE:
             self._commit(kind, len(ops), self._delete_many, ops)
         elif kind == batching.UPDATE:
@@ -854,8 +1051,11 @@ class LanceVectorStore:
         self._write_checked = True
 
     def _writable(self) -> lance.LanceDataset:
-        ds = self._ds()
-        self._check_writable(ds)
+        with trace_operation(
+            "vector_store.lance.open_table", {"vector_store.backend": self.name}
+        ):
+            ds = self._ds()
+            self._check_writable(ds)
         return ds
 
     def _columns(self, ds: lance.LanceDataset) -> set[str]:
@@ -1314,60 +1514,235 @@ class LanceVectorStore:
         """True once the preload finished, failed or reached its limit."""
         return self.preload_state != "pending"
 
-    # Preload order: every hybrid search uses ``keyword``, then the vector
-    # index, then the other full-text indexes.
+    # Fit priority and preload order (ADR-047 §13): the vector index, then
+    # ``keyword`` (both used by every hybrid search), then the full-text
+    # indexes only ``search_exact`` uses.
     _PRELOAD_ORDER: tuple[tuple[str, str], ...] = (
-        ("keyword", "INVERTED"),
         ("dense", "IVF"),
+        ("keyword", "INVERTED"),
         ("excerpt", "INVERTED"),
         ("file_path", "INVERTED"),
     )
 
     def _preload(self) -> tuple[list[str], list[str]]:
-        """Warm the search indexes in a fixed order; return (loaded, missing).
+        """Warm the search indexes that fit, in priority order; return
+        (loaded, missing), where missing holds the failed and the skipped.
 
         Each index is warmed on its own: a failure is logged and the next
-        index is still loaded.
+        index is still loaded. Holds ``_warm_lock`` so no watcher cycle warms
+        an index next to it.
         """
+        with self._warm_lock:
+            return self._preload_locked()
+
+    def _preload_locked(self) -> tuple[list[str], list[str]]:
         ds = self._ds()
-        found: dict[tuple[str, str], str] = {}
+        loaded: list[str] = []
+        failed: list[str] = []
+        skipped: list[str] = []
+        for fit in self._plan_warmups(ds, self._current_preload_indexes(ds)):
+            if not fit.accepted:
+                self._skip_too_large(fit)
+                skipped.append(fit.label)
+                continue
+            if fit.estimate is None:
+                logger.info("Lance index %s: size unknown, warming it", fit.label)
+            try:
+                self._prewarm(ds, fit.field, fit.want, fit.idx)
+            except Exception as exc:  # noqa: BLE001 -- logged, next index
+                first = (str(exc).splitlines() or [""])[0]
+                logger.warning(
+                    "Lance index preload of %s failed: %s: %s",
+                    fit.label,
+                    type(exc).__name__,
+                    first,
+                )
+                failed.append(fit.label)
+            else:
+                loaded.append(fit.label)
+        logger.info(
+            "Lance index preload: loaded %s; skipped (too large) %s; failed %s",
+            ", ".join(loaded) or "none",
+            ", ".join(skipped) or "none",
+            ", ".join(failed) or "none",
+        )
+        self._log_cache_size()
+        return loaded, failed + skipped
+
+    def _prewarm(self, ds: lance.LanceDataset, field: str, want: str, idx: Any):
+        """Warm one index, record its identity and measure its cache weight."""
+        name = idx.name
+        before = int(self.session.index_cache_size_bytes())
+        if want == "IVF":
+            ds.prewarm_index(name)
+        else:
+            ds.prewarm_index(name, with_position=field == "excerpt")
+        growth = max(int(self.session.index_cache_size_bytes()) - before, 0)
+        self._warmed[field] = _index_identity(idx)
+        if growth > 0:
+            self._cache_growth[field] = growth
+            size = _index_disk_size(idx)
+            if size:
+                self._cache_ratio[field] = max(growth / size, 1.0)
+
+    def _estimate(
+        self, ds: lance.LanceDataset, field: str, want: str, idx: Any
+    ) -> int | None:
+        """The cache weight an index is expected to take (ADR-047 §13).
+
+        A vector index: the stats estimate of the narrow-filter rule. Else,
+        or when its stats cannot be read or lack a field: disk size times the
+        ratio this process measured for the field, else the kind's default;
+        with no disk size, the growth last measured for the field.
+        """
+        if want == "IVF":
+            try:
+                stats_estimate = self._index_info(ds, idx)[1]
+            except Exception:  # noqa: BLE001 -- unreadable stats: disk size
+                logger.debug(
+                    "Lance index stats unreadable for %s; estimating from disk size",
+                    idx.name,
+                    exc_info=True,
+                )
+                stats_estimate = None
+            if stats_estimate is not None:
+                return stats_estimate
+            default = lance_options.DEFAULT_VECTOR_INDEX_CACHE_RATIO
+        else:
+            default = lance_options.DEFAULT_TEXT_INDEX_CACHE_RATIO
+        size = _index_disk_size(idx)
+        if size is None:
+            return self._cache_growth.get(field)
+        return int(size * self._cache_ratio.get(field, default))
+
+    def _plan_warmups(self, ds: lance.LanceDataset, current: list[tuple]) -> list[_Fit]:
+        """The one fit rule of the preload and the watcher (ADR-047 §13).
+
+        Greedy in priority order: an index is accepted when its estimate plus
+        the estimates of the indexes accepted before it is at most
+        ``LANCE_INDEX_CACHE_SIZE_BYTES``; a skipped index adds nothing. An
+        index of unknown size is accepted and adds nothing.
+        """
+        cap = self._index_cache_size_bytes
+        total = 0
+        plan: list[_Fit] = []
+        for field, want, idx in current:
+            estimate = self._estimate(ds, field, want, idx)
+            accepted = estimate is None or total + estimate <= cap
+            plan.append(_Fit(field, want, idx, estimate, total, accepted))
+            if accepted and estimate is not None:
+                total += estimate
+        return plan
+
+    def _skip_too_large(self, fit: _Fit) -> None:
+        """Record a skipped index (not retried until it changes), log one
+        WARNING and count it."""
+        self._warmed[fit.field] = _index_identity(fit.idx)
+        logger.warning(
+            "Lance index %s not warmed: estimated %d bytes plus %d bytes of the "
+            "indexes accepted before it exceeds LANCE_INDEX_CACHE_SIZE_BYTES=%d",
+            fit.label,
+            fit.estimate,
+            fit.total,
+            self._index_cache_size_bytes,
+        )
+        metrics.vector_store_index_warmups_total.labels(
+            store=self.name, result="skipped_too_large"
+        ).inc()
+
+    def _current_preload_indexes(self, ds: lance.LanceDataset) -> list[tuple]:
+        found: dict[tuple[str, str], Any] = {}
         for idx in ds.describe_indices():
             if len(idx.field_names) != 1:
                 continue
             kind = str(idx.index_type).upper()
             for field, want in self._PRELOAD_ORDER:
                 if idx.field_names[0] == field and want in kind:
-                    found.setdefault((field, want), idx.name)
+                    found.setdefault((field, want), idx)
+        return [
+            (field, want, found[(field, want)])
+            for field, want in self._PRELOAD_ORDER
+            if (field, want) in found
+        ]
+
+    def watch_indexes_once(self) -> list[str]:
+        """One watcher cycle: warm each new or changed preload index that fits
+        the cache; return the labels it loaded. Never searches, never changes
+        ``preload_state``, and does not log the 90% cache WARNING. While the
+        startup preload still runs, the cycle does nothing: the next one sees
+        what the preload warmed."""
+        if not self._warm_lock.acquire(blocking=False):
+            return []
+        try:
+            return self._watch_indexes_locked()
+        finally:
+            self._warm_lock.release()
+
+    def _watch_indexes_locked(self) -> list[str]:
+        ds = self._ds()
+        current = self._current_preload_indexes(ds)
+        changed = [
+            c for c in current if self._warmed.get(c[0]) != _index_identity(c[2])
+        ]
+        if not changed:
+            return []
+        # Only the current indexes count, the unchanged ones at their place in
+        # the priority order: replaced versions' entries are pushed out by the
+        # LRU as the new index loads.
+        changed_fields = {c[0] for c in changed}
         loaded: list[str] = []
-        missing: list[str] = []
-        for field, want in self._PRELOAD_ORDER:
-            name = found.get((field, want))
-            if name is None:
+        counter = metrics.vector_store_index_warmups_total
+        for fit in self._plan_warmups(ds, current):
+            if fit.field not in changed_fields:
                 continue
-            label = f"{field} ({want})"
+            field, want, idx, label = fit.field, fit.want, fit.idx, fit.label
+            if not fit.accepted:
+                self._skip_too_large(fit)
+                continue
+            if fit.estimate is None:
+                logger.info("Lance index %s: size unknown, warming it", label)
             try:
+                self._prewarm(ds, field, want, idx)
                 if want == "IVF":
-                    ds.prewarm_index(name)
-                else:
-                    ds.prewarm_index(name, with_position=field == "excerpt")
-            except Exception as exc:  # noqa: BLE001 -- logged, next index
+                    self._index_partitions(ds, idx)
+            except Exception as exc:  # noqa: BLE001 -- logged, retried on change
+                self._warmed[field] = _index_identity(idx)
                 first = (str(exc).splitlines() or [""])[0]
                 logger.warning(
-                    "Lance index preload of %s failed: %s: %s",
+                    "Lance index warm-up of %s failed: %s: %s",
                     label,
                     type(exc).__name__,
                     first,
                 )
-                missing.append(label)
+                counter.labels(store=self.name, result="failed").inc()
             else:
                 loaded.append(label)
-        logger.info(
-            "Lance index preload: loaded %s; missing %s",
-            ", ".join(loaded) or "none",
-            ", ".join(missing) or "none",
-        )
-        self._log_cache_size()
-        return loaded, missing
+                counter.labels(store=self.name, result="done").inc()
+        if loaded:
+            logger.info("Lance index warm-up: loaded %s", ", ".join(loaded))
+        return loaded
+
+    def start_index_watcher(self, interval_seconds: float) -> threading.Thread | None:
+        """Run ``watch_indexes_once`` every ``interval_seconds`` in one daemon
+        thread (API server only); 0 starts nothing."""
+        if interval_seconds <= 0:
+            return None
+        stop = self._watch_stop
+
+        def loop() -> None:
+            while not stop.wait(interval_seconds):
+                try:
+                    self.watch_indexes_once()
+                except Exception as exc:  # noqa: BLE001 -- next cycle
+                    logger.warning(
+                        "Lance index watcher cycle failed: %s: %s",
+                        type(exc).__name__,
+                        (str(exc).splitlines() or [""])[0],
+                    )
+
+        thread = threading.Thread(target=loop, name="lance-index-watch", daemon=True)
+        thread.start()
+        return thread
 
     def _log_cache_size(self) -> None:
         """Log the index cache's size (Lance's own count) against its cap."""
@@ -1479,6 +1854,7 @@ class LanceVectorStore:
 
     # --- writes ----------------------------------------------------------
 
+    @store_call("upsert")
     async def upsert_chunks(self, chunks: Sequence[ChunkRecord]) -> None:
         if not chunks:
             return
@@ -1494,14 +1870,14 @@ class LanceVectorStore:
             )
         )
 
-    def _upsert(self, chunks: list[ChunkRecord]) -> None:
+    def _upsert(self, chunks: list[ChunkRecord]) -> Any:
         ds = self._writable()
         columns = self._columns(ds)
         # The last record of an id in one call wins.
         rows = {encode_id(c.id): self._row(c, columns) for c in chunks}
         schema = ds.schema
         table = pa.Table.from_pylist(list(rows.values()), schema=_without_meta(schema))
-        (
+        return (
             ds.merge_insert("id")
             .when_matched_update_all()
             .when_not_matched_insert_all()
@@ -1509,10 +1885,89 @@ class LanceVectorStore:
             .execute(table)
         )
 
+    async def write_document(
+        self,
+        upserts: Sequence[Sequence[ChunkRecord]],
+        cleanup: Filter | None,
+        *,
+        attributes: dict[str, Any] | None = None,
+    ) -> DocumentWriteResult:
+        """A document's upsert calls and its cleanup delete, queued together
+        (ADR-047 §8): one writer batch when they fit in one.
+
+        ``upserts`` are the chunk slices (one op each, as ``upsert_chunks``
+        builds it); ``cleanup`` is the delete's filter (as ``delete_where``)
+        or None. The delete follows every upsert: when one fails, it is not
+        committed. Raises the first failed upsert's error; the delete's own
+        outcome is in the result. Opens the ``vector_store.upsert`` and
+        ``vector_store.delete`` spans of the two calls it replaces, as
+        siblings under the current span (``attributes`` go on the upsert's).
+        """
+        ups: list[batching.Op] = []
+        for chunks in upserts:
+            if not chunks:
+                continue
+            id_docs = {encode_id(c.id): str(c.payload.get("doc_id")) for c in chunks}
+            ups.append(
+                batching.Op(
+                    batching.UPSERT,
+                    list(chunks),
+                    rows=len(chunks),
+                    ids=frozenset(id_docs),
+                    docs=frozenset(id_docs.values()),
+                    id_docs=id_docs,
+                )
+            )
+        delete: batching.Op | None = None
+        if cleanup is not None:
+            _check_filter(cleanup)
+            scope = batching.doc_scope(cleanup)
+            delete = batching.Op(
+                batching.DELETE,
+                ("filter", cleanup),
+                rows=1,
+                docs=scope or frozenset(),
+                doc_scoped=scope is not None,
+                barrier=scope is None,
+                follows=tuple(ups),
+            )
+        ops = ups + ([delete] if delete is not None else [])
+        if not ops:
+            return DocumentWriteResult(delete="none")
+        with sibling_store_spans(self) as spans:
+            up_span = spans.open("upsert", attributes) if ups else None
+            del_span = spans.open("delete") if delete is not None else None
+            for op in ups:
+                op.trace_ctx = spans.context(up_span)
+            if delete is not None:
+                delete.trace_ctx = spans.context(del_span)
+            try:
+                await self._submit_many(ops)
+            except BaseException as exc:
+                spans.fail(up_span, exc)
+                spans.fail(del_span, exc)
+                raise
+            up_error = next((op.error for op in ups if op.error is not None), None)
+            if up_error is not None:
+                spans.fail(up_span, up_error)
+            if delete is not None and delete.error is not None:
+                spans.fail(del_span, delete.error)
+        if up_error is not None:
+            raise up_error
+        if delete is None:
+            return DocumentWriteResult(delete="none")
+        if delete.error is not None:
+            return DocumentWriteResult(
+                delete="failed", error=batching.as_error(delete.error)
+            )
+        return DocumentWriteResult(delete="done")
+
+    @store_call("delete")
     async def delete_documents(self, doc_ids: Sequence[Any]) -> None:
         if doc_ids:
             await self.delete_where(AnyOf("doc_id", tuple(doc_ids)))
 
+    @store_call("delete")
     async def delete_where(self, filter: Filter) -> None:
         _check_filter(filter)
         scope = batching.doc_scope(filter)
@@ -1527,6 +1982,7 @@ class LanceVectorStore:
             )
         )
 
+    @store_call("delete")
     async def delete_chunks(self, ids: Sequence[ChunkId]) -> None:
         if not ids:
             return
@@ -1535,7 +1991,7 @@ class LanceVectorStore:
             batching.Op(batching.DELETE, ("ids", encoded), rows=len(ids), ids=encoded)
         )
 
-    def _delete_many(self, ops: list[batching.Op]) -> None:
+    def _delete_many(self, ops: list[batching.Op]) -> Any:
         """One ``delete`` for a group: its predicates, built now against
         the version the group is applied to."""
         ds = self._writable()
@@ -1545,11 +2001,12 @@ class LanceVectorStore:
             parts.append("id IN (" + ", ".join(_quote(i) for i in ids) + ")")
         parts += [self._sql(op.args[1], ds) for op in ops if op.args[0] == "filter"]
         # Idempotent: a repeat matches nothing and removes nothing more.
-        ds.delete(
+        return ds.delete(
             " OR ".join(f"({p})" for p in parts),
             retry_timeout=self.write_retry_timeout,
         )
 
+    @store_call("update_payloads")
     async def update_payloads(self, updates: Sequence[PayloadUpdate]) -> None:
         if not updates:
             return
@@ -1655,7 +2112,9 @@ class LanceVectorStore:
         rounds = max(1, self.write_conflict_rounds)
         for attempt in range(1, rounds + 1):
             try:
-                raced = commit(batching.UPDATE, operations, fn, self._ds(), *args)
+                raced = commit(
+                    batching.UPDATE, operations, fn, self._ds(), *args, round=attempt
+                )
             except BaseException as exc:
                 if attempt == rounds or not is_commit_conflict(exc):
                     raise
@@ -1820,6 +2279,7 @@ class LanceVectorStore:
 
     # --- reads -----------------------------------------------------------
 
+    @store_call("get_chunks")
     async def get_chunks(
         self,
         ids: Sequence[ChunkId],
@@ -1844,6 +2304,7 @@ class LanceVectorStore:
         }
         return [found[k] for k in (encode_id(i) for i in ids) if k in found]
 
+    @store_call("list_chunks")
     async def list_chunks(
         self,
         filter: Filter | None = None,
@@ -1910,6 +2371,7 @@ class LanceVectorStore:
             next_cursor=decode_id(rest[0]["id"]) if rest else None,
         )
 
+    @store_call("count")
     async def count(self, filter: Filter | None = None, *, exact: bool = True) -> int:
         # count_rows is always exact; ``exact`` only matters to Qdrant.
         del exact
@@ -1929,12 +2391,12 @@ class LanceVectorStore:
         vector: Sequence[float],
         where: str | None,
         k: int,
-    ) -> list[tuple[str, int, float]]:
+    ) -> list[tuple[int, int, float]]:
         # No ``<column> IS NOT NULL``: it would read the whole vector column.
         # A row without a vector never matches: the flat KNN skips null
         # distances and the index holds no such row. ``allowed`` may count
         # such rows, which only raises the cap on ``k``.
-        allowed = ds.count_rows(where) if where else ds.count_rows()
+        allowed = self._allowed_rows(ds, where)
         if allowed == 0:
             return []
         nearest: dict[str, Any] = {
@@ -1944,11 +2406,21 @@ class LanceVectorStore:
             "metric": "cosine",
         }
         index = self._vector_index(ds, column)
-        if allowed <= self.exact_scan_max_rows or index is None:
+        if index is None:
             nearest["use_index"] = False
-        else:
+        elif allowed > self.exact_scan_max_rows:
             nearest["use_index"] = True
             nearest["minimum_nprobes"] = self._nprobes(ds, index)
+        else:
+            # A narrow filter: a partial probe stops at k allowed rows and
+            # misses the ones in the partitions it skipped, so probe every
+            # partition, but only when the whole index stays in the cache.
+            # Otherwise each probe reads from storage: scan exactly.
+            partitions = self._narrow_filter_partitions(ds, index)
+            nearest["use_index"] = partitions is not None
+            if partitions is not None:
+                nearest["minimum_nprobes"] = partitions
+        if nearest["use_index"]:
             if self.search_candidates > 0:
                 # Full vectors re-rank at least this many index candidates;
                 # refine_factor=1 still re-ranks the k results when k is as
@@ -1956,22 +2428,39 @@ class LanceVectorStore:
                 nearest["refine_factor"] = max(
                     1, math.ceil(self.search_candidates / nearest["k"])
                 )
+        # No ``id`` column: rankings key on the row id (valid for this ``ds``)
+        # and ``_hits`` reads ``id`` once, for the final hits (ADR-047 §13).
         table = ds.to_table(
-            columns=["id", "_distance"],
+            columns=["_distance"],
             nearest=nearest,
             filter=where,
             prefilter=True,
             with_row_id=True,
+            disable_scoring_autoprojection=True,
         )
         return [
-            (i, r, 1.0 - float(d))
-            for i, r, d in zip(
-                table.column("id").to_pylist(),
+            (r, r, 1.0 - float(d))
+            for r, d in zip(
                 table.column("_rowid").to_pylist(),
                 table.column("_distance").to_pylist(),
                 strict=True,
             )
         ]
+
+    def _allowed_rows(self, ds: lance.LanceDataset, where: str | None) -> int:
+        """``count_rows(where)`` on ``ds``, cached by (version, filter SQL)."""
+        key = (ds.version, where)
+        with self._allowed_counts_lock:
+            known = self._allowed_counts.get(key)
+            if known is not None:
+                self._allowed_counts.move_to_end(key)
+                return known
+        allowed = ds.count_rows(where) if where else ds.count_rows()
+        with self._allowed_counts_lock:
+            self._allowed_counts[key] = allowed
+            while len(self._allowed_counts) > _ALLOWED_COUNT_CACHE_SIZE:
+                self._allowed_counts.popitem(last=False)
+        return allowed
 
     def _vector_index(self, ds: lance.LanceDataset, column: str) -> Any | None:
         for idx in ds.describe_indices():
@@ -1987,45 +2476,97 @@ class LanceVectorStore:
 
     def _index_partitions(self, ds: lance.LanceDataset, index: Any) -> int:
         """The partition count of the built index (not of the setting)."""
+        return self._index_info(ds, index)[0]
+
+    def _index_info(self, ds: lance.LanceDataset, index: Any) -> tuple[int, int | None]:
+        """Partition count and cache estimate of the built index, read once.
+
+        Cached by index name and segment UUIDs, so a rebuilt or merged index
+        is read afresh and a search makes no extra storage read. The
+        estimate is ``None`` when the stats lack a field it needs.
+        """
         key = (index.name, *(str(getattr(s, "uuid", "")) for s in index.segments))
-        known = self._partitions_by_index.get(key)
+        known = self._index_info_by_key.get(key)
         if known is None:
             stats = ds.stats.index_stats(index.name)
-            known = max(int(s["num_partitions"]) for s in stats["segments"])
-            self._partitions_by_index[key] = known
+            partitions = max(int(s["num_partitions"]) for s in stats["segments"])
+            known = (partitions, estimate_index_cache_bytes(stats))
+            self._index_info_by_key[key] = known
+            self._log_narrow_filter_method(index.name, known[1])
         return known
+
+    def _narrow_filter_partitions(
+        self, ds: lance.LanceDataset, index: Any
+    ) -> int | None:
+        """Every partition when the index fits the cache, else ``None``.
+
+        Depends only on the index stats and the cap, never on what the
+        cache holds now, so concurrent searches all choose the same way.
+        """
+        try:
+            partitions, estimate = self._index_info(ds, index)
+        except Exception:  # noqa: BLE001 - unreadable stats: exact scan
+            logger.debug(
+                "Lance index stats unreadable for %s", index.name, exc_info=True
+            )
+            return None
+        if estimate is None or estimate > self._index_cache_size_bytes:
+            return None
+        return partitions
+
+    def _log_narrow_filter_method(self, name: str, estimate: int | None) -> None:
+        cap = self._index_cache_size_bytes
+        if estimate is not None and estimate <= cap:
+            logger.info(
+                "Lance vector index %s: cache estimate %d of %d bytes "
+                "(LANCE_INDEX_CACHE_SIZE_BYTES); narrow filters probe every partition",
+                name,
+                estimate,
+                cap,
+            )
+        else:
+            logger.info(
+                "Lance vector index %s: cache estimate %s of %d bytes does not "
+                "fit LANCE_INDEX_CACHE_SIZE_BYTES; narrow filters scan exactly "
+                "(raise LANCE_INDEX_CACHE_SIZE_BYTES to probe every partition)",
+                name,
+                "unknown" if estimate is None else str(estimate),
+                cap,
+            )
 
     def _keyword_ranking(
         self, ds: lance.LanceDataset, sparse: SparseVector, where: str | None, k: int
-    ) -> list[tuple[str, int, float]]:
+    ) -> list[tuple[int, int, float]]:
         text = keyword_tokens(sparse, self._params())
         if not text:
             return []
         table = ds.to_table(
-            columns=["id", "_score"],
+            columns=["_score"],
             full_text_query=MatchQuery(text, "keyword"),
             filter=where,
             prefilter=True,
             limit=k,
             with_row_id=True,
+            disable_scoring_autoprojection=True,
         )
+        rows = table.column("_rowid").to_pylist()
         return list(
             zip(
-                table.column("id").to_pylist(),
-                table.column("_rowid").to_pylist(),
+                rows,
+                rows,
                 (float(s) for s in table.column("_score").to_pylist()),
                 strict=True,
             )
         )
 
     def _hits(
-        self, ds: lance.LanceDataset, ranked: list[tuple[str, int, float]]
+        self, ds: lance.LanceDataset, ranked: list[tuple[int, int, float]]
     ) -> list[SearchHit]:
         """Fetch ranked rows by row id on the ``ds`` that ranked them (a row
         id is valid for that version only), reading ``id``, ``payload`` and
         ``excerpt``. The scan does not keep the order of the row ids, so the
-        rows are put back in rank order here; a row that is missing or whose
-        ``id`` is not the ranked one is dropped."""
+        rows are put back in rank order here; a missing row is dropped. The
+        rankings carry the row id only; ``id`` is read here, once."""
         if not ranked:
             return []
         where = "_rowid IN (" + ", ".join(str(int(r)) for _, r, _ in ranked) + ")"
@@ -2034,12 +2575,14 @@ class LanceVectorStore:
         )
         rows = {r["_rowid"]: r for r in table.to_pylist()}
         hits = []
-        for i, r, s in ranked:
+        for _, r, s in ranked:
             row = rows.get(r)
-            if row is None or row["id"] != i:
+            if row is None:
                 continue
             record = self._record(row, with_vectors=False, fields=None)
-            hits.append(SearchHit(id=decode_id(i), score=s, payload=record.payload))
+            hits.append(
+                SearchHit(id=decode_id(row["id"]), score=s, payload=record.payload)
+            )
         return hits
 
     def _finish(self, ds, request: SearchRequest, rank, depth: int) -> SearchResult:
@@ -2055,7 +2598,8 @@ class LanceVectorStore:
             hits = self._hits(ds, ranked)
             groups: dict[Any, list[SearchHit]] = {}
             for hit in hits:
-                doc = hit.payload.get("doc_id")
+                # doc_id is not unique across types (ADR-047 §13).
+                doc = (hit.payload.get("doc_type"), hit.payload.get("doc_id"))
                 bucket = groups.get(doc)
                 if bucket is None:
                     if len(groups) >= request.limit:
@@ -2070,6 +2614,7 @@ class LanceVectorStore:
                 )
             depth *= 2
 
+    @store_call("search", search_kind="dense")
     async def search_dense(
         self, vector: Sequence[float], request: SearchRequest
     ) -> SearchResult:
@@ -2092,6 +2637,7 @@ class LanceVectorStore:
             depth,
         )
 
+    @store_call("search", search_kind="keyword")
     async def search_keyword(
         self, sparse: SparseVector, request: SearchRequest
     ) -> SearchResult:
@@ -2111,6 +2657,7 @@ class LanceVectorStore:
             ds, request, lambda k: self._keyword_ranking(ds, sparse, where, k), depth
         )
 
+    @store_call("search", search_kind="hybrid")
     async def search_hybrid(
         self,
         request: SearchRequest,
@@ -2137,22 +2684,45 @@ class LanceVectorStore:
         ds = self._ds()
         where = self._where(request.filter, ds)
 
-        def fused(depth: int) -> list[tuple[str, int, float]]:
-            rankings = [self._keyword_ranking(ds, sparse, where, depth)]
+        def fused(depth: int) -> list[tuple[int, int, float]]:
+            # The dense ranking runs in one extra thread while the keyword
+            # ranking runs here, both on the same ``ds`` (one version). The
+            # thread cannot be cancelled, so it is always joined before an
+            # error of either ranking is raised: never a one-sided fusion.
+            box: dict[str, Any] = {}
+            worker: threading.Thread | None = None
             if dense is not None:
-                rankings.insert(
-                    0, self._dense_ranking(ds, "dense", dense, where, depth)
+                ctx = contextvars.copy_context()
+
+                def run_dense() -> None:
+                    try:
+                        box["dense"] = ctx.run(
+                            self._dense_ranking, ds, "dense", dense, where, depth
+                        )
+                    except BaseException as exc:  # re-raised by the caller
+                        box["error"] = exc
+
+                worker = threading.Thread(
+                    target=run_dense, name="lance-dense-ranking", daemon=True
                 )
-            # Both rankings ran on the same ``ds``: an id has one row id.
-            scores: dict[str, float] = {}
-            row_ids: dict[str, int] = {}
+                worker.start()
+            try:
+                keyword = self._keyword_ranking(ds, sparse, where, depth)
+            finally:
+                if worker is not None:
+                    worker.join()
+            if "error" in box:
+                raise box["error"]
+            rankings = [keyword] if dense is None else [box["dense"], keyword]
+            # Both rankings ran on the same ``ds``, so a row id is one row:
+            # fusion keys on it. Ties are ordered by row id.
+            scores: dict[int, float] = {}
             for ranking in rankings:
-                for rank, (chunk_id, row_id, _score) in enumerate(ranking):
-                    scores[chunk_id] = scores.get(chunk_id, 0.0) + 1.0 / (k + rank + 1)
-                    row_ids[chunk_id] = row_id
+                for rank, (_, row_id, _score) in enumerate(ranking):
+                    scores[row_id] = scores.get(row_id, 0.0) + 1.0 / (k + rank + 1)
             return [
-                (i, row_ids[i], s)
-                for i, s in sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
+                (r, r, s)
+                for r, s in sorted(scores.items(), key=lambda kv: (-kv[1], kv[0]))
             ]
 
         depth = prefetch_limit or request.limit * 2
@@ -2160,6 +2730,7 @@ class LanceVectorStore:
             depth *= max(request.group_size, 1) * 2
         return self._finish(ds, request, fused, depth)
 
+    @store_call("search", search_kind="exact")
     async def search_exact(
         self,
         query: str,
@@ -2225,6 +2796,18 @@ def _check_changes(changes: dict[str, Any]) -> None:
     for key in changes:
         if key in _RESERVED or key == "payload":
             raise ValueError(f"{key!r} is not a payload field")
+
+
+def _follow_error(op: batching.Op) -> BaseException | None:
+    """The error of the first op ``op`` follows that failed, or one when a
+    followed op is not done yet (a guard: arrival order and ``plan``
+    commit it first)."""
+    for followed in op.follows:
+        if followed.error is not None:
+            return followed.error
+        if not followed.done:
+            return RuntimeError("Lance write: a followed operation is not committed")
+    return None
 
 
 def _check_filter(node: Filter) -> None:

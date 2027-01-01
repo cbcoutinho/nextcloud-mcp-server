@@ -2,7 +2,7 @@
 store's native fusion (RRF or DBSF), through the ``VectorStore`` protocol."""
 
 import logging
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 import anyio
@@ -27,6 +27,7 @@ from nextcloud_mcp_server.vector.store.factory import (
     image_search_ready,
 )
 from nextcloud_mcp_server.vector.store.protocol import VectorStore
+from nextcloud_mcp_server.vector.store.spans import backend_name, store_span
 from nextcloud_mcp_server.vector.store.types import (
     Filter,
     Fusion,
@@ -311,16 +312,18 @@ class BM25HybridSearchAlgorithm(SearchAlgorithm):
             # REORDER the head, so this must track ``limit`` exactly.
             limit=limit if grouped else limit * 2,
             score_threshold=score_threshold,
-            # doc_id is the per-document key. Caveat: it is NOT unique across
-            # doc_types (a note 42 and a file 42 share an id), so a cross-app
-            # grouped search can collapse two such documents into one group.
-            # The tool layer's per-doc_type loop is unaffected.
+            # The per-document key is (doc_type, doc_id): doc_id alone is not
+            # unique across types (a note 42 and a file 42 share an id). Lance
+            # groups on both; Qdrant runs one grouped query per requested type
+            # (ADR-047 §13). With no type filter Qdrant still groups on doc_id.
             group_by_document=grouped,
             group_size=1,
         )
-        with trace_operation(
-            "search.qdrant_query",
-            attributes={
+        with store_span(
+            "search",
+            store,
+            {
+                "vector_store.search.kind": "hybrid",
                 # Must track what is actually requested: the grouped request
                 # asks for exactly ``limit`` groups while the chunk request
                 # over-fetches 2x.
@@ -360,6 +363,7 @@ class BM25HybridSearchAlgorithm(SearchAlgorithm):
         limit: int = 10,
         doc_type: str | None = None,
         *,
+        doc_types: Sequence[str] | None = None,
         accessible_owners: list[str] | None = None,
         modified_after: int | None = None,
         modified_before: int | None = None,
@@ -463,6 +467,7 @@ class BM25HybridSearchAlgorithm(SearchAlgorithm):
             "user_id": user_id,
             "accessible_owners": accessible_owners,
             "doc_type": doc_type,
+            "doc_types": doc_types,
             "modified_after": modified_after,
             "modified_before": modified_before,
             "path_prefix": path_prefix,
@@ -481,8 +486,10 @@ class BM25HybridSearchAlgorithm(SearchAlgorithm):
         )
 
         # Execute hybrid search through the configured store (ADR-047)
-        with trace_operation("search.get_qdrant_client"):
+        with trace_operation("search.get_vector_store") as span:
             store = await get_vector_store()
+            if span is not None:
+                span.set_attribute("vector_store.backend", backend_name(store))
 
         sparse_query = SparseVector(
             indices=tuple(sparse_embedding["indices"]),

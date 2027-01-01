@@ -148,6 +148,8 @@ async def _create_store(*, preload: bool = True) -> LanceVectorStore:
     # Only the API server preloads; the ingest worker never searches.
     if preload:
         store.start_preload(settings.lance_preload_timeout_seconds)
+        # Warms indexes another process builds or updates later (ADR-047 §13).
+        store.start_index_watcher(settings.lance_index_watch_seconds)
     _image_vector_ready = width is not None
     _store = store
     return store

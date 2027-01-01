@@ -97,7 +97,16 @@ async def prepare_slot(slots: int | None, wait_seconds: float) -> AsyncGenerator
     it raises :class:`PrepareBusy`. :func:`release_prepare_slot` gives the
     slot back early, before the store writes."""
     global _in_flight
+    from nextcloud_mcp_server.observability.tracing import (  # noqa: PLC0415
+        trace_operation,
+    )
+
     if slots is None:
+        with trace_operation(
+            "vector_sync.prepare_slot_wait",
+            {"vector_sync.prepare_slot.outcome": "unlimited"},
+        ):
+            pass
         yield
         return
     limiter = _prepare_limiter(slots)
@@ -105,12 +114,20 @@ async def prepare_slot(slots: int | None, wait_seconds: float) -> AsyncGenerator
     counted = _marked.get()
     if counted:
         _in_flight -= 1
-    try:
-        with anyio.move_on_after(wait_seconds) as scope:
-            await limiter.acquire_on_behalf_of(holder)
-    finally:
-        if counted:
-            _in_flight += 1
+    with trace_operation(
+        "vector_sync.prepare_slot_wait", {"vector_sync.prepare_slot.slots": slots}
+    ) as span:
+        try:
+            with anyio.move_on_after(wait_seconds) as scope:
+                await limiter.acquire_on_behalf_of(holder)
+        finally:
+            if counted:
+                _in_flight += 1
+        if span is not None:
+            span.set_attribute(
+                "vector_sync.prepare_slot.outcome",
+                "deferred" if scope.cancelled_caught else "acquired",
+            )
     if scope.cancelled_caught:
         from nextcloud_mcp_server.observability.metrics import (  # noqa: PLC0415
             ingest_prepare_deferrals_total,

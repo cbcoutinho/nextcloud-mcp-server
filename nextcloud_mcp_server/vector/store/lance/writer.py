@@ -23,7 +23,11 @@ from typing import Any
 import anyio
 import anyio.lowlevel
 import anyio.to_thread
+from opentelemetry import context as otel_context
+from opentelemetry import trace
+from opentelemetry.trace import Link, Status, StatusCode
 
+from nextcloud_mcp_server.observability import tracing
 from nextcloud_mcp_server.observability.metrics import (
     vector_store_batches_total,
     vector_store_write_queue_rows,
@@ -83,6 +87,93 @@ class Op:
     # Written in the commit thread, read in the loop once the thread joined.
     done: bool = False
     error: BaseException | None = None
+    # Tracing (docs/observability.md "Vector store spans"): the caller's
+    # context, and its open ``queue_wait`` or ``commit_wait`` span.
+    trace_ctx: Any = None
+    span: Any = None
+    # Ops it follows (a document's cleanup delete follows its upserts,
+    # ADR-047 §8): it is not committed when any of them failed.
+    follows: tuple["Op", ...] = ()
+
+
+def _span_error(span: Any, exc: BaseException) -> None:
+    """Mark ``span`` failed with the exception type only: a Lance error can
+    quote the delete predicate, which holds ids."""
+    span.set_status(Status(StatusCode.ERROR, type(exc).__name__))
+
+
+def _start_queue_wait(op: Op) -> None:
+    tracer = tracing.get_tracer()
+    if tracer is None:
+        return
+    if op.trace_ctx is None:
+        op.trace_ctx = otel_context.get_current()
+    op.span = tracer.start_span(
+        "vector_store.lance.queue_wait",
+        context=op.trace_ctx,
+        attributes={"vector_store.backend": STORE_LABEL},
+        start_time=time.time_ns(),
+    )
+
+
+def _start_batch(batch: list[Op], reason: str) -> Any:
+    """The shared batch span (a root span of its own trace), and each op's
+    ``queue_wait`` ended and ``commit_wait`` started at the same instant."""
+    tracer = tracing.get_tracer()
+    if tracer is None:
+        return None
+    docs: set[str] = set()
+    for op in batch:
+        docs |= op.docs
+    now = time.time_ns()
+    span = tracer.start_span(
+        "vector_store.lance.batch",
+        context=otel_context.Context(),
+        attributes={
+            "vector_store.backend": STORE_LABEL,
+            "vector_store.batch.reason": reason,
+            "vector_store.operations": len(batch),
+            "vector_store.documents": len(docs),
+            "vector_store.rows": sum(op.rows for op in batch),
+        },
+        start_time=now,
+    )
+    link = Link(span.get_span_context())
+    for op in batch:
+        if op.span is None:
+            continue
+        op.span.set_attribute("vector_store.batch.reason", reason)
+        op.span.end(end_time=now)
+        op.span = tracer.start_span(
+            "vector_store.lance.commit_wait",
+            context=op.trace_ctx,
+            attributes={"vector_store.backend": STORE_LABEL},
+            links=[link],
+            start_time=now,
+        )
+    return span
+
+
+def _end_op(op: Op) -> None:
+    span, op.span = op.span, None
+    if span is None:
+        return
+    if op.error is not None:
+        _span_error(span, op.error)
+    else:
+        span.set_status(Status(StatusCode.OK))
+    span.end()
+
+
+def _end_batch(span: Any, batch: list[Op]) -> None:
+    if span is None:
+        return
+    errors = [op.error for op in batch if op.error is not None]
+    if errors:
+        _span_error(span, errors[0])
+    else:
+        span.set_status(Status(StatusCode.OK))
+    span.end()
 
 
 def as_error(exc: BaseException) -> Exception:
@@ -146,18 +237,36 @@ def conflicts(a: Op, b: Op, known: dict[str, str]) -> bool:
     return (a_blind and b.doc_scoped) or (b_blind and a.doc_scoped)
 
 
+def _paired(op: Op, batch: list[Op], max_rows: int) -> bool:
+    """Whether ``op`` is a delete that follows an op of ``batch`` (a
+    document's cleanup delete after its last upsert), which joins the batch
+    even over ``max_rows``. A batch of one op above ``max_rows`` stays
+    alone."""
+    if op.kind != DELETE or not op.follows:
+        return False
+    if len(batch) == 1 and batch[0].rows > max_rows:
+        return False
+    return any(f is b for f in op.follows for b in batch)
+
+
 def take_batch(queue: list[Op], max_rows: int) -> list[Op]:
     """Pop the next batch: queued operations in arrival order up to
-    ``max_rows`` rows. A single larger operation forms a batch of its own."""
+    ``max_rows`` rows. A single larger operation forms a batch of its own.
+    A delete that follows an op of the batch is taken with it, even when
+    that puts the batch over ``max_rows`` (by its one row)."""
     batch: list[Op] = []
     rows = 0
     while queue:
         op = queue[0]
-        if batch and (rows + op.rows > max_rows or op.rows > max_rows):
+        if (
+            batch
+            and (rows + op.rows > max_rows or op.rows > max_rows)
+            and not _paired(op, batch, max_rows)
+        ):
             break
         batch.append(queue.pop(0))
         rows += op.rows
-        if rows >= max_rows:
+        if rows >= max_rows and not (queue and _paired(queue[0], batch, max_rows)):
             break
     return batch
 
@@ -212,6 +321,14 @@ class Writer:
     ``queue_max_rows`` bounds the queued rows: an operation that may wait
     and would exceed it waits before it is queued (alone it is always
     admitted into an empty queue).
+
+    Admission order: callers that may wait are admitted in the order they
+    arrive. While one waits for room, every later one waits behind it, even
+    when it would fit; the head goes in when its rows fit or the queue is
+    empty. ``submit`` and ``submit_many`` share this order, and a group of
+    ``submit_many`` is admitted as a whole. Ops that may not wait, and
+    every op without ``queue_max_rows``, go in at once and take no place in
+    the order. A caller cancelled while it waits gives up its place.
     """
 
     def __init__(
@@ -234,6 +351,8 @@ class Writer:
         self._clock = clock
         self.lock = anyio.Lock()
         self._queue: list[Op] = []
+        # Callers waiting for admission, in arrival order (one token each).
+        self._admission: list[object] = []
         self._tick: anyio.Event | None = None
         # The thread of the loop whose callers last submitted (the driver).
         self._driver: int | None = None
@@ -311,32 +430,66 @@ class Writer:
         finally:
             self._wake()
 
-    async def _admit(self, op: Op) -> None:
-        """Wait, for an op that may wait, until the queue has room for it."""
+    async def _admit(self, ops: list[Op]) -> None:
+        """Wait, for ops that may wait, until the queue has room for all
+        of them, behind every caller that arrived earlier and still waits."""
         limit = self._queue_max_rows()
-        if limit is None or not op.may_wait:
+        if limit is None or not all(op.may_wait for op in ops):
             return
-        while self._queue and self.queued_rows() + op.rows > limit:
-            await self._next_tick()
+        rows = sum(op.rows for op in ops)
+
+        def room() -> bool:
+            return not self._queue or self.queued_rows() + rows <= limit
+
+        if not self._admission and room():
+            return
+        token = object()
+        self._admission.append(token)
+        try:
+            while not (self._admission[0] is token and room()):
+                await self._next_tick()
+        finally:
+            self._admission.remove(token)
+            # The next caller in line may go on now.
+            self._wake()
 
     async def submit(self, op: Op) -> None:
         """Queue ``op`` and return once every commit holding it succeeded.
 
         Cancelling the caller does not take a queued ``op`` out of the
         queue: it is committed all the same, without waiting further."""
+        await self.submit_many([op])
+        if op.error is not None:
+            raise op.error
+
+    async def submit_many(self, ops: list[Op]) -> None:
+        """Queue ``ops`` together and return once every one is done.
+
+        They are admitted as one (their rows summed against
+        ``queue_max_rows``) and appended with no await in between, so no
+        other caller's op lands between them. A failed op keeps its
+        ``error``; nothing is raised for it. Cancelling the caller marks
+        every op not done ``cancelled``: they are committed all the same."""
+        if not ops:
+            return
         self._driver = threading.get_ident()
-        await self._admit(op)
-        op.waiter = True
-        op.arrived = self._clock()
-        self._queue.append(op)
+        await self._admit(ops)
+        now = self._clock()
+        for op in ops:
+            op.waiter = True
+            op.arrived = now
+            _start_queue_wait(op)
+            self._queue.append(op)
         self._set_gauge()
         self._wake()
+        # Batches pop in arrival order: the last op done means all are.
+        last = ops[-1]
         try:
-            if op.may_wait and self._max_wait() > 0:
+            if all(op.may_wait for op in ops) and self._max_wait() > 0:
                 # Let documents that are starting reach the writer before
                 # the queue is counted against the documents in flight.
                 await anyio.lowlevel.checkpoint()
-            while not op.done:
+            while not last.done:
                 if self.lock.locked():
                     await self._next_tick()
                     continue
@@ -344,14 +497,19 @@ class Writer:
                 if reason is None:
                     await self._next_tick(min(wait, HOLD_RECHECK_SECONDS))
                     continue
-                op.waiter = False
+                for op in ops:
+                    op.waiter = False
                 with anyio.CancelScope(shield=True):
-                    await self._drive(op, reason)
+                    await self._drive(last, reason)
         except BaseException:
-            op.waiter = False
-            if not op.done:
-                # Its wait ends: whoever drives next commits it at once.
-                op.cancelled = True
+            cancelled = False
+            for op in ops:
+                op.waiter = False
+                if not op.done:
+                    # Its wait ends: whoever drives next commits it at once.
+                    op.cancelled = True
+                    cancelled = True
+            if cancelled:
                 self._wake()
             # A cancelled waiter whose queue nobody else will drive.
             if self._queue and not self.lock.locked() and not self._awaited():
@@ -359,9 +517,10 @@ class Writer:
                     await self._drive(None, BATCH_CANCELLED)
             raise
         finally:
-            op.waiter = False
-        if op.error is not None:
-            raise op.error
+            for op in ops:
+                op.waiter = False
+                if op.done:
+                    _end_op(op)
 
     def _committed(self) -> None:
         """Call ``on_commit`` (it only wakes the upkeep; never waits)."""
@@ -390,8 +549,16 @@ class Writer:
             while self._queue:
                 batch = take_batch(self._queue, self._max_rows())
                 self._observe(batch, reason)
+                span = _start_batch(batch, reason)
                 try:
-                    await anyio.to_thread.run_sync(self._commit, batch)
+                    # The worker thread runs in a copy of this context, so
+                    # the store's commit spans are children of the batch.
+                    with trace.use_span(
+                        span or trace.INVALID_SPAN,
+                        record_exception=False,
+                        set_status_on_exception=False,
+                    ):
+                        await anyio.to_thread.run_sync(self._commit, batch)
                 except BaseException as exc:  # the commit marks its own errors
                     # Whatever it raised, every operation taken leaves done.
                     err = as_error(exc)
@@ -400,6 +567,13 @@ class Writer:
                             op.error, op.done = err, True
                 else:
                     self._committed()
+                finally:
+                    _end_batch(span, batch)
+                    # An op whose caller left is ended here; the others end
+                    # in their own ``submit``.
+                    for op in batch:
+                        if not op.waiter and op.cancelled:
+                            _end_op(op)
                 if (own is None or own.done) and self._awaited():
                     break
         finally:

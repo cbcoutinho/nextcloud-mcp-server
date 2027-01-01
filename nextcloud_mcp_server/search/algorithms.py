@@ -411,6 +411,7 @@ class SearchAlgorithm(ABC):
         limit: int = 10,
         doc_type: str | None = None,
         *,
+        doc_types: Sequence[str] | None = None,
         accessible_owners: list[str] | None = None,
         modified_after: int | None = None,
         modified_before: int | None = None,
@@ -425,6 +426,9 @@ class SearchAlgorithm(ABC):
             user_id: User ID for multi-tenant filtering
             limit: Maximum number of results to return
             doc_type: Optional document type filter (note, file, calendar, etc.)
+            doc_types: Optional list of document types, merged with
+                ``doc_type``. Two or more types become one ``AnyOf`` filter, so
+                the store ranks once across all of them (ADR-047 §13).
             accessible_owners: Owner UIDs the user is allowed to read (self plus
                 the owners of content shared with them), pre-computed from the
                 OCS Sharing API by the caller. Declared explicitly — rather than

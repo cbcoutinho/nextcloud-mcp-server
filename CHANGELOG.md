@@ -5,6 +5,33 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## [0.314.0](https://github.com/cbcoutinho/nextcloud-mcp-server/compare/v0.313.0...v0.314.0) (2026-12-31)
+
+
+### Features
+
+* **lance:** one greedy fit rule for the index preload and watcher, vector index first ([#2354](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/2354)) ([2ff5127](https://github.com/cbcoutinho/nextcloud-mcp-server/commit/2ff5127741453fe7b4e3533395086debf3233d38))
+
+## [0.313.0](https://github.com/cbcoutinho/nextcloud-mcp-server/compare/v0.312.0...v0.313.0) (2026-12-31)
+
+
+### Features
+
+* **lance:** key-index refresh of the write-path BTREEs during imports ([#2346](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/2346)) ([44fa4c2](https://github.com/cbcoutinho/nextcloud-mcp-server/commit/44fa4c2122e122c417cf0d87e5b684172eab65db))
+* **lance:** narrow filters probe every partition when the vector index fits the cache ([#2349](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/2349)) ([fa6fb9f](https://github.com/cbcoutinho/nextcloud-mcp-server/commit/fa6fb9f06d5abba2ee8cb77aaae0787c2adcf295))
+* **tracing:** vector store spans for Lance batches, generic span names ([#2340](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/2340)) ([17c7e1f](https://github.com/cbcoutinho/nextcloud-mcp-server/commit/17c7e1ff0294dc88df0e380b38d453a72ba59eca))
+
+
+### Bug Fixes
+
+* **deps:** cap anyio at one minor, accept 4.17's limiter change in tests ([#2348](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/2348)) ([83141a4](https://github.com/cbcoutinho/nextcloud-mcp-server/commit/83141a4801ce74a4c1be792cc180c698b28c9532))
+
+
+### Performance Improvements
+
+* **search:** one store query for several doc_types; parallel Lance rankings, cached counts, background index warm-up ([#2347](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/2347)) ([5558991](https://github.com/cbcoutinho/nextcloud-mcp-server/commit/5558991f992395213991f5fc027d374d1feec133))
+* **vector:** one writer batch per document on Lance (upserts and cleanup delete queued together) ([#2350](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/2350)) ([204bfc9](https://github.com/cbcoutinho/nextcloud-mcp-server/commit/204bfc9d046b5fe1d905c051c806c23c09e06171))
+
 ## [0.312.0](https://github.com/cbcoutinho/nextcloud-mcp-server/compare/v0.311.0...v0.312.0) (2026-12-30)
 
 

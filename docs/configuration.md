@@ -612,7 +612,7 @@ search answers 422 `unsupported_by_store`).
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `LANCE_TABLE_URI` | — (required) | Where the tables live: a local path, a `file://` URI or an `s3://bucket/prefix` URI. Each collection is `<uri>/<collection>.lance`. Any other scheme stops startup. |
-| `LANCE_EXACT_SCAN_MAX_ROWS` | `1000` | When a search's filter allows at most this many rows, the store scans them exactly instead of using the vector index. Provisional: 1000 is to be measured on object storage. |
+| `LANCE_EXACT_SCAN_MAX_ROWS` | `1000` | Two roles. A table of at most this many live rows gets no vector index, so its searches always scan exactly. On an indexed table, a search whose filter allows at most this many rows (a narrow filter) probes every index partition when the vector index fits `LANCE_INDEX_CACHE_SIZE_BYTES`, and scans those rows exactly otherwise. A wider filter uses the index with `LANCE_NPROBES`. |
 | `LANCE_NPROBES` | `auto` | Minimum index partitions probed when the vector index is used. `auto` is ceil(partitions / 5) of the built index, at least 1 (7 for 32 partitions); the store reads the partition count from the index itself, so an index built elsewhere or with other settings is probed correctly. A positive integer sets it. Provisional, see *Index defaults*. |
 | `LANCE_SEARCH_CANDIDATES` | `40` | Candidates the vector index hands to the exact re-rank of an indexed dense search: Lance's `refine_factor` is `max(1, ceil(candidates / limit))`, so results always carry full-vector distances. `0` turns the re-rank off (approximate distances of the compressed index, lower recall). |
 | `LANCE_WRITE_BATCH_MAX_ROWS` | `1000` | Chunks per `upsert_chunks` call when the processor writes a document. Each call is at least one commit, so a document of N chunks takes ceil(N / 1000) upsert commits. It also caps the rows of a batch the store's writer shares among calls that wait for a running commit. Must be a positive integer. |
@@ -625,9 +625,10 @@ search answers 422 `unsupported_by_store`).
 | `LANCE_VECTOR_INDEX_PARTITIONS` | `auto` | IVF partitions of the vector index. `auto` is resolved from the table's row count when the index is built: the power of two nearest to rows / 3072, at least 16 and at most 4096 (32 for about 100,000 rows, 256 for about a million). A positive integer sets it. For `IVF_PQ` the number of sub-vectors is the largest divisor of the dimension that is at most dimension / 8 (128 for 1024 dimensions). Provisional, see *Index defaults*. |
 | `LANCE_VECTOR_INDEX_NUM_BITS` | `8` | Bits per code, for the PQ and RQ types. |
 | `LANCE_VECTOR_INDEX_SAMPLE_RATE` | `64` | Training sample rate of the vector index. |
-| `LANCE_INDEX_CACHE_SIZE_BYTES` | `536870912` (512 MiB) | Index cache of the store's shared Lance session. Lance's own default is 6 GiB. After the preload the store logs the cap and the cache's size at INFO, and a WARNING naming this setting when the size reaches 90% of the cap. |
+| `LANCE_INDEX_CACHE_SIZE_BYTES` | `536870912` (512 MiB) | Index cache of the store's shared Lance session. Lance's own default is 6 GiB. After the preload the store logs the cap and the cache's size at INFO, and a WARNING naming this setting when the size reaches 90% of the cap. It also decides the narrow-filter method of `LANCE_EXACT_SCAN_MAX_ROWS`: every partition when the vector index's estimated cache count is at most this cap, the exact scan otherwise (logged once per index at INFO). The preload and the index watcher load an index only when it fits this cap together with the indexes before it (see `LANCE_PRELOAD_TIMEOUT_SECONDS`). The estimate of the vector index comes from its stats (about twice the PQ codebook per partition plus the codes; disk size × 8 without stats); a text index is its disk size × the ratio measured at its last load in this process, × 3 before that. The cap is Lance's count, not the process memory. See *Memory*. |
 | `LANCE_METADATA_CACHE_SIZE_BYTES` | `67108864` (64 MiB) | Metadata cache of the shared session. Lance's own default is 1 GiB. |
-| `LANCE_PRELOAD_TIMEOUT_SECONDS` | `120` | At start the API server's store loads its indexes into its session cache, in the background, in a fixed order: `keyword` (used by every hybrid search), the vector index (when one exists), `excerpt` and `file_path`. Each index is loaded on its own: a failure is logged and the next index is still loaded, and one log line names the loaded and missing indexes. `checks.lance_preload` ends `done` (every index loaded), `partial` (some failed), `failed` (none loaded) or `timed_out`, and each of them is ready. Meanwhile the server already answers requests (with a cold cache), and `/health/ready` answers 503 (`checks.lance_preload: pending`) until the load is done. When the load fails or reaches this limit, the store logs it and becomes ready with a cold cache. The ingest `worker` opens the store at start (its checks still stop it) but does not preload: it only writes. |
+| `LANCE_PRELOAD_TIMEOUT_SECONDS` | `120` | At start the API server's store loads its indexes into its session cache, in the background, in a fixed priority order: the vector index (when one exists), `keyword` (both used by every hybrid search), `excerpt` and `file_path` (used only by `exact` search). An index is loaded only when its estimated cache count plus that of the indexes accepted before it fits `LANCE_INDEX_CACHE_SIZE_BYTES`; otherwise one WARNING names it, it counts as `skipped_too_large` in `mcp_vector_store_index_warmups_total`, and searches read it from storage on use. Each index is loaded on its own: a failure is logged and the next index is still loaded, and one log line names the loaded, skipped and failed indexes. `checks.lance_preload` ends `done` (every index loaded), `partial` (some failed or were skipped), `failed` (none loaded) or `timed_out`, and each of them is ready. Meanwhile the server already answers requests (with a cold cache), and `/health/ready` answers 503 (`checks.lance_preload: pending`) until the load is done. When the load fails or reaches this limit, the store logs it and becomes ready with a cold cache. The ingest `worker` opens the store at start (its checks still stop it) but does not preload: it only writes. |
+| `LANCE_INDEX_WATCH_SECONDS` | `60` | Seconds between the API server's checks for a new or updated search index (built by `vector-store maintain` or updated by the upkeep, in any process). A changed index is loaded into the session cache in the background, one at a time in the preload order, by the preload's rule: when its estimated cache count plus that of the current indexes before it in the order fits `LANCE_INDEX_CACHE_SIZE_BYTES`; otherwise one WARNING names it and it is skipped until it changes again. Counted in `mcp_vector_store_index_warmups_total{store,result}` (`done`, `failed`, `skipped_too_large`). `0` turns the watcher off. The ingest `worker` never runs it, and it never changes `checks.lance_preload`. See ADR-047 §13. |
 | `LANCE_COMMIT` | `auto` | `auto`, `conditional` or `postgres`; see *Commit method and probe* and *Postgres commit store*. |
 | `LANCE_VERSION_STORE_DSN` | `DATABASE_URL` when it is a PostgreSQL URL | The PostgreSQL database of the commit store. A SQLAlchemy driver tag (`postgresql+psycopg://`) is removed. Needs the `postgres` extra. |
 
@@ -735,6 +736,44 @@ large vector index in memory, raise `LANCE_INDEX_CACHE_SIZE_BYTES` together
 with the pod's memory limit, leaving at least about 600 MiB for the rest of
 the process.
 
+**Pod sizing for large tables.** `LANCE_INDEX_CACHE_SIZE_BYTES` caps Lance's
+own count, not the process memory, and the indexes differ in how the two
+compare. Measured 2026-12-31 with server 0.311.0 and pylance 15.0.0 (one index
+loaded per fresh process, 9 GB cache, 1,024 dimensions):
+
+- The vector index takes less process memory than Lance counts: 208 MB of
+  process growth against 678 MB counted at 1 million chunks. In the 10 million
+  chunk benchmark of the same date (1,024 partitions, object storage, one pod
+  of 8 CPUs, 4 GB cache) Lance counted 3.4 GB while the whole process used
+  1.9 GB after loading only the vector index.
+- A loaded text index takes more: about 1.3 to 1.7 times its count from 1
+  million chunks up. Leave room above the cache setting for the text indexes
+  the store loads.
+- `excerpt` is the largest: about 5.0 GB of process memory at 10 million
+  chunks (3.6 GB counted), and only `exact` search uses it. `keyword` took
+  about 2.5 GB and `file_path` about 0.5 GB at that size.
+- In that benchmark hybrid search times were about the same with only the
+  vector index loaded as with all of them (median 1.86 s against 1.74 s, 4
+  searches at once).
+- Before the fit rule, a text index that did not fit could still grow the
+  process well past the cap while it failed to load: 6.5 GB with a 2 GB cache
+  at 10 million chunks. The preload now skips it instead.
+- Not measured: the vector index at 10 million chunks loaded on its own in
+  the per-index setup, and how much slower an `exact` search is with a cold
+  `excerpt` index.
+
+The cache size also decides how a narrow filter (at most
+`LANCE_EXACT_SCAN_MAX_ROWS` allowed rows) searches an indexed table. When the
+store's estimate of the vector index's cache count (about twice the codebook
+per partition plus the PQ codes) is at most `LANCE_INDEX_CACHE_SIZE_BYTES`,
+it probes every partition; otherwise it scans the allowed rows exactly, which
+on object storage costs one read per row. The default stays 512 MiB. A large
+deployment raises the cache, with the pod's memory limit, to switch to the
+faster path: for 1 million chunks of 1024 dimensions (256 partitions) the
+estimate is about 690 MB (657 MiB), so 512 MiB keeps the exact scan (median 5.46 s for
+a user with about 500 chunks, 4 searches at once), while 768 MB was measured
+at a median of 1.16 s with recall@10 of 0.998 (ADR-047, *Search method*).
+
 **Index defaults.** `LANCE_VECTOR_INDEX_PARTITIONS=auto`, the PQ sub-vector
 rule, `LANCE_NPROBES=auto` and `LANCE_SEARCH_CANDIDATES=40` are provisional,
 until a quantization benchmark decides the final index type and compression.
@@ -768,6 +807,7 @@ runs these steps, in this order:
 | `LANCE_MAINTENANCE_INTERVAL` | `1d` | How often the in-process schedule runs; `0` turns it off. |
 | `LANCE_UPKEEP_SMALL_FRAGMENTS` | `32` | Small fragments (under 50,000 live rows) that start an upkeep during imports; `0` turns this trigger off. See *Upkeep during imports* below. |
 | `LANCE_UPKEEP_UNINDEXED_ROWS` | `10000` | Rows not yet in the scalar and full-text indexes that start an upkeep; `0` turns this trigger off. |
+| `LANCE_KEY_INDEX_UNINDEXED_ROWS` | `2000` | Rows the `id` index misses that start a key-index refresh (only the write-path BTREEs, checked at most every 10 s); `0` turns it off. Runs in the upkeep's runner, so `LANCE_UPKEEP_MIN_INTERVAL=0` turns it off too. |
 | `LANCE_UPKEEP_MIN_INTERVAL` | `10m` | The shortest time between two upkeeps of one process, in the duration format below; `0` turns the upkeep off. |
 | `LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS` | `200000` in the worker, `50000` in the API server | The largest table the upkeep builds a missing vector index on; `0` turns the upkeep's build off. The lower default applies where the API server runs the upkeep (no `INGEST_QUEUE=postgres`). See *Upkeep during imports* below. |
 | `LANCE_INDEX_BUILD_MAX_ROWS` | `1000000` | The largest table `vector-store maintain` builds indexes on; `0` turns its builds off. See *Index builds of the command* below. |

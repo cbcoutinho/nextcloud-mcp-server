@@ -116,9 +116,11 @@ from nextcloud_mcp_server.vector.store.factory import (
     image_vector_ready,
 )
 from nextcloud_mcp_server.vector.store.protocol import VectorStore
+from nextcloud_mcp_server.vector.store.spans import delete_purpose, store_span
 from nextcloud_mcp_server.vector.store.types import (
     DEFAULT_UPSERT_BATCH_ROWS,
     ChunkRecord,
+    DocumentWriter,
     Eq,
     Filter,
     Range,
@@ -457,13 +459,14 @@ async def prune_stale_chunks(
     if kept_chunks <= 0:
         return
     try:
-        await store.delete_where(
-            all_of(
-                Eq("doc_id", doc_id),
-                Eq("doc_type", doc_type),
-                Range("chunk_index", gte=kept_chunks),
+        with delete_purpose("prune"):
+            await store.delete_where(
+                all_of(
+                    Eq("doc_id", doc_id),
+                    Eq("doc_type", doc_type),
+                    Range("chunk_index", gte=kept_chunks),
+                )
             )
-        )
         record_qdrant_operation("delete", "success")
     except Exception as e:  # noqa: BLE001 — never fail a successful index
         # Metered, not just logged: swallowing the error is what keeps a
@@ -642,7 +645,8 @@ async def _drop_stale_image_point(
     if not _image_point_drop_due(doc_task, content_type):
         return
     try:
-        await store.delete_chunks([payload_keys.image_point_id(doc_task.doc_id)])
+        with delete_purpose("image"):
+            await store.delete_chunks([payload_keys.image_point_id(doc_task.doc_id)])
     except Exception:  # noqa: BLE001
         # Best-effort: raising would retry the whole document and pay for its
         # embeddings again, or be suppressed by a dead-letter marker already
@@ -915,12 +919,14 @@ async def _upsert_points(
     (ADR-047 §4): each call is at least one commit, so a store with slow
     commits asks for more rows. Raises when a call fails."""
     batch_size = upsert_batch_rows(store)
-    with trace_operation(
-        "vector_sync.qdrant_upsert",
-        attributes={
+    with store_span(
+        "upsert",
+        store,
+        {
             **trace_attributes,
-            "vector_sync.point_count": len(points),
-            "vector_sync.batch_size": batch_size,
+            "vector_store.point_count": len(points),
+            "vector_store.batch_size": batch_size,
+            "vector_store.batches": -(-len(points) // batch_size) if points else 0,
         },
     ):
         for batch_start in range(0, len(points), batch_size):
@@ -985,11 +991,12 @@ async def write_document_points(
     """Write a document's points and remove what the write supersedes.
 
     On a store that states ``combined_cleanup_delete`` (Lance, ADR-047 §8)
-    this is two store calls: the upserts (one call when the points fit in
-    ``upsert_batch_rows``), then one ``delete_where`` of the placeholder,
-    stale image point and stale chunks (and, with ``clear_marker``, the
-    document's dead-letter marker of either kind). Upsert first: a crash or a failed
-    delete in between leaves old rows next to new ones, never a document
+    this is one ``write_document`` call: the upserts (in slices of
+    ``upsert_batch_rows``) and one delete of the placeholder, stale image
+    point and stale chunks (and, with ``clear_marker``, the document's
+    dead-letter marker of either kind), queued together so they normally
+    commit in one writer batch. The delete follows the upserts: a crash or
+    a failed delete leaves old rows next to new ones, never a document
     without rows, and the next index removes them. A failed upsert raises
     and deletes nothing; a failed delete is logged and metered.
 
@@ -1026,29 +1033,45 @@ async def write_document_points(
         )
         return
 
-    await _upsert_points(store, points, attributes)
     selection = cleanup_selection(
         doc_task,
         kept_chunks=kept_chunks,
         drop_image=drop_image,
         clear_marker=clear_marker,
     )
-    if selection is None:
-        return
-    try:
-        await store.delete_where(selection)
+    batch_size = upsert_batch_rows(store)
+    slices = [
+        points[start : start + batch_size]
+        for start in range(0, len(points), batch_size)
+    ]
+    # The flag means the store provides write_document (ADR-047 §8): the
+    # upserts and the cleanup delete are queued together, the delete
+    # follows them, and a failed upsert raises and deletes nothing.
+    with delete_purpose("cleanup"):
+        result = await cast(DocumentWriter, store).write_document(
+            slices,
+            selection,
+            attributes={
+                **attributes,
+                "vector_store.point_count": len(points),
+                "vector_store.batch_size": batch_size,
+                "vector_store.batches": len(slices),
+            },
+        )
+    if result.delete == "done":
         record_qdrant_operation("delete", "success")
-    except Exception:  # noqa: BLE001 — never fail a successful index
+    elif result.delete == "failed":
         # Same reasoning as prune_stale_chunks: the upsert already landed, the
         # leftovers are harmless until the next index of the document (or a
         # dedup claim, or the startup sweep) removes them.
         record_qdrant_operation("delete", "error")
+        error = result.error
         logger.warning(
             "Failed to delete the rows superseded by the write of %s_%s; "
             "the next index retries",
             doc_task.doc_type,
             doc_task.doc_id,
-            exc_info=True,
+            exc_info=(type(error), error, error.__traceback__) if error else None,
         )
 
 

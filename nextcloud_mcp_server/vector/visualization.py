@@ -16,6 +16,7 @@ import numpy as np
 from nextcloud_mcp_server.observability.tracing import trace_operation
 from nextcloud_mcp_server.vector.pca import PCA
 from nextcloud_mcp_server.vector.store.factory import get_vector_store
+from nextcloud_mcp_server.vector.store.spans import backend_name
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +52,11 @@ async def compute_pca_coordinates(
 
     # Batch retrieve vectors from the store
     with trace_operation(
-        "search.pca_retrieve_vectors", {"pca.num_point_ids": len(point_ids)}
+        "search.pca_retrieve_vectors",
+        {
+            "pca.num_point_ids": len(point_ids),
+            "vector_store.backend": backend_name(store),
+        },
     ):
         records = await store.get_chunks(
             point_ids,

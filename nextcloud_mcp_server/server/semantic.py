@@ -157,45 +157,34 @@ async def _retrieve_candidates(
     search_algo: SearchAlgorithm,
     *,
     doc_types: list[str] | None,
-    fetch_limit: int,
     **search_kwargs: Any,
 ) -> list[SearchResult]:
     """The unverified candidate pool for one search.
 
-    ``doc_types=None`` is a single cross-app query. A list issues ONE query per
-    type, so the pre-merge pool is N x ``fetch_limit`` rather than
-    ``fetch_limit`` -- more Qdrant work than the cross-app branch. The trim
-    below clamps it back so verification (and the Nextcloud round-trips it
-    triggers) sees the same budget either way; the per-type Qdrant cost stays
-    higher and scales with ``len(doc_types)``.
+    ``doc_types=None`` is a cross-app query; a list is ONE query filtered to
+    those types (ADR-047 §13), ranked once across all of them by relevance, so
+    a type with few or weak matches gets no top slot of its own.
+
+    ADR-019: the caller over-fetches to absorb ghost-record drops during
+    verify-on-read; the trim to the requested ``limit`` happens after
+    verification, not here. When ghost density is high (a large board share
+    was just revoked, say) that budget can still under-deliver against the
+    requested limit; the index self-heals via lazy eviction, so subsequent
+    searches recover. The 2x factor is a deliberate v1 trade-off -- raising it
+    costs Nextcloud round-trips on every search.
+    TODO(ADR-019): expose VERIFICATION_OVERFETCH so operators with persistent
+    high ghost density can tune this without a code change.
 
     Extracted from ``nc_semantic_search`` for nesting rather than reuse.
     """
-    if doc_types is None:
-        # ADR-019: the caller over-fetches to absorb ghost-record drops during
-        # verify-on-read; the trim to the requested ``limit`` happens after
-        # verification, not here. When ghost density is high (a large board
-        # share was just revoked, say) that budget can still under-deliver
-        # against the requested limit; the index self-heals via lazy eviction,
-        # so subsequent searches recover. The 2x factor is a deliberate v1
-        # trade-off — raising it costs Nextcloud round-trips on every search.
-        # TODO(ADR-019): expose VERIFICATION_OVERFETCH so operators with
-        # persistent high ghost density can tune this without a code change.
-        return list(await search_algo.search(doc_type=None, **search_kwargs))
-
-    all_results: list[SearchResult] = []
-    for dtype in doc_types:
-        all_results.extend(await search_algo.search(doc_type=dtype, **search_kwargs))
-
-    # An exact match is every document, not a ranking: the caller pages it.
-    if isinstance(search_algo, ExactMatchAlgorithm):
-        return all_results
-
-    # Sort then cap to match the cross-app branch's over-fetch budget. Without
-    # this, N doc_types x fetch_limit results would all flow into verification,
-    # multiplying the Nextcloud round-trip cost by N.
-    all_results.sort(key=lambda r: r.score, reverse=True)
-    return all_results[:fetch_limit]
+    types = [t for t in doc_types or [] if t]
+    if doc_types is not None and not types:
+        return []  # A list naming no type allows none, as the per-type loop did.
+    return list(
+        await search_algo.search(
+            doc_type=None, doc_types=types or None, **search_kwargs
+        )
+    )
 
 
 def _fetch_limit(
@@ -667,12 +656,13 @@ async def nc_semantic_search(  # NOSONAR(S107)
                 "answer from, 'document' when you want to enumerate "
                 "sources. Note 'document' improves result diversity, not "
                 "recall: a document whose best chunk ranks too low to be "
-                "retrieved is absent under both settings. Caveat when "
-                "combined with the default doc_types=None (search all "
-                "types): grouping keys on the numeric document id, which "
-                "is not unique across types, so a note and a file that "
-                "happen to share an id can be merged into one result. "
-                "Pass an explicit doc_types (e.g. ['file']) to avoid this."
+                "retrieved is absent under both settings. Grouping keys on "
+                "(doc_type, document id) when doc_types names several "
+                "types, so a note and a file that share an id stay two "
+                "results. Caveat with the default doc_types=None (search "
+                "all types): a note and a file that share an id can be "
+                "merged into one result; pass explicit doc_types (e.g. "
+                "['note', 'file']) to avoid this."
             ),
         ),
     ] = "chunk",
@@ -771,7 +761,7 @@ async def nc_semantic_search(  # NOSONAR(S107)
     Args:
         query: Natural language or keyword search query
         limit: Maximum number of results to return (default: 10)
-        doc_types: Document types to search (e.g., ["note", "file", "deck_card", "news_item", "mail_message", "collective_page"]). None = search all indexed types (default)
+        doc_types: Document types to search (e.g., ["note", "file", "deck_card", "news_item", "mail_message", "collective_page"]). None = search all indexed types (default). Several types are one query, ranked once across them by relevance only: a type with few or weak matches gets no reserved slot
         score_threshold: Minimum fusion score. NOT a relevance percentage —
             the fused score is a rank artifact, not a calibrated measure.
             With RRF the top result scores about 2/VECTOR_SEARCH_RRF_K
@@ -1008,7 +998,6 @@ async def nc_semantic_search(  # NOSONAR(S107)
         all_results = await _retrieve_candidates(
             search_algo,
             doc_types=doc_types,
-            fetch_limit=fetch_limit,
             query=query,
             user_id=username,
             limit=fetch_limit,

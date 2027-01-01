@@ -357,6 +357,32 @@ def normalize_path_prefixes(
     return cleaned[:MAX_PATH_PREFIXES]
 
 
+def normalize_doc_types(
+    doc_type: str | None = None, doc_types: Iterable[str] | None = None
+) -> list[str]:
+    """Merge ``doc_type`` and ``doc_types`` into one ordered, de-duplicated list.
+
+    Empty strings are dropped. An empty result means "no type filter".
+    """
+    merged: list[str] = []
+    for t in [doc_type, *(doc_types or [])]:
+        if t and t not in merged:
+            merged.append(t)
+    return merged
+
+
+def doc_types_name_no_type(doc_types: Iterable[str] | None) -> bool:
+    """True for a non-empty ``doc_types`` list that names no type (``[""]``).
+
+    Such a list allows no type, so a search returns nothing without asking the
+    store, as the old per-type loop did. ``None`` and ``[]`` mean "all types".
+    """
+    if doc_types is None:
+        return False
+    items = list(doc_types)
+    return bool(items) and not normalize_doc_types(doc_types=items)
+
+
 def build_base_filter_conditions(
     user_id: str,
     accessible_owners: list[str] | None = None,
@@ -368,6 +394,7 @@ def build_base_filter_conditions(
     path_prefix_folder_ids: list[str] | None = None,
     shared_root_ids: list[str] | None = None,
     include_image_points: bool = False,
+    doc_types: Iterable[str] | None = None,
 ) -> list[Filter]:
     """Build the common ``must`` conditions shared by every search algorithm.
 
@@ -385,7 +412,8 @@ def build_base_filter_conditions(
 
     1. ``get_placeholder_filter()`` — exclude in-flight placeholder points.
     2. ``build_ownership_filter(...)`` — ACL-aware ``owner_id``/``user_id`` scope.
-    3. ``doc_type`` exact match — only when ``doc_type`` is truthy.
+    3. ``doc_type`` match — ``Eq`` for one requested type, ``AnyOf`` for two
+       or more (``doc_type`` and ``doc_types`` merged, empty strings dropped).
     4. ``modified_at`` range — only when at least one bound is given.
     5. ``file_path`` text match — only when a path filter is given. One folder
        adds a single ``MatchText`` to ``must``; multiple folders are OR-ed via a
@@ -427,8 +455,13 @@ def build_base_filter_conditions(
     if not include_image_points:
         conditions.append(exclude_image_points())
 
-    if doc_type:
-        conditions.append(Eq("doc_type", doc_type))
+    types = normalize_doc_types(doc_type, doc_types)
+    if len(types) == 1:
+        conditions.append(Eq("doc_type", types[0]))
+    elif types:
+        # One store query for every requested type: the filter is part of the
+        # query, so ranking runs once across all of them (ADR-047 §13).
+        conditions.append(AnyOf("doc_type", tuple(types)))
 
     # ``Range`` treats ``None`` bounds as open-ended, so the same condition serves
     # after-only, before-only, and both-bounds queries. Appended only when at

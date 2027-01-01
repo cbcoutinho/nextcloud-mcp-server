@@ -93,7 +93,8 @@ compares generated filter trees on Qdrant and Lance.
 dense search, the fused score for hybrid search. The image cosine floor
 (`IMAGE_SEARCH_SCORE_THRESHOLD`, ADR-042) is the separate
 `image_score_threshold` on the image ranking. `group_by_document` groups on
-`doc_id` and counts documents, not chunks, against `limit`.
+`(doc_type, doc_id)` and counts documents, not chunks, against `limit`
+(see §13).
 
 ### 4. Capabilities
 
@@ -294,7 +295,10 @@ caller that would drive waits on the deadline or until a new operation or a
 finished commit wakes it, then checks again; it also re-checks at least every
 0.25 s, because a document that leaves flight without a write, or starts to
 wait for a prepare slot, wakes no one. `LANCE_WRITE_MAX_WAIT=0` is the
-old behaviour. `LANCE_WRITE_QUEUE_MAX_ROWS` bounds the queued rows: a marked
+old behaviour. Each batch is traced as a `vector_store.lance.batch` span of
+its own, linked from every document's `vector_store.lance.commit_wait`: see
+[Vector Store Spans](observability.md#vector-store-spans).
+`LANCE_WRITE_QUEUE_MAX_ROWS` bounds the queued rows: a marked
 operation that would exceed it waits before it is queued until a commit
 frees room; a single larger operation is admitted alone into an empty queue,
 and unmarked operations are never held back, so the scanner never waits
@@ -311,9 +315,15 @@ indexed while its rows wait; a crash while rows wait leaves the job in
 counts, waiting included. A live job's time in `doing` has three parts: its
 preparation (bounded by the parse and OCR timeouts, plus fetch and
 embedding); at most one wait for room in the writer's queue; and two commits
-(upsert and combined delete), each after at most one wait of
-`LANCE_WRITE_MAX_WAIT` and at most `LANCE_WRITE_RETRY_TIMEOUT_SECONDS` of
-conflict retries. `INGEST_PREPARE_SLOTS` limits the documents of a process
+(upsert and combined delete), queued together and each with at most
+`LANCE_WRITE_RETRY_TIMEOUT_SECONDS` of conflict retries. A document that fits
+in one upsert call normally waits for one batch, so for at most one wait of
+`LANCE_WRITE_MAX_WAIT` (Deck card #2921). A document larger than the batch
+cap still waits for two batches or more: its upserts above the cap form
+batches of their own, and its delete joins the batch of its last upsert or
+the next one. The startup check below keeps its 2 × `LANCE_WRITE_MAX_WAIT`
+for that reason: it bounds the common case of a large document, not only the
+one-batch case. `INGEST_PREPARE_SLOTS` limits the documents of a process
 that prepare at once; the slot is taken before a job's first fetch and store
 write and released before its store writes (a document that claims an
 existing index releases it before its placeholder delete), and a job waiting for it does not
@@ -395,13 +405,15 @@ updates commit once per id-selected group of one field set and once per group
 of filter-selected updates.
 
 **Two commits per document write.** A store that states
-`Capabilities.combined_cleanup_delete` (Lance) writes a document with two
-store calls (Deck card #2825), so at most two commits:
+`Capabilities.combined_cleanup_delete` (Lance) provides
+`write_document(upserts, cleanup)`, and the document write calls it without
+checking: the flag is that contract. It writes a document with one call that
+queues its upserts and one cleanup delete together (Deck cards #2825 and
+#2921), so at most two commits, normally in one writer batch:
 
-1. `upsert_chunks` with all of the document's points, the image point
-   included: one call when they fit in `upsert_batch_rows`, else today's
-   slices.
-2. After every upsert returned, one `delete_where` whose filter is an `Or`
+1. The upserts of all of the document's points, the image point included:
+   one op when they fit in `upsert_batch_rows`, else one op per slice.
+2. One delete, queued right behind them, whose filter is an `Or`
    of the clauses due: this user's placeholder of the document (always), the
    image point (`doc_id`, `doc_type = file`, `vector_kind = image`) when the
    write had no image vector for an image file while image vectors are on,
@@ -415,7 +427,25 @@ store calls (Deck card #2825), so at most two commits:
    not the table: with up-to-date indexes and a warm session, its reads do
    not grow with the row count (`test_lance_store.py`).
 
-The upsert goes first. A failed upsert raises and deletes nothing. A crash or
+The upsert goes first. `Writer.submit_many` admits the document's ops as
+one (their rows summed against `LANCE_WRITE_QUEUE_MAX_ROWS`; alone they are
+always admitted into an empty queue) and appends them with no other caller's
+op in between. Callers that may wait are admitted in arrival order: while one
+waits for room, later ones wait behind it even when they would fit, so a large
+document is not overtaken again and again; ops that may not wait go in at
+once, and a caller cancelled while it waits gives up its place. The delete
+names its upserts (`Op.follows`): `_commit_groups` does not commit it when
+any of them failed, in the same batch or an earlier one (an upsert above the
+batch cap forms a batch of its own), after `_split_upsert` failed its half,
+or after a store error stopped the batch; it fails with that error. When the
+document's last upsert fills a batch, `take_batch` takes the delete with it,
+one row over `LANCE_WRITE_BATCH_MAX_ROWS`; an upsert above the cap still
+forms a batch alone. Two versions of one document written at once can no
+longer interleave ("upsert A, upsert B, delete A, delete B" lost B's chunks
+from A's count on): each version's ops are adjacent and `plan` keeps one
+document's ops in order, so the version queued last wins, whole. A stale
+version queued last still wins, as before. A failed upsert raises and deletes
+nothing. A crash or
 a failed delete in between leaves old rows next to new ones, never a
 document without rows. A failed delete is logged and metered as a failed
 delete, and does not fail the document. The leftovers are removed later as
@@ -588,11 +618,70 @@ Query tokens are built the same way, so a repeated query word counts more.
 **Search method.** Before a dense ranking the store counts the rows the
 user filter allows (no `IS NOT NULL` on the vector column, which would read
 the whole column; a row without a vector never matches, because the flat KNN
-skips null distances and the index holds no such row). At or below `LANCE_EXACT_SCAN_MAX_ROWS` (default 1000,
-provisional until measured on object storage) it scans exactly; above it, it
-uses the vector index with `prefilter=True` and
-`minimum_nprobes=LANCE_NPROBES`, or scans when there is no
-index, because an approximate index can miss rows under a narrow prefilter.
+skips null distances and the index holds no such row). Then:
+
+- No IVF index on the vector column (always so for a table of at most
+  `LANCE_EXACT_SCAN_MAX_ROWS` live rows, which gets no index): exact scan.
+- An index, and more than `LANCE_EXACT_SCAN_MAX_ROWS` allowed rows: the index
+  with `prefilter=True` and `minimum_nprobes=LANCE_NPROBES`.
+- An index, at most `LANCE_EXACT_SCAN_MAX_ROWS` allowed rows (a narrow
+  filter), and the vector index fits the index cache: the index with
+  `minimum_nprobes` set to the built index's partition count (every
+  partition), with the re-rank of `LANCE_SEARCH_CANDIDATES` as for wide
+  filters. This holds for `LANCE_NPROBES=auto` and for an explicit value.
+- A narrow filter, and the index does not fit: exact scan.
+
+The index *fits* when its estimated cache count is at most
+`LANCE_INDEX_CACHE_SIZE_BYTES`, the whole cap, with no headroom. The estimate
+comes from `index_stats`, which the store reads anyway for the partition
+count, summed over the index segments: per partition twice the PQ codebook
+(2^nbits × dimension × 4 bytes) plus 64 KiB, and per indexed row its PQ code
+plus an 8-byte row id. pylance 15.0.0 counts about 36 KB per partition on top
+of codebook and codes, so the estimate is never below Lance's count; a unit
+test checks it against `session.index_cache_size_bytes()` after
+`prewarm_index` (at most 1.5 times it). Stats that cannot be read, or that
+lack a field (an IVF_FLAT index has no PQ codebook), count as not fitting.
+The estimate is cached with the partition count per index name and segment
+UUIDs, so a search makes no extra read and a rebuilt index is estimated
+afresh; the first estimate of each index logs one INFO line with the
+estimate, the cap and the narrow-filter method. The choice never depends on
+what the cache holds at the moment, so concurrent searches choose alike.
+
+Why: under a narrow prefilter Lance 15 searches `minimum_nprobes` partitions
+and goes on only while it has fewer than k allowed rows, so a partial probe
+stops at k hits and misses the user's rows in the partitions it skipped. An
+exact scan is correct but on object storage costs one read per allowed
+vector. Probing every partition is correct too (rows not yet indexed are
+scored on the fly) and fast, but only while every partition stays in the
+cache; an index larger than the cache is evicted in part and read again.
+
+Measured on 2026-12-31 with server 0.311.0 and pylance 15.0.0, the table on
+B2 object storage through a storage gateway with `LANCE_COMMIT=postgres`, a
+pod of 2 CPU and a 4 GiB limit, 1 million public Wikipedia chunks of 1024
+dimensions, IVF_PQ `auto` (256 partitions, 52 searched for wide filters),
+warm hybrid search, 4 searches at once, a user with about 500 chunks
+(target: median ≤ 3 s, p95 ≤ 10 s, max ≤ 20 s):
+
+| Method, index cache | Hybrid median / p95 / max | Vector recall@10 |
+|---|---|---|
+| Exact scan, 512 MB | median 5.46 s | 1.0 |
+| Exact scan, 2 GB | median 4.07 s | 1.0 |
+| Exact scan, 2 GB, during a bulk load | 3.89 / 7.87 / 8.34 s | 1.0 |
+| All 256 partitions, 512 MB, during a bulk load | 16.3 / 16.9 / 17.2 s (12 searches) | 0.992 |
+| All 256 partitions, 768 MB, during a bulk load | 1.16 / 2.70 / 3.38 s (120 searches) | 0.998 |
+| All 256 partitions, 2 GB, during a bulk load | 0.85 / 1.19 / 1.65 s | 0.999 |
+
+The all-partition runs used 40 re-rank candidates and ran from another pod
+during a bulk load, so their times are pessimistic. With 2 GB the preload
+loaded all four indexes (Lance counted 1,481 MB); with 512 MB only the vector
+index loaded and the full-text indexes were read from storage; with 768 MB
+two of the text indexes did not preload, and searches were still fast. The
+estimate for this index is about 690 MB (657 MiB), so the all-partition path turns fast
+between 512 MB and 768 MB, in line with the rule: the default 512 MiB keeps
+the exact scan for this table, and a cache of 768 MB or more switches it.
+Not measured: caches between 512 MB and 768 MB (the exact switching point),
+table sizes other than 1 million, and the all-partition path without a
+concurrent bulk load.
 
 **Index builds.** The indexes of a table with rows are built by the command
 `nextcloud-mcp-server vector-store build-index [--only vector|text]`, a
@@ -836,11 +925,18 @@ re-rank, an earlier IVF_PQ benchmark lost recall (recall@10 fell from 1.0 at
 patching the scan call.
 
 **Preload.** After `ensure_ready`, store creation calls `prewarm_index` in a
-fixed order, whatever order `describe_indices()` gives: `keyword` (every
-hybrid search uses it), the dense vector index when one exists, `excerpt`
-(with positions) and `file_path`. Each call has its own `try`: a failure is
-logged at WARNING with the column, kind, error class and first line, and the
-next index is still loaded; one line names the loaded and missing indexes.
+fixed priority order, whatever order `describe_indices()` gives: the dense
+vector index when one exists, `keyword` (both used by every hybrid search),
+`excerpt` (with positions) and `file_path` (both used only by `search_exact`).
+It warms only the indexes the size-based cache rule of §13 accepts, the same
+rule and the same estimates as the index watcher: a skipped index gets one
+WARNING, counts in `vector_store_index_warmups_total{result="skipped_too_large"}`
+and has its identity recorded, so the watcher does not evaluate it again until
+it changes. It is never prewarmed, so neither the attempt nor the memory a
+failed load keeps is paid, and searches still read it from storage on use.
+Each call has its own `try`: a failure is logged at WARNING with the column,
+kind, error class and first line, and the next index is still loaded; one
+line names the loaded, the skipped and the failed indexes.
 The scalar `BTREE` indexes of filter columns are not preloaded and load pages
 on first use. `prewarm_index` blocks and
 cannot be cancelled, so it runs in its own thread and the wait is bounded by
@@ -855,7 +951,7 @@ so the server answers `/health/live` and requests (with a cold cache) while
 it runs. `/health/ready` reads the store's in-memory `preload_state` (no store
 call) and answers 503 with `checks.lance_preload = "pending"` until the
 preload ends: `done` (every index loaded), `partial` (some loaded, some
-not), `failed` (none loaded) or `timed_out`, each of them ready; Qdrant
+failed or skipped), `failed` (none loaded) or `timed_out`, each of them ready; Qdrant
 readiness is unchanged.
 
 **Metrics** (`observability/metrics.py`, no tenant, user, collection or
@@ -1252,6 +1348,201 @@ answers from the target.
     unindexed rows before and after, the gate wait, `hold_seconds` (`-`
     without a held attempt) and its duration.
 
+- **Key-index refresh during imports** (Deck card #2909). The writer's
+  commits slowed as rows stayed out of the indexes between upkeeps:
+  `merge_insert("id")` reads every row the `id` index does not cover, and a
+  cleanup delete scans the unindexed rows for each predicate column whose
+  BTREE is behind.
+  - *Which indexes.* `maintenance.WRITE_PATH_INDEX_COLUMNS` names the
+    write-path indexes: the BTREE on `id` and those on every column the write
+    path's delete predicates name (`doc_id`, `doc_type`, `user_id`,
+    `is_placeholder`, `vector_kind`, `chunk_index`, `dead_letter`). They are
+    found by column through `describe_indices()`; a column with no BTREE is
+    skipped. Full-text, LABEL_LIST and vector indexes are never refreshed
+    here. A unit test derives the columns of every delete predicate through
+    `filter_fields` and fails when one gains a column the list lacks.
+  - *What runs.* One `optimize_indices(index_names=…,
+    num_indices_to_merge=MERGE_ALL_SEGMENTS)`: no compaction, no version
+    cleanup, no build, no maintenance success recorded. Each refreshed BTREE
+    stays one segment.
+  - *Trigger.* The `id` index's unindexed rows (live rows minus its
+    `num_rows_indexed`, one manifest read), checked by the `UpkeepRunner` at
+    most every `KEY_INDEX_CHECK_SECONDS` (10 s) after a commit notification,
+    separately from the upkeep's 60-second check. A refresh starts at
+    `LANCE_KEY_INDEX_UNINDEXED_ROWS` (default 2,000; `0` turns it off).
+    Rows rather than files or commits, since a stale index costs in
+    proportion to the rows it misses. The default is the owner's starting
+    value, checked against the benchmark below.
+  - *Who.* The runner, in a worker thread, never inside `Writer.exclusive`
+    (a named BTREE update did not conflict with upserts or deletes in either
+    commit order on pylance 15.0.0). The runner never runs a refresh and an
+    upkeep at the same time; when both are due the upkeep goes first, since
+    its index update covers the write-path indexes.
+  - *Conflicts.* A named update does conflict (retryably) with
+    `compact_files` and a full `optimize_indices`, in both orders. So a
+    refresh takes the table's claim with an `upkeep:` owner (`maintain()`
+    waits for it as for an upkeep), skips at once when the claim is held,
+    and after a commit conflict tries once more, then ends `conflict` until
+    the next trigger. It never fails a write.
+  - *Cost.* Measured locally (pylance 15.0.0, small synthetic tables): with
+    the `id` and `doc_id` indexes current an upsert read 12-14 objects and a
+    `doc_id` delete 8-11; without them both grew from about 66 to about 158
+    reads as unindexed files went from 10 to 40. A `cleanup_selection`-shaped
+    delete needed about 210 reads until `doc_type` and `chunk_index` were
+    refreshed too (22 after). A refresh's request count stayed constant (62)
+    as the table grew, but its bytes grow with the table (a BTREE update
+    rewrites the index): about 0.2 MB at 10,000 indexed rows and 4 MB at
+    300,000. Alternatives: `use_index(False)` on the upsert (about 65 reads,
+    but a full `id` column scan that grows with the table, and nothing for
+    deletes) and look-up-then-append (same cost, and it gives up the atomic
+    upsert) were rejected; combining `use_index(False)` with the refresh was
+    decided against.
+  - *Benchmark.* `scripts/measure_key_index_refresh.py` compares five ways
+    (`today`; `no_index`, `use_index(False)` on the upsert;
+    `lookup_append`, look the ids up, delete the existing ones, append;
+    `refresh`, the key-index refresh before each measurement;
+    `refresh_no_index`, `use_index(False)` while the `id` index misses fewer
+    than `--threshold` rows, the refresh after) for one upsert of an
+    existing document (4 rows) and one `cleanup_selection`-shaped delete, as
+    unindexed files grow (5, 20, 40 files of 20 rows), at 2,000 and 20,000
+    rows. It runs on a local folder, an `s3://` URI or `--moto`, with
+    storage options from the environment only, in a new folder per run whose
+    keys it removes at the end (with boto3 on `s3://`, page by page, so no
+    folder marker stays behind). On `s3://` it passes a no-op `commit_lock`
+    to every `lance.write_dataset` and `lance.dataset`, so Lance commits with
+    a plain `PUT` instead of `If-None-Match: *` (which some object storage
+    answers with 501). That is safe only because the script is the single
+    writer of each new table in its own folder; the store does not do this.
+    It reports MB read and MB written as separate columns; in the two tables
+    below the refresh's MB is read plus written together.
+    Reads per operation (pylance 15.0.0, Python 3.14):
+
+    | storage | rows | files | today upsert / delete | `no_index` | `lookup_append` | `refresh` | `refresh_no_index` | refresh's own reads / MB / s |
+    |---|---:|---:|---|---|---|---|---|---|
+    | local | 2,000 | 5 | 29 / 30 | 19 / 30 | 29 / 30 | 14 / 24 | 19 / 30 | 73 / 0.19 / 0.19 |
+    | local | 2,000 | 40 | 140 / 140 | 130 / 140 | 177 / 140 | 18 / 25 | 18 / 24 | 257 / 0.38 / 0.33 |
+    | local | 20,000 | 5 | 36 / 41 | 20 / 40 | 31 / 40 | 21 / 25 | 20 / 41 | 83 / 0.97 / 0.23 |
+    | local | 20,000 | 40 | 147 / 151 | 131 / 150 | 179 / 151 | 25 / 27 | 25 / 27 | 258 / 1.17 / 0.41 |
+
+    With `--moto` (in-process S3 server, `--ways today,no_index,refresh`,
+    `--steps 5,40`; Lance counts fewer, larger reads on S3), reads / seconds
+    per operation:
+
+    | rows | files | today upsert / delete | `no_index` | `refresh` | refresh's own reads / MB / s |
+    |---:|---:|---|---|---|---|
+    | 2,000 | 5 | 11 / 18 (0.35 / 0.43 s) | 9 / 18 | 6 / 13 (0.22 / 0.42 s) | 43 / 0.29 / 1.19 |
+    | 2,000 | 40 | 49 / 55 (1.45 / 1.60 s) | 47 / 55 | 8 / 13 (0.37 / 0.42 s) | 231 / 1.24 / 6.78 |
+    | 20,000 | 5 | 19 / 20 (0.48 / 0.49 s) | 9 / 20 | 14 / 15 (0.64 / 0.45 s) | 48 / 1.26 / 1.46 |
+    | 20,000 | 40 | 57 / 57 (1.42 / 1.41 s) | 47 / 57 | 16 / 17 (0.81 / 0.55 s) | 236 / 2.22 / 7.20 |
+
+    At the 2,000-row default (local, `--steps 5,40,100 --rows-per-file 20`,
+    so 100 unindexed files hold 2,000 rows; `--threshold 1000`, so
+    `refresh_no_index` refreshes once, at 100 files, over all 2,000 rows),
+    reads per operation and the refresh's own cost:
+
+    | rows | files | today upsert / delete | `no_index` | `lookup_append` | `refresh` | `refresh_no_index` | refresh of 2,000 rows: reads / MB read / MB written / s |
+    |---:|---:|---|---|---|---|---|---|
+    | 2,000 | 100 | 320 / 320 | 310 / 320 | 417 / 320 | 18 / 26 | 18 / 25 | 1,134 / 0.60 / 0.20 / 0.16 |
+    | 20,000 | 100 | 327 / 330 | 311 / 331 | 419 / 331 | 25 / 27 | 25 / 27 | 1,144 / 0.99 / 0.60 / 0.18 |
+
+    A stale upsert plus delete at 2,000 unindexed rows costs about 640-660
+    reads, against about 45-52 with the indexes current, so a refresh of
+    those 2,000 rows (about 1,140 reads, under 1 MB each way) pays for itself
+    in reads after about two documents (in seconds it takes longer, see the
+    object-storage result below). The refresh's reads grow with the rows it
+    adds (73 at 100 rows, about 420 at 700, about 700 at 1,200, about 1,140
+    at 2,000), its bytes with the table.
+
+    The full default run (five ways, three steps, two sizes) took over ten
+    minutes on moto, whose requests are slower than local files; on real
+    object storage `--steps` and `--ways` keep it short.
+
+    Reading: without the refresh, both operations grow by about 3 reads per
+    unindexed file, whichever upsert is used: `use_index(False)` saves
+    about 15 reads on the upsert and nothing on the delete (with real-size
+    vectors it also avoids the full-row reads, see the object-storage result
+    below), and
+    `lookup_append` costs more than today. With the refresh both stay flat
+    (14-27 reads) at both sizes. A refresh costs about as many reads as 2-4
+    stale operations save at 40 files, and its bytes grow with the table
+    (0.4 MB at 2,000 rows, 1.2 MB at 20,000), not with the rows it adds.
+    In an import the writer commits about one upsert and one delete per
+    document, so a refresh every 2,000 unindexed rows (about 40-100 writer
+    commits at the import's batch sizes) saves far more reads than it
+    costs, and at 10 s checks it runs far less often than the commits it
+    speeds up. On moto a stale upsert plus delete cost about 3 s at 40 files
+    against under 1 s with the refresh, and a refresh of 40 files' rows cost
+    about 7 s. On real object storage the gain in seconds is smaller (about
+    2 s per upsert plus delete), so a refresh pays for itself in seconds
+    after about four such pairs of commits (object-storage result below).
+    The unit test `test_reads_stay_bounded_once_the_refresh_has_run` holds
+    the same property through the store's writer: 8-17 reads with the
+    refresh, 50-95 at 40 files without it.
+  - *Two commits per document.* A single commit per document is still not
+    available (`when_not_matched_by_source_delete` reads the whole key column,
+    see §8). The document's second wait goes instead: its upserts and its
+    cleanup delete are queued together so they land in one writer batch.
+    That one-wait document write ships separately (Deck card #2921).
+  - *Object-storage result.* The owner ran the script from a pod on the
+    dev cluster against the dev object storage, through the storage
+    gateway. The 2,000-row default stays.
+
+    Run A, the script as it is (16-dimensional vectors), `--sizes
+    2000,20000 --steps 5,20,40 --rows-per-file 50 --ways
+    today,no_index,refresh`, one measurement each. Reads for upsert /
+    delete:
+
+    | rows | unindexed rows | today | `no_index` | `refresh` | refresh's own reads / s |
+    |---:|---:|---|---|---|---|
+    | 2,000 | 250 | 11 / 18 | 9 / 18 | 6 / 13 | 43 / 7.8 |
+    | 2,000 | 1,000 | 29 / 35 | 27 / 35 | 8 / 13 | 111 / 7.1 |
+    | 2,000 | 2,000 | 51 / 57 | 49 / 57 | 9 / 13 | 142 / 10.4 |
+    | 20,000 | 250 | 19 / 20 | 9 / 20 | 14 / 15 | 48 / 7.1 |
+    | 20,000 | 1,000 | 37 / 37 | 27 / 37 | 16 / 17 | 116 / 15.2 |
+    | 20,000 | 2,000 | 59 / 59 | 49 / 59 | 17 / 16 | 149 / 12.4 |
+
+    The seconds per operation in run A (about 1.4 to 4.6, one outlier of
+    18) are not usable for a comparison: single measurements, and other
+    traffic was running during the first part.
+
+    Run B, vectors of real size (a copy of the script with `DIM = 1024`),
+    `--sizes 2000 --steps 4,5,6,7,8 --rows-per-file 500`, so 2,000 to 4,000
+    unindexed rows in few files, as the batched writer leaves them. No other
+    heavy traffic on the tenant. The `refresh` way refreshes before each
+    measurement.
+
+    | | today | `no_index` | `refresh` |
+    |---|---:|---:|---:|
+    | upsert MB read, at 2,000 → 4,000 unindexed rows | 8.75 → 17.39 | 0.37 → 0.73 | 0.22 → 0.32 |
+    | upsert reads | 18 → 40 | 16 → 37 | 6 → 14 |
+    | delete reads | 25 → 45 | 25 → 45 | 13 → 13 |
+    | upsert s, median of 5 | 3.6 | 3.1 | 3.2 |
+    | delete s, median of 5 | 3.1 | 2.7 | 2.4 |
+    | upsert plus delete s, median of 5 | 7.5 | 5.7 | 5.3 |
+
+    The refresh itself took 7.8 s (median, 7.2 to 9.2) with 32 to 57 reads.
+
+    Reading:
+    - *Cause confirmed.* Today an upsert reads every unindexed row
+      completely, about 4.3 KB per row at 1,024 dimensions, so its MB grow
+      in step with the unindexed rows. With the refresh it stays below
+      0.4 MB.
+    - *In seconds the gain at 2,000 to 4,000 rows is modest:* about 2 s per
+      upsert plus delete. A refresh pays for itself after about four such
+      pairs of commits, not two. Most of a commit's time here is a fixed
+      cost that no index changes.
+    - *`no_index` also avoids the full-row reads*, which small vectors
+      hide, and was about as fast as `refresh` here. It still scans the
+      whole `id` column, which grows with the table, and does nothing for
+      the delete. That is why the refresh stays the choice.
+    - *Not shown by this run:* the effect on a whole import, and tables
+      above 20,000 rows. The import is the post-deploy check of this
+      change.
+  - *Metrics.* `mcp_vector_store_key_index_refresh_total{result}` (`done`,
+    `skipped`, `conflict`, `failed`) and
+    `mcp_vector_store_key_index_refresh_seconds`; one INFO line per refresh
+    with the rows indexed and the seconds, no tenant data.
+
 ### 12. Lance's own log lines
 
 pylance installs a Rust logger at `import lance` whose line format cannot be
@@ -1278,6 +1569,133 @@ parse is logged at WARNING on `lance`. Find them in Loki with
   unhandled exception) the pipe is drained before logging shuts down; a
   process killed with SIGKILL or by the OOM killer loses the lines not read
   yet.
+
+### 13. Several document types in one query
+
+`/api/v1/search`, `/api/v1/vector-viz/search` and `nc_semantic_search` used to
+call `search_algo.search` once per requested `doc_type`, one after the other,
+then sort the merged list by score and cut it. Each type's results carried
+RRF scores computed within that type's own ranking, so the best hit of every
+type scored about `1/(k+1)` and the merge interleaved the types by rank: a
+type with few or weakly matching documents still got a top slot.
+
+Now every caller makes one call with the list (`doc_types=[...]`). The shared
+filter builder (`build_base_filter_conditions`) emits `Eq("doc_type", t)` for
+one type and `AnyOf("doc_type", types)` for two or more; empty strings are
+dropped. The type filter is part of the store query, before ranking, so
+nothing outside the requested types is returned, and results are ranked once,
+across all requested types, by relevance only, the same as `doc_types=None`.
+No slot is reserved for any type. Dense-only (cosine) scores were already
+comparable across types, so dense rankings change little; hybrid (RRF)
+rankings change the most. The MCP tool's consent narrowing turns
+`doc_types=None` into a list of allowed types, so it takes this path too.
+
+- **Budgets.** With one query the over-fetch budget of `/api/v1/search` is the
+  page depth (`unreranked_budget = limit + offset`) for every request; the
+  per-type 2x cap is gone. `vector_search` fetches its depth once, not per
+  type.
+- **Exact search** with several types is one query too. It keeps its stable
+  `(doc_type, title, id)` order and `offset` paging, and `total_found` counts
+  every match.
+- **Grouping key.** `doc_id` is not unique across types (a note 42 and a file
+  42 share it), so `group_by_document` groups on `(doc_type, doc_id)`, and
+  `SearchResult.groups` is keyed by that pair. Lance groups client-side on the
+  pair. Qdrant's `query_points_groups` groups on one payload field, so a
+  grouped request whose filter holds a top-level `AnyOf("doc_type", ...)` of
+  two or more types runs one grouped query per type, concurrently (an anyio
+  task group), merged by each group's best score and cut to `limit`. An
+  ungrouped request is a single query. A grouped request with no type filter
+  still groups on `doc_id` on Qdrant.
+- **Parallel rankings on one version (Lance).** In `_search_hybrid` the dense
+  ranking of one `fused(depth)` call runs in one extra thread while the
+  keyword ranking runs in the search's worker thread, both on the same
+  `LanceDataset` object (one `self._ds()` open, so both report the same
+  `ds.version` and a row id means one row). The extra thread cannot be
+  cancelled, so it is always joined first; when either ranking raises, the
+  search raises that exception and never returns a fusion of one ranking. The
+  `_run` retry on a removed file still covers the whole search. Each search
+  uses at most one extra thread; concurrent searches stay bounded by anyio's
+  worker thread limit.
+- **Allowed-row count cache (Lance).** `_dense_ranking` still counts the rows
+  the filter allows (it caps `k` and chooses between an exact scan and the
+  index), but through a bounded LRU of 256 entries keyed by
+  `(table version, filter SQL)`. A depth doubling in `_finish` and a repeated
+  search on the same version reuse the count; a new commit is a new version
+  and therefore a new key, so the cache never serves a stale count.
+- **Rankings without `id` (Lance).** `_dense_ranking` and `_keyword_ranking`
+  request only `_distance` / `_score` with `with_row_id=True` (and
+  `disable_scoring_autoprojection=True`). Fusion keys on the row id, which is
+  valid because both rankings use the same `ds`; ties are ordered by row id.
+  `_hits` reads `id` once, for the final hits only, so a fused result holds
+  each row once.
+- **Index watcher (Lance, API server only).** Startup preload alone left the
+  first search after an index build or update (done by another process) to
+  load the new index. The process that preloads now also starts one daemon
+  thread that runs a cycle every `LANCE_INDEX_WATCH_SECONDS` (default 60, `0`
+  turns it off; the ingest worker, `preload=False`, never starts it). A cycle
+  opens the latest version, reads `describe_indices()` and compares each
+  preload index's identity (name plus segment UUIDs) with the one last warmed.
+  A new or changed index that the size-based cache rule accepts is warmed
+  with `prewarm_index`, one at a time in `_PRELOAD_ORDER`, and a vector index also fills the partition cache. This
+  works the same for a full build and an index update, from any process and
+  with either commit method. One INFO line names the indexes loaded; the
+  counter `vector_store_index_warmups_total{store, result}` counts `done`,
+  `failed` and `skipped_too_large`. A failure is logged at WARNING (column,
+  kind, error class, first line) and is retried only when the index changes
+  again. The watcher never changes `preload_state` and does not repeat the
+  90% cache WARNING of the startup preload. The startup preload holds one
+  warm-up lock for its whole run; a cycle that finds it taken does nothing, so
+  the watcher never warms an index next to a preload that is still running
+  (readiness and `preload_state` are unchanged).
+- **Size-based cache rule.** One function (`_plan_warmups`) decides for the
+  startup preload and the watcher. It walks the current preload indexes (same
+  version) in priority order, the vector index, `keyword`, `excerpt`,
+  `file_path`, and keeps the sum of the estimates accepted so far. An index is
+  accepted when its estimate plus that sum is at most
+  `LANCE_INDEX_CACHE_SIZE_BYTES`; otherwise it is skipped and its estimate is
+  not added. An index of unknown size is accepted, adds nothing, and an INFO
+  line says its size was unknown. In the watcher the unchanged indexes count
+  at their place in the order, and a changed index is warmed only when it is
+  accepted, so a vector index that fits on its own is never skipped because
+  of the text indexes. The cache's current fill plays no part: the LRU also
+  holds replaced index versions and pushes them out as the new index loads,
+  so a cache full of them never stops a warm-up. A skipped index gets one
+  WARNING naming it (column and kind), its estimate, the sum before it and the
+  setting with its value, and is not tried again until it changes. The skip is
+  not corrected while the process runs: a ratio is measured only when an index
+  is warmed (accepted, Q-1).
+- **The measure.** One estimate per index, the same in both paths.
+  - Vector index: `estimate_index_cache_bytes` from the index stats, the
+    estimate the narrow-filter rule uses (cached per index name and segment
+    UUIDs). For 10 million chunks (1,024 partitions, 1,024 dimensions, 128
+    sub-vectors) it gives about 3.5 GB, against 3.4 GB counted by Lance in the
+    2026-12-31 benchmark. When the stats cannot be read or lack a field (an
+    IVF_FLAT index), the disk-size rule below applies with
+    `lance_settings.DEFAULT_VECTOR_INDEX_CACHE_RATIO` (8); a failed read never
+    fails the preload.
+  - Full-text indexes: the on-disk size from `describe_indices()`
+    (`total_size_bytes`, or the sum of the segments' `size_bytes`) times the
+    cache growth per on-disk byte this process measured when it warmed an
+    index of the same field, never below 1, else
+    `lance_settings.DEFAULT_TEXT_INDEX_CACHE_RATIO` (3, decided with Q-1). With
+    no size, the growth last measured for that field; with neither, the index
+    is warmed with the INFO line above. Measured ratios live in memory only.
+  - The defaults come from one index per fresh process (2026-12-31, server
+    0.311.0, pylance 15.0.0, 9 GB cache, one segment per index; Lance's index
+    cache growth over `total_size_bytes`): full-text indexes 5.0 to 5.5 at
+    10,000 chunks, 2.6 to 2.8 at 1 million, 1.9 to 2.1 at 10 million; the
+    vector index 15 at 10,000 and 5.0 at 1 million (not measured at 10
+    million in this setup). The earlier single default of 8 over-estimated the
+    text indexes 3 to 4 times from 1 million chunks up, so at 1 million chunks
+    with a 2 GB cap it skipped `excerpt` although all four indexes fit.
+  - Cost of the text default 3: at 10 million chunks with a 10 GB cap it
+    skips `excerpt` (vector, `keyword` and `file_path` about 6.2 GB plus about
+    5.3 GB) although Lance counted all four at about 9 GB, so `exact` searches
+    read `excerpt` from storage; hybrid search is not affected. At 10,000
+    chunks it is too low, by a few MB per index. Worked out from the
+    per-index table, not measured as a whole run: at 10 million chunks with a
+    4 GB cap the vector index loads and `keyword` and `excerpt` are skipped;
+    `file_path` lands near the cap.
 
 ## Generalisation table
 

@@ -9,10 +9,12 @@ prefetches and ``RrfQuery`` / ``FusionQuery``, ``query_points_groups`` on
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import replace
 from datetime import datetime
 from typing import Any
 
+import anyio
 from qdrant_client import AsyncQdrantClient, models
 
 from nextcloud_mcp_server.vector.collection_metadata import (
@@ -26,6 +28,7 @@ from nextcloud_mcp_server.vector.store.qdrant.client import (
     _ensure_payload_indexes,
     get_collection_or_none,
 )
+from nextcloud_mcp_server.vector.store.spans import store_call
 from nextcloud_mcp_server.vector.store.types import (
     And,
     AnyOf,
@@ -60,6 +63,7 @@ DENSE = "dense"
 SPARSE = "sparse"
 IMAGE = "image"
 DOC_ID = "doc_id"
+DOC_TYPE = "doc_type"
 
 # The chunk-text index exact search needs (same as vector/store/qdrant/client.py).
 _EXCERPT_INDEX = models.TextIndexParams(
@@ -194,6 +198,42 @@ def _hit(point: Any) -> SearchHit:
     return SearchHit(id=point.id, score=point.score, payload=dict(point.payload or {}))
 
 
+def _doc_types_of(node: Filter | None) -> tuple[Any, ...] | None:
+    """The values of a top-level ``AnyOf("doc_type", …)`` with two or more types."""
+    children = node.children if isinstance(node, And) else (node,)
+    for child in children:
+        if (
+            isinstance(child, AnyOf)
+            and child.field == DOC_TYPE
+            and len(child.values) > 1
+        ):
+            return child.values
+    return None
+
+
+def _with_doc_type(node: Filter | None, doc_type: Any) -> Filter | None:
+    """``node`` with its top-level ``AnyOf("doc_type", …)`` narrowed to one type."""
+
+    def narrow(child: Filter) -> Filter:
+        if isinstance(child, AnyOf) and child.field == DOC_TYPE:
+            return Eq(DOC_TYPE, doc_type)
+        return child
+
+    if isinstance(node, And):
+        return And(tuple(narrow(c) for c in node.children))
+    return None if node is None else narrow(node)
+
+
+def _merge_groups(results: Sequence[SearchResult], limit: int) -> SearchResult:
+    """Merge per-type grouped results by each group's best score, cut to ``limit``."""
+    groups = [(key, hits) for r in results for key, hits in (r.groups or {}).items()]
+    groups.sort(key=lambda g: -max((h.score for h in g[1]), default=0.0))
+    merged = dict(groups[:limit])
+    return SearchResult(
+        hits=[h for hits in merged.values() for h in hits], groups=merged
+    )
+
+
 class QdrantVectorStore:
     """``VectorStore`` over one Qdrant collection.
 
@@ -277,6 +317,7 @@ class QdrantVectorStore:
 
     # --- writes ----------------------------------------------------------
 
+    @store_call("upsert")
     async def upsert_chunks(self, chunks: Sequence[ChunkRecord]) -> None:
         if not chunks:
             return
@@ -286,10 +327,12 @@ class QdrantVectorStore:
             wait=True,
         )
 
+    @store_call("delete")
     async def delete_documents(self, doc_ids: Sequence[Any]) -> None:
         if doc_ids:
             await self.delete_where(AnyOf(DOC_ID, tuple(doc_ids)))
 
+    @store_call("delete")
     async def delete_where(self, filter: Filter) -> None:
         await self.client.delete(
             collection_name=self.collection,
@@ -297,6 +340,7 @@ class QdrantVectorStore:
             wait=True,
         )
 
+    @store_call("delete")
     async def delete_chunks(self, ids: Sequence[ChunkId]) -> None:
         if not ids:
             return
@@ -306,6 +350,7 @@ class QdrantVectorStore:
             wait=True,
         )
 
+    @store_call("update_payloads")
     async def update_payloads(self, updates: Sequence[PayloadUpdate]) -> None:
         if not updates:
             return
@@ -327,6 +372,7 @@ class QdrantVectorStore:
 
     # --- reads -----------------------------------------------------------
 
+    @store_call("get_chunks")
     async def get_chunks(
         self,
         ids: Sequence[ChunkId],
@@ -344,6 +390,7 @@ class QdrantVectorStore:
         )
         return [_from_point(p) for p in points]
 
+    @store_call("list_chunks")
     async def list_chunks(
         self,
         filter: Filter | None = None,
@@ -371,6 +418,7 @@ class QdrantVectorStore:
             ),
         )
 
+    @store_call("count")
     async def count(self, filter: Filter | None = None, *, exact: bool = True) -> int:
         result = await self.client.count(
             collection_name=self.collection,
@@ -393,7 +441,14 @@ class QdrantVectorStore:
                 with_vectors=False,
                 **kwargs,
             )
-            groups = {g.id: [_hit(p) for p in g.hits] for g in response.groups}
+            # Keyed by (doc_type, doc_id): doc_id is not unique across types.
+            groups = {
+                (
+                    (g.hits[0].payload or {}).get(DOC_TYPE) if g.hits else None,
+                    g.id,
+                ): [_hit(p) for p in g.hits]
+                for g in response.groups
+            }
             return SearchResult(
                 hits=[h for hits in groups.values() for h in hits], groups=groups
             )
@@ -407,28 +462,60 @@ class QdrantVectorStore:
         )
         return SearchResult(hits=[_hit(p) for p in response.points])
 
+    async def _per_type(
+        self,
+        request: SearchRequest,
+        run: Callable[[SearchRequest, Filter | None], Awaitable[SearchResult]],
+        image_filter: Filter | None = None,
+    ) -> SearchResult:
+        """Run ``run`` once, or once per type for a grouped multi-type request.
+
+        ``query_points_groups`` groups on one payload field, so a grouped request
+        whose filter allows two or more ``doc_type`` values runs one grouped
+        query per type, concurrently, merged by score (ADR-047 §13).
+        """
+        types = _doc_types_of(request.filter) if request.group_by_document else None
+        if types is None:
+            return await run(request, image_filter)
+        results: list[SearchResult | None] = [None] * len(types)
+
+        async def one(i: int, doc_type: Any) -> None:
+            part = replace(request, filter=_with_doc_type(request.filter, doc_type))
+            results[i] = await run(part, _with_doc_type(image_filter, doc_type))
+
+        async with anyio.create_task_group() as tg:
+            for i, doc_type in enumerate(types):
+                tg.start_soon(one, i, doc_type)
+        return _merge_groups([r for r in results if r is not None], request.limit)
+
+    @store_call("search", search_kind="dense")
     async def search_dense(
         self, vector: Sequence[float], request: SearchRequest
     ) -> SearchResult:
-        return await self._query(
+        return await self._per_type(
             request,
-            query=list(vector),
-            using=DENSE,
-            query_filter=_chunk_filter(request.filter),
+            lambda r, _: self._query(
+                r, query=list(vector), using=DENSE, query_filter=_chunk_filter(r.filter)
+            ),
         )
 
+    @store_call("search", search_kind="keyword")
     async def search_keyword(
         self, sparse: SparseVector, request: SearchRequest
     ) -> SearchResult:
-        return await self._query(
+        return await self._per_type(
             request,
-            query=models.SparseVector(
-                indices=list(sparse.indices), values=list(sparse.values)
+            lambda r, _: self._query(
+                r,
+                query=models.SparseVector(
+                    indices=list(sparse.indices), values=list(sparse.values)
+                ),
+                using=SPARSE,
+                query_filter=_chunk_filter(r.filter),
             ),
-            using=SPARSE,
-            query_filter=_chunk_filter(request.filter),
         )
 
+    @store_call("search", search_kind="hybrid")
     async def search_hybrid(
         self,
         request: SearchRequest,
@@ -444,6 +531,36 @@ class QdrantVectorStore:
     ) -> SearchResult:
         self._require(fusion)
         depth = prefetch_limit or request.limit * 2
+
+        async def run(
+            request: SearchRequest, image_filter: Filter | None
+        ) -> SearchResult:
+            return await self._hybrid_once(
+                request,
+                dense,
+                sparse,
+                fusion,
+                k,
+                image,
+                image_filter,
+                image_score_threshold,
+                depth,
+            )
+
+        return await self._per_type(request, run, image_filter)
+
+    async def _hybrid_once(
+        self,
+        request: SearchRequest,
+        dense: Sequence[float] | None,
+        sparse: SparseVector,
+        fusion: Fusion,
+        k: int,
+        image: Sequence[float] | None,
+        image_filter: Filter | None,
+        image_score_threshold: float | None,
+        depth: int,
+    ) -> SearchResult:
         text_filter = _chunk_filter(request.filter)
         prefetches = [
             models.Prefetch(
@@ -484,6 +601,7 @@ class QdrantVectorStore:
             query_filter=models.Filter(must_not=[_HIDE_MARKERS]),
         )
 
+    @store_call("search", search_kind="exact")
     async def search_exact(
         self,
         query: str,

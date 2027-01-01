@@ -16,7 +16,7 @@ still correct, except in strict mode, where the filter is refused.
 """
 
 import logging
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from typing import Any
 
 from nextcloud_mcp_server.search.access_filter import build_base_filter_conditions
@@ -95,6 +95,7 @@ class ExactMatchAlgorithm(SearchAlgorithm):
         limit: int = 10,
         doc_type: str | None = None,
         *,
+        doc_types: Sequence[str] | None = None,
         accessible_owners: list[str] | None = None,
         modified_after: int | None = None,
         modified_before: int | None = None,
@@ -110,6 +111,7 @@ class ExactMatchAlgorithm(SearchAlgorithm):
             user_id=user_id,
             accessible_owners=accessible_owners,
             doc_type=doc_type,
+            doc_types=doc_types,
             modified_after=modified_after,
             modified_before=modified_before,
             path_prefix=path_prefix,

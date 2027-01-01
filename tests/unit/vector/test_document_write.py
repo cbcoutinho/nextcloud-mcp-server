@@ -15,6 +15,7 @@ from nextcloud_mcp_server.vector import placeholder as placeholder_mod
 from nextcloud_mcp_server.vector import processor
 from nextcloud_mcp_server.vector.placeholder import Placeholder
 from nextcloud_mcp_server.vector.store import ChunkRecord, Or
+from nextcloud_mcp_server.vector.store.types import DocumentWriteResult
 
 pytestmark = pytest.mark.unit
 
@@ -40,6 +41,17 @@ class Recorder:
 
     async def delete_chunks(self, ids):
         self.calls.append(("delete_chunks", list(ids)))
+
+    async def write_document(self, upserts, cleanup, *, attributes=None):
+        # Only a store stating combined_cleanup_delete is asked for it.
+        self.calls.append(("write_document", ([len(u) for u in upserts], cleanup)))
+        if "upsert_chunks" in self.fail:
+            raise OSError("upsert refused")
+        if cleanup is None:
+            return DocumentWriteResult(delete="none")
+        if "delete_where" in self.fail:
+            return DocumentWriteResult(delete="failed", error=OSError("delete refused"))
+        return DocumentWriteResult(delete="done")
 
 
 def _combined(rows: int = 2) -> Recorder:
@@ -95,18 +107,15 @@ async def test_a_store_without_the_flag_keeps_todays_four_calls(monkeypatch):
         "delete_where",
     ]
     assert [n for name, n in store.calls if name == "upsert_chunks"] == [100, 100, 50]
+    assert "write_document" not in names
 
 
-async def test_a_store_with_the_flag_upserts_then_deletes_once():
+async def test_a_store_with_the_flag_writes_the_document_in_one_call():
     store = _combined(rows=2)
     await _write(store, n=5)
-    assert store.calls[:3] == [
-        ("upsert_chunks", 2),
-        ("upsert_chunks", 2),
-        ("upsert_chunks", 1),
-    ]
-    [(name, selection)] = store.calls[3:]
-    assert name == "delete_where"
+    [(name, (slices, selection))] = store.calls
+    assert name == "write_document"
+    assert slices == [2, 2, 1]
     assert isinstance(selection, Or)
     assert len(selection.children) == 3  # placeholder, image point, prune
 
@@ -116,7 +125,7 @@ async def test_a_failed_upsert_raises_and_deletes_nothing():
     store.fail.add("upsert_chunks")
     with pytest.raises(OSError, match="upsert refused"):
         await _write(store)
-    assert [name for name, _ in store.calls] == ["upsert_chunks"]
+    assert [name for name, _ in store.calls] == ["write_document"]
 
 
 async def test_a_failed_cleanup_is_logged_counted_and_not_raised(caplog):
@@ -126,7 +135,10 @@ async def test_a_failed_cleanup_is_logged_counted_and_not_raised(caplog):
     with caplog.at_level(logging.WARNING, logger=processor.logger.name):
         await _write(store)
     assert _deletes() == before + 1
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
     assert "superseded by the write of file_41" in caplog.text
+    assert [name for name, _ in store.calls] == ["write_document"]
 
 
 async def test_placeholder_writes_are_counted_once_per_call(monkeypatch):

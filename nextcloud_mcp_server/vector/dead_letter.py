@@ -70,6 +70,7 @@ from nextcloud_mcp_server.vector.store import (
     all_of,
 )
 from nextcloud_mcp_server.vector.store.factory import get_vector_store
+from nextcloud_mcp_server.vector.store.spans import delete_purpose, step_span
 
 if TYPE_CHECKING:
     from nextcloud_mcp_server.vector.scan_snapshot import IndexSnapshot
@@ -693,6 +694,7 @@ async def redrive_dead_letters(
     }
 
 
+@step_span("clear_dead_letter")
 async def clear_dead_letter(doc_id: str, doc_type: str) -> None:
     """Delete a document's dead-letter marker (on successful index / release).
 
@@ -708,7 +710,8 @@ async def clear_dead_letter(doc_id: str, doc_type: str) -> None:
     """
     try:
         store = await get_vector_store()
-        await store.delete_chunks([_generate_dead_letter_id(doc_type, doc_id)])
+        with delete_purpose("marker"):
+            await store.delete_chunks([_generate_dead_letter_id(doc_type, doc_id)])
         logger.debug("Cleared dead-letter marker for %s_%s", doc_type, doc_id)
     except Exception as e:
         logger.warning(

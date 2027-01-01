@@ -2291,7 +2291,7 @@ wheels = [
 
 [[package]]
 name = "nextcloud-client"
-version = "0.312.0"
+version = "0.314.0"
 source = { editable = "packages/nextcloud-client" }
 dependencies = [
     { name = "anyio" },
@@ -2342,7 +2342,7 @@ requires-dist = [{ name = "nextcloud-mcp-server", extras = ["semantic"], editabl
 
 [[package]]
 name = "nextcloud-mcp-server"
-version = "0.312.0"
+version = "0.314.0"
 source = { editable = "." }
 dependencies = [
     { name = "aiosqlite" },
@@ -2476,7 +2476,7 @@ plugin-sar = [
 requires-dist = [
     { name = "aiosqlite", specifier = ">=0.20.0" },
     { name = "alembic", specifier = ">=1.14.0" },
-    { name = "anyio", specifier = ">=4.0" },
+    { name = "anyio", specifier = ">=4.0,<4.17" },
     { name = "authlib", specifier = ">=1.6.5" },
     { name = "beautifulsoup4", marker = "extra == 'semantic'", specifier = ">=4.12" },
     { name = "boto3", marker = "extra == 'lance'", specifier = ">=1.35.0" },

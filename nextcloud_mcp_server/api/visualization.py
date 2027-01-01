@@ -48,6 +48,7 @@ from nextcloud_mcp_server.search.access_filter import (
     AccessibleScope,
     FolderLookupError,
     FolderNotFoundError,
+    doc_types_name_no_type,
     list_accessible_owners,
     list_accessible_scope,
     normalize_path_prefixes,
@@ -606,16 +607,11 @@ async def unified_search(request: Request) -> JSONResponse:
 
         # Request extra results to handle offset
         search_limit = limit + offset
-        # The budget an UNRERANKED request would have used, which differs by
-        # retrieval branch: the doc_types loop over-fetches 2x before
-        # verify-on-read, the single-query branch does not. total_found is
-        # capped back to this so enabling reranking cannot change it — a flat
-        # cap would under-report the doc_types path by half.
-        unreranked_budget = (
-            search_limit * 2
-            if (doc_types and isinstance(doc_types, list))
-            else search_limit
-        )
+        # The budget an UNRERANKED request would have used: every request runs
+        # one store query (the requested doc_types are one filter, ADR-047 §13),
+        # so it is the page depth. total_found is capped back to this so
+        # enabling reranking cannot change it.
+        unreranked_budget = search_limit
         rerank_outcome = RERANK_SKIPPED
         # Reranking needs a deeper candidate pool than pagination alone; it is
         # offset-INDEPENDENT so page 2 reranks the same pool as page 1, which is
@@ -639,48 +635,24 @@ async def unified_search(request: Request) -> JSONResponse:
             # Narrow the owner branch to the subtrees actually shared with the
             # caller; see access_filter.build_ownership_filter.
             roots = scope.share_root_ids
-            results: list = []
-            if doc_types and isinstance(doc_types, list):
-                for doc_type in doc_types:
-                    if doc_type:
-                        results.extend(
-                            await search_algo.search(
-                                query=query,
-                                user_id=user_id,
-                                limit=rerank_pool,
-                                doc_type=doc_type,
-                                accessible_owners=owners,
-                                shared_root_ids=roots,
-                                granularity=granularity,
-                                modified_after=modified_after,
-                                modified_before=modified_before,
-                                path_prefixes=path_prefixes,
-                                path_prefix_folder_ids=folder_ids,
-                            )
-                        )
-                # Sort, then cap to a fixed over-fetch budget before the result
-                # reaches verify-on-read. Without this, N doc_types each fetched
-                # at search_limit would send N*search_limit candidates into
-                # verification — one Nextcloud round-trip each — scaling the cost
-                # with len(doc_types). 2x leaves headroom for verify-on-read
-                # drops before pagination, matching the nc_semantic_search
-                # pattern.
-                if not exact:
-                    results.sort(key=lambda r: r.score, reverse=True)
-                    results = results[: max(search_limit * 2, rerank_pool)]
-            else:
-                results = await search_algo.search(
-                    query=query,
-                    user_id=user_id,
-                    limit=rerank_pool,
-                    accessible_owners=owners,
-                    shared_root_ids=roots,
-                    granularity=granularity,
-                    modified_after=modified_after,
-                    modified_before=modified_before,
-                    path_prefixes=path_prefixes,
-                    path_prefix_folder_ids=folder_ids,
-                )
+            # One store query for every requested type: the type filter is part
+            # of the query, so ranking runs once across all of them (ADR-047 §13).
+            # A list naming no type (``[""]``) allows none: no store search.
+            if isinstance(doc_types, list) and doc_types_name_no_type(doc_types):
+                return []
+            results = await search_algo.search(
+                query=query,
+                user_id=user_id,
+                limit=rerank_pool,
+                doc_types=doc_types if isinstance(doc_types, list) else None,
+                accessible_owners=owners,
+                shared_root_ids=roots,
+                granularity=granularity,
+                modified_after=modified_after,
+                modified_before=modified_before,
+                path_prefixes=path_prefixes,
+                path_prefix_folder_ids=folder_ids,
+            )
             if exact:
                 # Every match, in a stable order so pages do not overlap. Cut
                 # to the page BEFORE verify-on-read: verifying is a Nextcloud
@@ -694,8 +666,7 @@ async def unified_search(request: Request) -> JSONResponse:
                 exact_total = len(results)
                 return results[offset : offset + limit]
             # Rerank inside the closure, i.e. BEFORE verify-on-read runs in
-            # _search_with_acl, and after the per-doc_type merge so one pass
-            # covers every type.
+            # _search_with_acl; the single query already covers every type.
             if rerank:
                 results, rerank_outcome = await rerank_results(
                     results, query, settings=settings, surface="http"
@@ -1097,11 +1068,9 @@ async def vector_search(request: Request) -> JSONResponse:
         # Reranking can only reorder what retrieval supplied, so it needs a
         # deeper candidate pool than the caller's limit. This endpoint always
         # searches chunks (grouped=False) and has no offset, so the floor is
-        # simply `limit` — which is also what it retrieves when rerank is off,
-        # leaving that path byte-identical to before. NB with several
-        # `doc_types` this depth is fetched PER TYPE before the merge, so
-        # retrieval cost scales with len(doc_types) — the same shape as
-        # unified_search's own doc_types loop.
+        # simply `limit` — which is also what it retrieves when rerank is off.
+        # Several `doc_types` are one store query (ADR-047 §13), so this depth
+        # is fetched once, not per type.
         retrieval_limit = (
             effective_pool_size(settings, floor=limit, grouped=False)
             if rerank
@@ -1115,44 +1084,24 @@ async def vector_search(request: Request) -> JSONResponse:
             # Narrow the owner branch to the subtrees actually shared with the
             # caller; see access_filter.build_ownership_filter.
             roots = scope.share_root_ids
-            results: list = []
-            if doc_types and isinstance(doc_types, list):
-                # Search each doc_type separately and merge results
-                for doc_type in doc_types:
-                    if doc_type:  # Skip empty strings
-                        results.extend(
-                            await search_algo.search(
-                                query=query,
-                                user_id=user_id,
-                                limit=retrieval_limit,
-                                doc_type=doc_type,
-                                accessible_owners=owners,
-                                shared_root_ids=roots,
-                                modified_after=modified_after,
-                                modified_before=modified_before,
-                                path_prefixes=path_prefixes,
-                                path_prefix_folder_ids=folder_ids,
-                            )
-                        )
-                # Sort merged results by score and limit
-                results.sort(key=lambda r: r.score, reverse=True)
-                results = results[:retrieval_limit]
-            else:
-                # Search all document types
-                results = await search_algo.search(
-                    query=query,
-                    user_id=user_id,
-                    limit=retrieval_limit,
-                    accessible_owners=owners,
-                    shared_root_ids=roots,
-                    modified_after=modified_after,
-                    modified_before=modified_before,
-                    path_prefixes=path_prefixes,
-                    path_prefix_folder_ids=folder_ids,
-                )
+            # One store query for every requested type (ADR-047 §13). A list
+            # naming no type (``[""]``) allows none: no store search.
+            if isinstance(doc_types, list) and doc_types_name_no_type(doc_types):
+                return []
+            results = await search_algo.search(
+                query=query,
+                user_id=user_id,
+                limit=retrieval_limit,
+                doc_types=doc_types if isinstance(doc_types, list) else None,
+                accessible_owners=owners,
+                shared_root_ids=roots,
+                modified_after=modified_after,
+                modified_before=modified_before,
+                path_prefixes=path_prefixes,
+                path_prefix_folder_ids=folder_ids,
+            )
             # Rerank inside the closure, i.e. BEFORE verify-on-read runs in
-            # _search_with_acl, and after the per-doc_type merge so one pass
-            # covers every type — same ordering as unified_search.
+            # _search_with_acl — same ordering as unified_search.
             nonlocal rerank_outcome
             if rerank:
                 results, rerank_outcome = await rerank_results(

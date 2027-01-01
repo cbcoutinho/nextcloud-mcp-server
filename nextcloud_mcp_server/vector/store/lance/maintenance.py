@@ -938,6 +938,164 @@ def upkeep_steps(
         raise lost
 
 
+# --- key-index refresh during imports (ADR-047 §11) -------------------------
+
+# The write-path indexes: the BTREE on ``id`` (``merge_insert("id")``) and the
+# BTREEs of every column the write path's delete predicates name
+# (``cleanup_selection``, the placeholder and dead-letter selections,
+# ``delete_documents``). Lance scans the unindexed rows for every predicate
+# column whose index is behind, so all of them are kept current together.
+WRITE_PATH_INDEX_COLUMNS: tuple[str, ...] = (
+    "id",
+    "doc_id",
+    "doc_type",
+    "user_id",
+    "is_placeholder",
+    "vector_kind",
+    "chunk_index",
+    "dead_letter",
+)
+KEY_INDEX_COLUMN = "id"
+KEY_INDEX_CHECK_SECONDS = 10.0
+KEY_INDEX_ATTEMPTS = 2
+
+
+def _is_btree(index: Any) -> bool:
+    return "btree" in str(getattr(index, "index_type", "")).lower()
+
+
+def _btree_by_column(indices: Any) -> dict[str, Any]:
+    """Single-column BTREE indexes by their column."""
+    found: dict[str, Any] = {}
+    for index in indices:
+        fields = list(getattr(index, "field_names", []) or [])
+        if len(fields) == 1 and _is_btree(index):
+            found[fields[0]] = index
+    return found
+
+
+def write_path_index_names(ds: Any) -> list[str]:
+    """The names of the write-path indexes, found by column; a column of
+    ``WRITE_PATH_INDEX_COLUMNS`` with no BTREE is skipped (one DEBUG line)."""
+    by_column = _btree_by_column(ds.describe_indices())
+    names: list[str] = []
+    for column in WRITE_PATH_INDEX_COLUMNS:
+        index = by_column.get(column)
+        if index is None:
+            logger.debug("Lance key-index refresh: no BTREE on %s; skipped", column)
+            continue
+        names.append(str(index.name))
+    return names
+
+
+def key_index_unindexed_rows(ds: Any) -> int:
+    """Live rows minus the ``id`` index's ``num_rows_indexed`` (one manifest
+    read); 0 when the table has no ``id`` index."""
+    index = _btree_by_column(ds.describe_indices()).get(KEY_INDEX_COLUMN)
+    if index is None:
+        return 0
+    live = sum(_live_rows(f) for f in ds.get_fragments())
+    return max(0, live - int(index.num_rows_indexed or 0))
+
+
+def count_key_index_refresh(result: UpkeepResult, seconds: float | None) -> None:
+    from nextcloud_mcp_server.observability.metrics import (  # noqa: PLC0415
+        vector_store_key_index_refresh_seconds,
+        vector_store_key_index_refresh_total,
+    )
+
+    vector_store_key_index_refresh_total.labels(
+        store=STORE_LABEL, result=result.value
+    ).inc()
+    if seconds is not None:
+        vector_store_key_index_refresh_seconds.labels(store=STORE_LABEL).observe(
+            seconds
+        )
+
+
+def refresh_key_indexes(store: Any) -> int:
+    """One ``optimize_indices`` over the write-path indexes; no compaction,
+    no version cleanup, no index build. Returns the ``id`` index's indexed
+    rows afterwards (0 when there is nothing to refresh)."""
+    ds = store._ds()
+    names = write_path_index_names(ds)
+    if not names:
+        return 0
+    ds.optimize.optimize_indices(
+        index_names=names, num_indices_to_merge=MERGE_ALL_SEGMENTS
+    )
+    index = _btree_by_column(store._ds().describe_indices()).get(KEY_INDEX_COLUMN)
+    return int(index.num_rows_indexed or 0) if index is not None else 0
+
+
+def key_index_refresh(
+    store: Any,
+    db: MaintenanceDB,
+    key: str,
+    *,
+    owner: str | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    timer: Callable[[], float] = time.monotonic,
+) -> UpkeepResult:
+    """The key-index refresh under the table's claim (owner ``upkeep:…``, so
+    ``maintain()`` waits for it); never raises, never fails a write.
+
+    A held claim gives ``SKIPPED`` at once (no wait). A commit conflict is
+    tried once more, then gives ``CONFLICT``; any other error ``FAILED``.
+    Records no maintenance success.
+    """
+    owner = owner or UPKEEP_OWNER_PREFIX + uuid.uuid4().hex
+    started = timer()
+    try:
+        taken = db.take_claim(key, owner)
+    except Exception:  # noqa: BLE001 -- counted as failed
+        logger.warning("Lance key-index refresh: claim not taken", exc_info=True)
+        count_key_index_refresh(UpkeepResult.FAILED, None)
+        return UpkeepResult.FAILED
+    if not taken:
+        logger.info("Lance key-index refresh skipped: another run holds the claim")
+        count_key_index_refresh(UpkeepResult.SKIPPED, None)
+        return UpkeepResult.SKIPPED
+    indexed = 0
+    result = UpkeepResult.FAILED
+    try:
+        for attempt in range(1, KEY_INDEX_ATTEMPTS + 1):
+            try:
+                indexed = refresh_key_indexes(store)
+                result = UpkeepResult.DONE
+                break
+            except Exception as exc:  # noqa: BLE001 -- the next trigger tries again
+                if not is_commit_conflict(exc):
+                    logger.warning("Lance key-index refresh failed", exc_info=True)
+                    result = UpkeepResult.FAILED
+                    break
+                if attempt == KEY_INDEX_ATTEMPTS:
+                    logger.info(
+                        "Lance key-index refresh: still conflicted after %d "
+                        "attempts; the next trigger tries again",
+                        KEY_INDEX_ATTEMPTS,
+                    )
+                    result = UpkeepResult.CONFLICT
+                    break
+                sleep(BACKOFF_SECONDS)
+    finally:
+        try:
+            db.release_claim(key, owner)
+        except Exception:  # noqa: BLE001 -- the claim lapses on its own
+            logger.warning(
+                "Lance key-index refresh: claim release failed", exc_info=True
+            )
+    seconds = timer() - started
+    count_key_index_refresh(result, seconds)
+    logger.info(
+        "Lance key-index refresh %s: rows_indexed=%d seconds=%.1f",
+        result.value,
+        indexed,
+        seconds,
+    )
+    return result
+
+
 class _BuildLost(Exception):
     """The upkeep's vector build lost every attempt to a concurrent change."""
 
@@ -1228,6 +1386,7 @@ class UpkeepRunner:
         open_store: Callable[[], Any] = _opened_lance_store,
         clock: Callable[[], float] = time.monotonic,
         run: Callable[..., UpkeepResult] | None = None,
+        refresh: Callable[..., UpkeepResult] | None = None,
         parse_gate: bool = True,
     ) -> None:
         self.parse_gate = parse_gate
@@ -1241,6 +1400,12 @@ class UpkeepRunner:
         self.open_store = open_store
         self.clock = clock
         self.run_upkeep = run or (lambda store, **kw: upkeep(store, db, key, **kw))
+        self.key_index_rows = settings.lance_key_index_unindexed_rows_value()
+        self.run_refresh = refresh or (
+            lambda store, **kw: key_index_refresh(store, db, key, **kw)
+        )
+        self.key_requested = False
+        self.last_key_check: float | None = None
         self.parse_slots = int(settings.document_parse_process_slots)
         self.busy_streak = 0
         self.requested = False
@@ -1249,10 +1414,66 @@ class UpkeepRunner:
         self.last_start: float | None = None
 
     def request(self) -> None:
-        if self.interval > 0 and not self.running:
+        if self.running:
+            return  # requests while an upkeep or a refresh runs are dropped
+        if self.interval > 0:
             self.requested = True
+        if self.key_index_rows > 0:
+            self.key_requested = True
 
     async def step(self) -> UpkeepResult | None:
+        """The upkeep's check, then the key-index refresh's check; the result
+        of what ran, or None. The upkeep goes first: its index update also
+        covers the write-path indexes, so a refresh request is then dropped."""
+        result = await self._upkeep_step()
+        if result is not None:
+            self.key_requested = False
+            return result
+        return await self._key_index_step()
+
+    async def _key_index_step(self) -> UpkeepResult | None:
+        """At most every ``KEY_INDEX_CHECK_SECONDS``: a refresh once the ``id``
+        index misses ``LANCE_KEY_INDEX_UNINDEXED_ROWS`` rows. Never held
+        inside the writer: it does not conflict with this process's writes."""
+        import anyio  # noqa: PLC0415
+        import anyio.to_thread  # noqa: PLC0415
+
+        if not self.key_requested or self.key_index_rows <= 0:
+            return None
+        now = self.clock()
+        if (
+            self.last_key_check is not None
+            and now - self.last_key_check < KEY_INDEX_CHECK_SECONDS
+        ):
+            return None
+        self.key_requested = False
+        self.last_key_check = now
+        store = self.open_store()
+        if store is None:
+            return None
+        rows = await anyio.to_thread.run_sync(
+            lambda: key_index_unindexed_rows(store._ds())
+        )
+        if rows < self.key_index_rows:
+            return None
+        owner = UPKEEP_OWNER_PREFIX + uuid.uuid4().hex
+        self.running = True
+        try:
+            return await anyio.to_thread.run_sync(
+                lambda: self.run_refresh(store, owner=owner),
+                abandon_on_cancel=True,
+            )
+        except anyio.get_cancelled_exc_class():
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(
+                    self._release, owner, abandon_on_cancel=True
+                )
+            raise
+        finally:
+            self.running = False
+            self.key_requested = False  # requests during the run are dropped
+
+    async def _upkeep_step(self) -> UpkeepResult | None:
         """One check, when requested and due; the upkeep's result or None."""
         import anyio.to_thread  # noqa: PLC0415
 

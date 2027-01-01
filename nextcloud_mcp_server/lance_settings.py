@@ -31,6 +31,20 @@ COMMIT_MODES: tuple[str, ...] = ("auto", "conditional", "postgres")
 DEFAULT_INDEX_CACHE_SIZE_BYTES = 512 * 1024 * 1024
 DEFAULT_METADATA_CACHE_SIZE_BYTES = 64 * 1024 * 1024
 DEFAULT_PRELOAD_TIMEOUT_SECONDS = 120
+# The API server's index watcher (ADR-047 §13): seconds between checks for a
+# new or updated index to warm; 0 turns it off.
+DEFAULT_INDEX_WATCH_SECONDS = 60
+# Cache weight per on-disk index byte for a field the store has never warmed
+# (ADR-047 §13), replaced by the ratio the store measures at its first warm-up
+# of that field. Constants, not settings.
+# Full-text (INVERTED) indexes: measured 2026-12-31, one index per fresh
+# process, server 0.311.0, pylance 15.0.0, one segment per index: 1.9 to 2.8
+# from 1 million chunks up (5.0 to 5.5 at 10,000 chunks, a few MB too low).
+DEFAULT_TEXT_INDEX_CACHE_RATIO = 3.0
+# A vector index whose stats cannot be read or lack a field (else the stats
+# estimate is used): measured 2026-12-31, same setup, 5.0 at 1 million chunks
+# and 15 at 10,000 chunks.
+DEFAULT_VECTOR_INDEX_CACHE_RATIO = 8.0
 # 0 keeps today's behaviour: the search asks ``nearest`` for exactly ``k``.
 # Provisional index defaults (ADR-047 §8), measured on about 100,000 chunks.
 DEFAULT_SEARCH_CANDIDATES = 40

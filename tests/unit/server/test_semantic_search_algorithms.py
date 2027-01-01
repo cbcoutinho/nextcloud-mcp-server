@@ -136,9 +136,12 @@ def test_exact_returns_the_true_total_in_stable_non_overlapping_pages():
 
 
 def test_exact_across_doc_types_is_not_cut_to_a_candidate_budget():
-    search = AsyncMock(side_effect=lambda **kw: _docs(300, kw["doc_type"]))
+    # One query for both types (ADR-047 §13), every match counted.
+    search = AsyncMock(side_effect=lambda **kw: _docs(300, "file") + _docs(300, "note"))
     resp, _ = _call(search, algorithm="exact", limit=10, doc_types=["file", "note"])
 
+    assert search.await_count == 1
+    assert search.await_args.kwargs["doc_types"] == ["file", "note"]
     assert resp.total_found == 600
 
 

@@ -376,6 +376,12 @@ qdrant_operations_total = Counter(
 # or document labels. Exported by the Lance store; Qdrant has no commits.
 # Counted once per Lance commit, not per store call: the writer batches
 # calls (ADR-047 §8).
+# One per background warm-up of a new or updated index (ADR-047 §13).
+vector_store_index_warmups_total = Counter(
+    "mcp_vector_store_index_warmups_total",
+    "Background warm-ups of a new or updated vector store index",
+    ["store", "result"],  # result: done | failed | skipped_too_large
+)
 vector_store_commits_total = Counter(
     "mcp_vector_store_commits_total",
     "Lance commits of the vector store, counted once per commit",
@@ -424,6 +430,17 @@ vector_store_upkeep_runs_total = Counter(
     "Lance upkeep runs of the vector store during imports",
     ["store", "result"],  # result: done | skipped | busy | conflict | failed
 )
+vector_store_key_index_refresh_total = Counter(
+    "mcp_vector_store_key_index_refresh_total",
+    "Lance key-index refreshes (the write-path BTREEs) during imports",
+    ["store", "result"],  # result: done | skipped | conflict | failed
+)
+vector_store_key_index_refresh_seconds = Histogram(
+    "mcp_vector_store_key_index_refresh_seconds",
+    "Seconds of one Lance key-index refresh",
+    ["store"],
+    buckets=(0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120),
+)
 vector_store_vector_index_missing = Gauge(
     "mcp_vector_store_vector_index_missing",
     "1 when the Lance table has more rows than an exact scan serves and no "
@@ -455,8 +472,9 @@ vector_store_write_queue_rows = Gauge(
 )
 vector_store_commit_rows = Histogram(
     "mcp_vector_store_commit_rows",
-    "Rows in one Lance upsert commit of the vector store",
-    ["store"],
+    "Rows in one Lance commit of the vector store: rows sent (upsert) or "
+    "rows Lance deleted (delete)",
+    ["store", "kind"],  # upsert | delete
     buckets=(1, 5, 10, 50, 100, 200, 500, 1000, 2000, 5000),
 )
 vector_store_batches_total = Counter(
