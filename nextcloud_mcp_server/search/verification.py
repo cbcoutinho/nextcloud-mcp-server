@@ -776,7 +776,8 @@ async def _verify_collective_pages(
                 outcome.withheld.add(d)
                 continue
             try:
-                names = await tag_names.names(collective_id, page_tag_ids(live[d]))
+                async with semaphore:  # may fetch the collective's tag list
+                    names = await tag_names.names(collective_id, page_tag_ids(live[d]))
             except CollectiveTagsUnavailable:
                 # The collective's tag list is unavailable: fail closed for
                 # its pages, without eviction.
@@ -1065,7 +1066,8 @@ async def verify_search_results(
             multiple chunks per document).
         evict_on_missing: Schedule lazy eviction for inaccessible docs.
         max_concurrent: Cap on concurrent verification round-trips against
-            Nextcloud. When ``None`` (the default), resolved from
+            Nextcloud, and on concurrent evictions after it. When ``None``
+            (the default), resolved from
             ``Settings.verification_concurrency`` (env var
             ``VERIFICATION_CONCURRENCY``, default 20).
         eviction_task_group: Optional long-lived task group on which to
@@ -1239,10 +1241,13 @@ async def verify_search_results(
             # accessible owners once OCS no longer reports the share). See the
             # legacy-user_id semantics note in build_ownership_filter.
             try:
-                if all_readers:
-                    await evict_document_for_all_readers(doc_id, doc_type)
-                else:
-                    await delete_document_points(doc_id, doc_type, user_id)
+                # One store write per document, and a bulk verification can
+                # drop very many at once.
+                async with semaphore:
+                    if all_readers:
+                        await evict_document_for_all_readers(doc_id, doc_type)
+                    else:
+                        await delete_document_points(doc_id, doc_type, user_id)
             except Exception as e:
                 logger.warning(
                     "Failed to evict %s_%s from Qdrant: %s", doc_type, doc_id, e
