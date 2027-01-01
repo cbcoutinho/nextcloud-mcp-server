@@ -2,9 +2,11 @@
 
 Workaround for lance-format/lance#11258 (pylance 15.0.0): a compound
 ``BooleanQuery`` with ``prefilter=True`` loses matches when the filter mixes a
-part an index can answer with one it cannot (the image exclusion's
-``NOT COALESCE(...)``) and the scan has ``order_by`` or rows outside the
-full-text index. These tests hold on a fully and on a partly indexed table.
+part an index can answer with one it cannot (a ``NOT COALESCE(...)``, here a
+``Not`` on a list field) and the scan has ``order_by`` or rows outside the
+full-text index. The image exclusion no longer renders that way (ADR-047 §2),
+so the filters below add a list-field ``Not`` that matches no row. These tests
+hold on a fully and on a partly indexed table.
 
 Every table lives in a pytest ``tmp_path``; all data is invented.
 """
@@ -118,8 +120,14 @@ async def table(request, tmp_path):
     return store
 
 
+# A list-field ``Not`` renders as ``NOT COALESCE(array_has(...), FALSE)``,
+# which no index answers. No row holds this principal, so results stay as
+# they are, but the filter keeps mixing indexed and non-indexed parts.
+_NOT_COALESCE_PART = Not(Eq("acl_principals", "user:nobody"))
+
+
 def _alice_filter():
-    return all_of(*build_base_filter_conditions(user_id="alice"))
+    return all_of(*build_base_filter_conditions(user_id="alice"), _NOT_COALESCE_PART)
 
 
 async def _plain_rows(store) -> list[ChunkRecord]:
@@ -222,6 +230,7 @@ async def test_list_chunks_runs_no_boolean_query_with_a_filter(tmp_path, monkeyp
     node = And(
         (
             Not(Eq("vector_kind", "image")),
+            _NOT_COALESCE_PART,
             Eq("user_id", "alice"),
             Or((Phrase("excerpt", "report on"), TextMatch("file_path", "ozone"))),
         )
@@ -233,7 +242,8 @@ async def test_list_chunks_runs_no_boolean_query_with_a_filter(tmp_path, monkeyp
     assert not any(isinstance(s["full_text_query"], BooleanQuery) for s in scans)
     for s in full_text:
         assert isinstance(s["full_text_query"], (PhraseQuery, MatchQuery))
-        assert s["filter"] and "NOT COALESCE" in s["filter"]
+        assert s["filter"] and "NOT COALESCE((array_has" in s["filter"]
+        assert "(`vector_kind` IS NULL OR `vector_kind` NOT IN" in s["filter"]
         assert s["prefilter"] is True
         assert s["disable_scoring_autoprojection"] is True
         assert s["order_by"] == ["id"]
