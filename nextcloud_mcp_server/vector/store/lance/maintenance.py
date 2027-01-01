@@ -1715,6 +1715,8 @@ class UpkeepRunner:
         stays armed and reads the state again once the interval has passed."""
         import anyio.to_thread  # noqa: PLC0415
 
+        # No need to check the settings here: ``request()`` arms the trigger
+        # only when the interval, ``settle`` and ``settled_rows`` are all > 0.
         if not self.settle_armed or self.running or self.last_commit is None:
             return None
         now = self.clock()
@@ -1734,9 +1736,15 @@ class UpkeepRunner:
         if build:
             build = await anyio.to_thread.run_sync(self._build_not_blocked, store)
         self.last_settled = now
-        return await self._start(
+        result = await self._start(
             store, now, compact=True, build=build, trigger="settled"
         )
+        if result is not UpkeepResult.DONE:
+            # Gated, claimed elsewhere, conflicted or failed: at the end of an
+            # import no commit follows to arm it again, so it stays armed and
+            # is tried again once the interval has passed.
+            self.settle_armed = True
+        return result
 
     async def _threshold_step(self) -> UpkeepResult | None:
         """One check, when requested and due; the upkeep's result or None."""

@@ -1962,6 +1962,45 @@ async def test_settled_upkeep_ignores_a_threshold_upkeeps_interval(
     assert len(runs) == 3
 
 
+@pytest.mark.parametrize(
+    "outcome",
+    [m.UpkeepResult.SKIPPED, m.UpkeepResult.BUSY, m.UpkeepResult.FAILED],
+)
+async def test_unfinished_settled_upkeep_is_tried_again(
+    tmp_path, db, clock, fake_state, outcome
+):
+    """At the end of an import no commit follows: a settled run that did not
+    finish stays armed and runs again once the interval has passed."""
+    store = _CountingStore(_state(small=5, unindexed=7_000))
+    runs: list[dict[str, Any]] = []
+    runner = _settled_runner(tmp_path, db, clock, store, runs)
+    results = [outcome, m.UpkeepResult.DONE]
+
+    def run(_store: Any, **kw: Any) -> m.UpkeepResult:
+        runs.append(kw)
+        return results[len(runs) - 1]
+
+    runner.run_upkeep = run
+    runner.request()
+    assert await runner.step() is None  # below both thresholds
+    clock.now += 60
+    assert await runner.step() is outcome
+    assert runner.settle_armed
+    first = clock.now
+    reads = store.reads
+    while clock.now < first + 600 - 1:
+        clock.now += 1
+        assert await runner.step() is None
+    assert store.reads == reads  # held back by the interval: no read
+    clock.now += 1
+    assert await runner.step() is m.UpkeepResult.DONE  # no further request
+    assert [r["trigger"] for r in runs] == ["settled", "settled"]
+    assert not runner.settle_armed
+    clock.now += 3_600
+    assert await runner.step() is None
+    assert len(runs) == 2
+
+
 async def test_commit_during_a_run_arms_the_settled_trigger(
     tmp_path, db, clock, fake_state
 ):

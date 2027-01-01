@@ -1022,8 +1022,10 @@ ends with `trigger=settled` (`trigger=threshold` for a threshold run,
   within 10 minutes of one, and a worker would be gone first. Two settled
   upkeeps of one process are still at least the interval apart; a run held
   back by that stays armed and checks again once the interval has passed,
-  without a new commit. A settled start counts as the last start, so the next
-  threshold upkeep keeps the interval.
+  without a new commit. A settled run that does not finish (held by the parse
+  gate, the table claimed by another process, a conflict or a failure) also
+  stays armed and is tried again once the interval has passed. A settled start
+  counts as the last start, so the next threshold upkeep keeps the interval.
 - *Worker lifetime.* With `INGEST_QUEUE=postgres` the worker runs the upkeep,
   and an upkeep is not a job, so it does not keep a scaled worker alive. Keep
   `LANCE_UPKEEP_SETTLE` well below the scale-down time (a 300 s cooldown on
