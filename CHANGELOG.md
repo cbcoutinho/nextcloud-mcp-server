@@ -5,6 +5,30 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## [0.316.0](https://github.com/cbcoutinho/nextcloud-mcp-server/compare/v0.315.0...v0.316.0) (2027-01-01)
+
+
+### Features
+
+* **lance:** read-thread default, stall watchdog and a 1024 auto cap for index builds ([#2364](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/2364)) ([cd565f4](https://github.com/cbcoutinho/nextcloud-mcp-server/commit/cd565f4afbe213a05913b93fcf88b20140b15f51))
+* **lance:** rewrite whole rows for small payload updates of indexed fields ([#2366](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/2366)) ([feb97b3](https://github.com/cbcoutinho/nextcloud-mcp-server/commit/feb97b30c72427404b0484ca7c07addc84a2488b))
+* **scripts:** benchmark the Qdrant excerpt text index ([#2341](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/2341)) ([5d1a41a](https://github.com/cbcoutinho/nextcloud-mcp-server/commit/5d1a41afb9ccf06c32e2f826411653252facca78))
+
+
+### Bug Fixes
+
+* **deps:** update dependency anyio to &gt;=4.17,&lt;4.18 ([#2351](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/2351)) ([783cab1](https://github.com/cbcoutinho/nextcloud-mcp-server/commit/783cab10771f5a26505c00fa0ad7a0f0cea41e73))
+* **lance:** give the status and metric reads their own thread limiter ([#2359](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/2359)) ([7872d62](https://github.com/cbcoutinho/nextcloud-mcp-server/commit/7872d62e1a44a96393397ce2b6115a88e3936902))
+* **lance:** retire a postgres table only after a complete, empty listing ([#2367](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/2367)) ([f6b4c89](https://github.com/cbcoutinho/nextcloud-mcp-server/commit/f6b4c898067277cf9fed88b4550e6b6831e56160))
+* **qdrant:** keep the excerpt text index on disk and move existing ones in place ([#2368](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/2368)) ([03f5581](https://github.com/cbcoutinho/nextcloud-mcp-server/commit/03f55814fd8d05062ab9bc801b7fbb633525fe68))
+* **search:** keep tag-list fetches and evictions within the verification limit ([#2363](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/2363)) ([2b68066](https://github.com/cbcoutinho/nextcloud-mcp-server/commit/2b68066abccdadd871992ec0419c6c88f4b82898))
+
+
+### Code Refactoring
+
+* collect fan-out results with anyio.gather and amap ([#2361](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/2361)) ([185c168](https://github.com/cbcoutinho/nextcloud-mcp-server/commit/185c1688335c9fa53c3ac35cc682a5f653edc8fa))
+* **pdf:** let the parse limiter alone prove that no parse runs ([#2360](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/2360)) ([8245516](https://github.com/cbcoutinho/nextcloud-mcp-server/commit/8245516e7832a383f449f15222e9c753ab54005b))
+
 ## [0.315.0](https://github.com/cbcoutinho/nextcloud-mcp-server/compare/v0.314.0...v0.315.0) (2027-01-01)
 
 
