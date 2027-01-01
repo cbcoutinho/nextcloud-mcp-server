@@ -12,6 +12,7 @@ from .base import DocumentProcessor, ProcessingResult, ProcessorError
 from .collabora import CollaboraProcessor
 from .msg import MsgProcessor
 from .ocr import OcrProcessor
+from .odf import OdfProcessor
 from .presentation import PptxProcessor
 from .pymupdf import PyMuPDFProcessor
 from .pypdfium2_fast import Pypdfium2FastProcessor
@@ -87,10 +88,20 @@ _registry.register(MsgProcessor(), priority=15)
 # Plain text, Markdown and CSV only need decoding.
 _registry.register(TextProcessor(), priority=15)
 
+# ODF .odt/.ods/.odp read in-process via odfkit (pure Python, no service) --
+# fills the gap ADR-039 left when COLLABORA_URL is unset. Priority 12: below
+# the native readers, TextProcessor and CollaboraProcessor (15), so a
+# configured Collabora keeps winning ODF, and above the optional Unstructured
+# processor (10), which also claims .odt but flattens structure. odfkit ships
+# in the `documents` extra and is imported lazily, so this module stays
+# importable without it.
+_registry.register(OdfProcessor(), priority=12)
+
 # Legacy .doc/.xls/.ppt and ODF .odt/.ods/.odp go to a shared Collabora Online
 # service for conversion to OOXML, then to the readers above (ADR-039). Only
-# registered when a URL is configured, so an absent service means "no processor
-# for this type" once, not a failed request per document.
+# registered when a URL is configured: without one, the legacy types have "no
+# processor for this type" (reported once, not a failed request per document),
+# and ODF falls back to the odfkit reader above.
 if _settings.collabora_url:
     _registry.register(
         CollaboraProcessor(
@@ -110,6 +121,7 @@ __all__ = [
     "CollaboraProcessor",
     "DocxProcessor",
     "MsgProcessor",
+    "OdfProcessor",
     "PptxProcessor",
     "TextProcessor",
     "XlsxProcessor",
