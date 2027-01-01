@@ -16,6 +16,7 @@ import pytest
 from lance.dataset import MergeInsertBuilder
 
 from nextcloud_mcp_server.vector.store import Eq, PayloadUpdate
+from nextcloud_mcp_server.vector.store.lance import store as store_module
 from nextcloud_mcp_server.vector.store.lance.store import (
     LanceVectorStore,
     encode_id,
@@ -126,8 +127,10 @@ def test_small_share_rewrites_rows_and_keeps_fragments_indexed(tmp_path, monkeyp
     assert store._ds().count_rows() == ROWS
 
 
-def test_large_share_patches_in_place_and_drops_fragments(tmp_path):
+def test_large_share_patches_in_place_and_drops_fragments(tmp_path, monkeypatch):
     store = _table(tmp_path, max_rows=2)
+    # 3 rows make 2 pieces of 2: above a bound of 1 piece.
+    monkeypatch.setattr(store_module, "PAYLOAD_PIECES_MAX", 1)
     ids = [0, FRAGMENT_ROWS, 2 * FRAGMENT_ROWS]
     _share(store, ids, ["user:all", "user:new"])
     # The in-place patch withdraws every touched fragment (the Lance rule).
@@ -406,6 +409,7 @@ async def test_large_in_place_share_gets_one_list_index_update(
     from nextcloud_mcp_server.vector.store.lance import maintenance as m  # noqa: PLC0415
 
     store = await asyncio.to_thread(_table, tmp_path, 2)
+    monkeypatch.setattr(store_module, "PAYLOAD_PIECES_MAX", 1)
     log: list[str] = []
     runner = _list_runner(
         tmp_path,
@@ -443,6 +447,7 @@ async def test_list_index_update_skips_while_the_claim_is_held(
     from tests.unit.vector.store.test_lance_upkeep import KEY  # noqa: PLC0415
 
     store = await asyncio.to_thread(_table, tmp_path, 2)
+    monkeypatch.setattr(store_module, "PAYLOAD_PIECES_MAX", 1)
     log: list[str] = []
     runner = _list_runner(tmp_path, db, store, log, lance_key_index_unindexed_rows=0)
     monkeypatch.setattr(m, "_runner", runner)
@@ -480,6 +485,7 @@ async def test_upkeep_first_drops_the_list_request(tmp_path, db, monkeypatch):
     from nextcloud_mcp_server.vector.store.lance import maintenance as m  # noqa: PLC0415
 
     store = await asyncio.to_thread(_table, tmp_path, 2)
+    monkeypatch.setattr(store_module, "PAYLOAD_PIECES_MAX", 1)
     log: list[str] = []
     runner = _list_runner(
         tmp_path,
@@ -504,6 +510,7 @@ async def test_build_only_upkeep_keeps_the_list_request(tmp_path, db, monkeypatc
     from nextcloud_mcp_server.vector.store.lance import maintenance as m  # noqa: PLC0415
 
     store = await asyncio.to_thread(_table, tmp_path, 2)
+    monkeypatch.setattr(store_module, "PAYLOAD_PIECES_MAX", 1)
     log: list[str] = []
     runner = _list_runner(
         tmp_path,
@@ -546,6 +553,7 @@ async def test_skipped_list_update_is_retried_after_the_wait(tmp_path, db, monke
     from tests.unit.vector.store.test_lance_upkeep import KEY  # noqa: PLC0415
 
     store = await asyncio.to_thread(_table, tmp_path, 2)
+    monkeypatch.setattr(store_module, "PAYLOAD_PIECES_MAX", 1)
     log: list[str] = []
     runner = _list_runner(tmp_path, db, store, log, lance_key_index_unindexed_rows=0)
     monkeypatch.setattr(m, "_runner", runner)
@@ -571,6 +579,7 @@ async def test_list_request_is_kept_while_no_store_is_open(tmp_path, db, monkeyp
     from nextcloud_mcp_server.vector.store.lance import maintenance as m  # noqa: PLC0415
 
     store = await asyncio.to_thread(_table, tmp_path, 2)
+    monkeypatch.setattr(store_module, "PAYLOAD_PIECES_MAX", 1)
     log: list[str] = []
     runner = _list_runner(tmp_path, db, store, log, lance_key_index_unindexed_rows=0)
     runner.request_list_index(["acl_principals"])
