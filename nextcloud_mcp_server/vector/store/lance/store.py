@@ -1294,9 +1294,14 @@ class LanceVectorStore:
         if live is None:
             return None
         self.table_id = live
-        if not ns.has_versions(live):
+        # One HEAD on the newest manifest first: the folder is listed only
+        # when it is missing, and only a complete, empty listing retires the
+        # table. A check that cannot finish raises StorageListingInconclusive
+        # before anything is retired, registered or created.
+        newest = ns.newest_manifest_exists(live)
+        if newest is None:
             return None
-        if not ns.manifests_exist(live):
+        if not newest and not ns.manifests_exist(live):
             if not retire:
                 return None
             # The folder was removed: a new table goes into the empty prefix,
@@ -1314,15 +1319,57 @@ class LanceVectorStore:
         self._check_table_id(ds)
         return ds
 
-    def _check_table_id(self, ds: lance.LanceDataset) -> None:
+    def _check_table_id(
+        self, ds: lance.LanceDataset, retired: list[str] | None = None
+    ) -> None:
         recorded = self._recorded(ds, TABLE_ID_KEY)
         if recorded != self.table_id:
+            repair = ""
+            if retired:
+                # The row to restore by hand: the folder's own id when it is
+                # retired here, else the most recently retired one.
+                target = recorded if recorded in retired else retired[0]
+                repair = (
+                    f". Its most recently retired table id is {retired[0]!r}; "
+                    f"if the folder is the table of retired id {target!r}, "
+                    "restore it with `UPDATE lance_tables SET retired_at = NULL "
+                    f"WHERE table_id = '{target}' AND retired_at IS NOT NULL` "
+                    "and restart"
+                )
             raise CommitMethodMismatch(
                 f"Lance table {self.collection!r} records table id {recorded!r} "
                 f"under {TABLE_ID_KEY!r}, but the version store registers "
                 f"{self.table_id!r} for its location: the folder belongs to "
-                "another table"
+                f"another table{repair}"
             )
+
+    def _restore_retired(
+        self, ds: lance.LanceDataset, retired: list[str], *, retire: bool
+    ) -> lance.LanceDataset | None:
+        """Restore a table whose row was retired by mistake, or None.
+
+        Only the most recently retired row, only when the folder's schema
+        records its id and its newest recorded manifest exists. The restore
+        is one conditional ``UPDATE``; when another server restored the row
+        or registered a live one first, the live row is read again and
+        opened as usual. Nothing is deleted.
+        """
+        if not retired or self._recorded(ds, TABLE_ID_KEY) != retired[0]:
+            return None
+        ns = self._namespace()
+        if not ns.newest_manifest_exists(retired[0]):
+            return None
+        if ns.restore(retired[0]):
+            logger.warning(
+                "Lance table %r: table id %s was retired although its manifests "
+                "exist; it is restored",
+                self.collection,
+                retired[0],
+            )
+        if ns.live_table_id() is None:
+            return None
+        self.method = COMMIT_METHOD_POSTGRES
+        return self._open_postgres(retire=retire)
 
     def _resolve_existing(self, *, retire: bool = True) -> lance.LanceDataset | None:
         """The existing table and its method; None when there is none.
@@ -1360,9 +1407,16 @@ class LanceVectorStore:
                     "LANCE_VERSION_STORE_DSN (or a PostgreSQL DATABASE_URL)"
                 )
             if self.commit_mode != COMMIT_METHOD_CONDITIONAL:
-                # No live registry row (or another one) for this folder.
+                # No live registry row (or another one) for this folder. A
+                # row retired by mistake is restored (not by the index build,
+                # which changes no registry row).
+                retired = self.commit_store.retired_table_ids()
+                if retire:
+                    restored = self._restore_retired(ds, retired, retire=retire)
+                    if restored is not None:
+                        return restored
                 self.table_id = None
-                self._check_table_id(ds)
+                self._check_table_id(ds, retired)
         elif self.commit_mode == COMMIT_METHOD_POSTGRES:
             # Opened by URI, without a table id: every read would fail later.
             shown = "no commit method" if recorded is None else f"{recorded!r}"
