@@ -60,6 +60,30 @@ class ClaimLost(RuntimeError):
     """Another writer holds the version: Lance retries at a later one."""
 
 
+class StorageListingInconclusive(RuntimeError):
+    """The check whether a table's manifests still exist could not finish.
+
+    Raised instead of a guess: nothing is retired, registered or created,
+    and the caller's startup fails, so a restart retries the check. The
+    message names no object key.
+    """
+
+
+# The most pages one listing of a ``_versions/`` folder may take before it
+# counts as inconclusive. Not measured: at the ~1 s per default-size page seen
+# on a folder full of hidden versions, 50 pages bound the check near a minute,
+# below a pod's startup budget, while a purged prefix whose hidden versions
+# make a few empty pages before the last one still ends within the limit.
+LISTING_PAGE_LIMIT = 50
+
+
+def _inconclusive(reason: str) -> StorageListingInconclusive:
+    return StorageListingInconclusive(
+        "The check whether the Lance table's manifests still exist could not "
+        f"finish ({reason}); nothing was changed, and a restart retries it"
+    )
+
+
 def _f(obj: Any, name: str) -> Any:
     """A request field: Lance passes dicts, tests may pass models."""
     if isinstance(obj, dict):
@@ -303,9 +327,40 @@ class S3Storage(Storage):
         )
 
     def any_under(self, prefix: str) -> bool:
+        """True as soon as a page holds a key; False only when the last page
+        (``IsTruncated`` false) is reached with no key on any page.
+
+        A plain ``ListObjectsV2`` at the server's default page size: never a
+        version listing (a tenant gateway refuses those), never ``MaxKeys=1``
+        (slower on a folder of many hidden versions). An empty page may still
+        be truncated, so only the last page can prove the folder empty; a
+        truncated page without a continuation token, a failed call or more
+        than ``LISTING_PAGE_LIMIT`` pages raise
+        :class:`StorageListingInconclusive`.
+        """
         key = self._key(prefix).rstrip("/") + "/"
-        listed = self.client.list_objects_v2(Bucket=self.bucket, Prefix=key, MaxKeys=1)
-        return bool(listed.get("KeyCount") or listed.get("Contents"))
+        token: str | None = None
+        for _page in range(LISTING_PAGE_LIMIT):
+            kwargs: dict[str, Any] = {"Bucket": self.bucket, "Prefix": key}
+            if token is not None:
+                kwargs["ContinuationToken"] = token
+            try:
+                listed = self.client.list_objects_v2(**kwargs)
+            except Exception as exc:  # noqa: BLE001 -- inconclusive, not empty
+                # The type only: storage errors name the key.
+                raise _inconclusive(
+                    f"the listing failed with {type(exc).__name__}"
+                ) from exc
+            if listed.get("KeyCount") or listed.get("Contents"):
+                return True
+            if not listed.get("IsTruncated"):
+                return False
+            token = listed.get("NextContinuationToken")
+            if not token:
+                raise _inconclusive("a truncated page had no continuation token")
+        raise _inconclusive(
+            f"the listing was still truncated after {LISTING_PAGE_LIMIT} pages"
+        )
 
 
 def storage_for(location: str, s3: lance_options.S3Settings | None) -> Storage:
@@ -424,8 +479,63 @@ class PostgresNamespace(LanceNamespace):
 
     def manifests_exist(self, table_id: str) -> bool:
         """True when any object is under ``<location>/_versions/``: every
-        row's final and staging manifest lies in that folder."""
+        row's final and staging manifest lies in that folder. A listing that
+        cannot finish raises :class:`StorageListingInconclusive`."""
         return self.storage.any_under(f"{self.location}/_versions")
+
+    def newest_manifest_exists(self, table_id: str) -> bool | None:
+        """Whether the newest version row's manifest exists: its final path,
+        and its staging path while the row still names one. None when the
+        table has no version row. An error other than "not found" raises
+        :class:`StorageListingInconclusive`."""
+        latest = self._versions(table_id, descending=True, limit=1)
+        if not latest:
+            return None
+        path = latest[0][1]
+        paths = [final_path(path)] + ([path] if final_path(path) != path else [])
+        for candidate in paths:
+            try:
+                if self.storage.size(candidate) is not None:
+                    return True
+            except Exception as exc:  # noqa: BLE001 -- inconclusive, not missing
+                raise _inconclusive(
+                    f"the manifest lookup failed with {type(exc).__name__}"
+                ) from exc
+        return False
+
+    def retired_table_ids(self) -> list[str]:
+        """The location's retired table ids, the most recently retired first."""
+        rows = self._pool.read(
+            lambda cur: cur.execute(
+                f"SELECT table_id FROM {TABLES} WHERE location = %s "
+                "AND retired_at IS NOT NULL ORDER BY retired_at DESC",
+                (self.location,),
+            ).fetchall()
+        )
+        return [r[0] for r in rows]
+
+    def restore(self, table_id: str) -> bool:
+        """Clear a retired row's ``retired_at``: one conditional ``UPDATE``.
+
+        False when the row is not retired (another server restored it) or
+        the location has a live row already (the partial unique index
+        refuses the write). Only a flag is cleared; nothing is deleted.
+        """
+        try:
+            changed = self._pool.write(
+                lambda cur: (
+                    cur.execute(
+                        f"UPDATE {TABLES} SET retired_at = NULL WHERE table_id = %s "
+                        "AND retired_at IS NOT NULL",
+                        (table_id,),
+                    ).rowcount
+                )
+            )
+        except Exception as exc:
+            if self._is_unique_violation(exc):
+                return False
+            raise
+        return changed > 0
 
     # --- what Lance calls ---------------------------------------------------
 

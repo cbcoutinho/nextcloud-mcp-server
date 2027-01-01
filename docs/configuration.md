@@ -667,10 +667,31 @@ statements and no session state are used.
   point than the bucket hands out version numbers again, and the commits that
   follow overwrite the newer manifests. Restore both to the same point, or
   build the index again.
-- **A removed table folder.** When the folder of a registered table holds no
-  manifest any more, its registry row is retired (its rows are kept) and a
-  new table with a new id is created. A folder whose recorded table id
-  differs from the registry's stops startup.
+- **A removed table folder.** At startup the store first looks up the
+  newest recorded manifest of the registered table (one `HEAD`). Only when
+  it is missing is the table's `_versions/` folder listed, page by page to
+  the last page. Only when that complete listing finds nothing is the
+  registry row retired (its rows are kept) and a new table with a new id
+  created. A listing that cannot finish (a failed call, a truncated page
+  without a continuation token, or more pages than the store's limit of 50)
+  and a manifest lookup that fails with anything but "not found" stop
+  startup with `StorageListingInconclusive` and change nothing: the pod's
+  restart retries the check. A folder whose recorded table id differs from
+  the registry's stops startup.
+- **A table retired by mistake.** When the location has no live row, but its
+  folder records the id of the most recently retired row and that row's
+  newest manifest exists, the server clears the row's `retired_at` (one
+  conditional `UPDATE`), logs `table id <id> was retired although its
+  manifests exist; it is restored` at WARNING and opens the table. Otherwise
+  startup stops with `CommitMethodMismatch`; its message names the retired
+  id and the `UPDATE lance_tables SET retired_at = NULL WHERE table_id =
+  '<id>' AND retired_at IS NOT NULL` that restores it by hand, valid only
+  while the location has no other live row. The index build never retires
+  or restores a row. Find either warning in Loki:
+
+  ```logql
+  {namespace="<namespace>"} |~ "no manifest under its location|was retired although its manifests exist"
+  ```
 
 Example for S3-compatible storage without conditional writes:
 

@@ -1175,3 +1175,238 @@ def test_indexing_a_two_chunk_document_stays_within_its_commit_store_ceilings(
     assert asyncio.run(store.count()) == 2
     assert counts[0] <= STATEMENT_CEILING, (counts, statements)
     assert counts[1] <= STORAGE_CEILING, (counts, ns.storage.calls)
+
+
+# --- a listing must be complete before a folder counts as empty (card #2941) --
+
+
+class _S3Error(Exception):
+    def __init__(self, status: int) -> None:
+        super().__init__(f"HTTP {status}")
+        self.response = {"ResponseMetadata": {"HTTPStatusCode": status}}
+
+
+class _PagedS3:
+    """A fake S3 client over the local folder: ``pages`` are the scripted
+    answers of ``list_objects_v2`` (an exception is raised), ``head`` is
+    ``"local"`` (stat the file), ``"missing"`` (404) or ``"error"`` (500)."""
+
+    def __init__(self, pages: list[Any], head: str = "local") -> None:
+        self.pages = list(pages)
+        self.head = head
+        self.calls: list[tuple[str, dict]] = []
+
+    def list_objects_v2(self, **kwargs):
+        self.calls.append(("list_objects_v2", kwargs))
+        page = self.pages.pop(0)
+        if isinstance(page, BaseException):
+            raise page
+        return page
+
+    def head_object(self, Bucket, Key):
+        self.calls.append(("head_object", {"Key": Key}))
+        if self.head == "error":
+            raise _S3Error(500)
+        if self.head == "missing" or not Path("/" + Key).exists():
+            raise _S3Error(404)
+        return {"ContentLength": Path("/" + Key).stat().st_size}
+
+    def copy_object(self, Bucket, Key, CopySource):
+        self.calls.append(("copy_object", {"Key": Key}))
+        shutil.copyfile("/" + CopySource["Key"], "/" + Key)
+
+
+def _empty(token: str | None = None) -> dict:
+    page: dict[str, Any] = {"KeyCount": 0, "IsTruncated": token is not None}
+    if token is not None:
+        page["NextContinuationToken"] = token
+    return page
+
+
+_FULL = {"KeyCount": 1, "Contents": [{"Key": "x"}], "IsTruncated": False}
+
+
+def _s3_ns(db: Db, folder: Path, client: _PagedS3) -> cs.PostgresNamespace:
+    return cs.PostgresNamespace(
+        db.connect,
+        table_location(str(folder), "chunks"),
+        paramstyle=db.paramstyle,
+        storage=cs.S3Storage(client, "bucket"),
+    )
+
+
+def _written(db: Db, folder: Path) -> LanceVectorStore:
+    store = _ready(_store(folder, _ns(db, folder)))
+    asyncio.run(store.upsert_chunks([_chunk(1)]))
+    return store
+
+
+def _all_rows(db: Db) -> tuple[list[tuple], list[tuple]]:
+    return (
+        db.rows(f"SELECT * FROM {cs.TABLES} ORDER BY table_id"),
+        db.rows(f"SELECT * FROM {cs.VERSIONS} ORDER BY table_id, version"),
+    )
+
+
+@pytest.mark.unit
+def test_an_empty_truncated_page_followed_by_keys_is_not_empty():
+    client = _PagedS3([_empty("t1"), _FULL])
+    assert cs.S3Storage(client, "bucket").any_under("s3://bucket/t/_versions")
+    assert [c[1].get("ContinuationToken") for c in client.calls] == [None, "t1"]
+
+
+@pytest.mark.unit
+def test_an_empty_truncated_page_does_not_retire_the_table(tmp_path, folder):
+    db = _sqlite_db(tmp_path)
+    first = _written(db, folder)
+    client = _PagedS3([_empty("t1"), _FULL], head="missing")
+    store = _store(folder, _s3_ns(db, folder, client))
+    assert store._open_postgres() is not None
+    assert store.table_id == first.table_id
+    assert db.rows(
+        f"SELECT retired_at FROM {cs.TABLES} WHERE table_id = %s", (first.table_id,)
+    ) == [(None,)]
+
+
+@pytest.mark.unit
+def test_a_complete_empty_listing_retires_and_recreates_the_table(tmp_path, folder):
+    db = _sqlite_db(tmp_path)
+    first = _written(db, folder)
+    shutil.rmtree(folder / "chunks.lance")
+    client = _PagedS3([_empty("t1"), _empty("t2"), _empty()])
+    assert cs.S3Storage(client, "bucket").any_under("s3://bucket/t/_versions") is False
+    client = _PagedS3([_empty("t1"), _empty("t2"), _empty()])
+    second = _ready(_store(folder, _s3_ns(db, folder, client)))
+    assert second.table_id not in (None, first.table_id)
+    assert asyncio.run(second.count()) == 0
+    assert db.rows(
+        f"SELECT retired_at IS NOT NULL FROM {cs.TABLES} WHERE table_id = %s",
+        (first.table_id,),
+    ) == [(1,)]
+
+
+_INCONCLUSIVE = {
+    "past_the_page_limit": [_empty(f"t{i}") for i in range(cs.LISTING_PAGE_LIMIT)],
+    "no_continuation_token": [{"KeyCount": 0, "IsTruncated": True}],
+    "the_call_fails": [_S3Error(503)],
+}
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("cause", sorted(_INCONCLUSIVE))
+def test_an_inconclusive_listing_raises_and_changes_nothing(tmp_path, folder, cause):
+    db = _sqlite_db(tmp_path)
+    _written(db, folder)
+    before = _all_rows(db)
+    client = _PagedS3(_INCONCLUSIVE[cause], head="missing")
+    store = _store(folder, _s3_ns(db, folder, client))
+    created: list[bool] = []
+    store._create_postgres = lambda: created.append(True)  # type: ignore[method-assign]
+    with pytest.raises(cs.StorageListingInconclusive) as exc:
+        _ready(store)
+    assert "restart retries" in str(exc.value)
+    assert "_versions" not in str(exc.value)
+    assert _all_rows(db) == before
+    assert created == []
+    assert [name for name, _ in client.calls if name == "copy_object"] == []
+    assert client.pages == []
+
+
+@pytest.mark.unit
+def test_an_existing_newest_manifest_opens_without_a_listing(tmp_path, folder):
+    db = _sqlite_db(tmp_path)
+    first = _written(db, folder)
+    ns, _sql = _recording_ns(db, folder)
+    store = _ready(_store(folder, ns))
+    assert store.table_id == first.table_id
+    assert "size" in ns.storage.calls
+    assert "any_under" not in ns.storage.calls
+
+
+@pytest.mark.unit
+def test_a_failing_manifest_lookup_raises_and_retires_nothing(tmp_path, folder):
+    db = _sqlite_db(tmp_path)
+    _written(db, folder)
+    before = _all_rows(db)
+    client = _PagedS3([], head="error")
+    store = _store(folder, _s3_ns(db, folder, client))
+    with pytest.raises(cs.StorageListingInconclusive):
+        _ready(store)
+    assert _all_rows(db) == before
+    assert [name for name, _ in client.calls] == ["head_object"]
+
+
+@pytest.mark.unit
+def test_the_listing_is_a_plain_list_at_the_default_page_size():
+    client = _PagedS3([_empty("t1"), _empty()])
+    cs.S3Storage(client, "bucket").any_under("s3://bucket/t/_versions")
+    assert client.calls == [
+        ("list_objects_v2", {"Bucket": "bucket", "Prefix": "t/_versions/"}),
+        (
+            "list_objects_v2",
+            {"Bucket": "bucket", "Prefix": "t/_versions/", "ContinuationToken": "t1"},
+        ),
+    ]
+
+
+def _retire(db: Db, table_id: str) -> None:
+    db.execute(
+        f"UPDATE {cs.TABLES} SET retired_at = %s WHERE table_id = %s",
+        (1, table_id),
+    )
+
+
+def test_a_table_retired_by_mistake_is_restored(db, folder, caplog):
+    first = _written(db, folder)
+    _retire(db, first.table_id)
+    with caplog.at_level(logging.WARNING):
+        second = _ready(_store(folder, _ns(db, folder)))
+    assert second.table_id == first.table_id
+    assert asyncio.run(second.count()) == 1
+    assert db.rows(
+        f"SELECT retired_at FROM {cs.TABLES} WHERE table_id = %s", (first.table_id,)
+    ) == [(None,)]
+    assert any(
+        first.table_id in r.getMessage() and "restored" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_a_restore_is_a_no_op_when_a_live_row_exists(db, folder):
+    first = _written(db, folder)
+    _retire(db, first.table_id)
+    ns = _ns(db, folder)
+    live = ns.register()
+    before = _all_rows(db)
+    assert ns.restore(first.table_id) is False
+    assert _all_rows(db) == before
+    assert ns.live_table_id() == live
+
+
+def test_a_second_restore_matches_no_row(db, folder):
+    first = _written(db, folder)
+    _retire(db, first.table_id)
+    ns = _ns(db, folder)
+    assert ns.restore(first.table_id) is True
+    assert ns.restore(first.table_id) is False
+    assert ns.live_table_id() == first.table_id
+
+
+def test_a_folder_of_another_retired_id_names_the_repair(db, folder):
+    first = _written(db, folder)
+    other = "e" * 32
+    for table in (cs.TABLES, cs.VERSIONS):
+        db.execute(
+            f"UPDATE {table} SET table_id = %s WHERE table_id = %s",
+            (other, first.table_id),
+        )
+    _retire(db, other)
+    store = _store(folder, _ns(db, folder))
+    with pytest.raises(CommitMethodMismatch) as exc:
+        _ready(store)
+    message = str(exc.value)
+    assert other in message and first.table_id in message
+    assert "SET retired_at = NULL" in message
+    assert db.rows(
+        f"SELECT retired_at FROM {cs.TABLES} WHERE table_id = %s", (other,)
+    ) == [(1,)]
