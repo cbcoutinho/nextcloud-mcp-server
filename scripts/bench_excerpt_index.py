@@ -5,8 +5,9 @@ Fills one Qdrant collection per case with generated chunks and reports, per
 case, one JSON line with the memory and disk per chunk and the time of an
 exact (phrase) search. The three cases differ only in the ``excerpt`` index:
 
-- ``in-memory``: ``_EXCERPT_INDEX`` as the server creates it;
-- ``on-disk``: the same index with ``on_disk=True``;
+- ``in-memory``: ``_EXCERPT_INDEX`` with ``on_disk`` unset, as servers
+  before Deck card #2911 created it;
+- ``on-disk``: ``_EXCERPT_INDEX`` as the server creates it (``on_disk=True``);
 - ``absent``: no ``excerpt`` index.
 
 The collection is created with the server's own ``create_collection``
@@ -350,9 +351,9 @@ def excerpt_index_for(case: str):
     from nextcloud_mcp_server.vector.store.qdrant.client import _EXCERPT_INDEX
 
     if case == "in-memory":
-        return _EXCERPT_INDEX
+        return _EXCERPT_INDEX.model_copy(update={"on_disk": None})
     if case == "on-disk":
-        return _EXCERPT_INDEX.model_copy(update={"on_disk": True})
+        return _EXCERPT_INDEX
     return None
 
 
@@ -452,14 +453,28 @@ def parse_gauges(text: str) -> dict[str, float | None]:
     return found
 
 
-async def read_gauges(client) -> dict[str, float | None]:
-    """``GET /metrics`` through the Qdrant client; all ``None`` when it fails."""
+async def read_gauges(args) -> dict[str, float | None]:
+    """``GET <url>/metrics`` as text over ``httpx2``; all ``None`` when it fails.
+
+    Not through the Qdrant client: its ``service_api.metrics()`` parses the
+    Prometheus text body as JSON and always fails. The ``api-key`` header is
+    sent only when ``QDRANT_API_KEY`` is set.
+    """
+    from nextcloud_mcp_server.user_agent import service_httpx_client
+
+    api_key = os.environ.get("QDRANT_API_KEY")
+    headers = {"api-key": api_key} if api_key else {}
     try:
-        text = await client.http.service_api.metrics()
+        async with service_httpx_client(timeout=60) as http:
+            response = await http.get(
+                f"{args.url.rstrip('/')}/metrics", headers=headers
+            )
+            response.raise_for_status()
+            text = response.text
     except Exception as e:  # noqa: BLE001 - missing gauges are reported as null
         _warn(f"/metrics could not be read ({type(e).__name__}: {e}); gauges are null")
         return dict.fromkeys(GAUGES)
-    return parse_gauges(text if isinstance(text, str) else str(text))
+    return parse_gauges(text)
 
 
 def _inside(base_dir: str, *parts: str) -> Path:
@@ -513,7 +528,7 @@ def disk_bytes(storage_dir: str | None, name: str) -> int | None:
 
 
 async def baseline(client, args) -> dict[str, Any]:
-    gauges = await read_gauges(client)
+    gauges = await read_gauges(args)
     return {
         "resident_bytes": gauges["memory_resident_bytes"],
         "allocated_bytes": gauges["memory_allocated_bytes"],
@@ -524,7 +539,7 @@ async def baseline(client, args) -> dict[str, Any]:
 async def memory_report(
     client, args, base: dict[str, Any], chunks: int
 ) -> dict[str, Any]:
-    gauges = await read_gauges(client)
+    gauges = await read_gauges(args)
     ws = working_set(args.cgroup_dir)
 
     def per_chunk(now, before):

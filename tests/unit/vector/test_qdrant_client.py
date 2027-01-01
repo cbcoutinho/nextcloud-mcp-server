@@ -170,6 +170,8 @@ async def test_excerpt_phrase_index_follows_its_setting(mocker, enabled):
     params = created.kwargs["field_schema"]
     assert params.phrase_matching is True
     assert params.lowercase is True
+    # Kept on disk (Deck card #2911): about 4 kB per chunk less resident memory.
+    assert params.on_disk is True
 
 
 @pytest.mark.unit
@@ -270,7 +272,7 @@ async def test_excerpt_index_without_phrase_matching_is_reported(
     )
     existing = SimpleNamespace(
         data_type=PayloadSchemaType.TEXT,
-        params=SimpleNamespace(phrase_matching=phrase_matching),
+        params=SimpleNamespace(phrase_matching=phrase_matching, on_disk=True),
     )
     client = mocker.AsyncMock()
     client.get_collection.return_value = SimpleNamespace(
@@ -288,6 +290,124 @@ async def test_excerpt_index_without_phrase_matching_is_reported(
     assert "excerpt" not in created
     warned = any("no phrase matching" in r.getMessage() for r in caplog.records)
     assert warned is not phrase_matching
+
+
+_CLIENT_LOGGER = "nextcloud_mcp_server.vector.store.qdrant.client"
+
+
+def _existing_excerpt(**params) -> SimpleNamespace:
+    """A TEXT index on ``excerpt`` with phrase matching and the given params."""
+    return SimpleNamespace(
+        data_type=PayloadSchemaType.TEXT,
+        params=SimpleNamespace(phrase_matching=True, **params),
+    )
+
+
+def _client_with_excerpt(mocker, existing: SimpleNamespace):
+    mocker.patch.object(
+        qdrant_module,
+        "get_settings",
+        return_value=SimpleNamespace(exact_match_index_enabled=True),
+    )
+    client = mocker.AsyncMock()
+    client.get_collection.return_value = SimpleNamespace(
+        payload_schema={"excerpt": existing}
+    )
+    return client
+
+
+def _excerpt_creates(client) -> list:
+    return [
+        c
+        for c in client.create_payload_index.await_args_list
+        if c.kwargs["field_name"] == "excerpt"
+    ]
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("on_disk", [None, False])
+async def test_in_memory_excerpt_index_moves_to_disk_in_place(mocker, caplog, on_disk):
+    """An index from before Deck card #2911 gets one in-place create call with
+    the on-disk params: no drop first, so the field stays indexed."""
+    client = _client_with_excerpt(mocker, _existing_excerpt(on_disk=on_disk))
+
+    with caplog.at_level("INFO", logger=_CLIENT_LOGGER):
+        await _ensure_payload_indexes(client, "test-collection")
+
+    assert _excerpt_creates(client) == [
+        call(
+            collection_name="test-collection",
+            field_name="excerpt",
+            field_schema=qdrant_module._EXCERPT_INDEX,
+            wait=False,
+        )
+    ]
+    client.delete_payload_index.assert_not_awaited()
+    warnings = [r.getMessage() for r in caplog.records if r.levelname == "WARNING"]
+    moves = [m for m in warnings if "moving it to disk in the background" in m]
+    assert len(moves) == 1
+    assert "'excerpt'" in moves[0] and "kept in memory" in moves[0]
+    assert "docs/configuration.md" in moves[0]
+    assert not any("Payload index creation incomplete" in m for m in warnings)
+
+
+@pytest.mark.unit
+async def test_on_disk_excerpt_index_is_left_alone_quietly(mocker, caplog):
+    client = _client_with_excerpt(mocker, _existing_excerpt(on_disk=True))
+
+    with caplog.at_level("INFO", logger=_CLIENT_LOGGER):
+        await _ensure_payload_indexes(client, "test-collection")
+
+    assert _excerpt_creates(client) == []
+    assert not [r for r in caplog.records if "'excerpt'" in r.getMessage()]
+
+
+@pytest.mark.unit
+async def test_excerpt_index_with_memory_set_is_left_alone(mocker, caplog):
+    """``memory`` set is an operator's choice: no write, one INFO line."""
+    client = _client_with_excerpt(mocker, _existing_excerpt(memory="pinned"))
+
+    with caplog.at_level("INFO", logger=_CLIENT_LOGGER):
+        await _ensure_payload_indexes(client, "test-collection")
+
+    assert _excerpt_creates(client) == []
+    about_excerpt = [r for r in caplog.records if "'excerpt'" in r.getMessage()]
+    assert [r.levelname for r in about_excerpt] == ["INFO"]
+    assert "memory=pinned" in about_excerpt[0].getMessage()
+
+
+@pytest.mark.unit
+async def test_failed_move_to_disk_keeps_the_index_and_the_other_fields(mocker, caplog):
+    """The in-memory index still works, so a failed switch is not a missing
+    index: it is not in the "incomplete" summary, and the rest still runs."""
+    client = _client_with_excerpt(mocker, _existing_excerpt())
+
+    async def create(**kwargs):
+        if kwargs["field_name"] == "excerpt":
+            raise httpx2.ConnectError("refused")
+
+    client.create_payload_index.side_effect = create
+
+    with caplog.at_level("WARNING", logger=_CLIENT_LOGGER):
+        await _ensure_payload_indexes(client, "test-collection")
+
+    created = {
+        c.kwargs["field_name"] for c in client.create_payload_index.await_args_list
+    }
+    assert created == set(_PAYLOAD_INDEX_FIELDS) | {"excerpt"}
+    messages = [r.getMessage() for r in caplog.records]
+    assert any("stays in memory and the next start retries" in m for m in messages)
+    assert not any("Payload index creation incomplete" in m for m in messages)
+
+
+@pytest.mark.unit
+def test_excerpt_index_has_one_definition():
+    """store.py must not carry its own copy of the params (Deck card #2911)."""
+    from nextcloud_mcp_server.vector.store.qdrant import store as store_module
+
+    assert getattr(store_module, "_EXCERPT_INDEX", qdrant_module._EXCERPT_INDEX) is (
+        qdrant_module._EXCERPT_INDEX
+    )
 
 
 @pytest.mark.unit

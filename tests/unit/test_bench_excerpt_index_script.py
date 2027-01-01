@@ -78,8 +78,8 @@ async def _script_calls(bench, case, *, image_dim):
 @pytest.mark.parametrize(
     ("case", "excerpt"),
     [
-        ("in-memory", _EXCERPT_INDEX),
-        ("on-disk", _EXCERPT_INDEX.model_copy(update={"on_disk": True})),
+        ("in-memory", _EXCERPT_INDEX.model_copy(update={"on_disk": None})),
+        ("on-disk", _EXCERPT_INDEX),
         ("absent", None),
     ],
 )
@@ -100,13 +100,15 @@ async def test_script_creates_the_collection_the_server_creates(
     if excerpt is not None:
         expected["excerpt"] = excerpt
     assert script_indexes == expected
-    if case == "in-memory":
+    if case == "on-disk":
+        # The server's own index (on disk since Deck card #2911).
         _, with_excerpt = await _server_calls(
             mocker, image_dim=image_dim, exact_match_index=True
         )
         assert script_indexes == with_excerpt
-    if case == "on-disk":
         assert script_indexes["excerpt"].on_disk is True
+    if case == "in-memory":
+        assert script_indexes["excerpt"].on_disk is None
 
 
 async def test_deployed_settings_are_applied_on_top(bench):
@@ -357,22 +359,77 @@ async def test_wait_green_gives_up_after_its_timeout(bench):
         await bench.wait_green(client, "c", 0)
 
 
-async def test_unreadable_metrics_warn_and_report_null(bench, capsys):
-    client = AsyncMock()
-    client.http.service_api.metrics.side_effect = ConnectionError("refused")
-    assert await bench.read_gauges(client) == dict.fromkeys(bench.GAUGES)
-    assert "/metrics could not be read" in capsys.readouterr().err
+_METRICS_TEXT = (
+    '# HELP x\nmemory_resident_bytes 1234\nmemory_allocated_bytes{a="b"} 56\n'
+)
 
 
-async def test_metrics_gauges_are_read_through_the_client(bench):
-    client = AsyncMock()
-    client.http.service_api.metrics.return_value = (
-        '# HELP x\nmemory_resident_bytes 1234\nmemory_allocated_bytes{a="b"} 56\n'
-    )
-    assert await bench.read_gauges(client) == {
+def _metrics_transport(requests: list, status: int = 200, fail: bool = False):
+    """A mock ``/metrics`` endpoint that records each request it answers."""
+    import httpx2
+
+    def handler(request: httpx2.Request) -> httpx2.Response:
+        requests.append(request)
+        if fail:
+            raise httpx2.ConnectError("refused", request=request)
+        return httpx2.Response(status, text=_METRICS_TEXT)
+
+    return httpx2.MockTransport(handler)
+
+
+@pytest.fixture
+def metrics_requests(mocker):
+    """Route the script's HTTP client to a mock transport, per test."""
+    from nextcloud_mcp_server import user_agent
+
+    real = user_agent.service_httpx_client
+    requests: list = []
+    state: dict = {"status": 200, "fail": False}
+
+    def client(**kwargs):
+        return real(transport=_metrics_transport(requests, **state), **kwargs)
+
+    mocker.patch.object(user_agent, "service_httpx_client", side_effect=client)
+    return requests, state
+
+
+def _url_args(bench) -> argparse.Namespace:
+    return bench.parse_args(["--url", "http://qdrant.invalid:6333/"])
+
+
+@pytest.mark.parametrize(
+    ("state", "why"), [({"fail": True}, "ConnectError"), ({"status": 503}, "503")]
+)
+async def test_unreadable_metrics_warn_once_and_report_null(
+    bench, metrics_requests, capsys, state, why
+):
+    metrics_requests[1].update(state)
+    assert await bench.read_gauges(_url_args(bench)) == dict.fromkeys(bench.GAUGES)
+    err = capsys.readouterr().err
+    assert err.count("/metrics could not be read") == 1
+    assert why in err
+
+
+async def test_metrics_gauges_are_parsed_from_the_text_body(
+    bench, metrics_requests, monkeypatch
+):
+    monkeypatch.delenv("QDRANT_API_KEY", raising=False)
+    assert await bench.read_gauges(_url_args(bench)) == {
         "memory_resident_bytes": 1234.0,
         "memory_allocated_bytes": 56.0,
     }
+    [request] = metrics_requests[0]
+    assert str(request.url) == "http://qdrant.invalid:6333/metrics"
+    assert "api-key" not in request.headers
+
+
+async def test_metrics_request_sends_the_api_key_when_set(
+    bench, metrics_requests, monkeypatch
+):
+    monkeypatch.setenv("QDRANT_API_KEY", "invented-key")
+    await bench.read_gauges(_url_args(bench))
+    [request] = metrics_requests[0]
+    assert request.headers["api-key"] == "invented-key"
 
 
 async def test_a_failed_search_keeps_its_message(bench, mocker, capsys):

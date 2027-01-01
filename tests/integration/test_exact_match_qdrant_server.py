@@ -6,12 +6,16 @@ TEXT index built from ``_EXCERPT_INDEX`` (tokenizer, lowercasing, positions), so
 this is where "every document containing the phrase" is actually proven, with
 the index the startup migration creates.
 
+It also checks the startup switch of an in-memory index to disk (Deck card
+#2911): the same documents come back before and after.
+
 Skips when no Qdrant server answers on localhost:6333.
 """
 
 import os
 import uuid
 
+import anyio
 import pytest
 from qdrant_client import AsyncQdrantClient
 from qdrant_client import models as m
@@ -49,8 +53,15 @@ def _point(i: int, text: str, **payload) -> m.PointStruct:
     )
 
 
+# The excerpt index as releases before Deck card #2911 created it.
+_IN_MEMORY_EXCERPT_INDEX = _EXCERPT_INDEX.model_copy(update={"on_disk": None})
+
+
 @pytest.fixture
-async def server_collection(mocker):
+async def server_collection(mocker, request):
+    """A collection with the startup indexes; ``excerpt`` built from the
+    indirect param when given (default: ``_EXCERPT_INDEX``)."""
+    excerpt_index = getattr(request, "param", _EXCERPT_INDEX)
     client = AsyncQdrantClient(url=_URL, api_key=_API_KEY, https=False)
     try:
         await client.get_collections()
@@ -63,7 +74,7 @@ async def server_collection(mocker):
     )
     # The indexes the startup migration creates, the excerpt one awaited here
     # so the test runs against the built index rather than a scan.
-    for field, schema in {**_PAYLOAD_INDEX_FIELDS, "excerpt": _EXCERPT_INDEX}.items():
+    for field, schema in {**_PAYLOAD_INDEX_FIELDS, "excerpt": excerpt_index}.items():
         await client.create_payload_index(
             name, field_name=field, field_schema=schema, wait=True
         )
@@ -121,3 +132,42 @@ async def test_other_users_documents_are_not_matched(server_collection):
     results = await ExactMatchAlgorithm().search("Jane Doe", "alice")
 
     assert [r.id for r in results] == ["1"]
+
+
+async def _excerpt_params(client: AsyncQdrantClient, name: str):
+    info = await client.get_collection(name)
+    return info.payload_schema["excerpt"].params
+
+
+@pytest.mark.parametrize("server_collection", [_IN_MEMORY_EXCERPT_INDEX], indirect=True)
+async def test_in_memory_index_moves_to_disk_with_the_same_results(
+    server_collection, mocker
+):
+    client, name = server_collection
+    assert (await _excerpt_params(client, name)).on_disk is not True
+    await client.upsert(
+        name,
+        [
+            _point(1, "Minutes: the amber heron flew north."),
+            _point(2, "AMBER HERON sighted twice"),
+            _point(3, "heron, amber"),  # both words, not the phrase
+        ],
+        wait=True,
+    )
+    before = {r.id for r in await ExactMatchAlgorithm().search("amber heron", "alice")}
+    assert before == {"1", "2"}
+
+    store = QdrantVectorStore(
+        client, name, dense_dimension=None, exact_match_index=True
+    )
+    await store.ensure_ready()
+    with anyio.fail_after(60):
+        while (await _excerpt_params(client, name)).on_disk is not True:
+            await anyio.sleep(0.2)
+
+    after = {r.id for r in await ExactMatchAlgorithm().search("amber heron", "alice")}
+    assert after == before
+
+    create = mocker.spy(client, "create_payload_index")
+    await store.ensure_ready()
+    create.assert_not_called()

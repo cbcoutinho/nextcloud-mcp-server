@@ -65,14 +65,6 @@ IMAGE = "image"
 DOC_ID = "doc_id"
 DOC_TYPE = "doc_type"
 
-# The chunk-text index exact search needs (same as vector/store/qdrant/client.py).
-_EXCERPT_INDEX = models.TextIndexParams(
-    type=models.TextIndexType.TEXT,
-    tokenizer=models.TokenizerType.WORD,
-    lowercase=True,
-    phrase_matching=True,
-)
-
 QDRANT_CAPABILITIES = Capabilities(
     keyword_ranking=KeywordRanking.SPARSE_BM25,
     fusions=frozenset({Fusion.RRF, Fusion.DBSF}),

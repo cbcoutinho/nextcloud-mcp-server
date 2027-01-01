@@ -114,6 +114,10 @@ async def test_all_three_cases_report_and_clean_up(client, bench):
     for report in reports:
         assert REPORT_KEYS <= set(report)
         assert MEMORY_KEYS <= set(report["memory"])
+        # Read from /metrics as text (Deck card #2911): numbers, never null.
+        for gauge in ("resident_bytes", "allocated_bytes"):
+            value = report["memory"][gauge]
+            assert isinstance(value, (int, float)), (report["case"], gauge, value)
         assert report["qdrant_version"]
         assert report["shared_server"] is True
         assert report["chunks"] == 50

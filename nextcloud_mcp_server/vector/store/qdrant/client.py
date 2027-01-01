@@ -143,11 +143,22 @@ _PAYLOAD_INDEX_FIELDS: dict[str, PayloadSchemaType] = {
 # the bare TEXT type. Gated by EXACT_MATCH_INDEX_ENABLED, and created without
 # waiting: on a large collection the build takes a while, and exact searches
 # scan until it is done rather than blocking startup.
+#
+# Kept on disk (Deck card #2911): in the benchmark of Deck card #2915
+# (scripts/bench_excerpt_index.py) the in-memory index cost about 4 kB of
+# resident memory per chunk, the on-disk one about 0.2 kB, at the price of a
+# slower exact search. ``on_disk`` is deprecated upstream since Qdrant 1.19 in
+# favour of ``memory``, but still honoured, and ``memory`` does not exist on
+# 1.18. A later move to ``memory`` must handle a full rebuild: Qdrant treats a
+# change of ``memory`` as incompatible and rebuilds the index from payload in
+# every segment, while a change of ``on_disk`` alone only reloads sealed
+# segments (see _switch_excerpt_index_to_disk).
 _EXCERPT_INDEX = TextIndexParams(
     type=TextIndexType.TEXT,
     tokenizer=TokenizerType.WORD,
     lowercase=True,
     phrase_matching=True,
+    on_disk=True,
 )
 
 # Sentinel point that records "this collection has been backfilled to str
@@ -438,6 +449,67 @@ def _existing_index_ok(
     return True
 
 
+def _excerpt_index_in_memory(field: str, existing: Any) -> bool:
+    """Whether an existing ``excerpt`` index is still held in memory.
+
+    An index with ``on_disk`` true is already where we want it. One with
+    ``memory`` set was configured by an operator and is left alone (logged
+    once at INFO). Anything else (``on_disk`` unset or false, no ``memory``)
+    is the in-memory index of releases before Deck card #2911.
+    """
+    params = getattr(existing, "params", None)
+    if getattr(params, "on_disk", None) is True:
+        return False
+    memory = getattr(params, "memory", None)
+    if memory is not None:
+        logger.info(
+            "Text index on '%s' has memory=%s set explicitly; leaving it as it is.",
+            field,
+            getattr(memory, "value", memory),
+        )
+        return False
+    return True
+
+
+async def _switch_excerpt_index_to_disk(
+    client: AsyncQdrantClient, collection_name: str, field: str
+) -> None:
+    """Move an existing in-memory ``excerpt`` index to disk, in place.
+
+    A second ``create_payload_index`` whose schema differs only in
+    ``on_disk`` is a compatible transition on Qdrant 1.18.2 to 1.21.0: sealed
+    segments reload their index files in the new mode, appendable segments
+    rebuild their small index from payload. The old index is not dropped
+    first, so the field stays indexed throughout and a server in strict mode
+    keeps serving exact searches. Repeating the call (several workers starting
+    together) is harmless: once the stored schema says ``on_disk: true``
+    Qdrant treats it as identical. A failure leaves the working in-memory
+    index, so the field is not reported as missing; the next start retries.
+    """
+    logger.warning(
+        "Text index on '%s' in '%s' is kept in memory; moving it to disk in the "
+        "background. Exact searches keep working meanwhile. See "
+        "docs/configuration.md.",
+        field,
+        collection_name,
+    )
+    try:
+        await client.create_payload_index(
+            collection_name=collection_name,
+            field_name=field,
+            field_schema=_EXCERPT_INDEX,
+            wait=False,
+        )
+    except Exception as exc:  # noqa: BLE001 - the in-memory index still works
+        logger.warning(
+            "Could not move the text index on '%s' in '%s' to disk; it stays in "
+            "memory and the next start retries: %s",
+            field,
+            collection_name,
+            exc,
+        )
+
+
 async def _create_one_payload_index(
     client: AsyncQdrantClient,
     collection_name: str,
@@ -602,11 +674,17 @@ async def _ensure_payload_indexes(
     failed_fields: list[str] = []
     for field, schema_type in fields.items():
         if field in existing_schema:
-            if not _existing_index_ok(field, schema_type, existing_schema[field]):
+            existing = existing_schema[field]
+            if not _existing_index_ok(field, schema_type, existing):
+                # A mismatch must not be auto-repaired (operator
+                # intervention only — see docs/configuration.md).
                 failed_fields.append(field)
-            # Either way, skip the create call: a matching index needs no
-            # work, and a mismatch must not be auto-repaired (operator
-            # intervention only — see docs/configuration.md).
+            elif schema_type is _EXCERPT_INDEX and _excerpt_index_in_memory(
+                field, existing
+            ):
+                # The one in-place repair: only the storage mode differs, so
+                # Qdrant reloads the index instead of rebuilding it.
+                await _switch_excerpt_index_to_disk(client, collection_name, field)
             continue
         if not await _create_one_payload_index(
             client,
