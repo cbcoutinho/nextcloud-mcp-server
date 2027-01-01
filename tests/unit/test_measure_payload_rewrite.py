@@ -49,3 +49,48 @@ def test_small_run_reports_both_ways_and_removes_its_folder(tmp_path):
     assert by_way["rewrite_rows"][3].split("/")[0].strip() == "3"
     assert "storage: local" in text
     assert list(tmp_path.iterdir()) == []
+
+
+def test_run_reports_pieces_phases_and_plan_analysis(tmp_path):
+    """Deck card #2978: each configuration runs in a child process with the
+    given read buffer and threads, and the rows report the pieces, the scan
+    and merge times and the plan analysis."""
+    text = _script().main(
+        [
+            str(tmp_path),
+            "--fragments",
+            "3",
+            "--fragment-rows",
+            "40",
+            "--step-rows",
+            "12",
+            "--piece-rows",
+            "4",
+            "--ways",
+            "rewrite_rows",
+            "--searches",
+            "1",
+            "--io-buffer",
+            str(256 * 1024 * 1024),
+            "--io-threads",
+            "8",
+        ]
+    )
+    header = next(line for line in text.splitlines() if line.startswith("| way"))
+    names = [c.strip() for c in header.split("|")[1:-1]]
+    row = next(line for line in text.splitlines() if line.startswith("| rewrite_rows"))
+    cells = dict(zip(names, (c.strip() for c in row.split("|")[1:-1]), strict=True))
+    assert cells["rows/piece"] == "4"
+    # 12 chunks of 4-chunk documents spread over the table: whole documents
+    # of 1 chunk each here, so 3 pieces of 4.
+    assert cells["pieces"] == "3"
+    assert float(cells["re-read s"]) > 0
+    assert float(cells["scan s"]) >= 0
+    assert float(cells["merge s"]) > 0
+    # The join reads the target's keys: every piece reads the whole table.
+    assert int(cells["target rows read"]) == 3 * 120
+    assert cells["index used"] in {"True", "False"}
+    assert float(cells["analysed MB written"]) > 0
+    assert float(cells["peak RSS MB"]) > 0
+    assert "I/O buffer 268435456, read threads 8" in text
+    assert list(tmp_path.iterdir()) == []

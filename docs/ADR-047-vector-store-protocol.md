@@ -1851,10 +1851,22 @@ answers from the target.
       read-less write. Reading of the pylance 15.0.0 docstrings (not
       confirmed by a run): a partial-schema `rewrite_rows` gives up the `id`
       index probe and joins against a scan of the target's keys, which would
-      make a piece's memory and time follow the table, not the piece. The
-      per-piece measurement (`analyze_plan_report`, a child process per
-      configuration) and the sweep are not in this change yet; until they
-      run, no number here is a measured default.
+      make a piece's memory and time follow the table, not the piece.
+      `scripts/measure_payload_rewrite.py` now runs each configuration in a
+      child process of its own (its peak RSS is that child's), takes
+      `--piece-rows`, `--io-buffer` and `--io-threads`, and reports per step
+      the pieces, the seconds of the flush re-read, the step's scan and the
+      pieces' `merge_insert`, and from `analyze_plan_report` on an
+      uncommitted copy of each piece the target rows read, the fragments
+      read, whether an index was used and the bytes written. Its unit test
+      (local folder, 3 fragments of 40 rows, 3 pieces of 4 rows, pylance
+      15.0.0, 2027-01-01) reads all 120 target rows for every piece, so on
+      that tiny table the join does scan the target's keys whatever the
+      piece's size. This supports the docstring reading but does not measure
+      it at scale. The sweep at 1,000 / 2,000 / 5,000 / 10,000 rows per
+      piece and the parallel-search mode have not run yet. Until they do, no
+      number here is a measured default, and the cause of the 12.4 GB stays
+      unknown.
   - *One list-index update after a large change.* A step that took the
     in-place path and changed `acl_principals` or `folder_ancestors` asks the
     `UpkeepRunner` (`maintenance.request_list_index_update`) for one
