@@ -2146,12 +2146,21 @@ def schedules_here(settings: Settings, *, worker: bool) -> bool:
 
 
 def default_io_buffer_here(settings: Settings, *, worker: bool) -> None:
-    """The 256 MiB I/O buffer default in the process that runs the upkeep.
+    """The 256 MiB I/O buffer default in the process that runs the upkeep,
+    and in the API server when it runs the vector sync scans (their payload
+    steps, ADR-047 §11), also with ``INGEST_QUEUE=postgres``.
 
     Called at process start, before anything opens a Lance table. Elsewhere
-    (and with a Qdrant backend) the variable is left alone.
+    (ingest workers that run no scan, and a Qdrant backend) the variable is
+    left alone. ``LANCE_IO_THREADS`` is never set here: Lance reads it on
+    every call, so it would also slow this process's searches.
     """
-    if not schedules_here(settings, worker=worker):
+    scans_here = (
+        not worker
+        and settings.vector_backend == "lance"
+        and bool(getattr(settings, "vector_sync_enabled", False))
+    )
+    if not (scans_here or schedules_here(settings, worker=worker)):
         return
     import os  # noqa: PLC0415
 
