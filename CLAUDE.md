@@ -7,7 +7,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ### async/await Patterns
 - **Use anyio for all async operations** - Provides structured concurrency
   - pytest runs in `anyio` mode (`anyio_mode = "auto"` in pyproject.toml)
-  - Use `anyio.create_task_group()` for concurrent execution (NOT `asyncio.gather()`)
+  - Use `anyio.create_task_group()` for concurrent execution (NOT `asyncio.gather()`).
+    To collect results in order, use `anyio.gather()` / `anyio.amap()`, or the handle
+    `tg.start_soon()` returns (`.return_value` once the group has exited). Neither
+    helper limits concurrency: cap a fan-out over user data with a `CapacityLimiter`
   - Use `anyio.Lock()` for synchronization primitives (NOT `asyncio.Lock()`)
   - Use `anyio.run()` for entry points (NOT `asyncio.run()`)
   - Prefer standard async/await syntax without explicit library imports when possible

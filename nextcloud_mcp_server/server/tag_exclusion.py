@@ -61,18 +61,11 @@ def get_excluded_tag_names() -> list[str]:
     return split_csv(get_settings().excluded_tags)
 
 
-async def _resolve_one_tag(
-    tag_name: str,
-    webdav: WebDAVClient,
-    results: list[set[str]],
-) -> None:
-    """Resolve a single tag's paths and append them as a set to *results*.
+async def _resolve_one_tag(tag_name: str, webdav: WebDAVClient) -> set[str]:
+    """Resolve a single tag's paths; an empty set when that fails.
 
-    Each task appends its own set to the shared list; ``list.append`` is
-    atomic between cooperative yields under anyio (single-threaded
-    between awaits) so no explicit lock is needed. Swallows its own
-    exceptions so a failure for one tag does not abort the surrounding
-    task group (preserves fail-open per-tag semantics).
+    Swallows its own exceptions so a failure for one tag does not abort the
+    surrounding task group (preserves fail-open per-tag semantics).
     """
     try:
         tag = await webdav.get_tag_by_name(tag_name)
@@ -83,7 +76,7 @@ async def _resolve_one_tag(
             tag_name,
             e,
         )
-        return
+        return set()
 
     if tag is None:
         logger.warning(
@@ -93,7 +86,7 @@ async def _resolve_one_tag(
             "hides it from non-admin accounts",
             tag_name,
         )
-        return
+        return set()
 
     if tag.get("id") is None:
         # Malformed PROPFIND response: <oc:systemtag> entry without
@@ -103,7 +96,7 @@ async def _resolve_one_tag(
             "tagged with it are not hidden and will be visible",
             tag_name,
         )
-        return
+        return set()
 
     try:
         files = await webdav.get_files_by_tag(tag["id"])
@@ -114,7 +107,7 @@ async def _resolve_one_tag(
             tag_name,
             e,
         )
-        return
+        return set()
 
     paths: set[str] = set()
     for f in files:
@@ -126,7 +119,7 @@ async def _resolve_one_tag(
                 describe_file(f.get("id"), None),
                 tag_name,
             )
-    results.append(paths)
+    return paths
 
 
 async def get_excluded_file_paths(webdav: WebDAVClient) -> set[str]:
@@ -135,11 +128,9 @@ async def get_excluded_file_paths(webdav: WebDAVClient) -> set[str]:
     Tagged directories are added as their own normalised path; descendants
     are blocked via prefix match in :func:`is_path_excluded`.
 
-    Per-tag resolution is fanned out via ``anyio.create_task_group`` so
-    that the 2N network calls (1 PROPFIND + 1 REPORT per tag) run
-    concurrently rather than serially. No lock is needed: each task
-    appends its own ``set`` to a shared list, and append is atomic
-    between awaits under anyio's cooperative single-threaded model.
+    Per-tag resolution is fanned out via ``anyio.amap`` so that the 2N
+    network calls (1 PROPFIND + 1 REPORT per tag) run concurrently rather
+    than serially.
 
     **Failure mode is fail-open per tag**: if the systemtags endpoint is
     unreachable or returns an error for a given tag, that tag is skipped
@@ -153,10 +144,7 @@ async def get_excluded_file_paths(webdav: WebDAVClient) -> set[str]:
     if not tag_names:
         return set()
 
-    results: list[set[str]] = []
-    async with anyio.create_task_group() as tg:
-        for tag_name in tag_names:
-            tg.start_soon(_resolve_one_tag, tag_name, webdav, results)
+    results = await anyio.amap(lambda name: _resolve_one_tag(name, webdav), tag_names)
 
     excluded: set[str] = set().union(*results)
     if excluded:
@@ -261,11 +249,7 @@ class _AllowlistLookupFailed(Exception):
     """An allowed tag could not be resolved; the caller denies everything."""
 
 
-async def _resolve_one_allowed_tag(
-    tag_name: str,
-    webdav: WebDAVClient,
-    results: list[set[str]],
-) -> None:
+async def _resolve_one_allowed_tag(tag_name: str, webdav: WebDAVClient) -> set[str]:
     """Resolve one allowed tag, raising on any failure (fail closed).
 
     Unlike :func:`_resolve_one_tag`, an error is not swallowed: it aborts the
@@ -279,7 +263,7 @@ async def _resolve_one_allowed_tag(
                 "Allowed tag %r does not exist; it grants access to nothing",
                 tag_name,
             )
-            return
+            return set()
         if tag.get("id") is None:
             raise _AllowlistLookupFailed(f"tag {tag_name!r} has no id")
         files = await webdav.get_files_by_tag(tag["id"])
@@ -287,7 +271,7 @@ async def _resolve_one_allowed_tag(
         raise
     except Exception as e:
         raise _AllowlistLookupFailed(f"lookup of tag {tag_name!r} failed") from e
-    results.append({_normalise_path(f["path"]) for f in files})
+    return {_normalise_path(f["path"]) for f in files}
 
 
 async def get_allowed_file_paths(webdav: WebDAVClient) -> set[str] | None:
@@ -302,11 +286,10 @@ async def get_allowed_file_paths(webdav: WebDAVClient) -> set[str] | None:
     tag_names = get_allowed_tag_names()
     if not tag_names:
         return set()
-    results: list[set[str]] = []
     try:
-        async with anyio.create_task_group() as tg:
-            for tag_name in tag_names:
-                tg.start_soon(_resolve_one_allowed_tag, tag_name, webdav, results)
+        results = await anyio.amap(
+            lambda name: _resolve_one_allowed_tag(name, webdav), tag_names
+        )
     except Exception as e:  # an ExceptionGroup from the task group
         logger.warning(
             "ALLOWED_TAGS lookup failed for tags %s; denying all file access "
