@@ -643,6 +643,28 @@ def test_metric_export_does_not_wait_for_a_hanging_read(tmp_path, monkeypatch):
     assert len(calls) >= 2
 
 
+async def test_hung_metric_reads_leave_the_shared_limiter_free(tmp_path, monkeypatch):
+    release = threading.Event()
+    calls: list[int] = []
+
+    def hanging(_db, _key):
+        calls.append(1)
+        release.wait(30)
+
+    monkeypatch.setattr(m, "refresh_metric", hanging)
+    monkeypatch.setattr(m, "MaintenanceDB", lambda _url: None)
+    monkeypatch.setattr(m, "get_database_url", lambda: "sqlite://")
+
+    try:
+        with anyio.move_on_after(0.5):
+            await m.export_metric(_settings(tmp_path), every=0.01, timeout=0.05)
+        shared = anyio.to_thread.current_default_thread_limiter()
+        assert shared.borrowed_tokens == 0
+        assert len(calls) == 2  # later rounds found both slots taken
+    finally:
+        release.set()
+
+
 # --- command --------------------------------------------------------------
 
 

@@ -30,6 +30,10 @@ PATH = "/internal/vector-store/status"
 READ_LIMIT_SECONDS = 5.0
 """The whole request's store work stays within this limit."""
 STORE_NOT_OPEN = "StoreNotOpen"
+# An abandoned read keeps its slot until its thread ends, so hung reads must not
+# use up anyio's shared thread limiter. Two slots: one stuck thread still leaves
+# one for a store that recovered.
+_read_limiter = anyio.CapacityLimiter(2)
 
 
 def public_location(location: str | None) -> str | None:
@@ -70,7 +74,9 @@ async def _read(store) -> None:
     cancel scope abandons, so the limit holds while the thread still runs."""
     blocking = getattr(store, "blocking_metadata_read", None)
     if callable(blocking):
-        await anyio.to_thread.run_sync(blocking, abandon_on_cancel=True)
+        await anyio.to_thread.run_sync(
+            blocking, abandon_on_cancel=True, limiter=_read_limiter
+        )
     else:
         await store.get_collection_metadata()
 
