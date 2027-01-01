@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import random
 import re
@@ -1810,3 +1811,337 @@ async def test_search_above_the_threshold_without_index(tmp_path):
         SearchRequest(limit=5), dense=_vector(3), sparse=SparseVector((3,), (1.0,))
     )
     assert hybrid.hits
+
+
+# --- settled trigger (Deck card #2960) --------------------------------------
+
+
+class _CountingStore(_FakeStore):
+    """A fake store that counts its table-state reads."""
+
+    def __init__(self, state: m.TableState) -> None:
+        super().__init__(state)
+        self.reads = 0
+
+    def _ds(self) -> Any:
+        self.reads += 1
+        return self
+
+
+def _settled_runner(
+    tmp_path, db, clock, store: _FakeStore, runs: list[dict[str, Any]], **settings: Any
+) -> m.UpkeepRunner:
+    defaults = {
+        "lance_upkeep_small_fragments": 32,
+        "lance_upkeep_unindexed_rows": 10_000,
+        "lance_upkeep_min_interval": "10m",
+        "lance_upkeep_settle": "60s",
+        "lance_upkeep_settled_unindexed_rows": 2_000,
+        "lance_key_index_unindexed_rows": 0,
+    }
+    s = _settings(tmp_path / "t", **{**defaults, **settings})
+
+    def run(_store: Any, **kw: Any) -> m.UpkeepResult:
+        runs.append(kw)
+        return m.UpkeepResult.DONE
+
+    return m.UpkeepRunner(
+        s, db, KEY, open_store=lambda: store, clock=clock, run=run, parse_gate=False
+    )
+
+
+def test_settled_setting_defaults(tmp_path):
+    s = _settings(tmp_path)
+    assert s.lance_upkeep_settle_seconds() == 60
+    assert s.lance_upkeep_settled_unindexed_rows_value() == 2_000
+
+
+async def test_settled_upkeep_runs_once_after_the_quiet_time(
+    tmp_path, db, clock, fake_state
+):
+    store = _CountingStore(_state(small=5, unindexed=7_000))
+    runs: list[dict[str, Any]] = []
+    runner = _settled_runner(tmp_path, db, clock, store, runs)
+    runner.request()
+    assert await runner.step() is None  # threshold check: below both
+    reads = store.reads
+    for _ in range(59):
+        clock.now += 1
+        assert await runner.step() is None
+    assert store.reads == reads  # not quiet yet: no table-state read
+    clock.now += 1
+    assert await runner.step() is m.UpkeepResult.DONE
+    assert len(runs) == 1
+    assert runs[0].get("compact", True) is True
+    assert runs[0]["trigger"] == "settled"
+    clock.now += 3_600
+    assert await runner.step() is None  # disarmed: no commit since
+    assert len(runs) == 1
+
+
+def test_settled_upkeep_indexes_a_real_table(tmp_path, db, clock):
+    store = _indexed_table(tmp_path / "t", [])
+    settings = _settings(
+        tmp_path / "t",
+        lance_upkeep_small_fragments=0,
+        lance_upkeep_unindexed_rows=50,
+        lance_upkeep_min_interval="10m",
+        lance_upkeep_settle="60s",
+        lance_upkeep_settled_unindexed_rows=10,
+        lance_key_index_unindexed_rows=0,
+        lance_exact_scan_max_rows=1_000_000,
+    )
+    runner = m.UpkeepRunner(
+        settings,
+        db,
+        KEY,
+        open_store=lambda: store,
+        clock=clock,
+        run=lambda s, **kw: m.upkeep(s, db, KEY, sleep=_no_sleep, **kw),
+        parse_gate=False,
+    )
+    m._runner = runner
+    try:
+        asyncio.run(store.upsert_chunks([_chunk(i) for i in range(20)]))
+        asyncio.run(store.upsert_chunks([_chunk(i) for i in range(20, 30)]))
+    finally:
+        m._runner = None
+    assert 10 <= m.table_state(store._ds()).unindexed_rows < 50
+    assert asyncio.run(runner.step()) is None  # below the threshold
+    clock.now += 60
+    assert asyncio.run(runner.step()) is m.UpkeepResult.DONE
+    assert m.table_state(store._ds()).unindexed_rows == 0
+
+
+async def test_small_change_starts_nothing_and_disarms(tmp_path, db, clock, fake_state):
+    store = _CountingStore(_state(small=1, unindexed=18))
+    runs: list[dict[str, Any]] = []
+    runner = _settled_runner(tmp_path, db, clock, store, runs)
+    runner.request()
+    await runner.step()
+    clock.now += 60
+    reads = store.reads
+    assert await runner.step() is None
+    assert store.reads == reads + 1  # one read, below the value
+    assert not runner.settle_armed
+    for _ in range(5):
+        clock.now += 60
+        assert await runner.step() is None
+    assert store.reads == reads + 1  # disarmed: no further read
+    assert runs == []
+
+
+async def test_settled_upkeep_ignores_a_threshold_upkeeps_interval(
+    tmp_path, db, clock, fake_state
+):
+    store = _CountingStore(_state(small=40, unindexed=7_000))
+    runs: list[dict[str, Any]] = []
+    runner = _settled_runner(tmp_path, db, clock, store, runs)
+    runner.request()
+    assert await runner.step() is m.UpkeepResult.DONE  # threshold upkeep
+    assert "trigger" not in runs[0]
+    store.state = _state(small=5, unindexed=7_000)
+    clock.now += 10
+    runner.request()  # the import goes on, then ends
+    clock.now += 60
+    assert await runner.step() is m.UpkeepResult.DONE  # settled, < 10m later
+    assert runs[1]["trigger"] == "settled"
+    settled_at = clock.now
+    assert runner.last_start == settled_at
+    clock.now += 10
+    runner.request()
+    clock.now += 60
+    assert await runner.step() is None  # a second settled run is held back
+    assert runner.settle_armed
+    while clock.now < settled_at + 600 - 1:
+        clock.now += 1
+        assert await runner.step() is None
+    clock.now += 1
+    assert await runner.step() is m.UpkeepResult.DONE  # no further request
+    assert runs[2]["trigger"] == "settled"
+    assert len(runs) == 3
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [m.UpkeepResult.SKIPPED, m.UpkeepResult.BUSY, m.UpkeepResult.FAILED],
+)
+async def test_unfinished_settled_upkeep_is_tried_again(
+    tmp_path, db, clock, fake_state, outcome
+):
+    """At the end of an import no commit follows: a settled run that did not
+    finish stays armed and runs again once the interval has passed."""
+    store = _CountingStore(_state(small=5, unindexed=7_000))
+    runs: list[dict[str, Any]] = []
+    runner = _settled_runner(tmp_path, db, clock, store, runs)
+    results = [outcome, m.UpkeepResult.DONE]
+
+    def run(_store: Any, **kw: Any) -> m.UpkeepResult:
+        runs.append(kw)
+        return results[len(runs) - 1]
+
+    runner.run_upkeep = run
+    runner.request()
+    assert await runner.step() is None  # below both thresholds
+    clock.now += 60
+    assert await runner.step() is outcome
+    assert runner.settle_armed
+    first = clock.now
+    reads = store.reads
+    while clock.now < first + 600 - 1:
+        clock.now += 1
+        assert await runner.step() is None
+    assert store.reads == reads  # held back by the interval: no read
+    clock.now += 1
+    assert await runner.step() is m.UpkeepResult.DONE  # no further request
+    assert [r["trigger"] for r in runs] == ["settled", "settled"]
+    assert not runner.settle_armed
+    clock.now += 3_600
+    assert await runner.step() is None
+    assert len(runs) == 2
+
+
+def _threshold_then(outcome: m.UpkeepResult, runs: list[dict[str, Any]]) -> Any:
+    """A run that returns ``outcome`` first, then ``DONE``."""
+
+    def run(_store: Any, **kw: Any) -> m.UpkeepResult:
+        runs.append(kw)
+        return outcome if len(runs) == 1 else m.UpkeepResult.DONE
+
+    return run
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        m.UpkeepResult.CONFLICT,
+        m.UpkeepResult.SKIPPED,
+        m.UpkeepResult.BUSY,
+        m.UpkeepResult.FAILED,
+    ],
+)
+async def test_unfinished_threshold_upkeep_arms_the_settled_trigger(
+    tmp_path, db, clock, fake_state, outcome
+):
+    """The import's last run is a threshold run that does not finish: with no
+    later commit, one settled run follows after the quiet time."""
+    store = _CountingStore(_state(small=40, unindexed=7_000))
+    runs: list[dict[str, Any]] = []
+    runner = _settled_runner(tmp_path, db, clock, store, runs)
+    runner.run_upkeep = _threshold_then(outcome, runs)
+    runner.request()
+    assert await runner.step() is outcome  # threshold run
+    assert "trigger" not in runs[0]
+    assert runner.settle_armed
+    store.state = _state(small=40, unindexed=7_000)
+    clock.now += 60
+    assert await runner.step() is m.UpkeepResult.DONE  # no further request
+    assert [r.get("trigger") for r in runs] == [None, "settled"]
+    assert not runner.settle_armed
+    clock.now += 3_600
+    assert await runner.step() is None
+    assert len(runs) == 2
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        {"lance_upkeep_settle": "0"},
+        {"lance_upkeep_settled_unindexed_rows": 0},
+    ],
+)
+async def test_unfinished_threshold_upkeep_with_the_trigger_off(
+    tmp_path, db, clock, fake_state, setting
+):
+    store = _CountingStore(_state(small=40, unindexed=7_000))
+    runs: list[dict[str, Any]] = []
+    runner = _settled_runner(tmp_path, db, clock, store, runs, **setting)
+    runner.run_upkeep = _threshold_then(m.UpkeepResult.CONFLICT, runs)
+    runner.request()
+    assert await runner.step() is m.UpkeepResult.CONFLICT
+    assert not runner.settle_armed
+    for _ in range(3):
+        clock.now += 600
+        assert await runner.step() is None
+    assert len(runs) == 1
+
+
+async def test_commit_during_a_run_arms_the_settled_trigger(
+    tmp_path, db, clock, fake_state
+):
+    store = _CountingStore(_state(small=40, unindexed=7_000))
+    runs: list[dict[str, Any]] = []
+    runner = _settled_runner(tmp_path, db, clock, store, runs)
+
+    def run(_store: Any, **kw: Any) -> m.UpkeepResult:
+        runs.append(kw)
+        if len(runs) == 1:
+            clock.now += 30  # the upkeep takes 30 s, and a batch commits
+            runner.request()
+            store.state = _state(small=5, unindexed=7_000)
+        return m.UpkeepResult.DONE
+
+    runner.run_upkeep = run
+    runner.request()
+    assert await runner.step() is m.UpkeepResult.DONE  # threshold upkeep
+    committed = clock.now
+    assert runner.settle_armed
+    assert runner.last_commit == committed
+    clock.now = committed + 59  # quiet counted from the commit in the run
+    assert await runner.step() is None
+    clock.now += 1
+    assert await runner.step() is m.UpkeepResult.DONE
+    assert runs[1]["trigger"] == "settled"
+    # No commit came during the settled run: no further settled upkeep.
+    clock.now += 3_600
+    assert await runner.step() is None
+    assert len(runs) == 2
+
+
+async def test_no_settled_upkeep_after_an_upkeep_without_a_commit(
+    tmp_path, db, clock, fake_state
+):
+    store = _CountingStore(_state(small=40, unindexed=7_000))
+    runs: list[dict[str, Any]] = []
+    runner = _settled_runner(tmp_path, db, clock, store, runs)
+    runner.request()
+    assert await runner.step() is m.UpkeepResult.DONE  # threshold upkeep
+    store.state = _state(small=5, unindexed=7_000)
+    reads = store.reads
+    clock.now += 3_600
+    assert await runner.step() is None
+    assert store.reads == reads
+    assert len(runs) == 1
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        {"lance_upkeep_settle": "0"},
+        {"lance_upkeep_settled_unindexed_rows": 0},
+        {"lance_upkeep_min_interval": "0"},
+    ],
+)
+async def test_settled_trigger_off(tmp_path, db, clock, fake_state, setting):
+    store = _CountingStore(_state(small=5, unindexed=7_000))
+    runs: list[dict[str, Any]] = []
+    runner = _settled_runner(tmp_path, db, clock, store, runs, **setting)
+    runner.request()
+    for _ in range(3):
+        clock.now += 600
+        assert await runner.step() is None
+    assert runs == []
+    assert not runner.settle_armed
+
+
+def test_result_line_names_the_trigger(tmp_path, db, caplog):
+    store = _indexed_table(tmp_path / "t", [3, 3])
+    with caplog.at_level(logging.INFO, logger=m.logger.name):
+        m.upkeep(store, db, KEY, sleep=_no_sleep, trigger="settled")
+        m.upkeep(store, db, KEY, sleep=_no_sleep)
+    lines = [
+        r.getMessage() for r in caplog.records if "Lance upkeep done" in r.getMessage()
+    ]
+    assert len(lines) == 2
+    assert lines[0].endswith("trigger=settled")
+    assert lines[1].endswith("trigger=threshold")
