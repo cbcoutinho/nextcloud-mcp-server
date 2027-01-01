@@ -498,3 +498,86 @@ async def test_upkeep_first_drops_the_list_request(tmp_path, db, monkeypatch):
     assert log == ["upkeep"]  # its full index update covers the list indexes
     assert await runner.step() is None
     assert log == ["upkeep"]
+
+
+async def test_build_only_upkeep_keeps_the_list_request(tmp_path, db, monkeypatch):
+    from nextcloud_mcp_server.vector.store.lance import maintenance as m  # noqa: PLC0415
+
+    store = await asyncio.to_thread(_table, tmp_path, 2)
+    log: list[str] = []
+    runner = _list_runner(
+        tmp_path,
+        db,
+        store,
+        log,
+        lance_upkeep_unindexed_rows=10 * ROWS,  # no compaction due
+        lance_upkeep_small_fragments=0,
+    )
+    runs: list[dict[str, Any]] = []
+
+    def run(st, **kw):
+        runs.append(kw)
+        log.append("upkeep")
+        return m.UpkeepResult.DONE
+
+    runner.run_upkeep = run
+    # Only the vector build is due.
+    monkeypatch.setattr(runner, "build_wanted", lambda state: True)
+    monkeypatch.setattr(runner, "_build_not_blocked", lambda st: True)
+    monkeypatch.setattr(m, "_runner", runner)
+    await store.update_payloads(
+        [PayloadUpdate({"acl_principals": ["user:x"]}, ids=(0, 50, 100))]
+    )
+    runner.request()
+    assert runner.key_requested
+    assert await runner.step() is m.UpkeepResult.DONE
+    assert log == ["upkeep"]
+    assert runs[0].get("compact") is False and runs[0].get("build_vector") is True
+    # The build-only run covers neither request: both are kept.
+    assert runner.list_requested == {"acl_principals"}
+    assert runner.key_requested
+    assert await runner.step() is m.UpkeepResult.DONE
+    assert log == ["upkeep", "list:acl_principals"]
+    assert _missing(store, "acl_principals") == 0
+
+
+async def test_skipped_list_update_is_retried_after_the_wait(tmp_path, db, monkeypatch):
+    from nextcloud_mcp_server.vector.store.lance import maintenance as m  # noqa: PLC0415
+    from tests.unit.vector.store.test_lance_upkeep import KEY  # noqa: PLC0415
+
+    store = await asyncio.to_thread(_table, tmp_path, 2)
+    log: list[str] = []
+    runner = _list_runner(tmp_path, db, store, log, lance_key_index_unindexed_rows=0)
+    monkeypatch.setattr(m, "_runner", runner)
+    await store.update_payloads(
+        [PayloadUpdate({"folder_ancestors": ["/x"]}, ids=(0, 50, 100))]
+    )
+    assert db.take_claim(KEY, "maintainrun")
+    assert await runner.step() is m.UpkeepResult.SKIPPED
+    assert runner.list_requested == {"folder_ancestors"}  # put back
+    # Not before the wait, even with the claim free again.
+    db.release_claim(KEY, "maintainrun")
+    runner.clock.now += m.KEY_INDEX_CHECK_SECONDS - 1
+    assert await runner.step() is None
+    assert log == ["list:folder_ancestors"]
+    runner.clock.now += 1
+    assert await runner.step() is m.UpkeepResult.DONE
+    assert log == ["list:folder_ancestors", "list:folder_ancestors"]
+    assert _missing(store, "folder_ancestors") == 0
+    assert not runner.list_requested and runner.last_list_attempt is None
+
+
+async def test_list_request_is_kept_while_no_store_is_open(tmp_path, db, monkeypatch):
+    from nextcloud_mcp_server.vector.store.lance import maintenance as m  # noqa: PLC0415
+
+    store = await asyncio.to_thread(_table, tmp_path, 2)
+    log: list[str] = []
+    runner = _list_runner(tmp_path, db, store, log, lance_key_index_unindexed_rows=0)
+    runner.request_list_index(["acl_principals"])
+    runner.open_store = lambda: None
+    assert await runner.step() is None
+    assert runner.list_requested == {"acl_principals"}
+    runner.open_store = lambda: store
+    runner.clock.now += m.KEY_INDEX_CHECK_SECONDS
+    assert await runner.step() is m.UpkeepResult.DONE
+    assert log == ["list:acl_principals"]

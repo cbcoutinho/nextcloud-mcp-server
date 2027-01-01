@@ -1527,6 +1527,9 @@ class UpkeepRunner:
         # Columns whose list index an in-place payload update invalidated;
         # several requests before the update starts lead to one update.
         self.list_requested: set[str] = set()
+        # Set after an update that did not finish (or found no store): the
+        # next attempt waits ``KEY_INDEX_CHECK_SECONDS``.
+        self.last_list_attempt: float | None = None
         # The store's writer thread adds to it; the runner reads it.
         self.list_lock = threading.Lock()
         self.parse_slots = int(settings.document_parse_process_slots)
@@ -1535,6 +1538,9 @@ class UpkeepRunner:
         self.running = False
         self.last_check: float | None = None
         self.last_start: float | None = None
+        # Whether the last upkeep step's run did the full index update (a
+        # compaction run that finished), not only a vector build.
+        self.upkeep_indexed = False
 
     def request(self) -> None:
         if self.running:
@@ -1556,14 +1562,15 @@ class UpkeepRunner:
     async def step(self) -> UpkeepResult | None:
         """The upkeep's check, then the key-index refresh's check, then the
         list-index update; the result of what ran, or None. One at a time.
-        The upkeep goes first: its index update also covers the write-path
-        and list indexes, so those requests are then dropped."""
+        The upkeep goes first: when its run did the full index update, that
+        also covers the write-path and list indexes, so those requests are
+        then dropped. A build-only run or one that did not finish keeps them."""
         with self.list_lock:
             pending = set(self.list_requested)
         result = await self._upkeep_step()
         if result is not None:
-            self.key_requested = False
-            if result is UpkeepResult.DONE:
+            if self.upkeep_indexed:
+                self.key_requested = False
                 with self.list_lock:
                     self.list_requested -= pending
             return result
@@ -1581,6 +1588,12 @@ class UpkeepRunner:
 
         if self.running:
             return None
+        now = self.clock()
+        if (
+            self.last_list_attempt is not None
+            and now - self.last_list_attempt < KEY_INDEX_CHECK_SECONDS
+        ):
+            return None  # the last attempt did not finish: wait before a retry
         with self.list_lock:
             columns = tuple(sorted(self.list_requested))
             self.list_requested.clear()
@@ -1588,6 +1601,7 @@ class UpkeepRunner:
             return None
         store = self.open_store()
         if store is None:
+            self._list_retry(columns, now)
             return None
         owner = UPKEEP_OWNER_PREFIX + uuid.uuid4().hex
         self.running = True
@@ -1604,9 +1618,19 @@ class UpkeepRunner:
             raise
         finally:
             self.running = False
-        # Skipped, conflicted or failed: as the key-index refresh, it waits
-        # for the next trigger; the upkeep's full index update covers it too.
+        if result is UpkeepResult.DONE:
+            self.last_list_attempt = None
+        else:
+            # Skipped, conflicted or failed: the columns go back and the
+            # update is tried again after ``KEY_INDEX_CHECK_SECONDS``, unless
+            # an upkeep's full index update covers them first.
+            self._list_retry(columns, now)
         return result
+
+    def _list_retry(self, columns: Iterable[str], now: float) -> None:
+        with self.list_lock:
+            self.list_requested |= set(columns)
+        self.last_list_attempt = now
 
     async def _key_index_step(self) -> UpkeepResult | None:
         """At most every ``KEY_INDEX_CHECK_SECONDS``: a refresh once the ``id``
@@ -1651,9 +1675,11 @@ class UpkeepRunner:
             self.key_requested = False  # requests during the run are dropped
 
     async def _upkeep_step(self) -> UpkeepResult | None:
-        """One check, when requested and due; the upkeep's result or None."""
+        """One check, when requested and due; the upkeep's result or None.
+        Sets ``upkeep_indexed`` when the run did the full index update."""
         import anyio.to_thread  # noqa: PLC0415
 
+        self.upkeep_indexed = False
         if not self.requested:
             return None
         now = self.clock()
@@ -1689,6 +1715,8 @@ class UpkeepRunner:
         finally:
             self.running = False
             self.requested = False  # requests during the run are dropped
+        # A build-only run (``compact=False``) calls no ``optimize_indices``.
+        self.upkeep_indexed = due and result is UpkeepResult.DONE
         if result is UpkeepResult.BUSY:
             self.busy_streak += 1
         elif result is not UpkeepResult.FAILED:

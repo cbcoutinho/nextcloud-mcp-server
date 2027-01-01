@@ -1747,9 +1747,14 @@ answers from the target.
     `_claimed_index_update`): the `upkeep:` claim, skip when it is held, one
     retry after a conflict, never fail a write, one run of the runner at a
     time, and it also runs when `LANCE_UPKEEP_MIN_INTERVAL` is `0`. When an
-    upkeep runs first its full index update covers the request, which is
-    then dropped; a skipped or conflicted update waits for the next large
-    change or the upkeep. Metrics: `mcp_vector_store_list_index_update_total`
+    upkeep runs first and does its full index update, that covers the
+    request (and a pending key-index refresh), which is then dropped; a
+    build-only upkeep run (`compact=False`, the vector build alone) calls no
+    `optimize_indices` and keeps both requests. After a skipped, conflicted
+    or failed update, or when no store is open yet, the columns are kept and
+    the update is tried again after `KEY_INDEX_CHECK_SECONDS` (10 s, the
+    key-index check's wait), so a held claim or a lasting error does not
+    cause a retry on every step. Metrics: `mcp_vector_store_list_index_update_total`
     (`done`, `skipped`, `conflict`, `failed`) and
     `mcp_vector_store_list_index_update_seconds`. `file_path` stays with the
     upkeep: whether a named update works for its INVERTED index on pylance
