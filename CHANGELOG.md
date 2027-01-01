@@ -5,6 +5,13 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## [0.315.0](https://github.com/cbcoutinho/nextcloud-mcp-server/compare/v0.314.0...v0.315.0) (2027-01-01)
+
+
+### Features
+
+* **lance:** write a single-column Not as an index-answerable null guard ([#2356](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/2356)) ([180f6b8](https://github.com/cbcoutinho/nextcloud-mcp-server/commit/180f6b850bf5721caf4ae59a5ccf2144720bc7dd))
+
 ## [0.314.0](https://github.com/cbcoutinho/nextcloud-mcp-server/compare/v0.313.0...v0.314.0) (2026-12-31)
 
 
