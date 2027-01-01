@@ -1736,15 +1736,9 @@ class UpkeepRunner:
         if build:
             build = await anyio.to_thread.run_sync(self._build_not_blocked, store)
         self.last_settled = now
-        result = await self._start(
+        return await self._start(
             store, now, compact=True, build=build, trigger="settled"
         )
-        if result is not UpkeepResult.DONE:
-            # Gated, claimed elsewhere, conflicted or failed: at the end of an
-            # import no commit follows to arm it again, so it stays armed and
-            # is tried again once the interval has passed.
-            self.settle_armed = True
-        return result
 
     async def _threshold_step(self) -> UpkeepResult | None:
         """One check, when requested and due; the upkeep's result or None."""
@@ -1790,7 +1784,7 @@ class UpkeepRunner:
     ) -> UpkeepResult:
         """Runs one upkeep through ``_gated``. A compaction start sets
         ``last_start`` and disarms the settled trigger: only a commit after
-        this start arms it again."""
+        this start, or a compaction run that does not finish, arms it again."""
         if compact:
             self.last_start = now
             self.settle_armed = False
@@ -1804,11 +1798,27 @@ class UpkeepRunner:
             self.requested = False  # requests during the run are dropped
         # A build-only run (``compact=False``) calls no ``optimize_indices``.
         self.upkeep_indexed = compact and result is UpkeepResult.DONE
+        if compact and result is not UpkeepResult.DONE and self._settled_on():
+            # Gated, claimed elsewhere, conflicted or failed, threshold or
+            # settled: at the end of an import no commit follows to arm it
+            # again, so it stays armed (a settled retry waits for the
+            # interval since the last settled start).
+            self.settle_armed = True
         if result is UpkeepResult.BUSY:
             self.busy_streak += 1
         elif result is not UpkeepResult.FAILED:
             self.busy_streak = 0
         return result
+
+    def _settled_on(self) -> bool:
+        """The settled trigger is on: the interval, ``settle`` and
+        ``settled_rows`` are all > 0, and a commit has been recorded."""
+        return (
+            self.interval > 0
+            and self.settle > 0
+            and self.settled_rows > 0
+            and self.last_commit is not None
+        )
 
     def build_wanted(self, state: TableState) -> bool:
         """The vector index is missing above the threshold and the upkeep may

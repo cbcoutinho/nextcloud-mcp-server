@@ -1263,8 +1263,11 @@ answers from the target.
     `LANCE_UPKEEP_MIN_INTERVAL=0`, turns it off. It does not wait for the
     interval after a threshold upkeep (the import usually ends within it, and
     the worker would be gone first), but two settled upkeeps are at least the
-    interval apart; a held-back run, or one that did not finish, stays armed
-    and checks again once the interval has passed. It sets `last_start`, so
+    interval apart; a held-back run stays armed and checks again once the
+    interval has passed. Any compaction run (threshold or settled) that did
+    not finish leaves it armed, while it is on: after a threshold run it
+    fires once quiet, after a settled run once the interval has passed. It
+    sets `last_start`, so
     the next threshold upkeep keeps the interval. N sits above what one
     changed document (about 18 chunks on average, a few hundred for a large
     one) or one small payload update (at most

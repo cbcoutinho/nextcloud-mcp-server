@@ -2001,6 +2001,71 @@ async def test_unfinished_settled_upkeep_is_tried_again(
     assert len(runs) == 2
 
 
+def _threshold_then(outcome: m.UpkeepResult, runs: list[dict[str, Any]]) -> Any:
+    """A run that returns ``outcome`` first, then ``DONE``."""
+
+    def run(_store: Any, **kw: Any) -> m.UpkeepResult:
+        runs.append(kw)
+        return outcome if len(runs) == 1 else m.UpkeepResult.DONE
+
+    return run
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        m.UpkeepResult.CONFLICT,
+        m.UpkeepResult.SKIPPED,
+        m.UpkeepResult.BUSY,
+        m.UpkeepResult.FAILED,
+    ],
+)
+async def test_unfinished_threshold_upkeep_arms_the_settled_trigger(
+    tmp_path, db, clock, fake_state, outcome
+):
+    """The import's last run is a threshold run that does not finish: with no
+    later commit, one settled run follows after the quiet time."""
+    store = _CountingStore(_state(small=40, unindexed=7_000))
+    runs: list[dict[str, Any]] = []
+    runner = _settled_runner(tmp_path, db, clock, store, runs)
+    runner.run_upkeep = _threshold_then(outcome, runs)
+    runner.request()
+    assert await runner.step() is outcome  # threshold run
+    assert "trigger" not in runs[0]
+    assert runner.settle_armed
+    store.state = _state(small=40, unindexed=7_000)
+    clock.now += 60
+    assert await runner.step() is m.UpkeepResult.DONE  # no further request
+    assert [r.get("trigger") for r in runs] == [None, "settled"]
+    assert not runner.settle_armed
+    clock.now += 3_600
+    assert await runner.step() is None
+    assert len(runs) == 2
+
+
+@pytest.mark.parametrize(
+    "setting",
+    [
+        {"lance_upkeep_settle": "0"},
+        {"lance_upkeep_settled_unindexed_rows": 0},
+    ],
+)
+async def test_unfinished_threshold_upkeep_with_the_trigger_off(
+    tmp_path, db, clock, fake_state, setting
+):
+    store = _CountingStore(_state(small=40, unindexed=7_000))
+    runs: list[dict[str, Any]] = []
+    runner = _settled_runner(tmp_path, db, clock, store, runs, **setting)
+    runner.run_upkeep = _threshold_then(m.UpkeepResult.CONFLICT, runs)
+    runner.request()
+    assert await runner.step() is m.UpkeepResult.CONFLICT
+    assert not runner.settle_armed
+    for _ in range(3):
+        clock.now += 600
+        assert await runner.step() is None
+    assert len(runs) == 1
+
+
 async def test_commit_during_a_run_arms_the_settled_trigger(
     tmp_path, db, clock, fake_state
 ):
