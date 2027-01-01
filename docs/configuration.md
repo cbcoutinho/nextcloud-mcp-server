@@ -2265,7 +2265,8 @@ aware of:
   references 3-5 unique documents, so verification adds 3-5 round-trips. With
   the default 20-way concurrency this is one parallel batch — usually under
   100 ms on a healthy connection.
-- **Concurrency**: all verifications fan out under a shared semaphore.
+- **Concurrency**: all verifications of a search fan out under a shared
+  semaphore, which also limits the evictions of the documents it dropped.
   Tunable via the `VERIFICATION_CONCURRENCY` env var (settings field
   `verification_concurrency`, default 20) — lower it if your Nextcloud
   backend struggles with the parallel fan-out, or raise it on a healthy

@@ -36,6 +36,7 @@ from tests.unit._collectives_policy_fakes import (
     install_collectives,
     not_found,
     onboarding,
+    page,
     projects,
     set_tag_settings,
 )
@@ -1768,6 +1769,81 @@ async def test_verify_search_results_passes_semaphore_to_verifier(mocker):
     await verify_search_results(client, [_make_result(1)], max_concurrent=5)
 
     assert isinstance(captured["sem"], anyio.Semaphore)
+
+
+class _Peak:
+    """An async call that records how many of it ran at once."""
+
+    def __init__(self, result=None) -> None:
+        self.running = self.peak = self.calls = 0
+        self.result = result
+
+    async def __call__(self, *_a, **_k):
+        self.calls += 1
+        self.running += 1
+        self.peak = max(self.peak, self.running)
+        await anyio.sleep(0.01)
+        self.running -= 1
+        return self.result
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize("all_readers", [False, True])
+async def test_evictions_stay_within_max_concurrent(mocker, background, all_readers):
+    async def drop_all(client, results, semaphore, *, outcome=None):
+        if all_readers:
+            outcome.denied.update(r.id for r in results)
+        return set()
+
+    evict = _Peak()
+    if all_readers:
+        doc_type = "collective_page"
+        mocker.patch.object(verification, "_verify_collective_pages", drop_all)
+        mocker.patch.object(verification, "evict_document_for_all_readers", evict)
+    else:
+        doc_type = "note"
+        mocker.patch.object(verification, "delete_document_points", evict)
+    mocker.patch.dict(verification._VERIFIERS, {doc_type: drop_all})
+    results = [_make_result(i, doc_type=doc_type) for i in range(1, 9)]
+
+    async with anyio.create_task_group() as tg:
+        kept, dropped = await verify_search_results(
+            SimpleNamespace(username="alice"),
+            results,
+            max_concurrent=2,
+            eviction_task_group=tg if background else None,
+        )
+        # In the background, the response does not wait for the evictions.
+        assert evict.calls == (0 if background else 8)
+
+    assert (kept, dropped) == ([], 8)
+    assert (evict.calls, evict.peak) == (8, 2)
+
+
+@pytest.mark.unit
+async def test_collective_tag_lists_are_fetched_within_the_semaphore(mocker):
+    policy = SimpleNamespace(permits_page=lambda path, names: "no-ai" not in names)
+    mocker.patch.object(
+        verification, "collective_page_policy", AsyncMock(return_value=policy)
+    )
+    get_tags = _Peak([{"id": 7, "name": "ok"}])
+    client = SimpleNamespace(
+        username="alice",
+        collectives=SimpleNamespace(
+            get_pages=AsyncMock(side_effect=lambda c: [page(c, "Page", [7])]),
+            get_tags=get_tags,
+        ),
+    )
+    results = [
+        _make_result(c, doc_type="collective_page", metadata={"collective_id": c})
+        for c in range(1, 9)
+    ]
+
+    accessible = await verification._verify_collective_pages(client, results, _sem(2))
+
+    assert accessible == {r.id for r in results}
+    assert (get_tags.calls, get_tags.peak) == (8, 2)
 
 
 # ---------------------------------------------------------------------------
