@@ -6,8 +6,10 @@ import random
 import time
 import xml.etree.ElementTree as ET
 from abc import ABC
+from collections.abc import Mapping, Sequence
 from contextlib import aclosing, asynccontextmanager
 from functools import wraps
+from typing import Any
 from urllib.parse import unquote
 
 import anyio
@@ -414,6 +416,48 @@ def _describe_operation(func, args, kwargs) -> tuple[str | None, str]:
     return method, f"{method} {url}" if url is not None else method
 
 
+def _file_entry_is_replayable(value: Any) -> bool:
+    """True when one ``files=`` entry can be sent again on retry."""
+    fileobj = value[1] if isinstance(value, tuple) and len(value) >= 2 else value
+    if isinstance(fileobj, (bytes, str)):
+        return True
+    seekable = getattr(fileobj, "seekable", None)
+    if callable(seekable):
+        return bool(seekable())
+    return callable(getattr(fileobj, "seek", None))
+
+
+def _body_is_replayable(kwargs: dict[str, Any]) -> bool:
+    """True when request body kwargs can be resent unchanged on retry.
+
+    Guards against one-shot bodies (GH #1681): streamed ``content=`` or
+    deprecated ``data=``, generator ``files=``, and non-seekable file objects
+    inside ``files=``.
+    """
+    content = kwargs.get("content")
+    if content is not None and not isinstance(content, (bytes, str)):
+        return False
+
+    data = kwargs.get("data")
+    if data is not None and not isinstance(data, (bytes, str, Mapping)):
+        return False
+
+    files = kwargs.get("files")
+    if files is not None:
+        if isinstance(files, Mapping):
+            entries = files.values()
+        elif isinstance(files, Sequence) and not isinstance(files, (bytes, str)):
+            entries = [
+                item[1] for item in files if isinstance(item, tuple) and len(item) == 2
+            ]
+        else:
+            return False
+        if not all(_file_entry_is_replayable(value) for value in entries):
+            return False
+
+    return True
+
+
 def retry_on_429(func):
     """Retry the two Nextcloud responses that mean "not now" rather than "no".
 
@@ -442,8 +486,10 @@ def retry_on_429(func):
       ``retry_budget`` (a shared :class:`ServerErrorRetryBudget`); both are
       consumed here and not passed on.
 
-    A call whose ``content`` is not ``bytes`` or ``str`` (a streamed body) is
-    sent once and never retried, because a retry could not resend the body.
+    A call whose body is not replayable (non-``bytes``/``str`` ``content``,
+    non-``bytes``/``str``/``Mapping`` ``data``, generator ``files``, or
+    non-seekable file objects in ``files``) is sent once and never retried,
+    because a retry could not resend the body.
 
     The budgets are counted separately: a lock wait is not a rate-limit
     attempt, and spending one on the other would make either failure arrive
@@ -466,11 +512,11 @@ def retry_on_429(func):
             app = getattr(args[0], "app_name", None) if args else None
             budget = ServerErrorRetryBudget(operation=operation, app=app)
 
-        content = kwargs.get("content")
-        if content is not None and not isinstance(content, (bytes, str)):
-            # A streamed body is used up by the first attempt, so a retry
-            # would send it empty and could overwrite a file with 0 bytes
-            # (GH #1681). Send it once and let any error surface.
+        if not _body_is_replayable(kwargs):
+            # A one-shot body is used up by the first attempt, so a retry
+            # would send it empty or drop file parts and could overwrite a
+            # file with 0 bytes (GH #1681). Send it once and let any error
+            # surface.
             return await func(*args, **kwargs)
 
         def should_retry(error: Exception) -> bool:
@@ -748,7 +794,11 @@ class BaseNextcloudClient(ABC):
                 return
             except HTTPStatusError as e:
                 status_code = e.response.status_code
-                if status_code == codes.TOO_MANY_REQUESTS and attempt < max_retries:
+                if (
+                    status_code == codes.TOO_MANY_REQUESTS
+                    and attempt < max_retries
+                    and _body_is_replayable(kwargs)
+                ):
                     logger.warning(
                         "429 Too Many Requests on streaming download, attempt %s",
                         attempt,
