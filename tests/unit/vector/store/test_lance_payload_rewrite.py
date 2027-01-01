@@ -8,6 +8,7 @@ changed rows into a new fragment, so the indexes miss only those rows.
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,10 @@ import lance
 import pytest
 from lance.dataset import MergeInsertBuilder
 
-from nextcloud_mcp_server.vector.store import Eq, PayloadUpdate
+from nextcloud_mcp_server.vector import payload_buffer
+from nextcloud_mcp_server.vector.payload_buffer import PayloadBuffer
+from nextcloud_mcp_server.vector.sharing_state import _document_filter
+from nextcloud_mcp_server.vector.store import ChunkRecord, Eq, PayloadUpdate
 from nextcloud_mcp_server.vector.store.lance import store as store_module
 from nextcloud_mcp_server.vector.store.lance.store import (
     LanceVectorStore,
@@ -590,3 +594,316 @@ async def test_list_request_is_kept_while_no_store_is_open(tmp_path, db, monkeyp
     runner.clock.now += m.KEY_INDEX_CHECK_SECONDS
     assert await runner.step() is m.UpkeepResult.DONE
     assert log == ["list:acl_principals"]
+
+
+# --- Deck card #2978: indexed steps are written in pieces of rows -------------
+
+PIECE_LIMIT = 100
+SPLIT_FRAGMENT_ROWS = 2_000
+SPLIT_DOCS = 256
+SPLIT_CHUNKS = 3
+
+
+def _doc_chunk(i: int, doc_id: str, doc_type: str = "file") -> ChunkRecord:
+    chunk = _chunk(i)
+    chunk.payload.update(
+        {
+            "doc_id": doc_id,
+            "doc_type": doc_type,
+            "acl_principals": ["user:owner"],
+            "folder_ancestors": ["/"],
+            "is_placeholder": False,
+        }
+    )
+    return chunk
+
+
+def _split_table(tmp_path, docs: dict[str, int]) -> LanceVectorStore:
+    """3 fragments of 2,000 rows, all indexes up to date; the chunks of
+    ``docs`` (doc id -> chunk count) spread over the fragments, the rest
+    filler documents of type ``note``."""
+    store = _indexed_table(tmp_path / "t", [])
+    wanted = [(d, c) for d, n in docs.items() for c in range(n)]
+    fragments: list[list[ChunkRecord]] = [[] for _ in range(3)]
+    for n, (doc, _) in enumerate(wanted):
+        fragments[n % 3].append(_doc_chunk(n, doc))
+    next_id = len(wanted)
+    for chunks in fragments:
+        while len(chunks) < SPLIT_FRAGMENT_ROWS:
+            chunks.append(_doc_chunk(next_id, f"filler-{next_id}", "note"))
+            next_id += 1
+        asyncio.run(store.upsert_chunks(chunks))
+    store._ds().optimize.optimize_indices()
+    store.payload_rewrite_max_rows = PIECE_LIMIT
+    assert _missing(store, "acl_principals") == 0
+    return store
+
+
+def _record_pieces(store, monkeypatch) -> list[tuple[list[str], str]]:
+    """Each piece the store writes: its row ids and write mode."""
+    pieces: list[tuple[list[str], str]] = []
+    real = store._write_piece
+
+    def spy(ds, table, mode, planned):
+        pieces.append((table.column("id").to_pylist(), mode))
+        return real(ds, table, mode, planned)
+
+    monkeypatch.setattr(store, "_write_piece", spy)
+    return pieces
+
+
+def _doc_updates(docs, principals) -> list[PayloadUpdate]:
+    """One filter update per document, as ``PayloadBuffer._write`` sends."""
+    return [
+        PayloadUpdate(
+            {"acl_principals": principals},
+            filter=_document_filter(doc, "file", real_only=True),
+        )
+        for doc in docs
+    ]
+
+
+def _docs_of(store) -> dict[str, str]:
+    table = store._ds().to_table(columns=["id", "payload"])
+    return {
+        i: json.loads(p)["doc_id"]
+        for i, p in zip(
+            table.column("id").to_pylist(),
+            table.column("payload").to_pylist(),
+            strict=True,
+        )
+    }
+
+
+def _readers(store, doc: str) -> list[list[str]]:
+    table = store._ds().to_table(columns=["payload"], filter=f"doc_id = '\"{doc}\"'")
+    return [
+        json.loads(p)["acl_principals"] for p in table.column("payload").to_pylist()
+    ]
+
+
+def _shared_docs() -> list[str]:
+    return [f"doc-{n:03d}" for n in range(SPLIT_DOCS)]
+
+
+def test_many_documents_are_rewritten_in_whole_document_pieces(tmp_path, monkeypatch):
+    """AC-1: 256 documents of 3 chunks in one call give 8 pieces of at most
+    99 rows, no document split, all ``rewrite_rows``."""
+    docs = _shared_docs()
+    store = _split_table(tmp_path, dict.fromkeys(docs, SPLIT_CHUNKS))
+    owner = _docs_of(store)
+    version = store._ds().version
+    pieces = _record_pieces(store, monkeypatch)
+    asyncio.run(
+        store.update_payloads(_doc_updates(docs, ["user:owner", "user:reader-a"]))
+    )
+    monkeypatch.undo()
+    assert len(pieces) == 8
+    assert all(mode == "rewrite_rows" for _, mode in pieces)
+    assert max(len(ids) for ids, _ in pieces) == 99
+    seen: dict[str, int] = {}
+    for n, (ids, _) in enumerate(pieces):
+        for doc in {owner[i] for i in ids}:
+            assert seen.setdefault(doc, n) == n, f"{doc} split"
+    assert sum(len(ids) for ids, _ in pieces) == SPLIT_DOCS * SPLIT_CHUNKS
+    assert store._ds().version == version + len(pieces)
+    for doc in docs:
+        assert _readers(store, doc) == [["user:owner", "user:reader-a"]] * 3
+    assert _missing(store, "acl_principals") == SPLIT_DOCS * SPLIT_CHUNKS
+
+
+def test_document_above_the_limit_gets_pieces_of_its_own(tmp_path, monkeypatch):
+    """AC-2: a document of 250 chunks gives pieces of 100, 100 and 50 rows,
+    in ``id`` order; the indexes miss only its rows."""
+    store = _split_table(tmp_path, {"doc-big": 250})
+    pieces = _record_pieces(store, monkeypatch)
+    asyncio.run(store.update_payloads(_doc_updates(["doc-big"], ["user:reader-a"])))
+    monkeypatch.undo()
+    assert [len(ids) for ids, _ in pieces] == [100, 100, 50]
+    assert all(mode == "rewrite_rows" for _, mode in pieces)
+    flat = [i for ids, _ in pieces for i in ids]
+    assert flat == sorted(flat)
+    assert _readers(store, "doc-big") == [["user:reader-a"]] * 250
+    for column in ("acl_principals", "doc_id", "file_path"):
+        assert _missing(store, column) == 250, column
+
+
+def test_pieces_with_no_other_writer_report_no_race(tmp_path, monkeypatch):
+    """AC-5: one version per piece, one round, no race."""
+    store = _split_table(tmp_path, {"doc-big": 250})
+    version = store._ds().version
+    rounds: list[Any] = []
+    real = store._commit
+
+    def spy(*args, **kwargs):
+        rounds.append(kwargs.get("round"))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(store, "_commit", spy)
+    asyncio.run(store.update_payloads(_doc_updates(["doc-big"], ["user:reader-a"])))
+    assert rounds == [1, 1, 1]
+    assert store._ds().version == version + 3
+
+
+def test_removed_reader_is_gone_from_a_split_document(tmp_path):
+    """AC-6: after a step of several pieces, a search filtered on the
+    removed reader finds none of the document's chunks."""
+    store = _split_table(tmp_path, {"doc-big": 250})
+    _share_doc = _doc_updates(["doc-big"], ["user:owner", "user:gone"])
+    asyncio.run(store.update_payloads(_share_doc))
+    asyncio.run(store.update_payloads(_doc_updates(["doc-big"], ["user:owner"])))
+    flt = Eq("acl_principals", "user:gone")
+    ds = store._ds()
+    assert ds.to_table(columns=["id"], filter=store._where(flt, ds)).num_rows == 0
+    flt = Eq("acl_principals", "user:owner")
+    hits = ds.to_table(columns=["id"], filter=store._where(flt, ds)).num_rows
+    assert hits == store._ds().count_rows()
+
+
+def test_setting_zero_patches_a_large_step_in_place_once(tmp_path, monkeypatch):
+    """AC-7: with 0, a large step is one in-place commit that asks for the
+    list-index update."""
+    store = _split_table(tmp_path, {"doc-big": 250})
+    store.payload_rewrite_max_rows = 0
+    asked: list[list[str]] = []
+    from nextcloud_mcp_server.vector.store.lance import maintenance  # noqa: PLC0415
+
+    monkeypatch.setattr(maintenance, "request_list_index_update", asked.append)
+    pieces = _record_pieces(store, monkeypatch)
+    version = store._ds().version
+    asyncio.run(store.update_payloads(_doc_updates(["doc-big"], ["user:reader-a"])))
+    assert [(len(ids), mode) for ids, mode in pieces] == [(250, "auto")]
+    assert store._ds().version == version + 1
+    assert asked == [["acl_principals"]]
+
+
+@pytest.mark.parametrize(
+    ("limit", "pieces", "mode"), [(25, 10, "rewrite_rows"), (24, 1, "auto")]
+)
+def test_step_of_ten_pieces_is_rewritten_and_above_is_patched(
+    tmp_path, monkeypatch, limit, pieces, mode
+):
+    """AC-18: 250 rows at 25 per piece are 10 pieces (rewritten); at 24 they
+    are 11, above the bound: one in-place commit and a list-index update."""
+    from nextcloud_mcp_server.vector.store.lance import maintenance  # noqa: PLC0415
+
+    store = _split_table(tmp_path, {"doc-big": 250})
+    store.payload_rewrite_max_rows = limit
+    asked: list[list[str]] = []
+    monkeypatch.setattr(maintenance, "request_list_index_update", asked.append)
+    written = _record_pieces(store, monkeypatch)
+    version = store._ds().version
+    asyncio.run(store.update_payloads(_doc_updates(["doc-big"], ["user:reader-a"])))
+    assert len(written) == pieces
+    assert {m for _, m in written} == {mode}
+    assert store._ds().version == version + pieces
+    assert asked == ([] if mode == "rewrite_rows" else [["acl_principals"]])
+    assert _readers(store, "doc-big") == [["user:reader-a"]] * 250
+
+
+def test_each_piece_is_one_commit_with_its_span(tmp_path, monkeypatch):
+    """AC-8: one ``mcp_vector_store_commits_total`` success and one
+    ``vector_store.lance.commit`` span (with rows and piece) per piece."""
+    from nextcloud_mcp_server.observability.metrics import (  # noqa: PLC0415
+        vector_store_commits_total,
+    )
+
+    store = _split_table(tmp_path, {"doc-big": 250})
+    spans: list[tuple[Any, Any]] = []
+    real = store_module._commit_span
+
+    def spy(kind, operations, rows, split, round, piece=None):
+        spans.append((rows, piece))
+        return real(kind, operations, rows, split, round, piece)
+
+    monkeypatch.setattr(store_module, "_commit_span", spy)
+    counter = vector_store_commits_total.labels(store=store.name, result="success")
+    before = counter._value.get()
+    asyncio.run(store.update_payloads(_doc_updates(["doc-big"], ["user:reader-a"])))
+    assert spans == [(100, 1), (100, 2), (50, 3)]
+    assert counter._value.get() - before == 3
+
+
+def test_failed_piece_keeps_earlier_pieces_and_next_scan_finishes(
+    tmp_path, monkeypatch
+):
+    """AC-3: the second piece fails; the first stays, the flush logs and
+    returns 0, and the next scan's flush writes only the rest."""
+    docs = _shared_docs()
+    store = _split_table(tmp_path, dict.fromkeys(docs, SPLIT_CHUNKS))
+    calls = [0]
+
+    def fail_second(kind, operations):
+        calls[0] += 1
+        if calls[0] == 2:
+            raise RuntimeError("piece failed")
+
+    monkeypatch.setattr(store, "_before_commit", fail_second)
+
+    def buffered() -> PayloadBuffer:
+        buffer = PayloadBuffer(store=store)
+        for doc in docs:
+            buffer.add_reader(doc, "file", "user:reader-a")
+        return buffer
+
+    warned: list[str] = []
+    monkeypatch.setattr(
+        payload_buffer.logger, "warning", lambda msg, *a: warned.append(msg % a)
+    )
+    pieces = _record_pieces(store, monkeypatch)
+    assert asyncio.run(buffered().flush()) == 0
+    assert warned and "Payload flush of 256 document(s) failed" in warned[0]
+    first = set(pieces[0][0])
+    done = [d for d in docs if _readers(store, d)[0] == ["user:owner", "user:reader-a"]]
+    assert len(done) == 33
+    pieces.clear()
+    assert asyncio.run(buffered().flush()) == SPLIT_DOCS - 33
+    assert not first & {i for ids, _ in pieces for i in ids}
+    for doc in docs:
+        assert _readers(store, doc) == [["user:owner", "user:reader-a"]] * 3
+
+
+def test_other_writer_between_pieces_is_kept(tmp_path, monkeypatch):
+    """AC-4: another writer updates another field, the same field and
+    deletes a row of a later piece between two pieces; the step reads
+    again, keeps both changes, and the deleted row stays deleted."""
+    store = _split_table(tmp_path, {"doc-big": 250})
+    other = _other_store(store)
+    ids = sorted(_docs_of(store))
+    big = sorted(i for i, d in _docs_of(store).items() if d == "doc-big")
+    late, gone = big[-1], big[-2]
+    calls = [0]
+
+    def between(kind, operations):
+        calls[0] += 1
+        if calls[0] != 2:
+            return
+        asyncio.run(
+            other.update_payloads(
+                [
+                    PayloadUpdate(
+                        {"file_path": "/moved.md"},
+                        ids=(
+                            {encode_id(i): i for i in range(3 * SPLIT_FRAGMENT_ROWS)}[
+                                late
+                            ],
+                        ),
+                    ),
+                    PayloadUpdate(
+                        {"acl_principals": ["user:other"]},
+                        filter=Eq("doc_id", "filler-300"),
+                    ),
+                ]
+            )
+        )
+        other._ds().delete(f"id = '{gone}'")
+
+    monkeypatch.setattr(store, "_before_commit", between)
+    asyncio.run(store.update_payloads(_doc_updates(["doc-big"], ["user:reader-a"])))
+    assert ids
+    rows = store._ds().to_table(filter=f"id = '{late}'").to_pylist()
+    assert json.loads(rows[0]["payload"])["file_path"] == "/moved.md"
+    assert json.loads(rows[0]["payload"])["acl_principals"] == ["user:reader-a"]
+    assert store._ds().to_table(filter=f"id = '{gone}'").num_rows == 0
+    assert _readers(store, "doc-big") == [["user:reader-a"]] * 249
+    assert _readers(store, "filler-300") == [["user:other"]]

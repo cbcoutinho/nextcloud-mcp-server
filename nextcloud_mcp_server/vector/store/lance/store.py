@@ -2255,12 +2255,13 @@ class LanceVectorStore:
         their values and commits the rest, at most ``write_conflict_rounds``
         rounds in all; then the conflict is raised to its callers.
 
-        Race check: a filter group counts a race when another commit landed
-        between its read and its last piece (a version other than
-        ``read_version + pieces``); a row that commit added may match. The
-        group then runs again on the latest version, writing only the rows
-        that do not hold its values yet, until the pieces land on its read
-        version or no row is left. Race rounds and conflict rounds count
+        Race check: a step counts a race when another commit landed between
+        its read and a piece that has later pieces (a version other than
+        ``read_version + pieces committed``): the later pieces hold values
+        read before it. A filter group also counts one after its last piece:
+        a row that commit added may match. The step then runs again on the
+        latest version, writing only the rows that do not hold their values
+        yet, until its pieces land on its read version or no row is left. Race rounds and conflict rounds count
         against the one limit."""
         rounds = max(1, self.write_conflict_rounds)
         for attempt in range(1, rounds + 1):
@@ -2270,6 +2271,7 @@ class LanceVectorStore:
             if planned is None:
                 return
             mode, pieces = self._pieces(planned)
+            raced = False
             try:
                 for number, piece in enumerate(pieces, start=1):
                     commit(
@@ -2284,6 +2286,17 @@ class LanceVectorStore:
                         piece=number,
                         round=attempt,
                     )
+                    # The handle holds the new version: read + pieces so far
+                    # unless another commit landed in between (Lance rebased
+                    # onto it). Then the later pieces' values may be stale:
+                    # read again before writing them. After the last piece
+                    # only a filter group cares (a row that commit added may
+                    # match).
+                    if ds.version != read_version + number and (
+                        number < len(pieces) or planned.race_check
+                    ):
+                        raced = True
+                        break
             except BaseException as exc:
                 if attempt == rounds or not is_commit_conflict(exc):
                     raise
@@ -2294,9 +2307,7 @@ class LanceVectorStore:
                     rounds,
                 )
                 continue
-            # The handle holds the new version: read + pieces unless another
-            # commit landed in between (Lance rebased onto it).
-            if not planned.race_check or ds.version == read_version + len(pieces):
+            if not raced:
                 return
             if attempt == rounds:
                 raise WriteRaceError(
