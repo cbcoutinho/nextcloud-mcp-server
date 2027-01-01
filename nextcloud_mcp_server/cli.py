@@ -4,7 +4,7 @@ import logging
 import logging.config
 import sys
 from importlib.metadata import version
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import click
 import uvicorn
@@ -12,6 +12,7 @@ import uvicorn
 if TYPE_CHECKING:  # heavy optional import; keep it out of CLI startup
     import procrastinate
 
+from nextcloud_mcp_server import build_watchdog
 from nextcloud_mcp_server.config import (
     Settings,
     cfg,
@@ -1031,9 +1032,11 @@ def build_index(only: str | None):
     )
     _raise_open_files_limit()
     lance_build.default_io_buffer()  # before the first Lance read
+    stall_timeout = _lance_command_threads_and_stall_timeout(settings, lance_build)
     try:
-        store = lance_build.open_table(settings)
-        lance_build.run(store, only)
+        with build_watchdog.watching("vector-store build-index", stall_timeout):
+            store = lance_build.open_table(settings)
+            lance_build.run(store, only)
     except lance_build.BuildError as exc:
         raise click.ClickException(str(exc)) from exc
     except Exception as exc:  # noqa: BLE001 -- one clear line, exit 1
@@ -1041,6 +1044,21 @@ def build_index(only: str | None):
         raise click.ClickException(
             f"Index build failed: {type(exc).__name__}: {first}"
         ) from exc
+
+
+def _lance_command_threads_and_stall_timeout(settings: Any, lance_build: Any) -> int:
+    """LANCE_IO_THREADS (8 unless set) and the stall timeout of an index command.
+
+    Both are checked before the first Lance read; an invalid value is a usage
+    error (exit 2) that names the variable.
+    """
+    try:
+        threads = lance_build.default_io_threads()
+        stall_timeout = settings.lance_index_build_stall_timeout_seconds()
+    except ValueError as exc:
+        raise click.UsageError(f"Invalid settings: {exc}") from exc
+    logger.info("Lance read threads: %s=%s", lance_build.IO_THREADS_ENV, threads)
+    return stall_timeout
 
 
 @vector_store.command("maintain")
@@ -1087,9 +1105,11 @@ def maintain():
     )
     _raise_open_files_limit()
     lance_build.default_io_buffer()  # before the first Lance read
+    stall_timeout = _lance_command_threads_and_stall_timeout(settings, lance_build)
     try:
-        db = lance_maintenance.MaintenanceDB(get_database_url())
-        outcome = lance_maintenance.maintain(settings, db, build_indexes=True)
+        with build_watchdog.watching("vector-store maintain", stall_timeout):
+            db = lance_maintenance.MaintenanceDB(get_database_url())
+            outcome = lance_maintenance.maintain(settings, db, build_indexes=True)
     except lance_maintenance.BuildPhaseError as exc:
         raise click.ClickException(str(exc)) from exc
     except Exception as exc:  # noqa: BLE001 -- one clear line, exit 1

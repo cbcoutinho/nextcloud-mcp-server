@@ -73,8 +73,9 @@ async def _filled(store, n, **kwargs):
         (100_000, 32),
         (250_000, 64),
         (1_000_000, 256),
-        (5_000_000, 2048),
-        (100_000_000, 4096),
+        (5_000_000, 1024),
+        (10_000_000, 1024),
+        (100_000_000, 1024),
     ],
 )
 def test_auto_partitions_is_the_nearest_power_of_two(rows, partitions):

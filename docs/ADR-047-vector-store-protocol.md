@@ -742,14 +742,29 @@ or settings.
 
 **Index defaults (provisional).** Until a quantization benchmark decides the
 final index type and compression: `LANCE_VECTOR_INDEX_PARTITIONS=auto` is the
-power of two nearest to rows / 3072 at build time, within 16 and 4096 (32 for
-about 100,000 rows, 256 for about a million); PQ uses the largest divisor of
+power of two nearest to rows / 3072 at build time, within 16 and 1024 (32 for
+about 100,000 rows, 256 for about a million, 1024 from about 5 million); PQ uses the largest divisor of
 the dimension at most dimension / 8 as sub-vectors (128 for 1024
 dimensions); `LANCE_NPROBES=auto` is ceil(partitions / 5) of the built index
 (read from the index, not the setting), at least 1; and
 `LANCE_SEARCH_CANDIDATES` is 40. For about 100,000 chunks of 1024 dimensions
-(32 partitions, 7 searched, 40 candidates) recall@10 was 0.993. Larger tables
-were not tested. Explicit positive integers keep working.
+(32 partitions, 7 searched, 40 candidates) recall@10 was 0.993. Explicit
+positive integers keep working, with no cap.
+
+The cap was 4096 until Deck card #2936. At 10 million chunks (2026-12-31, 1024
+dimensions, S3-compatible storage, one pod with 7 to 8 CPUs and 13 GiB) the
+4096-partition build hung in every run with Lance's default read threads, and
+Lance counts that index as about 10 GB of cache, against about 3.6 GB with
+1024. With 1024 partitions and `auto` nprobes (205), recall@10 was 0.98 to
+0.985 over all documents and 0.98 for a user with 1% of the chunks; warm
+searches with a 4 GB cache, 4 at once, took a median of 1.71 s (p95 3.00 s)
+for vector search and 1.80 s (p95 3.20 s) for hybrid search. The training
+sample falls from 262,144 to 65,536 row reads. Recall and search time with
+4096 partitions and a cache that holds them were not measured, so the gain or
+loss against 4096 is unknown; the work per search stays about the same
+fraction of the table, since nprobes follows the partition count. The growth
+rule stops at 1024, and a table built with more partitions is not rebuilt,
+since `auto` never reaches twice its count.
 
 **Exact search, hybrid, grouping.** `excerpt` has a positional full-text index
 without stemming or stop-word removal and is matched with `PhraseQuery`;
@@ -1174,6 +1189,41 @@ answers from the target.
   value in effect. The variable is process-wide, so that process's searches
   and its in-process daily run use the smaller buffer too. Other processes
   keep Lance's default.
+- **Read threads of the commands.** The two commands also set
+  `LANCE_IO_THREADS=8` when it is unset, before the first Lance read, and log
+  the value in effect. With Lance's default (64 parallel reads on object
+  storage) and 4096 partitions the vector build at 10 million chunks hung in
+  4 runs of 4: every thread waiting on a lock, almost no traffic, no error.
+  With 8 it finished in 4 of 4. This is a workaround; the cause is not known
+  (failed connections under 503 SlowDown throttling are suspected, on one run
+  of each kind). Lance 15.0.0 reads the variable on every call
+  (`io_parallelism()` in `lance-io`), so setting it in the server or worker
+  would also limit their searches, which one run at 1 million chunks showed
+  slower (vector median 1.09 s against 0.76 s); they keep Lance's default. An
+  operator value is kept; one that is not a positive integer is a usage error
+  (exit 2), since Lance would panic on it or clamp 0 to 1.
+- **Stall watchdog of the commands.** A build blocked inside Lance raises
+  nothing, so the CLI's exception handling never sees it. Both commands run
+  a watchdog thread (`nextcloud_mcp_server/build_watchdog.py`) from before
+  the first Lance read to the end of the command. It samples
+  `time.process_time()` (all threads, Lance's included) at a tenth of the
+  timeout, at most 30 s, and counts as progress either CPU time over the
+  whole trailing window of `LANCE_INDEX_BUILD_STALL_TIMEOUT` (default `15m`,
+  `0` off) of at least 5% of one core on average, or an `IndexProgress`
+  event in that window (`build_vector_index` passes a `progress_callback` to
+  `create_index`). It compares the window's first sample with now, never two
+  neighbouring samples: the hung build used 0.3 to 1% of one core from
+  background threads, and such growth must not count. Lance's events alone
+  cannot tell slow from hung (the sample read reports nothing and `shuffle`
+  only its start and end), hence the CPU rule. After a full window without
+  progress it logs one ERROR line (command, last stage, window, CPU share,
+  threshold, setting), flushes the log handlers and ends the process with
+  exit code 1 through `os._exit`, since the main thread is blocked in Rust.
+  The previous index stays (the commit is atomic), the build's uncommitted
+  files go by the 7-day rule, and `maintain`'s claim lapses with its renewer
+  thread. The CPU use of a healthy build waiting on throttled reads is not
+  measured; the ERROR line shows the share so an operator can raise the
+  timeout.
 - **Upkeep during imports.** A large first import commits many small
   batches, and until the daily run every new row stays out of the scalar and
   full-text indexes, so each commit and search reads more fragments. The
@@ -1366,6 +1416,19 @@ answers from the target.
       server's 1Gi limit and above 0.9 GB, so the default cap is 50,000 rows
       where the API server runs the upkeep and 200,000 elsewhere. On object
       storage the build takes longer.
+    - *Stall.* The upkeep's build calls the same `create_index` as the
+      commands, so the hang seen at 10 million chunks is possible here too.
+      Its builds are much smaller: at most 200,000 rows (64 partitions, a
+      4,096-row sample, 64 times fewer reads than the build that hung), and
+      no hang was seen at these sizes (not measured as a rate). The
+      consequence would be worse: the stuck thread stays inside the renewer,
+      which keeps renewing the table's claim, and `UpkeepRunner.running`
+      stays set, so every later upkeep and the daily `maintain` skip the
+      table as "claim held" without an error. The process serves searches,
+      so no watchdog may end it, and it keeps Lance's default read threads.
+      A follow-up card is to stop the renewer of a stalled upkeep build,
+      record the build as failed (back-off) and release the claim, leaving
+      the stuck thread behind.
   - *Metrics.* `mcp_vector_store_fragments` and
     `mcp_vector_store_unindexed_rows` (set at each check and after the daily
     run), and `mcp_vector_store_upkeep_runs_total{result}` with `done`,
