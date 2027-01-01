@@ -1811,13 +1811,17 @@ async def export_metric(
 
     db = MaintenanceDB(get_database_url())
     key = table_key(location_of(settings))
+    # An abandoned read keeps its slot until its thread ends, so hung reads must
+    # not use up anyio's shared thread limiter. Two slots: one stuck thread does
+    # not stop the export.
+    limiter = anyio.CapacityLimiter(2)
     while True:
         try:
             with anyio.fail_after(timeout):
                 # abandon_on_cancel: the timeout (and shutdown) do not wait
                 # for a database read that hangs in its thread.
                 await anyio.to_thread.run_sync(
-                    refresh_metric, db, key, abandon_on_cancel=True
+                    refresh_metric, db, key, abandon_on_cancel=True, limiter=limiter
                 )
         except Exception:  # noqa: BLE001 -- a slow database never blocks
             logger.debug("Lance maintenance metric refresh failed", exc_info=True)

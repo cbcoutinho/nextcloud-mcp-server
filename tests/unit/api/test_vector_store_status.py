@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import threading
 import time
 from unittest.mock import AsyncMock, MagicMock
 
@@ -196,6 +197,29 @@ async def test_slow_fake_store_gives_timeout(configure, monkeypatch):
     assert body["read"] == "timeout"
     assert body["error"] is None
     assert time.monotonic() - started < 2
+
+
+async def test_hung_blocking_reads_time_out_without_using_the_shared_limiter(
+    configure, monkeypatch
+):
+    configure(VECTOR_BACKEND="lance", LANCE_TABLE_URI="/unused")
+    monkeypatch.setattr(status_mod, "READ_LIMIT_SECONDS", 0.1)
+    limiter = anyio.CapacityLimiter(2)
+    monkeypatch.setattr(status_mod, "_read_limiter", limiter)
+    release = threading.Event()
+    store = MagicMock()
+    store.blocking_metadata_read.side_effect = lambda: release.wait(30)
+    set_vector_store_override(store)
+
+    try:
+        reads = [(await _get()).json()["read"] for _ in range(3)]
+        shared = anyio.to_thread.current_default_thread_limiter().borrowed_tokens
+        # The third request found both slots taken and started no thread.
+        assert reads == ["timeout"] * 3
+        assert store.blocking_metadata_read.call_count == 2
+        assert (limiter.borrowed_tokens, shared) == (2, 0)
+    finally:
+        release.set()
 
 
 # --- location never holds a credential (AC-3) ----------------------------------
