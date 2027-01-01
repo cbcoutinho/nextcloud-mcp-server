@@ -2402,7 +2402,7 @@ equivalent.** Operators who need a runtime toggle should open an issue.
 | `SEARCH_RERANK_TIMEOUT_SECONDS` | ⚠️ Optional | `30.0` | Per-request rerank timeout. Generous headroom rather than a target — on expiry the search returns retrieval ordering with `reranked: false` rather than failing. Must be `> 0`. |
 | `SEARCH_RERANK_MAX_CONCURRENCY` | ⚠️ Optional | `1` | Concurrent rerank calls in flight, process-wide. Bounds how many rerank requests this process keeps in flight against the reranker, so a burst of searches cannot queue unbounded work on a service that may also serve this server's embedding traffic and other callers. A client-side courtesy rather than a throughput control — raise it if yours has headroom, which a CPU cross-encoder almost certainly does not. Must be `>= 1`. |
 | `SAR_ENABLED` | ⚠️ Optional | `false` | Serve subject access requests and redacted export (ADR-040): the `sar_request_*` tools and their page, which a host such as Astrolabe offers in its menu, and the `sar.read`/`sar.write` scopes. See [subject-access-requests.md](subject-access-requests.md). Opt-in per deployment. **Needs the SAR plugin installed**: the published image includes it, and an image you build needs `PLUGINS="sar"` (see installation.md). Without the plugin, for example with a `pip` install, the setting does nothing. Requires semantic search (`ENABLE_SEMANTIC_SEARCH`) and `EMBEDDING_GATEWAY_URL`; the server refuses to start with it set and either missing. |
-| `EXACT_MATCH_INDEX_ENABLED` | ⚠️ Optional | `true` | Build a TEXT payload index (word tokenizer, lowercased, phrase matching) on chunk text (`excerpt`) for `algorithm: "exact"` on `POST /api/v1/search`: every document containing the query as a phrase, unranked, with a true `total_found`. This is how a subject access request finds every document that mentions the subject. Created in the background at startup (not awaited); costs disk and RAM roughly in proportion to the indexed text. With it off, exact searches still work by scanning, more slowly, except on Qdrant in strict mode, which refuses a filter on an unindexed field. Phrase matching needs **Qdrant 1.15 or later** (the bundled compose stack runs 1.20); on an older server the index is not created and exact searches fail. |
+| `EXACT_MATCH_INDEX_ENABLED` | ⚠️ Optional | `true` | Build a TEXT payload index (word tokenizer, lowercased, phrase matching) on chunk text (`excerpt`) for `algorithm: "exact"` on `POST /api/v1/search`: every document containing the query as a phrase, unranked, with a true `total_found`. This is how a subject access request finds every document that mentions the subject. Created in the background at startup (not awaited). The index is kept **on disk** and paged in on demand: it costs disk (about 3.8 kB per chunk in a benchmark of 500,000 generated chunks), little resident memory (about 0.2 kB per chunk there, against about 4 kB held in memory), and a slower exact search, mostly the first one after a restart, which reads from disk (2.5 s against 2.1 s in memory in that run; later searches 0.75 s against 0.45 s). With it off, exact searches still work by scanning, more slowly, except on Qdrant in strict mode, which refuses a filter on an unindexed field. Phrase matching needs **Qdrant 1.15 or later** (the bundled compose stack runs 1.21); on an older server the index is not created and exact searches fail. |
 | `NER_MODEL` | ⚠️ Optional | `local/urchade/gliner_multi_pii-v1` | Name-detection model for SAR export redaction and the redaction viewer's "Find personal data" (ADR-040), addressed the gateway way (`<provider>/<model>`). Names are detected by the embedding gateway's `POST /v1/ner`, so SAR export needs `EMBEDDING_GATEWAY_URL`. |
 | `NER_TIMEOUT_SECONDS` | ⚠️ Optional | `120` | Per-request NER budget. Export runs in the background, so this only has to cover one batch on the slowest backend. A document whose detection fails is reported as failed in the archive, never exported unredacted. |
 | `NER_BATCH_SIZE` | ⚠️ Optional | `8` | Texts (up to 2,000 characters each) per `/v1/ner` request. Keep it small on a CPU backend, which must finish a batch inside the gateway's own upstream timeout; raise it (e.g. `32`) on a GPU. Must be `>= 1`. |
@@ -2419,6 +2419,42 @@ curl -X DELETE "$QDRANT_URL/collections/<collection>/index/<field>" \
 
 Until it is rebuilt, filters on that field scan (or, on Qdrant in strict mode,
 are refused); `excerpt` is rebuilt in the background.
+Dropping the index means a full rebuild; as an upper bound, building `excerpt`
+from scratch over 500,000 generated chunks took about 31 s on disk. Until then
+the field has no index, and a first exact search scanned for over a minute in
+that benchmark.
+
+**An `excerpt` index kept in memory** (created by earlier releases) is moved to
+disk automatically. At startup the server logs, once per collection, the WARNING
+`Text index on 'excerpt' in '<collection>' is kept in memory; moving it to disk
+in the background`, and sends one `create_payload_index` call with
+`on_disk: true`. The old index is not dropped first. On Qdrant 1.18.2 to 1.21
+this is an in-place transition: sealed segments reload their index files on
+disk, and only the small appendable segments rebuild from payload. Exact
+searches return the same results throughout and are not refused, even in strict
+mode; an appendable segment scans its points until its rebuild ends, so they
+may be slower meanwhile. How long the switch takes is not measured; it is at
+most a full build (see above). On Qdrant older than 1.18 the switch may rebuild
+the whole index instead (unverified). If the call fails, a WARNING says the
+index stays in memory, and the next start retries. Repeating the call, for
+example from several workers, does nothing once the index is on disk. An index
+with `memory` set explicitly is left as it is (one INFO line).
+
+**Moving the index back to memory** is manual: reverting to an earlier release
+does **not** move existing indexes back, since earlier releases do not look at
+where the index is kept. Send the same index definition with `on_disk: false`
+for each collection (also an in-place transition on Qdrant 1.18.2 to 1.21):
+
+```bash
+curl -X PUT "$QDRANT_URL/collections/<collection>/index?wait=false" \
+  -H "api-key: $QDRANT_API_KEY" -H "Content-Type: application/json" \
+  -d '{"field_name": "excerpt", "field_schema": {"type": "text",
+       "tokenizer": "word", "lowercase": true, "phrase_matching": true,
+       "on_disk": false}}'
+```
+
+Note that releases with the on-disk index move it back to disk at their next
+start.
 
 **Deprecated variables (still functional):**
 - `VECTOR_SYNC_ENABLED` - Use `ENABLE_SEMANTIC_SEARCH` instead (will be removed in v1.0.0)
