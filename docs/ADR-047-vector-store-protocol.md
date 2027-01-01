@@ -172,6 +172,9 @@ configuration does not change.
 value fails at startup with a message naming the setting. Every `QDRANT_*`
 setting keeps working unchanged. The `LANCE_*` settings are listed in
 `docs/configuration.md`; they give a warning when set with `qdrant`.
+`LANCE_PAYLOAD_REWRITE_MAX_ROWS` (default 1,000, `0` = off) chooses how a
+payload update writes an indexed field: see *Payload updates and the
+indexes* in §11.
 
 ### 8. Part 2: Lance on a local folder
 
@@ -1632,6 +1635,71 @@ answers from the target.
     `skipped`, `conflict`, `failed`) and
     `mcp_vector_store_key_index_refresh_seconds`; one INFO line per refresh
     with the rows indexed and the seconds, no tenant data.
+
+- **Payload updates and the indexes** (Deck card #2937). A share, an
+  unshare, a rename or a move reaches the store as a `PayloadUpdate`, which
+  `_update_ids` / `_update_filters` write as a matched-only
+  `merge_insert("id")` carrying only `id`, the changed typed columns and
+  `payload`.
+  - *The Lance rule.* On pylance 15.0.0 (Lance tag `v15.0.0`, commit
+    `0134628a`) such a partial-schema merge on the indexed `id` patches the
+    columns in place (`Operation::Update` with `fields_modified`), and
+    `rewritten_physical_columns`
+    (`rust/lance-table/src/transaction/index_maintenance.rs`) then withdraws
+    every updated fragment from each index over a modified column. One changed
+    row takes its whole fragment (up to 50,000 rows) out of the
+    `acl_principals` LABEL_LIST index; a rename or move does the same to the
+    `file_path` INVERTED index and the `folder_ancestors` LABEL_LIST index.
+    Searches then scan those fragments until the upkeep, and a missing
+    `file_path` fragment makes the full-text prefilter fault
+    (lance-format/lance#11258, §9) more frequent. No index depends on
+    `payload` itself. How large this is for a folder move, which rewrites
+    every document below the folder, was not measured.
+  - *Options compared.*
+    - A, a full named update of the list index after each share: 59 s and a
+      2.0 GB process peak at 1 million rows (20 fragments of 50,000, object
+      storage, 2027-01-01).
+    - B, delta segments (`num_indices_to_merge=0`): 10 s for one missing
+      fragment, but 68 s once 8 shared documents (145 rows) touched 13 of 20
+      fragments (owner's test, same setup, one run each, 2027-01-01). Its cost
+      follows the fragments, not the documents, so it does not bound a share.
+    - C, smaller fragments (a lower `target_rows_per_fragment`): fewer rows
+      leave the index per share, but every search and commit opens more files,
+      and shares spread over the table are still not bounded. Not measured.
+    - D, rewrite whole rows: the owner's direct `merge_insert` of full rows of
+      50 documents (989 rows, 10 MB) took 7 s plus 4 s to read them and left
+      1,024 rows unindexed; search stayed at 0.82 s (vector) and 0.54 s
+      (hybrid) before any index update, against 7.0 s / 7.8 s with 550,000
+      rows missing after in-place shares (same setup, 2027-01-01).
+  - *Chosen: D for small steps.* `MergeInsertBuilder.write_mode("rewrite_rows")`
+    (pylance 15.0.0, `python/python/lance/_dataset/merge_insert.py`) deletes
+    the matched rows and writes them whole into a new fragment, also for a
+    partial-schema source: Lance fills in the columns the source lacks, so the
+    store still sends only `id`, the changed typed columns and `payload` and
+    never reads text or vectors. A row rewrite only adds deletions to the old
+    fragments, which keep their index coverage; the indexes miss only the new
+    fragment's rows, which the key-index refresh and the upkeep index as any
+    new rows. `LanceVectorStore._payload_write_mode` uses it for a step that
+    changes an indexed field (`INDEXED_PAYLOAD_FIELDS`, every typed column)
+    and writes at most `LANCE_PAYLOAD_REWRITE_MAX_ROWS` rows (default 1,000;
+    `0` = never, the earlier behaviour). Larger steps keep `auto`, the
+    in-place patch, since rewriting their text and vectors costs too much
+    (Deck card #2796); so does a step of unindexed fields only and the
+    `excerpt`-only `_update_where`. The unit tests in
+    `tests/unit/vector/store/test_lance_payload_rewrite.py` show on a local
+    three-fragment table that a rewrite of one row per fragment leaves the
+    `acl_principals` index missing exactly those rows (the in-place patch:
+    every row), that the rows keep their `excerpt`, vectors and other
+    columns, that a rename and a small move leave `file_path` and
+    `folder_ancestors` missing only the rewritten rows, and that a removed
+    reader stops finding the document at once on both paths.
+  - *Switching point.* 1,000 rows is a start value about the size the owner
+    measured (989 rows); `scripts/measure_payload_rewrite.py` measures
+    in-place against `rewrite_rows` per step size to check it, and the
+    1-million-row run on object storage is a post-deploy check.
+  - *Conflicts.* The rewrite keeps `conflict_retries(0)`, the re-read after a
+    conflict in `_read_derived` and the race check of `_update_filters`, and
+    stays matched-only, so a row deleted meanwhile is not created again.
 
 ### 12. Lance's own log lines
 

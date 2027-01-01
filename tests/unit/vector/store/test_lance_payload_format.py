@@ -325,6 +325,9 @@ async def test_an_acl_update_leaves_the_excerpt_files_alone(store, update, monke
 
     # Lance patches the given columns in place for rows its ``id`` index
     # covers; rows appended since the last index update are rewritten whole.
+    # The in-place path (above LANCE_PAYLOAD_REWRITE_MAX_ROWS); the row
+    # rewrite is covered in test_lance_payload_rewrite.py.
+    store.payload_rewrite_max_rows = 0
     lance.dataset(store.uri).optimize.optimize_indices()
     before = excerpt_files()
     assert before
