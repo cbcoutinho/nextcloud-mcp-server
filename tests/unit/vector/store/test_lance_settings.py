@@ -294,6 +294,46 @@ def test_invalid_key_index_unindexed_rows_stops_startup(tmp_path, value):
         )
 
 
+def test_settled_upkeep_settings_default_and_off(tmp_path):
+    s = _lance(lance_table_uri=str(tmp_path / "t"))
+    assert s.lance_upkeep_settle_seconds() == 60
+    assert s.lance_upkeep_settled_unindexed_rows_value() == 2_000
+    off = _lance(
+        lance_table_uri=str(tmp_path / "t"),
+        lance_upkeep_settle="0",
+        lance_upkeep_settled_unindexed_rows=0,
+    )
+    assert off.lance_upkeep_settle_seconds() == 0
+    assert off.lance_upkeep_settled_unindexed_rows_value() == 0
+
+
+@pytest.mark.parametrize(
+    ("field", "name", "value"),
+    [
+        ("lance_upkeep_settle", "LANCE_UPKEEP_SETTLE", "-1"),
+        ("lance_upkeep_settle", "LANCE_UPKEEP_SETTLE", "soon"),
+        (
+            "lance_upkeep_settled_unindexed_rows",
+            "LANCE_UPKEEP_SETTLED_UNINDEXED_ROWS",
+            -1,
+        ),
+        (
+            "lance_upkeep_settled_unindexed_rows",
+            "LANCE_UPKEEP_SETTLED_UNINDEXED_ROWS",
+            "many",
+        ),
+        (
+            "lance_upkeep_settled_unindexed_rows",
+            "LANCE_UPKEEP_SETTLED_UNINDEXED_ROWS",
+            True,
+        ),
+    ],
+)
+def test_invalid_settled_upkeep_setting_stops_startup(tmp_path, field, name, value):
+    with pytest.raises(ValueError, match=name):
+        _lance(lance_table_uri=str(tmp_path / "t"), **{field: value})
+
+
 def test_payload_rewrite_max_rows_default_and_off(tmp_path):
     s = _lance(lance_table_uri=str(tmp_path / "t"))
     assert s.lance_payload_rewrite_max_rows_value() == 1_000

@@ -306,6 +306,8 @@ _DEFAULTS: dict[str, Any] = {
     "lance_upkeep_small_fragments": 32,
     "lance_upkeep_unindexed_rows": 10_000,
     "lance_upkeep_min_interval": "10m",
+    "lance_upkeep_settle": "60s",
+    "lance_upkeep_settled_unindexed_rows": 2_000,
     "lance_index_build_stall_timeout": "15m",
     "lance_key_index_unindexed_rows": 2_000,
     "lance_payload_rewrite_max_rows": 1_000,
@@ -1627,6 +1629,8 @@ class Settings:
         self.lance_key_index_unindexed_rows_value()
         self.lance_payload_rewrite_max_rows_value()
         self.lance_upkeep_min_interval_seconds()
+        self.lance_upkeep_settle_seconds()
+        self.lance_upkeep_settled_unindexed_rows_value()
         self.lance_index_build_stall_timeout_seconds()
         self.lance_upkeep_vector_build_max_rows_value()
         dsn = self.lance_version_store_url()
@@ -1814,6 +1818,19 @@ class Settings:
             "LANCE_UPKEEP_MIN_INTERVAL", self.lance_upkeep_min_interval
         )
 
+    def lance_upkeep_settle_seconds(self) -> int:
+        """LANCE_UPKEEP_SETTLE in seconds (0 = off); ValueError when invalid."""
+        return lance_options.parse_duration(
+            "LANCE_UPKEEP_SETTLE", self.lance_upkeep_settle
+        )
+
+    def lance_upkeep_settled_unindexed_rows_value(self) -> int:
+        """LANCE_UPKEEP_SETTLED_UNINDEXED_ROWS; ValueError when invalid."""
+        return _upkeep_count(
+            "LANCE_UPKEEP_SETTLED_UNINDEXED_ROWS",
+            self.lance_upkeep_settled_unindexed_rows,
+        )
+
     def lance_version_store_url(self) -> str | None:
         """The libpq DSN of the Lance commit store, or None (no Postgres)."""
         return lance_options.version_store_dsn(
@@ -1926,6 +1943,11 @@ class Settings:
     lance_upkeep_small_fragments: int | str = 32
     lance_upkeep_unindexed_rows: int | str = 10_000
     lance_upkeep_min_interval: str | int = "10m"
+    # The settled trigger: one upkeep once this process's commits have been
+    # quiet for LANCE_UPKEEP_SETTLE and the table still misses this many
+    # rows in its scalar and full-text indexes (either 0 = off).
+    lance_upkeep_settle: str | int = "60s"
+    lance_upkeep_settled_unindexed_rows: int | str = 2_000
     # The stall watchdog of the index commands (0 = off, ADR-047 §8).
     lance_index_build_stall_timeout: str | int = "15m"
     # Key-index refresh during imports (ADR-047 §11): the write-path BTREEs

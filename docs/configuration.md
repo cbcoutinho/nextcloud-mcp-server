@@ -842,6 +842,8 @@ runs these steps, in this order:
 | `LANCE_INDEX_BUILD_STALL_TIMEOUT` | `15m` | The stall watchdog of `vector-store build-index` and `vector-store maintain`, in the duration format below; `0` turns it off. The command ends with exit code 1 and one ERROR line when, for this long, neither the CPU time averaged over the whole window reached 5% of one core nor Lance reported a build progress event. A hung build was measured at 0.3 to 1% of one core. Invalid values stop the command with exit code 2. See *Stall watchdog of the commands*. |
 | `LANCE_PAYLOAD_REWRITE_MAX_ROWS` | `1000` | A payload update (a share, an unshare, a rename or a move) that changes an indexed field and writes at most this many rows rewrites those rows whole, so only they leave the indexes until the next index update; a larger one patches the columns in place, which takes every fragment it touches out of the changed field's index. `0` turns the rewrite off. See ADR-047 §11. |
 | `LANCE_UPKEEP_MIN_INTERVAL` | `10m` | The shortest time between two upkeeps of one process, in the duration format below; `0` turns the upkeep off. |
+| `LANCE_UPKEEP_SETTLE` | `60s` | Quiet time after this process's last commit before the settled trigger checks the table, in the duration format below; `0` turns the settled trigger off. Keep it well below the worker's scale-down time. See *Upkeep during imports* below. |
+| `LANCE_UPKEEP_SETTLED_UNINDEXED_ROWS` | `2000` | Unindexed rows at which the settled trigger starts an upkeep once the commits are quiet; `0` turns the settled trigger off. See *Upkeep during imports* below. |
 | `LANCE_UPKEEP_VECTOR_BUILD_MAX_ROWS` | `200000` in the worker, `50000` in the API server | The largest table the upkeep builds a missing vector index on; `0` turns the upkeep's build off. The lower default applies where the API server runs the upkeep (no `INGEST_QUEUE=postgres`). See *Upkeep during imports* below. |
 | `LANCE_INDEX_BUILD_MAX_ROWS` | `1000000` | The largest table `vector-store maintain` builds indexes on; `0` turns its builds off. See *Index builds of the command* below. |
 
@@ -989,6 +991,48 @@ removes no version and does not replace the daily run. It shares the daily
 run's claim: the daily run waits for a running upkeep. The gauges
 `mcp_vector_store_fragments` and `mcp_vector_store_unindexed_rows` and the
 counter `mcp_vector_store_upkeep_runs_total{result}` show how it keeps up.
+
+*Settled trigger.* An import that ends below both thresholds commits nothing
+more, so no check would run and the rows would stay unindexed until the daily
+run. The same process therefore also starts one upkeep once its commits have
+been quiet for `LANCE_UPKEEP_SETTLE` (default `60s`) and one table-state read
+finds at least `LANCE_UPKEEP_SETTLED_UNINDEXED_ROWS` (default 2,000) unindexed
+rows. Every commit of the process arms it and records its time, also while an
+upkeep runs (the quiet time then counts from that commit); a compaction start
+disarms it, and so does a read below the value. Either setting at `0`, or
+`LANCE_UPKEEP_MIN_INTERVAL=0`, turns it off. The upkeep is the same as a
+threshold upkeep (parse gate, claim, bounds, vector build), and its result line
+ends with `trigger=settled` (`trigger=threshold` for a threshold run,
+`trigger=build` for a run that only builds the vector index).
+
+- *Why 2,000.* The value must be above what one changed document leaves
+  unindexed (about 18 chunks on average on a measured import of 983
+  documents, a few hundred for a large document) and above what one share
+  leaves (at most `LANCE_PAYLOAD_REWRITE_MAX_ROWS`, default 1,000, with the
+  whole-row rewrite of payload updates, #2937; a larger in-place update
+  already reaches `LANCE_UPKEEP_UNINDEXED_ROWS`). It must also stay well below
+  the 7,895 unindexed rows that gave a median search of about 1 s against
+  0.35 s after maintenance (dev tenant, server 0.315.0, 2027-01-01, 17,388
+  chunks of 1,024 dimensions on object storage, 40 queries). How search time
+  grows between 0 and 7,895 unindexed rows is not measured, so 2,000 (the
+  value of `LANCE_KEY_INDEX_UNINDEXED_ROWS`) is a design choice, to revisit
+  once the Benchmarks page has that measurement.
+- *Minimum interval.* A settled upkeep does not wait for
+  `LANCE_UPKEEP_MIN_INTERVAL` after a threshold upkeep: an import usually ends
+  within 10 minutes of one, and a worker would be gone first. Two settled
+  upkeeps of one process are still at least the interval apart; a run held
+  back by that stays armed and checks again once the interval has passed,
+  without a new commit. A settled start counts as the last start, so the next
+  threshold upkeep keeps the interval.
+- *Worker lifetime.* With `INGEST_QUEUE=postgres` the worker runs the upkeep,
+  and an upkeep is not a job, so it does not keep a scaled worker alive. Keep
+  `LANCE_UPKEEP_SETTLE` well below the scale-down time (a 300 s cooldown on
+  hosted workers): with the default the upkeep starts about a minute after the
+  last commit and has about 4 minutes left. At or above the cooldown the
+  trigger never fires in a worker. An upkeep cut off by the scale-down leaves
+  nothing half-applied; the daily run remains the backstop, and the next
+  import's commits arm the trigger again. The API server is always on and has
+  no such limit.
 
 The upkeep also builds a **missing vector index**. The build belongs to the
 process that runs the upkeep and does not depend on ingest jobs: when a check

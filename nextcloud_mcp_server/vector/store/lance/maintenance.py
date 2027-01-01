@@ -1342,11 +1342,15 @@ def upkeep(
     hold: Hold | None = None,
     compact: bool = True,
     build_vector: bool = False,
+    trigger: str | None = None,
 ) -> UpkeepResult:
     """One upkeep under the table's claim (owner ``upkeep:…``); never raises.
 
     ``compact`` runs the compaction and index update; ``build_vector`` then
     builds the missing vector index (``upkeep_vector_build``), never held.
+    ``trigger`` names what started it in the result line (``threshold``,
+    ``settled`` or ``build``); by default ``threshold``, or ``build``
+    without ``compact``.
 
     A held claim gives ``SKIPPED``; a step that still conflicts after its
     repeats gives ``CONFLICT``; any other error ``FAILED``. Records no
@@ -1415,7 +1419,8 @@ def upkeep(
     count_upkeep(result)
     logger.info(
         "Lance upkeep %s: fragments=%s->%s rows_compacted=%d "
-        "unindexed_rows=%s->%s gate_wait_seconds=%.1f hold_seconds=%s seconds=%.1f",
+        "unindexed_rows=%s->%s gate_wait_seconds=%.1f hold_seconds=%s seconds=%.1f "
+        "trigger=%s",
         result.value,
         before.fragments if before else "?",
         after.fragments if after else "?",
@@ -1425,6 +1430,7 @@ def upkeep(
         gate_seconds,
         "-" if stats.seconds is None else f"{stats.seconds:.1f}",
         timer() - started,
+        trigger or ("threshold" if compact else "build"),
     )
     return result
 
@@ -1484,6 +1490,8 @@ class UpkeepRunner:
     table state at most once per ``CHECK_SECONDS`` and starts an upkeep when
     ``should_start``, or when the table needs its vector index built
     (``build_wanted``, at once); a request while an upkeep runs is dropped.
+    Each request also records its commit time for the settled trigger
+    (``_settled_step``), which needs no pending request.
 
     ``parse_gate``: this process parses PDFs, so the upkeep runs under the
     parse gate (and can give ``busy``). Off, the gate is never touched.
@@ -1541,8 +1549,23 @@ class UpkeepRunner:
         # Whether the last upkeep step's run did the full index update (a
         # compaction run that finished), not only a vector build.
         self.upkeep_indexed = False
+        # The settled trigger (ADR-047 §11): armed by a commit since the last
+        # compaction start, it starts one upkeep once this process's commits
+        # have been quiet for ``settle`` seconds and the table still misses
+        # ``settled_rows`` rows in its indexes. Off when either is 0 or the
+        # interval is 0.
+        self.settle = settings.lance_upkeep_settle_seconds()
+        self.settled_rows = settings.lance_upkeep_settled_unindexed_rows_value()
+        self.settle_armed = False
+        self.last_commit: float | None = None
+        self.last_settled: float | None = None
 
     def request(self) -> None:
+        # Recorded also while a run is in progress: a commit during a run
+        # arms the next settled check, counted from that commit.
+        if self.interval > 0 and self.settle > 0 and self.settled_rows > 0:
+            self.last_commit = self.clock()
+            self.settle_armed = True
         if self.running:
             return  # requests while an upkeep or a refresh runs are dropped
         if self.interval > 0:
@@ -1675,11 +1698,50 @@ class UpkeepRunner:
             self.key_requested = False  # requests during the run are dropped
 
     async def _upkeep_step(self) -> UpkeepResult | None:
-        """One check, when requested and due; the upkeep's result or None.
-        Sets ``upkeep_indexed`` when the run did the full index update."""
+        """The threshold check, then the settled check; the upkeep's result
+        or None. Sets ``upkeep_indexed`` when the run did the full index
+        update."""
+        self.upkeep_indexed = False
+        result = await self._threshold_step()
+        if result is None:
+            result = await self._settled_step()
+        return result
+
+    async def _settled_step(self) -> UpkeepResult | None:
+        """Once this process's commits have been quiet for ``settle``: one
+        table-state read, and an upkeep when it still misses ``settled_rows``
+        rows in its indexes. Not held by a threshold upkeep's interval, but
+        two settled upkeeps are at least the interval apart: a held-back run
+        stays armed and reads the state again once the interval has passed."""
         import anyio.to_thread  # noqa: PLC0415
 
-        self.upkeep_indexed = False
+        if not self.settle_armed or self.running or self.last_commit is None:
+            return None
+        now = self.clock()
+        if now - self.last_commit < self.settle:
+            return None  # not quiet yet: one clock comparison
+        if self.last_settled is not None and now - self.last_settled < self.interval:
+            return None  # held back by the interval: stays armed
+        store = self.open_store()
+        if store is None:
+            return None
+        state = await anyio.to_thread.run_sync(lambda: table_state(store._ds()))
+        export_table_state(state)
+        if state.unindexed_rows < self.settled_rows:
+            self.settle_armed = False  # not worth it: until the next commit
+            return None
+        build = self.build_wanted(state)
+        if build:
+            build = await anyio.to_thread.run_sync(self._build_not_blocked, store)
+        self.last_settled = now
+        return await self._start(
+            store, now, compact=True, build=build, trigger="settled"
+        )
+
+    async def _threshold_step(self) -> UpkeepResult | None:
+        """One check, when requested and due; the upkeep's result or None."""
+        import anyio.to_thread  # noqa: PLC0415
+
         if not self.requested:
             return None
         now = self.clock()
@@ -1707,16 +1769,33 @@ class UpkeepRunner:
         )
         if not due and not build:
             return None
-        if due:
+        return await self._start(store, now, compact=due, build=build)
+
+    async def _start(
+        self,
+        store: Any,
+        now: float,
+        *,
+        compact: bool,
+        build: bool,
+        trigger: str | None = None,
+    ) -> UpkeepResult:
+        """Runs one upkeep through ``_gated``. A compaction start sets
+        ``last_start`` and disarms the settled trigger: only a commit after
+        this start arms it again."""
+        if compact:
             self.last_start = now
+            self.settle_armed = False
         self.running = True
         try:
-            result = await self._gated(store, compact=due, build_vector=build)
+            result = await self._gated(
+                store, compact=compact, build_vector=build, trigger=trigger
+            )
         finally:
             self.running = False
             self.requested = False  # requests during the run are dropped
         # A build-only run (``compact=False``) calls no ``optimize_indices``.
-        self.upkeep_indexed = due and result is UpkeepResult.DONE
+        self.upkeep_indexed = compact and result is UpkeepResult.DONE
         if result is UpkeepResult.BUSY:
             self.busy_streak += 1
         elif result is not UpkeepResult.FAILED:
@@ -1764,7 +1843,12 @@ class UpkeepRunner:
             return False
 
     async def _gated(
-        self, store: Any, *, compact: bool = True, build_vector: bool = False
+        self,
+        store: Any,
+        *,
+        compact: bool = True,
+        build_vector: bool = False,
+        trigger: str | None = None,
     ) -> UpkeepResult:
         """The upkeep under the parse gate (with ``parse_gate``); the claim is
         taken inside it.
@@ -1790,6 +1874,8 @@ class UpkeepRunner:
                 kwargs["compact"] = False
             if build_vector:
                 kwargs["build_vector"] = True
+            if trigger is not None:
+                kwargs["trigger"] = trigger
             try:
                 return await anyio.to_thread.run_sync(
                     lambda: self.run_upkeep(store, **kwargs),

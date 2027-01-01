@@ -1252,6 +1252,29 @@ answers from the target.
     started in this process within `LANCE_UPKEEP_MIN_INTERVAL` (`0` turns the
     upkeep off). The upkeep's own commits do not go through the writer, so
     they never trigger it. Requests while an upkeep runs are dropped.
+    The *settled trigger* covers an import that ends below both thresholds,
+    when no later commit would start a check. Every commit of this process
+    arms it and records its time, also during a run; a compaction start
+    disarms it. On the runner's 1 s poll, once no batch of this process has
+    committed for `LANCE_UPKEEP_SETTLE` (default `60s`), one manifest read
+    starts an upkeep when the table misses at least
+    `LANCE_UPKEEP_SETTLED_UNINDEXED_ROWS` (default 2,000) rows, else disarms
+    until the next commit. Either setting at `0`, or
+    `LANCE_UPKEEP_MIN_INTERVAL=0`, turns it off. It does not wait for the
+    interval after a threshold upkeep (the import usually ends within it, and
+    the worker would be gone first), but two settled upkeeps are at least the
+    interval apart; a held-back run stays armed and checks again once the
+    interval has passed. It sets `last_start`, so the next threshold upkeep
+    keeps the interval. N sits above what one changed document (about 18
+    chunks on average, a few hundred for a large one) or one small payload
+    update (at most `LANCE_PAYLOAD_REWRITE_MAX_ROWS`, #2937) leaves
+    unindexed, and well below the 7,895 unindexed rows measured at about
+    1 s median search (dev, 0.315.0, 2027-01-01); the range below that is
+    not measured. In a worker, `LANCE_UPKEEP_SETTLE` must stay well below
+    the 300 s scale-down cooldown: at or above it the trigger never fires. A
+    cut-off run leaves nothing half-applied, and the daily job remains the
+    backstop. The result line names the trigger
+    (`trigger=threshold|settled|build`).
   - *Bounds.* A compaction of the small fragments only (larger ones are
     excluded), reading at most 200,000 source rows under a hard budget with
     Lance's default deletion threshold. The target fragment size is the same
