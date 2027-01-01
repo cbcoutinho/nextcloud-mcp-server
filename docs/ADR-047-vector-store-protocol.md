@@ -868,8 +868,17 @@ goes through it, with no change to the writer.
   location, written into the schema metadata (`nextcloud_mcp.table_id`);
   version rows are keyed by it, never by location (Lance assumes one
   incarnation owns a prefix). A mismatch between schema and registry stops
-  startup. A registered location with no manifest object left is retired
-  (rows kept) and gets a new id; one with any manifest is never retired.
+  startup. A registered location is retired (rows kept) and gets a new id
+  only when its newest recorded manifest is missing (one `HEAD` first) and
+  a complete `ListObjectsV2` of `_versions/` (continuation tokens followed,
+  default page size, never a version listing) finds nothing; one with any
+  manifest is never retired. A listing or lookup that cannot finish raises
+  `StorageListingInconclusive` and changes nothing, so startup fails and a
+  restart retries it. A location with no live row whose folder records the
+  most recently retired id, and whose newest manifest exists, is restored by
+  one conditional `UPDATE ... SET retired_at = NULL` and logged at WARNING;
+  any other case stops startup, and the message names the retired id and
+  that statement.
 - *PgBouncer.* psycopg, a small pool, connections in autocommit,
   `prepare_threshold=None`, no advisory lock, `LISTEN` or `SET`: it works
   through PgBouncer in transaction mode. A single-statement read
