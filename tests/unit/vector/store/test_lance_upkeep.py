@@ -672,7 +672,9 @@ def test_worker_sets_the_buffer_before_it_opens_the_store():
 # --- parse gate (AC-17, AC-18, AC-19, AC-21) --------------------------------
 
 
-def _fake_parse(release: threading.Event | None = None, started=None):
+def _fake_parse(
+    release: threading.Event | None = None, started=None, ended: list | None = None
+):
     """A parse worker stand-in, run where the subprocess would be."""
 
     def fn(*_a: Any) -> str:
@@ -680,6 +682,9 @@ def _fake_parse(release: threading.Event | None = None, started=None):
             started.append(1)
         if release is not None:
             assert release.wait(10)
+        if ended is not None:
+            time.sleep(0.1)  # the thread outlives the release
+            ended.append(1)
         return "parsed"
 
     return fn
@@ -729,19 +734,18 @@ async def test_a_cancelled_parse_keeps_the_gate_until_its_thread_ends(
     limiter = iso.parse_process_limiter(2)
     release = threading.Event()
     started: list[int] = []
+    ended: list[int] = []
     with anyio.move_on_after(0.2):
-        await _parse(_fake_parse(release, started), timeout=30)
+        await _parse(_fake_parse(release, started, ended), timeout=30)
     assert started == [1]
-    assert gate.live == 1
-    # anyio >= 4.17 keeps the slot until the thread ends; older ones free it here.
-    held = limiter.borrowed_tokens
+    assert limiter.borrowed_tokens == 1  # the abandoned parse keeps its slot
     with pytest.raises(iso.GateBusy):
         async with gate.hold(limiter, 0.3):
             pass
-    assert gate.is_open and limiter.borrowed_tokens == held
+    assert gate.is_open and limiter.borrowed_tokens == 1
     release.set()
     async with gate.hold(limiter, 5.0):
-        assert gate.live == 0
+        assert ended == [1]
 
 
 def _gate_runner(tmp_path, db, runs: list[Any], clock=None) -> m.UpkeepRunner:

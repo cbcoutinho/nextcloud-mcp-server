@@ -23,12 +23,10 @@ costs ~0.35 s, small next to a markdown parse.
 """
 
 import contextlib
-import functools
 import logging
 import os
 import re
 import sys
-import threading
 from collections.abc import AsyncGenerator, Callable
 from pathlib import Path
 from typing import Any, cast
@@ -549,19 +547,19 @@ async def _run_one_shot(
     ``abandon_on_cancel``: if the CALLER is cancelled (the tool's
     DOCUMENT_READ_TIMEOUT_SECONDS cap), it returns at once rather than waiting
     for the parse. The private loop runs on until its own timeout and still
-    reaps its worker, so nothing leaks. From anyio 4.17 its limiter slot stays
-    taken until then, so later parses may wait up to ``timeout_seconds`` for it.
-    Older versions free the slot at once, so more parses than
-    ``document_parse_process_slots`` can run for that long.
+    reaps its worker, so nothing leaks. Its limiter slot stays taken until then,
+    so later parses may wait up to ``timeout_seconds`` for it.
     """
-    gate = parse_gate()
     # The gate and the limiter come before ``_run_classified`` starts the
     # timeout: waiting during an upkeep never fails a parse with ``timeout``.
-    await gate.wait_open()
+    await parse_gate().wait_open()
     return await anyio.to_thread.run_sync(
-        functools.partial(
-            gate.counted, anyio.run, _run_classified, func, args, timeout_seconds, None
-        ),
+        anyio.run,
+        _run_classified,
+        func,
+        args,
+        timeout_seconds,
+        None,
         limiter=limiter,
         abandon_on_cancel=True,
     )
@@ -571,27 +569,16 @@ class GateBusy(RuntimeError):
     """The parse gate could not be held within its wait bound."""
 
 
-GATE_POLL_SECONDS = 0.05
-
-
 class ParseGate:
     """Holds parses back in this event loop while a Lance upkeep runs.
 
-    ``counted`` runs in the thread that owns a parse subprocess, around its
-    private ``anyio.run``, so a parse whose caller was cancelled still counts
-    until it is gone, even where anyio (< 4.17) already freed its limiter slot.
+    Holding every limiter slot proves that no parse runs: a parse whose caller
+    was cancelled keeps its slot until its thread, and so its subprocess, is gone.
     """
 
     def __init__(self) -> None:
         self._open = anyio.Event()
         self._open.set()
-        self._lock = threading.Lock()
-        self._live = 0
-
-    @property
-    def live(self) -> int:
-        with self._lock:
-            return self._live
 
     @property
     def is_open(self) -> bool:
@@ -601,20 +588,11 @@ class ParseGate:
         while not self._open.is_set():
             await self._open.wait()
 
-    def counted(self, fn: Callable[..., Any], *args: Any) -> Any:
-        with self._lock:
-            self._live += 1
-        try:
-            return fn(*args)
-        finally:
-            with self._lock:
-                self._live -= 1
-
     @contextlib.asynccontextmanager
     async def hold(
         self, limiter: CapacityLimiter, wait_seconds: float | None
     ) -> AsyncGenerator[None]:
-        """Close the gate, take every token, wait for no live parse.
+        """Close the gate and take every token, so that no parse runs.
 
         ``wait_seconds`` None waits without a bound. Raises ``GateBusy`` when
         the bound passes; the tokens are given back and the gate reopens, as
@@ -629,8 +607,6 @@ class ParseGate:
                         borrower = object()
                         await limiter.acquire_on_behalf_of(borrower)
                         borrowers.append(borrower)
-                    while self.live:
-                        await anyio.sleep(GATE_POLL_SECONDS)
             except TimeoutError as exc:
                 raise GateBusy("parses still running") from exc
             yield
