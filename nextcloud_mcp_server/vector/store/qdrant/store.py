@@ -477,16 +477,12 @@ class QdrantVectorStore:
         types = _doc_types_of(request.filter) if request.group_by_document else None
         if types is None:
             return await run(request, image_filter)
-        results: list[SearchResult | None] = [None] * len(types)
 
-        async def one(i: int, doc_type: Any) -> None:
+        async def one(doc_type: Any) -> SearchResult:
             part = replace(request, filter=_with_doc_type(request.filter, doc_type))
-            results[i] = await run(part, _with_doc_type(image_filter, doc_type))
+            return await run(part, _with_doc_type(image_filter, doc_type))
 
-        async with anyio.create_task_group() as tg:
-            for i, doc_type in enumerate(types):
-                tg.start_soon(one, i, doc_type)
-        return _merge_groups([r for r in results if r is not None], request.limit)
+        return _merge_groups(await anyio.amap(one, types), request.limit)
 
     @store_call("search", search_kind="dense")
     async def search_dense(

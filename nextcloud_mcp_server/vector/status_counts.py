@@ -107,15 +107,12 @@ async def count_images(store: VectorStore, *, exact: bool = True) -> ImageCounts
             any_of(Eq("chunk_index", 0), Eq(DEAD_LETTER_KEY, True)),
         ),
     }
-    counts: dict[str, int] = {}
 
-    async def _run(name: str, flt: Filter) -> None:
-        counts[name] = await store.count(flt, exact=exact)
+    async def _run(flt: Filter) -> int:
+        return await store.count(flt, exact=exact)
 
-    async with anyio.create_task_group() as tg:
-        for name, flt in filters.items():
-            tg.start_soon(_run, name, flt)
-    return ImageCounts(**counts)
+    counts = await anyio.amap(_run, filters.values())
+    return ImageCounts(**dict(zip(filters, counts, strict=True)))
 
 
 async def count_images_or_zero(store: VectorStore) -> ImageCounts:

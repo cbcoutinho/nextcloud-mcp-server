@@ -721,21 +721,9 @@ async def _resolve_note_attach_path(client, note_id: int) -> str:
     notes location — that bug is exactly what this helper exists to make
     testable.
     """
-    async with anyio.create_task_group() as tg:
-        settings_holder: list[dict] = []
-        note_holder: list[dict] = []
-
-        async def _get_settings() -> None:
-            settings_holder.append(await client.notes.get_settings())
-
-        async def _get_note() -> None:
-            note_holder.append(await client.notes.get_note(note_id))
-
-        tg.start_soon(_get_settings)
-        tg.start_soon(_get_note)
-
-    settings = settings_holder[0]
-    note = note_holder[0]
+    settings, note = await anyio.gather(
+        client.notes.get_settings(), client.notes.get_note(note_id)
+    )
     notes_folder = settings.get("notesPath") or "Notes"
     return _resolve_note_path(
         notes_folder=notes_folder,
@@ -857,25 +845,16 @@ async def deck_get_stacks(
     # archived endpoint concurrently, then merge archived cards onto each
     # stack by id before filtering. The active endpoint omits archived
     # cards, so without this merge status="archived"/"all" would drop them.
-    stacks_holder: list[list[DeckStack]] = []
-    archived_by_stack: dict[int, list[DeckCard]] = {}
-    merge_archived = include_cards and status in _ARCHIVED_STATUSES
-
-    async def _get_active() -> None:
-        stacks_holder.append(await client.deck.get_stacks(board_id))
-
-    async def _get_archived() -> None:
-        archived_by_stack.update(await _archived_cards_by_stack(client, board_id))
-
+    archived = None
     async with anyio.create_task_group() as tg:
-        tg.start_soon(_get_active)
-        if merge_archived:
-            tg.start_soon(_get_archived)
+        active = tg.start_soon(client.deck.get_stacks, board_id)
+        if include_cards and status in _ARCHIVED_STATUSES:
+            archived = tg.start_soon(_archived_cards_by_stack, client, board_id)
 
-    stacks = stacks_holder[0]
-    if merge_archived:
+    stacks = active.return_value
+    if archived is not None:
         for stack in stacks:
-            extra = archived_by_stack.get(stack.id)
+            extra = archived.return_value.get(stack.id)
             if extra:
                 _append_archived_cards(stack, extra)
 
@@ -955,32 +934,27 @@ async def deck_get_stack(
         # archived cards concurrently when status="all" needs both sets.
         # With cards, read the board-level listing: the single-stack endpoint
         # returns cards without labels or comment counts (issue #2291).
-        stack_holder: list[DeckStack | None] = []
-        archived_by_stack: dict[int, list[DeckCard]] = {}
-        merge_archived = include_cards and status == "all"
-
-        async def _get_active() -> None:
+        async def _get_active() -> DeckStack | None:
             if include_cards:
-                found = await _get_enriched_stack(client, board_id, stack_id)
-            else:
-                found = await client.deck.get_stack(board_id, stack_id)
-            stack_holder.append(found)
+                return await _get_enriched_stack(client, board_id, stack_id)
+            return await client.deck.get_stack(board_id, stack_id)
 
-        async def _get_archived() -> None:
-            archived_by_stack.update(await _archived_cards_by_stack(client, board_id))
-
+        archived_cards = None
         async with anyio.create_task_group() as tg:
-            tg.start_soon(_get_active)
-            if merge_archived:
-                tg.start_soon(_get_archived)
+            active = tg.start_soon(_get_active)
+            if include_cards and status == "all":
+                archived_cards = tg.start_soon(
+                    _archived_cards_by_stack, client, board_id
+                )
 
         # Raised after the task group exits so the caller sees a plain
         # ToolError rather than one wrapped in an ExceptionGroup.
-        stack = stack_holder[0]
+        stack = active.return_value
         if stack is None:
             raise _stack_not_on_board(board_id, stack_id)
-        extra = archived_by_stack.get(stack_id)
-        if extra:
+        if archived_cards is not None and (
+            extra := archived_cards.return_value.get(stack_id)
+        ):
             _append_archived_cards(stack, extra)
     return _apply_stack_filters(
         stack,
@@ -1103,31 +1077,20 @@ async def deck_get_cards(
     # merge. "open"/"done" need only the active stack (no extra call).
     active_cards: list[DeckCard] = []
     archived_cards: list[DeckCard] = []
-    need_active = status != "archived"
-    need_archived = status in _ARCHIVED_STATUSES
-    stack_found = True
-
-    async def _get_active() -> None:
-        nonlocal stack_found
-        stack = await _get_enriched_stack(client, board_id, stack_id)
-        if stack is None:
-            stack_found = False
-            return
-        active_cards.extend(cast(list[DeckCard], stack.cards or []))
-
-    async def _get_archived() -> None:
-        by_stack = await _archived_cards_by_stack(client, board_id)
-        archived_cards.extend(by_stack.get(stack_id, []))
-
+    active = archived = None
     async with anyio.create_task_group() as tg:
-        if need_active:
-            tg.start_soon(_get_active)
-        if need_archived:
-            tg.start_soon(_get_archived)
+        if status != "archived":
+            active = tg.start_soon(_get_enriched_stack, client, board_id, stack_id)
+        if status in _ARCHIVED_STATUSES:
+            archived = tg.start_soon(_archived_cards_by_stack, client, board_id)
 
-    # Raised after the task group exits so the caller sees a plain ToolError.
-    if not stack_found:
-        raise _stack_not_on_board(board_id, stack_id)
+    if active is not None:
+        # Raised after the task group exits so the caller sees a plain ToolError.
+        if (stack := active.return_value) is None:
+            raise _stack_not_on_board(board_id, stack_id)
+        active_cards = cast(list[DeckCard], stack.cards or [])
+    if archived is not None:
+        archived_cards = archived.return_value.get(stack_id, [])
 
     cards = _shape_cards(
         active_cards + archived_cards,
@@ -1178,35 +1141,22 @@ async def deck_get_board_overview(
     _validate_positive_length(description_preview_length, "description_preview_length")
     client = await get_client(ctx)
 
-    board_holder: list[DeckBoard] = []
-    stacks_holder: list[list[DeckStack]] = []
-    archived_by_stack: dict[int, list[DeckCard]] = {}
-    merge_archived = status in _ARCHIVED_STATUSES
-
-    async def _get_board() -> None:
-        board_holder.append(await client.deck.get_board(board_id))
-
-    async def _get_stacks() -> None:
-        stacks_holder.append(await client.deck.get_stacks(board_id))
-
-    async def _get_archived() -> None:
-        archived_by_stack.update(await _archived_cards_by_stack(client, board_id))
-
+    archived = None
     async with anyio.create_task_group() as tg:
-        tg.start_soon(_get_board)
-        tg.start_soon(_get_stacks)
-        if merge_archived:
-            tg.start_soon(_get_archived)
+        board_task = tg.start_soon(client.deck.get_board, board_id)
+        stacks_task = tg.start_soon(client.deck.get_stacks, board_id)
+        if status in _ARCHIVED_STATUSES:
+            archived = tg.start_soon(_archived_cards_by_stack, client, board_id)
 
-    board = board_holder[0]
-    stacks = stacks_holder[0]
+    board = board_task.return_value
+    stacks = stacks_task.return_value
 
     stack_overviews: list[StackOverview] = []
     total_cards = 0
     for stack in stacks:
         cards = cast(list[DeckCard], stack.cards or [])
-        if merge_archived:
-            cards = cards + archived_by_stack.get(stack.id, [])
+        if archived is not None:
+            cards = cards + archived.return_value.get(stack.id, [])
         summaries = [
             _summarize_card(c, description_preview_length)
             for c in _filter_cards(
