@@ -228,6 +228,19 @@ def _notify_upkeep() -> None:
     maintenance.notify_commit()
 
 
+def _notify_list_indexes(changed: Iterable[str], mode: str) -> None:
+    """After an in-place payload patch of a list column, ask the upkeep
+    runner for one update of the list indexes it invalidated (ADR-047 §11)."""
+    columns = [c for c in LIST_FIELDS if c in changed]
+    if mode != "auto" or not columns:
+        return
+    from nextcloud_mcp_server.vector.store.lance import (  # noqa: PLC0415
+        maintenance,
+    )
+
+    maintenance.request_list_index_update(columns)
+
+
 def check_payload_format(ds: lance.LanceDataset, collection: str) -> None:
     """Refuse a table whose ``PAYLOAD_FORMAT_KEY`` is missing or differs."""
     recorded = (ds.schema.metadata or {}).get(PAYLOAD_FORMAT_KEY.encode())
@@ -2220,13 +2233,15 @@ class LanceVectorStore:
         table = pa.Table.from_pydict(source, schema=pa.schema(schema_fields))
         # Matched rows only: an id deleted meanwhile is not created again.
         builder = ds.merge_insert("id").when_matched_update_all()
-        builder = builder.write_mode(self._payload_write_mode(fieldset, table.num_rows))
+        mode = self._payload_write_mode(fieldset, table.num_rows)
+        builder = builder.write_mode(mode)
         if loose_keys:
             # ``payload`` comes from a read: never replayed (_read_derived).
             builder = builder.conflict_retries(0)
         else:
             builder = builder.retry_timeout(self.write_retry_timeout)
         builder.execute(table)
+        _notify_list_indexes(fieldset, mode)
 
     def _update_filters(
         self, ds: lance.LanceDataset, updates: list[PayloadUpdate]
@@ -2288,13 +2303,15 @@ class LanceVectorStore:
         schema = pa.schema([ds.schema.field(c) for c in columns])
         table = pa.Table.from_pylist(rows, schema=schema)
         # Rows and values come from a read: never replayed (_read_derived).
+        mode = self._payload_write_mode(changed, table.num_rows)
         (
             ds.merge_insert("id")
             .when_matched_update_all()
-            .write_mode(self._payload_write_mode(changed, table.num_rows))
+            .write_mode(mode)
             .conflict_retries(0)
             .execute(table)
         )
+        _notify_list_indexes(changed, mode)
         # The handle now holds the new version: read + 1 unless another
         # commit landed in between (Lance rebased onto it).
         return ds.version != read_version + 1

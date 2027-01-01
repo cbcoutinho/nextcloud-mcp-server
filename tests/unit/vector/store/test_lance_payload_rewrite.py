@@ -8,6 +8,7 @@ changed rows into a new fragment, so the indexes miss only those rows.
 from __future__ import annotations
 
 import asyncio
+from pathlib import Path
 from typing import Any
 
 import lance
@@ -15,7 +16,10 @@ import pytest
 from lance.dataset import MergeInsertBuilder
 
 from nextcloud_mcp_server.vector.store import Eq, PayloadUpdate
-from nextcloud_mcp_server.vector.store.lance.store import encode_id
+from nextcloud_mcp_server.vector.store.lance.store import (
+    LanceVectorStore,
+    encode_id,
+)
 from tests.unit.vector.store.test_lance_upkeep import _chunk, _indexed_table
 
 pytestmark = pytest.mark.unit
@@ -213,3 +217,284 @@ def test_setting_zero_never_rewrites(tmp_path, monkeypatch):
         )
     )
     assert seen and set(seen) == {"auto"}
+
+
+# --- AC-4: a second write between the step's read and its commit ------------
+
+
+def _other_store(store):
+    """A second store on the same table: another writer."""
+    other = LanceVectorStore(
+        str(Path(store.uri).parent),
+        "chunks",
+        bm25_params=store.bm25_params,
+        dense_dimension=4,
+    )
+    other.payload_rewrite_max_rows = store.payload_rewrite_max_rows
+    return other
+
+
+def _interleave(monkeypatch, second) -> list[int]:
+    """Run ``second()`` once, right before the first acl commit lands."""
+    real = MergeInsertBuilder.execute
+    ran: list[int] = []
+
+    def execute(self, data, *args, **kwargs):
+        if not ran and "acl_principals" in data.column_names:
+            ran.append(1)
+            second()
+        return real(self, data, *args, **kwargs)
+
+    monkeypatch.setattr(MergeInsertBuilder, "execute", execute)
+    return ran
+
+
+def _new_text(i: int):
+    chunk = _chunk(i)
+    chunk.payload["excerpt"] = f"new text {i}"
+    chunk.payload["acl_principals"] = ["user:all", f"user:r{i}"]
+    chunk.payload["folder_ancestors"] = ["/"]
+    return chunk
+
+
+SECOND_WRITES = {
+    "other-field": lambda o: asyncio.run(
+        o.update_payloads([PayloadUpdate({"etag": "e2"}, ids=(5, 6))])
+    ),
+    "same-field": lambda o: asyncio.run(
+        o.update_payloads(
+            [PayloadUpdate({"acl_principals": ["user:second"]}, ids=(5, 6))]
+        )
+    ),
+    "upsert": lambda o: asyncio.run(o.upsert_chunks([_new_text(5), _new_text(6)])),
+    "delete": lambda o: o._ds().delete("id = '" + encode_id(6) + "'"),
+}
+
+
+@pytest.mark.parametrize("kind", list(SECOND_WRITES))
+@pytest.mark.parametrize("max_rows", [1_000, 0], ids=["rewrite", "in-place"])
+def test_second_write_between_read_and_commit_is_kept(
+    tmp_path, monkeypatch, kind, max_rows
+):
+    store = _table(tmp_path, max_rows=max_rows)
+    other = _other_store(store)
+    ran = _interleave(monkeypatch, lambda: SECOND_WRITES[kind](other))
+    _share(store, [5, 6], ["user:all", "user:mine"])
+    monkeypatch.undo()
+    assert ran
+
+    def check() -> None:
+        rows = _rows(store, [5, 6])
+        assert store._ds().count_rows() == ROWS - (kind == "delete")
+        if kind == "delete":
+            assert encode_id(6) not in rows  # not created again
+        for row in rows.values():
+            # This step committed last: its list is the row's list.
+            assert row["acl_principals"] == ['"user:all"', '"user:mine"']
+            if kind == "other-field":
+                assert row["etag"] == '"e2"'
+            if kind == "upsert":
+                assert row["excerpt"].startswith("new text")
+
+    check()
+    # A repeat of the same step (a retry after a timeout) writes the same
+    # values again and undoes nothing of the second write.
+    _share(store, [5, 6], ["user:all", "user:mine"])
+    check()
+
+
+# --- AC-3: an older index segment still holds the old list ------------------
+
+
+@pytest.mark.parametrize("max_rows", [1_000, 0], ids=["rewrite", "in-place"])
+def test_removed_reader_with_older_segment_and_after_merge(tmp_path, max_rows):
+    store = _table(tmp_path, max_rows=max_rows)
+    # A first share, then a delta segment (append mode): the first segment
+    # still holds the old lists of the rows this share touched.
+    _share(store, [5], ["user:all", "user:r5", "user:extra"])
+    store._ds().optimize.optimize_indices(num_indices_to_merge=0)
+    assert _acl_segments(store) >= 2
+    # Remove a reader: the older segments both still list them.
+    _share(store, [5], ["user:all", "user:extra"])
+
+    def check() -> None:
+        assert not _found(store, "user:r5", 5)
+        assert _found(store, "user:extra", 5)
+        assert _found(store, "user:all", 5)
+
+    check()
+    store._ds().optimize.optimize_indices(num_indices_to_merge=1_000_000)
+    assert _missing(store, "acl_principals") == 0
+    check()
+
+
+def _acl_segments(store) -> int:
+    for index in store._ds().describe_indices():
+        if list(index.field_names) == ["acl_principals"]:
+            return int(store._ds().stats.index_stats(index.name)["num_indices"])
+    raise AssertionError("no acl_principals index")
+
+
+# --- AC-6: one list-index update after a large in-place change --------------
+
+
+@pytest.fixture
+def db(tmp_path):
+    from nextcloud_mcp_server.migrations import upgrade_database  # noqa: PLC0415
+    from nextcloud_mcp_server.vector.store.lance import maintenance as m  # noqa: PLC0415
+    from tests.unit.vector.store.test_lance_upkeep import Clock  # noqa: PLC0415
+
+    url = f"sqlite+aiosqlite:///{tmp_path / 'server.db'}"
+    upgrade_database(url, "head")
+    return m.MaintenanceDB(url, Clock())
+
+
+def _list_runner(tmp_path, db, store, log: list[str], **settings):
+    from nextcloud_mcp_server.vector.store.lance import maintenance as m  # noqa: PLC0415
+    from tests.unit.vector.store.test_lance_upkeep import (  # noqa: PLC0415
+        KEY,
+        Clock,
+        _settings,
+    )
+
+    s = _settings(tmp_path / "t", **settings)
+
+    def run(st, **_kw):
+        log.append("upkeep")
+        return m.UpkeepResult.DONE
+
+    def refresh(st, **_kw):
+        log.append("refresh")
+        return m.UpkeepResult.DONE
+
+    runner = m.UpkeepRunner(
+        s,
+        db,
+        KEY,
+        open_store=lambda: store,
+        clock=Clock(),
+        run=run,
+        refresh=refresh,
+        parse_gate=False,
+    )
+    real = runner.run_list_update
+
+    def list_update(st, columns, **kw):
+        assert runner.running  # never beside an upkeep or a refresh
+        log.append("list:" + ",".join(columns))
+        return real(st, columns, **kw)
+
+    runner.run_list_update = list_update
+    return runner
+
+
+def _list_updates(result: str) -> float:
+    from nextcloud_mcp_server.observability.metrics import (  # noqa: PLC0415
+        vector_store_list_index_update_total,
+    )
+    from nextcloud_mcp_server.vector.store.lance import maintenance as m  # noqa: PLC0415
+
+    return vector_store_list_index_update_total.labels(
+        store=m.STORE_LABEL, result=result
+    )._value.get()
+
+
+@pytest.mark.parametrize("interval", ["10m", "0"])
+async def test_large_in_place_share_gets_one_list_index_update(
+    tmp_path, db, monkeypatch, interval
+):
+    from nextcloud_mcp_server.vector.store.lance import maintenance as m  # noqa: PLC0415
+
+    store = await asyncio.to_thread(_table, tmp_path, 2)
+    log: list[str] = []
+    runner = _list_runner(
+        tmp_path,
+        db,
+        store,
+        log,
+        lance_upkeep_min_interval=interval,
+        lance_upkeep_unindexed_rows=0,
+        lance_upkeep_small_fragments=0,
+        lance_key_index_unindexed_rows=0,
+    )
+    monkeypatch.setattr(m, "_runner", runner)
+    ids = [0, FRAGMENT_ROWS, 2 * FRAGMENT_ROWS]
+    # Two large changes before the runner steps: one update.
+    await store.update_payloads(
+        [PayloadUpdate({"acl_principals": ["user:x"]}, ids=tuple(ids))]
+    )
+    await store.update_payloads(
+        [PayloadUpdate({"acl_principals": ["user:y"]}, ids=tuple(ids))]
+    )
+    assert _missing(store, "acl_principals") == ROWS
+    done = _list_updates("done")
+    assert await runner.step() is m.UpkeepResult.DONE
+    assert log == ["list:acl_principals"]
+    assert _list_updates("done") == done + 1
+    assert _missing(store, "acl_principals") == 0
+    assert await runner.step() is None  # nothing left to do
+    assert log == ["list:acl_principals"]
+
+
+async def test_list_index_update_skips_while_the_claim_is_held(
+    tmp_path, db, monkeypatch
+):
+    from nextcloud_mcp_server.vector.store.lance import maintenance as m  # noqa: PLC0415
+    from tests.unit.vector.store.test_lance_upkeep import KEY  # noqa: PLC0415
+
+    store = await asyncio.to_thread(_table, tmp_path, 2)
+    log: list[str] = []
+    runner = _list_runner(tmp_path, db, store, log, lance_key_index_unindexed_rows=0)
+    monkeypatch.setattr(m, "_runner", runner)
+    await store.update_payloads(
+        [PayloadUpdate({"folder_ancestors": ["/x"]}, ids=(0, 50, 100))]
+    )
+    assert db.take_claim(KEY, "maintainrun")
+    skipped = _list_updates("skipped")
+    assert await runner.step() is m.UpkeepResult.SKIPPED
+    assert _list_updates("skipped") == skipped + 1
+    assert log == ["list:folder_ancestors"]
+    assert _missing(store, "folder_ancestors") == ROWS
+
+
+async def test_small_rewrite_and_unindexed_fields_request_no_list_update(
+    tmp_path, db, monkeypatch
+):
+    from nextcloud_mcp_server.vector.store.lance import maintenance as m  # noqa: PLC0415
+
+    store = await asyncio.to_thread(_table, tmp_path, 1_000)
+    log: list[str] = []
+    runner = _list_runner(tmp_path, db, store, log, lance_key_index_unindexed_rows=0)
+    monkeypatch.setattr(m, "_runner", runner)
+    await store.update_payloads(
+        [
+            PayloadUpdate({"acl_principals": ["user:x"]}, ids=(1,)),
+            PayloadUpdate({"note": "n"}, ids=tuple(range(20))),
+        ]
+    )
+    assert await runner.step() is None
+    assert log == []
+
+
+async def test_upkeep_first_drops_the_list_request(tmp_path, db, monkeypatch):
+    from nextcloud_mcp_server.vector.store.lance import maintenance as m  # noqa: PLC0415
+
+    store = await asyncio.to_thread(_table, tmp_path, 2)
+    log: list[str] = []
+    runner = _list_runner(
+        tmp_path,
+        db,
+        store,
+        log,
+        lance_upkeep_unindexed_rows=1,
+        lance_key_index_unindexed_rows=0,
+    )
+    monkeypatch.setattr(m, "_runner", runner)
+    await store.update_payloads(
+        [PayloadUpdate({"acl_principals": ["user:x"]}, ids=(0, 50, 100))]
+    )
+    runner.request()
+    assert await runner.step() is m.UpkeepResult.DONE
+    assert log == ["upkeep"]  # its full index update covers the list indexes
+    assert await runner.step() is None
+    assert log == ["upkeep"]

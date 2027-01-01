@@ -47,7 +47,7 @@ import logging
 import threading
 import time
 import uuid
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Iterable
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import timedelta
@@ -1044,35 +1044,62 @@ def key_index_refresh(
     tried once more, then gives ``CONFLICT``; any other error ``FAILED``.
     Records no maintenance success.
     """
+    return _claimed_index_update(
+        "key-index refresh",
+        lambda: refresh_key_indexes(store),
+        count_key_index_refresh,
+        db,
+        key,
+        owner=owner,
+        sleep=sleep,
+        timer=timer,
+    )
+
+
+def _claimed_index_update(
+    what: str,
+    update: Callable[[], int],
+    count: Callable[[UpkeepResult, float | None], None],
+    db: MaintenanceDB,
+    key: str,
+    *,
+    owner: str | None,
+    sleep: Callable[[float], None],
+    timer: Callable[[], float],
+) -> UpkeepResult:
+    """``update()`` under the table's claim, with the rules of the key-index
+    refresh (ADR-047 §11): skip when the claim is held, one retry after a
+    commit conflict, never raise. ``update`` returns the rows indexed."""
     owner = owner or UPKEEP_OWNER_PREFIX + uuid.uuid4().hex
     started = timer()
     try:
         taken = db.take_claim(key, owner)
     except Exception:  # noqa: BLE001 -- counted as failed
-        logger.warning("Lance key-index refresh: claim not taken", exc_info=True)
-        count_key_index_refresh(UpkeepResult.FAILED, None)
+        logger.warning("Lance %s: claim not taken", what, exc_info=True)
+        count(UpkeepResult.FAILED, None)
         return UpkeepResult.FAILED
     if not taken:
-        logger.info("Lance key-index refresh skipped: another run holds the claim")
-        count_key_index_refresh(UpkeepResult.SKIPPED, None)
+        logger.info("Lance %s skipped: another run holds the claim", what)
+        count(UpkeepResult.SKIPPED, None)
         return UpkeepResult.SKIPPED
     indexed = 0
     result = UpkeepResult.FAILED
     try:
         for attempt in range(1, KEY_INDEX_ATTEMPTS + 1):
             try:
-                indexed = refresh_key_indexes(store)
+                indexed = update()
                 result = UpkeepResult.DONE
                 break
             except Exception as exc:  # noqa: BLE001 -- the next trigger tries again
                 if not is_commit_conflict(exc):
-                    logger.warning("Lance key-index refresh failed", exc_info=True)
+                    logger.warning("Lance %s failed", what, exc_info=True)
                     result = UpkeepResult.FAILED
                     break
                 if attempt == KEY_INDEX_ATTEMPTS:
                     logger.info(
-                        "Lance key-index refresh: still conflicted after %d "
+                        "Lance %s: still conflicted after %d "
                         "attempts; the next trigger tries again",
+                        what,
                         KEY_INDEX_ATTEMPTS,
                     )
                     result = UpkeepResult.CONFLICT
@@ -1082,18 +1109,103 @@ def key_index_refresh(
         try:
             db.release_claim(key, owner)
         except Exception:  # noqa: BLE001 -- the claim lapses on its own
-            logger.warning(
-                "Lance key-index refresh: claim release failed", exc_info=True
-            )
+            logger.warning("Lance %s: claim release failed", what, exc_info=True)
     seconds = timer() - started
-    count_key_index_refresh(result, seconds)
+    count(result, seconds)
     logger.info(
-        "Lance key-index refresh %s: rows_indexed=%d seconds=%.1f",
+        "Lance %s %s: rows_indexed=%d seconds=%.1f",
+        what,
         result.value,
         indexed,
         seconds,
     )
     return result
+
+
+# --- list-index update after a large in-place payload update (ADR-047 §11) --
+
+# An in-place payload patch of one of these columns takes every fragment it
+# touched out of its LABEL_LIST index (Deck card #2937); small steps rewrite
+# rows instead (LANCE_PAYLOAD_REWRITE_MAX_ROWS). ``file_path`` stays with the
+# upkeep (Q-6 A).
+LIST_INDEX_COLUMNS: tuple[str, ...] = ("acl_principals", "folder_ancestors")
+
+
+def count_list_index_update(result: UpkeepResult, seconds: float | None) -> None:
+    from nextcloud_mcp_server.observability.metrics import (  # noqa: PLC0415
+        vector_store_list_index_update_seconds,
+        vector_store_list_index_update_total,
+    )
+
+    vector_store_list_index_update_total.labels(
+        store=STORE_LABEL, result=result.value
+    ).inc()
+    if seconds is not None:
+        vector_store_list_index_update_seconds.labels(store=STORE_LABEL).observe(
+            seconds
+        )
+
+
+def list_index_names(ds: Any, columns: Iterable[str]) -> list[str]:
+    """The names of the single-column indexes on ``columns``, by column."""
+    wanted = set(columns)
+    return [
+        str(index.name)
+        for index in ds.describe_indices()
+        if len(list(index.field_names or [])) == 1
+        and list(index.field_names)[0] in wanted
+    ]
+
+
+def update_list_indexes(store: Any, columns: Iterable[str]) -> int:
+    """One named ``optimize_indices(num_indices_to_merge=MERGE_ALL_SEGMENTS)``
+    over the list indexes of ``columns``; returns the rows the least current
+    of them indexes afterwards (0 when there is none)."""
+    names = list_index_names(store._ds(), columns)
+    if not names:
+        return 0
+    store._ds().optimize.optimize_indices(
+        index_names=names, num_indices_to_merge=MERGE_ALL_SEGMENTS
+    )
+    after = [
+        int(i.num_rows_indexed or 0)
+        for i in store._ds().describe_indices()
+        if str(i.name) in names
+    ]
+    return min(after) if after else 0
+
+
+def list_index_update(
+    store: Any,
+    db: MaintenanceDB,
+    key: str,
+    columns: Iterable[str],
+    *,
+    owner: str | None = None,
+    sleep: Callable[[float], None] = time.sleep,
+    timer: Callable[[], float] = time.monotonic,
+) -> UpkeepResult:
+    """The list-index update under the table's claim, with the rules of the
+    key-index refresh; never raises, never fails a write."""
+    cols = tuple(columns)
+    return _claimed_index_update(
+        "list-index update",
+        lambda: update_list_indexes(store, cols),
+        count_list_index_update,
+        db,
+        key,
+        owner=owner,
+        sleep=sleep,
+        timer=timer,
+    )
+
+
+def request_list_index_update(columns: Iterable[str]) -> None:
+    """The store's hook after an in-place payload update of a list column:
+    asks the runner, if any, for one list-index update."""
+    runner = _runner
+    if runner is not None:
+        runner.request_list_index(columns)
 
 
 class _BuildLost(Exception):
@@ -1387,6 +1499,7 @@ class UpkeepRunner:
         clock: Callable[[], float] = time.monotonic,
         run: Callable[..., UpkeepResult] | None = None,
         refresh: Callable[..., UpkeepResult] | None = None,
+        list_update: Callable[..., UpkeepResult] | None = None,
         parse_gate: bool = True,
     ) -> None:
         self.parse_gate = parse_gate
@@ -1406,6 +1519,16 @@ class UpkeepRunner:
         )
         self.key_requested = False
         self.last_key_check: float | None = None
+        self.run_list_update = list_update or (
+            lambda store, columns, **kw: list_index_update(
+                store, db, key, columns, **kw
+            )
+        )
+        # Columns whose list index an in-place payload update invalidated;
+        # several requests before the update starts lead to one update.
+        self.list_requested: set[str] = set()
+        # The store's writer thread adds to it; the runner reads it.
+        self.list_lock = threading.Lock()
         self.parse_slots = int(settings.document_parse_process_slots)
         self.busy_streak = 0
         self.requested = False
@@ -1421,15 +1544,69 @@ class UpkeepRunner:
         if self.key_index_rows > 0:
             self.key_requested = True
 
+    def request_list_index(self, columns: Iterable[str]) -> None:
+        """An in-place payload update invalidated these list indexes. Kept
+        while a run is in progress: that run may have read the index before
+        this change committed."""
+        wanted = {c for c in columns if c in LIST_INDEX_COLUMNS}
+        if wanted:
+            with self.list_lock:
+                self.list_requested |= wanted
+
     async def step(self) -> UpkeepResult | None:
-        """The upkeep's check, then the key-index refresh's check; the result
-        of what ran, or None. The upkeep goes first: its index update also
-        covers the write-path indexes, so a refresh request is then dropped."""
+        """The upkeep's check, then the key-index refresh's check, then the
+        list-index update; the result of what ran, or None. One at a time.
+        The upkeep goes first: its index update also covers the write-path
+        and list indexes, so those requests are then dropped."""
+        with self.list_lock:
+            pending = set(self.list_requested)
         result = await self._upkeep_step()
         if result is not None:
             self.key_requested = False
+            if result is UpkeepResult.DONE:
+                with self.list_lock:
+                    self.list_requested -= pending
             return result
-        return await self._key_index_step()
+        result = await self._key_index_step()
+        if result is not None:
+            return result
+        return await self._list_index_step()
+
+    async def _list_index_step(self) -> UpkeepResult | None:
+        """One named update of the list indexes a large in-place payload
+        update invalidated (ADR-047 §11). Independent of the upkeep's
+        interval, as the key-index refresh."""
+        import anyio  # noqa: PLC0415
+        import anyio.to_thread  # noqa: PLC0415
+
+        if self.running:
+            return None
+        with self.list_lock:
+            columns = tuple(sorted(self.list_requested))
+            self.list_requested.clear()
+        if not columns:
+            return None
+        store = self.open_store()
+        if store is None:
+            return None
+        owner = UPKEEP_OWNER_PREFIX + uuid.uuid4().hex
+        self.running = True
+        try:
+            result = await anyio.to_thread.run_sync(
+                lambda: self.run_list_update(store, columns, owner=owner),
+                abandon_on_cancel=True,
+            )
+        except anyio.get_cancelled_exc_class():
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(
+                    self._release, owner, abandon_on_cancel=True
+                )
+            raise
+        finally:
+            self.running = False
+        # Skipped, conflicted or failed: as the key-index refresh, it waits
+        # for the next trigger; the upkeep's full index update covers it too.
+        return result
 
     async def _key_index_step(self) -> UpkeepResult | None:
         """At most every ``KEY_INDEX_CHECK_SECONDS``: a refresh once the ``id``
