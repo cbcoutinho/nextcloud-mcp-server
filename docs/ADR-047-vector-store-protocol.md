@@ -1716,8 +1716,9 @@ answers from the target.
     fragment's rows, which the key-index refresh and the upkeep index as any
     new rows. `LanceVectorStore._payload_write_mode` uses it for a step that
     changes an indexed field (`INDEXED_PAYLOAD_FIELDS`, every typed column)
-    and writes at most `LANCE_PAYLOAD_REWRITE_MAX_ROWS` rows (default 1,000;
-    `0` = never, the earlier behaviour). Larger steps keep `auto`, the
+    and writes at most `LANCE_PAYLOAD_REWRITE_MAX_ROWS` rows (default 1,000
+    at first, 5,000 since Deck card #2978, which also splits larger steps
+    into pieces, below; `0` = never, the earlier behaviour). Larger steps keep `auto`, the
     in-place patch, since rewriting their text and vectors costs too much
     (Deck card #2796); so does a step of unindexed fields only and the
     `excerpt`-only `_update_where`. The unit tests in
@@ -1771,6 +1772,89 @@ answers from the target.
     a delete) between the step's read and its commit, on both paths: the
     step's commit conflicts, it reads again, both changes are kept, the
     deleted row does not come back, and a repeat of the step undoes nothing.
+  - *Split by rows (Deck card #2978).* The post-deploy check of the rewrite
+    found that a scanner flush (256 documents, 6 to 9 chunks each: 1,700 to
+    2,200 rows) always exceeded the 1,000-row limit and took the in-place
+    path, so the first flush took every fragment out of the `acl_principals`
+    index and vector search took 42.9 s median while sharing (dev, server
+    0.316.0, pylance 15.0.0, 1 million chunks in 20 fragments of 50,000
+    rows, object storage, 2 GB index cache, 4 searches at once, one run,
+    without the upkeep runner, 2027-01-01). With a limit of 5,000 in the same
+    setup the index missed only the changed rows and searches stayed at or
+    below 0.57 / 2.07 s (vector, median / p95) and 0.75 / 2.52 s (hybrid).
+    Since then `LanceVectorStore` splits every step that changes an indexed
+    field, after it knows the rows to write (`_update_ids`,
+    `_update_filters`), into pieces of at most `LANCE_PAYLOAD_REWRITE_MAX_ROWS`
+    rows (`_pieces`), each one matched-only `merge_insert("id")` with
+    `write_mode("rewrite_rows")` and `conflict_retries(0)`, one Lance commit
+    that deletes and writes its rows at once (`_write_piece`). The split
+    lives in the store, not in `PayloadBuffer`: the buffer counts documents,
+    and the batched writer may merge several flushes into one step.
+    - Pieces are filled with whole documents (`doc_type`, `doc_id`), in that
+      order; a document that fits the limit is never split. A document above
+      the limit gets pieces of its own, each of at most the limit, in `id`
+      order, so the indexes miss only its rows, never a whole fragment.
+    - Upper bound: a step that needs more than `PAYLOAD_PIECES_MAX` = 10
+      pieces is patched in place as one commit and asks for the list-index
+      update, as large steps did before. A piece took 80 to 130 s at 1
+      million chunks (same setup), so 10 pieces already take about 15
+      minutes, against about 200 s for the in-place step plus its index
+      update. The 10 is a judgement, not a measurement; the sweep below
+      (at 1,000 / 2,000 / 5,000 / 10,000 rows per piece) is to check it.
+    - `0` keeps the old behaviour (every step in place), and so do steps of
+      unindexed fields only and the `excerpt`-only `_update_where`.
+    - Default 5,000 (Q-1 A): one commit for a typical flush, and the only
+      value measured at scale that met the search target.
+    - Conflicts and races: all pieces of a step commit before the next step
+      starts. After a commit conflict on any piece the pieces before it stay
+      committed; the step reads again at the latest version, skips the rows
+      that already hold their values (`_update_ids` now skips them too, as
+      `_update_filters` did) and commits the rest. After each piece the
+      handle must be at `read_version + pieces committed`; another version
+      means another commit landed in between (Lance rebased onto it), and
+      since the later pieces hold values read before it, the step reads
+      again before writing them. A filter group also reads again after its
+      last piece then (a row that commit added may match). Conflict and race
+      rounds count against the one `LANCE_WRITE_CONFLICT_ROUNDS` limit per
+      step. Pieces stay matched-only, so a row another writer deleted
+      between pieces is not created again.
+    - Failure halfway: when a piece fails, the pieces before it stay
+      committed with values computed from the re-read, and the error reaches
+      the callers as before (`_commit_groups`). `PayloadBuffer.flush` logs
+      it and the next scan buffers the documents again; its re-read computes
+      the same values, so the repeat writes only the rest and undoes nothing.
+    - Window between pieces: until the last piece of a step commits, the
+      chunks of a document split over several pieces may hold the old
+      reader list for the length of one piece. Verify-on-read (ADR-019)
+      still blocks a removed reader in that window; the `acl_principals`
+      filter only narrows the candidates.
+    - Metrics: each piece is one Lance commit in
+      `mcp_vector_store_commits_total`, the commit duration and its own
+      `vector_store.lance.commit` span, with `vector_store.rows` (the piece's
+      rows) and `vector_store.commit.piece` (its number, from 1).
+    - I/O buffer of the scanning process: the API server gets the 256 MiB
+      `LANCE_DEFAULT_IO_BUFFER_SIZE` default at its start when it runs the
+      vector sync scans, also with `INGEST_QUEUE=postgres`
+      (`maintenance.default_io_buffer_here`); an operator's value is kept and
+      the value in effect is logged. Searches met the target with that buffer
+      (Benchmarks, 1 million chunks, code of 0.314.0, 2 CPU / 4 GiB pod, B2,
+      4 searches at once, 2026-12-31). `LANCE_IO_THREADS` stays unset there
+      (Q-4 A): Lance reads it on every call, so it would also slow searches.
+    - Memory of one step (owner, same setup as above, 2027-01-01, one run
+      each): 256 documents in place 3.2 GB / 98 s; rewrite 4.8 GB / 82 s
+      (next to searches); 32 documents rewrite 4.0 GB / 26 s; 256 documents
+      rewrite with the 256 MiB buffer 2.5 GB / 127 s, with 8 read threads as
+      well 1.8 GB / 100 s. One pod that searched on the incomplete index
+      while sharing reached 12.4 GB; the cause is not known. Budget for this
+      card (Q-2): a sharing step adds at most 2.5 GB over the same process's
+      search-only peak at 1 million chunks; 0.5 GiB is the target of a later
+      read-less write. Reading of the pylance 15.0.0 docstrings (not
+      confirmed by a run): a partial-schema `rewrite_rows` gives up the `id`
+      index probe and joins against a scan of the target's keys, which would
+      make a piece's memory and time follow the table, not the piece. The
+      per-piece measurement (`analyze_plan_report`, a child process per
+      configuration) and the sweep are not in this change yet; until they
+      run, no number here is a measured default.
   - *One list-index update after a large change.* A step that took the
     in-place path and changed `acl_principals` or `folder_ancestors` asks the
     `UpkeepRunner` (`maintenance.request_list_index_update`) for one

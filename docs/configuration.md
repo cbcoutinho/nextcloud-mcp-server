@@ -840,7 +840,7 @@ runs these steps, in this order:
 | `LANCE_UPKEEP_UNINDEXED_ROWS` | `10000` | Rows not yet in the scalar and full-text indexes that start an upkeep; `0` turns this trigger off. |
 | `LANCE_KEY_INDEX_UNINDEXED_ROWS` | `2000` | Rows the `id` index misses that start a key-index refresh (only the write-path BTREEs, checked at most every 10 s); `0` turns it off. Runs in the upkeep's runner, so `LANCE_UPKEEP_MIN_INTERVAL=0` turns it off too. |
 | `LANCE_INDEX_BUILD_STALL_TIMEOUT` | `15m` | The stall watchdog of `vector-store build-index` and `vector-store maintain`, in the duration format below; `0` turns it off. The command ends with exit code 1 and one ERROR line when, for this long, neither the CPU time averaged over the whole window reached 5% of one core nor Lance reported a build progress event. A hung build was measured at 0.3 to 1% of one core. Invalid values stop the command with exit code 2. See *Stall watchdog of the commands*. |
-| `LANCE_PAYLOAD_REWRITE_MAX_ROWS` | `1000` | A payload update (a share, an unshare, a rename or a move) that changes an indexed field and writes at most this many rows rewrites those rows whole, so only they leave the indexes until the next index update; a larger one patches the columns in place, which takes every fragment it touches out of the changed field's index. `0` turns the rewrite off. See ADR-047 §11. |
+| `LANCE_PAYLOAD_REWRITE_MAX_ROWS` | `5000` | Rows per commit of a payload update (a share, an unshare, a rename or a move) that changes an indexed field. The update is written in pieces of at most this many rows, filled with whole documents; a document with more chunks gets pieces of its own. Each piece rewrites its rows whole, so only they leave the indexes until the next index update. An update that needs more than 10 pieces patches the columns in place as one commit, which takes every fragment it touches out of the changed field's index, and asks for one list-index update. Until the last piece commits, some chunks of a document may hold the old readers; verify-on-read still blocks a removed reader. A failed piece leaves the earlier ones committed and the next scan writes the rest. `0` turns the rewrite off. See ADR-047 §11. |
 | `LANCE_UPKEEP_MIN_INTERVAL` | `10m` | The shortest time between two upkeeps of one process, in the duration format below; `0` turns the upkeep off. |
 | `LANCE_UPKEEP_SETTLE` | `60s` | Quiet time after this process's last commit before the settled trigger checks the table, in the duration format below; `0` turns the settled trigger off. Keep it well below the worker's scale-down time. See *Upkeep during imports* below. |
 | `LANCE_UPKEEP_SETTLED_UNINDEXED_ROWS` | `2000` | Unindexed rows at which the settled trigger starts an upkeep once the commits are quiet; `0` turns the settled trigger off. See *Upkeep during imports* below. |
@@ -944,7 +944,12 @@ first read, so the commands set it before they open the table. Set
 it is kept as given. The process that runs the in-process schedule and the
 upkeep (the worker with `INGEST_QUEUE=postgres`, otherwise the API server)
 sets the same default at its start and logs the value in effect; it then
-applies to that process's searches too. Other processes never set it.
+applies to that process's searches too. So does the API server when it runs
+the vector sync scans, also with `INGEST_QUEUE=postgres`: a sharing step of
+256 documents peaked at 4.8 GB with Lance's default and at 2.5 GB with
+256 MiB (1 million chunks, object storage, 2027-01-01, ADR-047 §11), and
+searches met their target with 256 MiB (2026-12-31). `LANCE_IO_THREADS` stays
+unset there. Other processes (ingest workers that run no scan) never set it.
 
 *Read threads of the commands.* The two commands also set `LANCE_IO_THREADS=8`
 in their own process when it is unset, and log the value in effect at INFO.
@@ -1008,7 +1013,7 @@ ends with `trigger=settled` (`trigger=threshold` for a threshold run,
 - *Why 2,000.* The value must be above what one changed document leaves
   unindexed (about 18 chunks on average on a measured import of 983
   documents, a few hundred for a large document) and above what one share
-  leaves (at most `LANCE_PAYLOAD_REWRITE_MAX_ROWS`, default 1,000, with the
+  leaves (at most `LANCE_PAYLOAD_REWRITE_MAX_ROWS` per piece, default 5,000, with the
   whole-row rewrite of payload updates, #2937; a larger in-place update
   already reaches `LANCE_UPKEEP_UNINDEXED_ROWS`). It must also stay well below
   the 7,895 unindexed rows that gave a median search of about 1 s against
