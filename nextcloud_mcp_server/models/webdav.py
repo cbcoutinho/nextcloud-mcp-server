@@ -567,6 +567,39 @@ class VersionDiffSide(BaseModel):
     )
 
 
+def _is_none(value: object) -> bool:
+    # The ranges-only fields are left out of unified responses entirely.
+    return value is None
+
+
+class DiffRange(BaseModel):
+    """One changed line range of a comparison. Not a patch: it has no text."""
+
+    operation: Literal["insert", "delete", "replace"] = Field(
+        description="insert: only to lines. delete: only from lines. replace: both"
+    )
+    from_start: int = Field(
+        description=(
+            "1-based first line of the from version. When from_count is 0, the "
+            "from line before which the to lines go. It can be the line count "
+            "+ 1 (the end of the file), which is not a readable line"
+        )
+    )
+    from_count: int = Field(
+        description="Lines of the from version in the range (from_start onward)"
+    )
+    to_start: int = Field(
+        description=(
+            "1-based first line of the to version. When to_count is 0, the to "
+            "line before which the from lines were. It can be the line count "
+            "+ 1 (the end of the file), which is not a readable line"
+        )
+    )
+    to_count: int = Field(
+        description="Lines of the to version in the range (to_start onward)"
+    )
+
+
 class DiffVersionsResponse(BaseResponse):
     """Comparison of two versions of one file. Nothing is changed by it."""
 
@@ -617,6 +650,42 @@ class DiffVersionsResponse(BaseResponse):
     context_lines: int = Field(description="Unchanged lines shown around a change")
     truncated: bool = Field(
         False, description="True when the diff was cut off at the response limit"
+    )
+    coarse: bool = Field(
+        False,
+        description=(
+            "True when the changed region was too long to align line by line, "
+            "so it is reported as one replaced block"
+        ),
+    )
+    ranges: Optional[List[DiffRange]] = Field(
+        None,
+        exclude_if=_is_none,
+        description=(
+            'detail="ranges" only: one page of changed line ranges, in file '
+            "order. Line numbers only, not a patch. Read the lines with "
+            "nc_webdav_read_version (line_start=start, "
+            "line_end=start+count-1). Empty when equal, None when no text "
+            "comparison was made"
+        ),
+    )
+    range_total: Optional[int] = Field(
+        None,
+        exclude_if=_is_none,
+        description='detail="ranges" only: number of ranges over all pages',
+    )
+    offset: Optional[int] = Field(
+        None,
+        exclude_if=_is_none,
+        description='detail="ranges" only: index of the first range shown',
+    )
+    has_more: Optional[bool] = Field(
+        None,
+        exclude_if=_is_none,
+        description=(
+            'detail="ranges" only: more ranges follow, call again with '
+            "offset=offset+len(ranges)"
+        ),
     )
     notes: List[str] = Field(
         default_factory=list, description="Explanations of the result, if any"

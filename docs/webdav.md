@@ -45,6 +45,58 @@ returns a unified diff without changing anything.
   `not_compared_reason`. The current content is never used in place of a
   missing version. Binary or non-UTF-8 content is compared, but no diff is
   shown (`diff_omitted_reason`).
+- **`coarse`** is `true` when a changed region was too long to align line by
+  line (over 2000 lines on a side), so it is reported as one replaced block.
+  It is set in both modes, next to the existing note.
+
+#### Changed line ranges (`detail="ranges"`)
+
+For a large change, pass `detail="ranges"` to get a bounded list of changed
+line ranges instead of the diff. **The ranges are not a patch**: they carry no
+changed text (`diff` is `None`). Read the lines you need with
+`nc_webdav_read_version`.
+
+```python
+page = await nc_webdav_diff_versions(
+    "Documents/notes.md",
+    from_version_id="1700000000",
+    to_version_id="1700003600",
+    detail="ranges",
+    offset=0,
+    limit=200,
+)
+# page.ranges == [
+#   {"operation": "replace", "from_start": 2, "from_count": 2, "to_start": 2, "to_count": 1},
+#   {"operation": "insert",  "from_start": 6, "from_count": 0, "to_start": 5, "to_count": 1},
+# ]
+```
+
+- **Fields.** Each range has `operation` (`insert`, `delete` or `replace`) and
+  1-based `from_start`/`from_count` (from version) and `to_start`/`to_count`
+  (to version). A side covers lines `start` to `start + count - 1`; read them
+  with `nc_webdav_read_version(line_start=start, line_end=start+count-1)`.
+- **Zero counts.** An insert has `from_count=0` and a delete has `to_count=0`.
+  Then `start` is the line on that side *before which* the other side's lines
+  go. It can be the line count + 1, meaning the end of the file, which is not
+  a line `nc_webdav_read_version` can read.
+- **Paging.** `offset` (default 0) and `limit` (1 to 500, default 200) select
+  a slice of the full list. The response gives `range_total`, the `offset`
+  applied and `has_more`; while `has_more` is true, call again with
+  `offset + len(ranges)`. An offset at or past the end returns an empty page.
+  `offset`/`limit` are refused with `detail="unified"`, and `context_lines` is
+  ignored in ranges mode.
+- **Each page is compared again.** The server keeps no state between calls, so
+  check that both sides' `revision_etag` (and the current side's `etag`) are
+  the same on every page; if the file changed, start over.
+- **Outcomes.** `result`, `change_kinds`, the `not_compared` reasons and the
+  notes are the same as in unified mode. Equal content gives `ranges=[]` and
+  `range_total=0`; binary, non-UTF-8 and `not_compared` results have no ranges
+  (`None`). `truncated` is always `false`: completeness is `has_more`.
+- **Coarse ranges.** With `coarse=true` the long changed region is one
+  `replace` (or `insert`/`delete`) range without line alignment.
+- **Line numbers** match `nc_webdav_read_version`: both split on `\n` only and
+  keep the byte order mark in line 1. One caveat: a single line longer than
+  5 MiB is returned cut by `nc_webdav_read_version`.
 
 ### WebDAV File System Access
 

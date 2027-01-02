@@ -1,5 +1,6 @@
 import base64
 import contextlib
+import dataclasses
 import functools
 import logging
 import posixpath
@@ -45,6 +46,7 @@ from nextcloud_mcp_server.models import (
     WriteFileResponse,
 )
 from nextcloud_mcp_server.models.webdav import (
+    DiffRange,
     DiffVersionsResponse,
     EditFileResponse,
     FileEdit,
@@ -98,6 +100,9 @@ from nextcloud_mcp_server.utils.text_edit import (
 from nextcloud_mcp_server.utils.version_diff import (
     DIFF_MAX_CONTEXT_LINES,
     DIFF_MAX_INPUT_BYTES,
+    DIFF_RANGES_DEFAULT_LIMIT,
+    DIFF_RANGES_MAX_LIMIT,
+    ChangedRange,
     compare_revisions,
 )
 
@@ -594,6 +599,28 @@ async def _read_revision(
     except OversizeDownload:
         return None, None, "too_large"
     return content, content_type, None
+
+
+def _range_page(
+    ranges: tuple[ChangedRange, ...] | None,
+    detail: str,
+    offset: int,
+    limit: int,
+) -> dict[str, Any]:
+    """The ``ranges`` response fields for one page (none in unified mode).
+
+    The page is a slice of the full list, so joined pages equal the unpaged
+    list. Undiffable content has no ranges and no total.
+    """
+    if detail != "ranges" or ranges is None:
+        return {}
+    page = ranges[offset : offset + limit]
+    return {
+        "ranges": [DiffRange(**dataclasses.asdict(r)) for r in page],
+        "range_total": len(ranges),
+        "offset": offset,
+        "has_more": offset + len(page) < len(ranges),
+    }
 
 
 def _diff_side(
@@ -2449,6 +2476,9 @@ def configure_webdav_tools(mcp: MCPServer):
         to_version_id: str,
         ctx: Context,
         context_lines: int = 3,
+        detail: Literal["unified", "ranges"] = "unified",
+        offset: int | None = None,
+        limit: int | None = None,
     ) -> DiffVersionsResponse:
         """Show what changed between two versions of a text file.
 
@@ -2465,16 +2495,48 @@ def configure_webdav_tools(mcp: MCPServer):
         result=not_compared with a not_compared_reason. Binary or non-UTF-8
         content is compared but shown without a diff.
 
+        detail="ranges" returns line ranges instead of the diff: no changed
+        text, and not a patch. Each range has 1-based from_start/from_count
+        and to_start/to_count. Read the lines of a side with
+        nc_webdav_read_version (line_start=start, line_end=start+count-1).
+        When a count is 0, start is the line before which the other side's
+        lines go and can be the line count + 1 (the end of the file). Ranges
+        come in pages: while has_more is true, call again with
+        offset=offset+len(ranges). Each page is compared again, so check that
+        both sides' revision_etag is unchanged between pages. coarse=true
+        means no line alignment was done: a long changed region is reported as
+        one replaced block.
+
         Args:
             path: Path to the file, relative to the user's files root.
             from_version_id: The version_id the diff starts from.
             to_version_id: The version_id the diff leads to.
-            context_lines: Unchanged lines shown around each change, 0 to 20.
+            context_lines: Unchanged lines shown around each change, 0 to 20
+                (ignored with detail="ranges").
+            detail: "unified" (default) for a unified diff, "ranges" for a
+                pageable list of changed line ranges without text.
+            offset: detail="ranges" only: index of the first range to return
+                (default 0).
+            limit: detail="ranges" only: ranges per page, 1 to 500
+                (default 200).
         """
         if not 0 <= context_lines <= DIFF_MAX_CONTEXT_LINES:
             raise ToolError(
                 f"Invalid context_lines={context_lines}: use 0 to "
                 f"{DIFF_MAX_CONTEXT_LINES}."
+            )
+        if detail == "unified" and (offset is not None or limit is not None):
+            raise ToolError(
+                'offset and limit page detail="ranges" results; a unified diff '
+                'is not paged. Pass detail="ranges" or leave them out.'
+            )
+        page_offset = 0 if offset is None else offset
+        page_limit = DIFF_RANGES_DEFAULT_LIMIT if limit is None else limit
+        if page_offset < 0:
+            raise ToolError(f"Invalid offset={page_offset}: use 0 or more.")
+        if not 1 <= page_limit <= DIFF_RANGES_MAX_LIMIT:
+            raise ToolError(
+                f"Invalid limit={page_limit}: use 1 to {DIFF_RANGES_MAX_LIMIT}."
             )
         client = await get_client(ctx)
         info = await _resolve_file_info(client, path)
@@ -2554,6 +2616,7 @@ def configure_webdav_tools(mcp: MCPServer):
                 from_label=f"{path}@{from_version_id}",
                 to_label=f"{path}@{to_version_id}",
                 context=context_lines,
+                detail=detail,
             )
         )
         notes = list(outcome.notes)
@@ -2582,7 +2645,9 @@ def configure_webdav_tools(mcp: MCPServer):
             diff_omitted_reason=outcome.undiffable,
             change_kinds=list(outcome.change_kinds),
             truncated=outcome.truncated,
+            coarse=outcome.coarse,
             notes=notes,
+            **_range_page(outcome.ranges, detail, page_offset, page_limit),
         )
 
     @mcp.tool(

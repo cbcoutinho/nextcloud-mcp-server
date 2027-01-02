@@ -1,16 +1,28 @@
 """Tests for the byte-faithful version diff behind nc_webdav_diff_versions (GH #1985)."""
 
+import io
+import json
 import random
 import re
 import time
+from dataclasses import asdict
 from unittest.mock import patch
 
 import pytest
 from hypothesis import example, given
 from hypothesis import strategies as st
 
+from nextcloud_mcp_server.models.webdav import DiffRange
+from nextcloud_mcp_server.server.webdav import _range_page
 from nextcloud_mcp_server.utils import version_diff
-from nextcloud_mcp_server.utils.version_diff import compare_revisions, split_lines
+from nextcloud_mcp_server.utils.text_edit import line_window
+from nextcloud_mcp_server.utils.version_diff import (
+    DIFF_MAX_OUTPUT_BYTES,
+    DIFF_RANGES_MAX_LIMIT,
+    ChangedRange,
+    compare_revisions,
+    split_lines,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -247,3 +259,184 @@ def test_output_is_deterministic():
 def test_header_label_cannot_break_the_header():
     outcome = compare_revisions(b"a", b"b", from_label="x\ny@1", to_label="x\ny@2")
     assert (outcome.diff or "").startswith("--- x\\ny@1\n+++ x\\ny@2\n")
+
+
+# --- detail="ranges" (Deck card #2982) --------------------------------------
+
+
+def _ranges(old: bytes, new: bytes) -> list[tuple[str, int, int, int, int]]:
+    outcome = _diff(old, new, detail="ranges")
+    assert outcome.diff is None
+    assert outcome.ranges is not None
+    return [
+        (r.operation, r.from_start, r.from_count, r.to_start, r.to_count)
+        for r in outcome.ranges
+    ]
+
+
+def rebuild(a: str, ranges: tuple[ChangedRange, ...], b: str) -> str:
+    """Replace each range's from lines by its to lines, working from the end."""
+    out = split_lines(a)
+    to_lines = split_lines(b)
+    for r in reversed(ranges):
+        start = r.from_start - 1
+        out[start : start + r.from_count] = to_lines[
+            r.to_start - 1 : r.to_start - 1 + r.to_count
+        ]
+    return "".join(out)
+
+
+def test_ranges_exemplar_replace_and_insert_at_end():
+    old = b"alpha\nbravo\ncharlie\ndelta\necho\n"
+    new = b"alpha\nbravo!\ndelta\necho\nfoxtrot"
+    # The insert at the end of the file starts at the old line count + 1.
+    assert _ranges(old, new) == [("replace", 2, 2, 2, 1), ("insert", 6, 0, 5, 1)]
+
+
+def test_ranges_delete_has_a_zero_to_count():
+    old = b"alpha\nbravo\ncharlie\ndelta\n"
+    new = b"alpha\nbravo\ndelta\n"
+    # The to start is the line before which the deleted lines were.
+    assert _ranges(old, new) == [("delete", 3, 1, 3, 0)]
+
+
+def test_ranges_insert_at_the_start_and_in_the_middle():
+    assert _ranges(b"b\nc\n", b"a\nb\nc\n") == [("insert", 1, 0, 1, 1)]
+    assert _ranges(b"a\nc\n", b"a\nb\nc\n") == [("insert", 2, 0, 2, 1)]
+
+
+def test_ranges_replace_of_one_line():
+    assert _ranges(b"a\nb\nc\n", b"a\nB\nc\n") == [("replace", 2, 1, 2, 1)]
+
+
+def test_ranges_delete_at_the_end_of_the_file():
+    assert _ranges(b"a\nb\n", b"a\n") == [("delete", 2, 1, 2, 0)]
+
+
+def test_ranges_for_equal_content_are_empty():
+    outcome = _diff(b"same\n", b"same\n", detail="ranges")
+    assert outcome.equal is True
+    assert outcome.ranges == ()
+    assert outcome.diff is None
+
+
+def test_ranges_are_not_set_in_unified_mode():
+    assert _diff(b"a\n", b"b\n").ranges is None
+    assert _diff(b"a\n", b"a\n").ranges is None
+
+
+def test_ranges_keep_change_kinds_and_notes():
+    outcome = _diff(b"a\r\nb\r\n", b"a\nb\n", detail="ranges")
+    assert outcome.change_kinds == _diff(b"a\r\nb\r\n", b"a\nb\n").change_kinds
+    assert outcome.truncated is False
+    assert [(r.operation, r.from_start, r.from_count) for r in outcome.ranges] == [
+        ("replace", 1, 2)
+    ]
+
+
+def test_ranges_coarse_fallback_is_one_range():
+    old = "".join(f"a{i}\n" for i in range(3000)).encode()
+    new = "".join(f"b{i}\n" for i in range(3000)).encode()
+    outcome = _diff(old, new, detail="ranges")
+    assert outcome.coarse is True
+    assert _ranges(old, new) == [("replace", 1, 3000, 1, 3000)]
+    assert any("without line alignment" in n for n in outcome.notes)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "reason"),
+    [
+        (b"\x00\x01", b"text\n", "binary"),
+        (b"caf\xe9\n", b"text\n", "not_utf8"),
+    ],
+)
+def test_ranges_for_undiffable_content_are_none(old, new, reason):
+    outcome = _diff(old, new, detail="ranges")
+    assert outcome.equal is False
+    assert outcome.undiffable == reason
+    assert outcome.ranges is None
+    assert outcome.diff is None
+
+
+def test_ranges_do_not_render_the_diff():
+    with patch.object(version_diff, "render_unified") as render:
+        _diff(b"a\n", b"b\n", detail="ranges")
+    render.assert_not_called()
+
+
+@given(text_pairs(), st.integers(1, 5))
+@example(("a\r\nb\r\n", "a\nb\n"), 1)
+@example((BOM + "a\n", "a\n"), 1)
+@example(("a", "a\n"), 2)
+def test_ranges_rebuild_the_to_version_and_page_cleanly(pair, limit):
+    a, b = pair
+    outcome = _diff(a.encode(), b.encode(), detail="ranges")
+    assert outcome.ranges is not None
+    assert outcome.equal == (a == b)
+    assert outcome.equal == (outcome.ranges == ())
+    assert rebuild(a, outcome.ranges, b) == b
+    full = [DiffRange(**asdict(r)) for r in outcome.ranges]
+    joined: list[DiffRange] = []
+    offset = 0
+    while True:
+        page = _range_page(outcome.ranges, "ranges", offset, limit)
+        assert page["range_total"] == len(full)
+        assert page["offset"] == offset
+        joined += page["ranges"]
+        offset += len(page["ranges"])
+        assert page["has_more"] == (offset < len(full))
+        if not page["has_more"]:
+            break
+    assert joined == full
+
+
+def _window(data: bytes, start: int, count: int) -> str:
+    return line_window(io.BytesIO(data), start, start + count - 1).content
+
+
+@given(text_pairs())
+@example((BOM + "a\r\nb\n", "a\r\nc"))
+@example(("x\ny\n", BOM + "x\nz\n"))
+def test_ranges_read_back_through_line_window(pair):
+    a, b = pair
+    old, new = a.encode(), b.encode()
+    outcome = _diff(old, new, detail="ranges")
+    a_lines, b_lines = split_lines(a), split_lines(b)
+    for r in outcome.ranges or ():
+        if r.from_count:
+            want = "".join(a_lines[r.from_start - 1 : r.from_start - 1 + r.from_count])
+            assert _window(old, r.from_start, r.from_count) == want
+        if r.to_count:
+            want = "".join(b_lines[r.to_start - 1 : r.to_start - 1 + r.to_count])
+            assert _window(new, r.to_start, r.to_count) == want
+
+
+def test_bom_stays_in_line_one_for_line_window():
+    old = (BOM + "first\nsecond\n").encode()
+    new = b"first\nsecond\n"
+    outcome = _diff(old, new, detail="ranges")
+    assert [asdict(r) for r in outcome.ranges] == [
+        {
+            "operation": "replace",
+            "from_start": 1,
+            "from_count": 1,
+            "to_start": 1,
+            "to_count": 1,
+        }
+    ]
+    assert _window(old, 1, 1) == BOM + "first\n"
+    assert _window(new, 1, 1) == "first\n"
+
+
+def test_a_full_page_of_seven_digit_ranges_fits_the_output_cap():
+    page = [
+        DiffRange(
+            operation="replace",
+            from_start=9_999_999,
+            from_count=9_999_999,
+            to_start=9_999_999,
+            to_count=9_999_999,
+        ).model_dump(mode="json")
+        for _ in range(DIFF_RANGES_MAX_LIMIT)
+    ]
+    assert len(json.dumps(page).encode("utf-8")) < DIFF_MAX_OUTPUT_BYTES

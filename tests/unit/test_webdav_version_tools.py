@@ -581,3 +581,234 @@ async def test_set_label_on_excluded_path_is_refused(
     with pytest.raises(ToolError, match="excluded tag"):
         await set_label(path="doc.md", version_id="1700000000", label="x", ctx=_ctx())
     fake_client.webdav.set_version_label.assert_not_called()
+
+
+# --- nc_webdav_diff_versions, detail="ranges" (Deck card #2982) -------------
+
+
+def _sides(fake_client, old: bytes, new: bytes) -> None:
+    fake_client.webdav.stream_version_to_file.side_effect = _writer(
+        old, "text/plain", _OLD
+    )
+    fake_client.webdav.stream_to_file.side_effect = _writer(
+        new, "text/plain", "live-etag"
+    )
+
+
+async def _ranges_call(diff_versions, **kwargs):
+    kwargs.setdefault("from_version_id", _OLD)
+    kwargs.setdefault("to_version_id", _CUR)
+    return await diff_versions(path="doc.md", ctx=_ctx(), detail="ranges", **kwargs)
+
+
+async def test_ranges_mode_returns_ranges_without_text(diff_versions, fake_client):
+    _sides(fake_client, b"a\nb\nc\n", b"a\nB\nc\nd")
+    result = await _ranges_call(diff_versions)
+    assert result.result == "different"
+    assert result.diff is None
+    assert result.truncated is False
+    assert result.coarse is False
+    assert [r.model_dump() for r in result.ranges] == [
+        {
+            "operation": "replace",
+            "from_start": 2,
+            "from_count": 1,
+            "to_start": 2,
+            "to_count": 1,
+        },
+        {
+            "operation": "insert",
+            "from_start": 4,
+            "from_count": 0,
+            "to_start": 4,
+            "to_count": 1,
+        },
+    ]
+    assert result.range_total == 2
+    assert result.offset == 0
+    assert result.has_more is False
+    assert "final_newline" in result.change_kinds
+    assert result.context_lines == 3
+    _no_writes(fake_client)
+
+
+async def test_ranges_mode_pages(diff_versions, fake_client):
+    old = b"".join(b"same\nold%d\n" % i for i in range(5))
+    new = b"".join(b"same\nnew%d\n" % i for i in range(5))
+    _sides(fake_client, old, new)
+    full = await _ranges_call(diff_versions)
+    assert full.range_total == 5
+    first = await _ranges_call(diff_versions, limit=2)
+    second = await _ranges_call(diff_versions, offset=2, limit=2)
+    third = await _ranges_call(diff_versions, offset=4, limit=2)
+    assert (first.has_more, second.has_more, third.has_more) == (True, True, False)
+    assert [len(p.ranges) for p in (first, second, third)] == [2, 2, 1]
+    assert first.ranges + second.ranges + third.ranges == full.ranges
+    assert second.offset == 2
+    for past in (5, 9):
+        page = await _ranges_call(diff_versions, offset=past)
+        assert page.ranges == []
+        assert page.has_more is False
+        assert page.range_total == 5
+        assert page.offset == past
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"offset": -1}, "offset"),
+        ({"limit": 0}, "limit"),
+        ({"limit": 501}, "limit"),
+        ({"context_lines": 21}, "context_lines"),
+    ],
+)
+async def test_ranges_bad_paging_is_refused_before_any_request(
+    diff_versions, fake_client, kwargs, match
+):
+    with pytest.raises(ToolError, match=match):
+        await _ranges_call(diff_versions, **kwargs)
+    fake_client.webdav.get_file_info.assert_not_called()
+
+
+@pytest.mark.parametrize("kwargs", [{"offset": 0}, {"limit": 10}])
+async def test_paging_arguments_are_refused_in_unified_mode(
+    diff_versions, fake_client, kwargs
+):
+    with pytest.raises(ToolError, match='detail="ranges"'):
+        await diff_versions(
+            path="doc.md",
+            from_version_id=_OLD,
+            to_version_id=_CUR,
+            ctx=_ctx(),
+            **kwargs,
+        )
+    fake_client.webdav.get_file_info.assert_not_called()
+
+
+async def test_unified_mode_leaves_the_ranges_fields_out(diff_versions, fake_client):
+    result = await diff_versions(
+        path="doc.md", from_version_id=_OLD, to_version_id=_CUR, ctx=_ctx()
+    )
+    dumped = result.model_dump(mode="json")
+    assert dumped["coarse"] is False
+    assert not {"ranges", "range_total", "offset", "has_more"} & dumped.keys()
+
+
+@pytest.mark.parametrize("detail", ["unified", "ranges"])
+async def test_coarse_flag_in_both_modes(diff_versions, fake_client, detail):
+    old = b"".join(b"a%d\n" % i for i in range(3000))
+    new = b"".join(b"b%d\n" % i for i in range(3000))
+    _sides(fake_client, old, new)
+    result = await diff_versions(
+        path="doc.md",
+        from_version_id=_OLD,
+        to_version_id=_CUR,
+        ctx=_ctx(),
+        detail=detail,
+    )
+    assert result.coarse is True
+    assert any("without line alignment" in n for n in result.notes)
+    if detail == "ranges":
+        assert [(r.from_count, r.to_count) for r in result.ranges] == [(3000, 3000)]
+    _sides(fake_client, b"a\n", b"b\n")
+    small = await diff_versions(
+        path="doc.md",
+        from_version_id=_OLD,
+        to_version_id=_CUR,
+        ctx=_ctx(),
+        detail=detail,
+    )
+    assert small.coarse is False
+
+
+async def test_ranges_same_id_is_equal_and_read_once(diff_versions, fake_client):
+    result = await _ranges_call(diff_versions, to_version_id=_OLD)
+    assert result.result == "equal"
+    assert result.ranges == []
+    assert result.range_total == 0
+    assert result.has_more is False
+    assert result.diff is None
+    fake_client.webdav.stream_version_to_file.assert_awaited_once()
+    fake_client.webdav.stream_to_file.assert_not_called()
+
+
+async def test_ranges_crlf_change_keeps_change_kinds(diff_versions, fake_client):
+    _sides(fake_client, b"a\r\nb\r\n", b"a\nb\n")
+    result = await _ranges_call(diff_versions)
+    assert "line_endings" in result.change_kinds
+    assert [(r.operation, r.from_count, r.to_count) for r in result.ranges] == [
+        ("replace", 2, 2)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("old", "reason"), [(b"\x00\x01", "binary"), (b"caf\xe9", "not_utf8")]
+)
+async def test_ranges_undiffable_content(diff_versions, fake_client, old, reason):
+    fake_client.webdav.stream_version_to_file.side_effect = _writer(
+        old, "application/octet-stream", _OLD
+    )
+    result = await _ranges_call(diff_versions)
+    assert result.result == "different"
+    assert result.diff_omitted_reason == reason
+    assert result.ranges is None
+    assert result.range_total is None
+
+
+async def test_ranges_expired_version_is_not_compared(diff_versions, fake_client):
+    request = httpx2.Request("GET", "https://nc/x")
+    fake_client.webdav.stream_version_to_file.side_effect = httpx2.HTTPStatusError(
+        "404", request=request, response=httpx2.Response(404, request=request)
+    )
+    result = await _ranges_call(diff_versions)
+    assert result.result == "not_compared"
+    assert result.not_compared_reason == "content_missing"
+    assert result.ranges is None
+    assert result.range_total is None
+    fake_client.webdav.stream_to_file.assert_not_called()
+
+
+async def test_ranges_changed_during_read_is_not_compared(diff_versions, fake_client):
+    fake_client.webdav.stream_to_file.side_effect = _writer(
+        b"third", "text/markdown", "newer-etag"
+    )
+    result = await _ranges_call(diff_versions)
+    assert result.not_compared_reason == "changed_during_read"
+    assert result.ranges is None
+
+
+async def test_ranges_too_large_is_not_compared(diff_versions, fake_client):
+    from nextcloud_mcp_server.utils.version_diff import DIFF_MAX_INPUT_BYTES
+
+    versions = fake_client.webdav.list_versions.return_value["versions"]
+    versions[1]["size"] = str(DIFF_MAX_INPUT_BYTES + 1)
+    result = await _ranges_call(diff_versions)
+    assert result.not_compared_reason == "too_large"
+    assert result.ranges is None
+
+
+async def test_ranges_without_live_etag_is_noted(diff_versions, fake_client):
+    fake_client.webdav.get_file_info.return_value["etag"] = None
+    result = await _ranges_call(diff_versions)
+    assert result.result == "different"
+    assert any("could not be verified" in n for n in result.notes)
+
+
+async def test_ranges_excluded_path_is_refused(
+    diff_versions, fake_client, no_excluded_tags
+):
+    async def excluded(*_, **__):
+        return {"doc.md"}
+
+    no_excluded_tags.side_effect = excluded
+    with pytest.raises(ToolError, match="excluded tag"):
+        await _ranges_call(diff_versions)
+    fake_client.webdav.get_file_info.assert_not_called()
+
+
+async def test_ranges_unknown_current_state_is_refused(diff_versions, fake_client):
+    for v in fake_client.webdav.list_versions.return_value["versions"]:
+        v["is_current"] = None
+    with pytest.raises(ToolError, match="Could not tell"):
+        await _ranges_call(diff_versions)
+    fake_client.webdav.stream_version_to_file.assert_not_called()
