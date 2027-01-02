@@ -72,9 +72,14 @@ Because the integration is bidirectional, each repo plays **both** Pact roles:
     publishes (`oauth_context`, `task_producer`) comes from the world.
     - Real: the handlers and their validation, the bearer check against a fake
       `verify_token_for_management_api`, search-algorithm selection, the rerank
-      gate, the webhook parser with its secret check.
-    - Faked: what lies behind them (token verifier, stored credentials and
-      Nextcloud client, task producer). No response body is faked.
+      gate and the reranking itself, the folder resolution, `purge_doc_types`,
+      PCA, the webhook parser with its secret check, and a real
+      `QdrantVectorStore` over an in-memory Qdrant client seeded with invented
+      points.
+    - Faked: what lies behind them (token verifier, stored credentials, the
+      Nextcloud client with its sharing scope, verify-on-read and the purge's
+      admin-group read, the query embedder, the reranker client, the task
+      producer). No response body is faked.
     - `_PROVIDER_STATES` is a `dict` (one per surface, merged) passed to
       `state_handler`. Each handler resets the world, then makes its name true.
       A state with no handler fails by name: before `verify()` for a local pact

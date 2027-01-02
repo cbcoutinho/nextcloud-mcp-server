@@ -18,9 +18,13 @@ lifespan would publish is set from the world.
 What is real: the handlers and their validation, the bearer check
 (``validate_token_and_get_user`` against a fake verifier), the search
 algorithm selection, the rerank capability gate and the webhook parser with
-its secret check. What is faked: what lies behind them (the verifier, the
-stored credentials and Nextcloud client, the task producer). Nothing fakes a
-response body.
+its secret check, ``purge_doc_types``, PCA, and a real ``QdrantVectorStore``
+over an in-memory Qdrant client seeded with invented points. What is faked:
+what lies behind them (the verifier, the stored credentials, the Nextcloud
+client with its sharing scope, verify-on-read and the purge's admin-group
+read, the query embedder, the reranker and the task producer). Nothing fakes
+a response body. The ``test_state_*`` tests check, with no pact source, that
+each state's name holds against the running server.
 
 Every provider state has a handler that first resets the world and then makes
 its name true. ``_PROVIDER_STATES`` is a plain ``dict`` (one dict per surface,
@@ -56,10 +60,12 @@ from pact import Verifier
 from tests.support.pact_states import unhandled_states
 from tests.support.provider_app import (
     TEST_BEARER,
+    FakeReranker,
     FakeTaskProducer,
     ProviderWorld,
     build_provider_app,
     provider_settings,
+    seeded_store,
 )
 
 PROVIDER_NAME = "nextcloud-mcp-server"
@@ -101,12 +107,23 @@ _WORLD = ProviderWorld(settings=provider_settings())
 
 def _reset() -> ProviderWorld:
     """Back to the defaults: vector sync and the webhook ingress on, the one
-    test bearer accepted, a wired producer, a provisioned caller."""
+    test bearer accepted, a wired producer, a provisioned non-admin caller
+    whose folders exist, no reranker, and a store holding three indexed
+    points."""
+    from nextcloud_mcp_server.vector.store.factory import (  # noqa: PLC0415
+        set_vector_store_override,
+    )
+
     _WORLD.settings = provider_settings()
     _WORLD.verifier.__init__()
     _WORLD.producer = FakeTaskProducer()
+    _WORLD.reranker = None
+    _WORLD.groups = []
+    _WORLD.provisioned = True
+    _WORLD.folder_exists = True
+    _WORLD.store = seeded_store()
+    set_vector_store_override(_WORLD.store)
     _WORLD.extras.clear()
-    _WORLD.extras.update(provisioned=True, admin=False, folder_exists=True)
     return _WORLD
 
 
@@ -125,34 +142,54 @@ def _state_vector_sync_disabled(**_: object) -> None:
 
 
 def _state_search_mode_hybrid(**_: object) -> None:
-    """Vector sync is on, so every search type is advertised and served."""
+    """Vector sync is on, so every search type is advertised and served; the
+    store holds at least two points the caller can read and the embedder
+    gives a query embedding, so ``include_pca`` returns ``pca_data``."""
     _reset()
     _set(vector_sync_enabled=True)
+    _WORLD.store = seeded_store(points=3)
+    from nextcloud_mcp_server.vector.store.factory import (  # noqa: PLC0415
+        set_vector_store_override,
+    )
+
+    set_vector_store_override(_WORLD.store)
 
 
 def _state_reranking_configured(**_: object) -> None:
-    """Reranking is on, so the rerank capability gate lets ``rerank`` through."""
+    """Reranking is on (an invented endpoint) and the reranker scores every
+    candidate, so a ``rerank`` request comes back reranked."""
     _reset()
-    _set(search_rerank_enabled=True)
+    _set(
+        search_rerank_enabled=True,
+        search_rerank_url="http://reranker.example.test/rerank",
+    )
+    _WORLD.reranker = FakeReranker()
 
 
 def _state_missing_search_folder(**_: object) -> None:
     """A provisioned caller whose folder lookup finds nothing."""
     _reset()
-    _WORLD.extras["folder_exists"] = False
+    _WORLD.folder_exists = False
 
 
 def _state_no_app_password(**_: object) -> None:
     """The caller has no stored app password: the client lookup raises
     ``NotProvisionedError`` (428)."""
     _reset()
-    _WORLD.extras["provisioned"] = False
+    _WORLD.provisioned = False
 
 
 def _state_admin_can_purge(**_: object) -> None:
-    """The caller is in the ``admin`` group."""
+    """The caller is in the ``admin`` group and the store holds file points to
+    delete."""
     _reset()
-    _WORLD.extras["admin"] = True
+    _WORLD.groups = ["admin"]
+    _WORLD.store = seeded_store(points=4)
+    from nextcloud_mcp_server.vector.store.factory import (  # noqa: PLC0415
+        set_vector_store_override,
+    )
+
+    set_vector_store_override(_WORLD.store)
 
 
 def _state_webhook_ingress_configured(**_: object) -> None:
@@ -224,25 +261,67 @@ def _patch_settings(stack: ExitStack) -> None:
 
 
 def _patch_client(stack: ExitStack) -> None:
-    from nextcloud_mcp_server.api import visualization  # noqa: PLC0415
+    """Fake what lies behind the handlers: the Nextcloud client and its
+    sharing scope and verify-on-read, the stored credentials, the purge's
+    admin-group read, the query embedder and the reranker."""
+    from nextcloud_mcp_server.api import vector_sync, visualization  # noqa: PLC0415
+    from nextcloud_mcp_server.features import rerank_available  # noqa: PLC0415
+    from nextcloud_mcp_server.search import bm25_hybrid, rerank  # noqa: PLC0415
+    from nextcloud_mcp_server.search.access_filter import (  # noqa: PLC0415
+        AccessibleScope,
+    )
     from nextcloud_mcp_server.vector.oauth_sync import (  # noqa: PLC0415
         NotProvisionedError,
     )
 
     async def client_for(user_id: str, _host: str):
-        if not _WORLD.extras.get("provisioned", True):
+        if not _WORLD.provisioned:
             raise NotProvisionedError(user_id)
         client = AsyncMock()
         client.__aenter__.return_value = client
         client.username = user_id
         client.webdav.get_fileid = AsyncMock(
-            return_value=4242 if _WORLD.extras.get("folder_exists", True) else None
+            return_value=4242 if _WORLD.folder_exists else None
         )
         return client
 
-    stack.enter_context(
-        patch.object(visualization, "get_user_client_basic_auth", client_for)
-    )
+    async def scope_for(_sharing, user_id: str) -> AccessibleScope:
+        return AccessibleScope(owners=[user_id], share_root_ids=[])
+
+    async def verify(_client, results, **_kw):
+        # Every indexed point is still readable by its owner.
+        return results, 0
+
+    async def basic_auth_for(user_id: str) -> tuple[str, str]:
+        if not _WORLD.provisioned:
+            raise NotProvisionedError(user_id)
+        return user_id, "invented-app-password"
+
+    class _Users:
+        def __init__(self, *_a: object) -> None:
+            pass
+
+        async def get_user_groups(self, _user: str) -> list[str]:
+            return list(_WORLD.groups)
+
+    async def reranker_for(settings):
+        return _WORLD.reranker if rerank_available(settings) else None
+
+    async def bm25_service():
+        return _WORLD.embedder
+
+    for target, name, value in (
+        (visualization, "get_user_client_basic_auth", client_for),
+        (visualization, "list_accessible_scope", scope_for),
+        (visualization, "verify_search_results", verify),
+        (vector_sync, "get_basic_auth_for_user", basic_auth_for),
+        (vector_sync, "UsersClient", _Users),
+        (rerank, "_get_client", reranker_for),
+        (bm25_hybrid, "get_provider", lambda: _WORLD.embedder),
+        (bm25_hybrid, "get_bm25_service", bm25_service),
+        (bm25_hybrid, "image_search_ready", lambda: False),
+    ):
+        stack.enter_context(patch.object(target, name, value))
     stack.enter_context(
         patch(
             "nextcloud_mcp_server.api.management._get_stored_scopes",
@@ -286,6 +365,11 @@ def provider_url() -> Iterator[str]:
             server.should_exit = True
             thread.join(timeout=10)
             sock.close()
+            from nextcloud_mcp_server.vector.store.factory import (  # noqa: PLC0415
+                set_vector_store_override,
+            )
+
+            set_vector_store_override(None)
 
 
 def _verifier(url: str) -> Verifier:
@@ -418,3 +502,118 @@ def test_unhandled_state_fails_before_verify(tmp_path) -> None:
 @pytest.mark.unit
 def test_gate(env: dict[str, str], expected: str | None) -> None:
     assert _gate(env) == expected
+
+
+# --- each state holds against the in-process server (no pact source) ---------
+
+
+def _post(url: str, path: str, body: dict) -> "object":
+    import httpx2  # noqa: PLC0415
+
+    return httpx2.post(
+        f"{url}{path}",
+        json=body,
+        headers={"Authorization": f"Bearer {TEST_BEARER}"},
+        timeout=30,
+    )
+
+
+_SEARCH = {"query": "leadership award", "limit": 10, "include_pca": False}
+
+
+def test_state_vector_sync_disabled_holds(provider_url: str) -> None:
+    _state_vector_sync_disabled()
+    resp = _post(provider_url, "/api/v1/search", {**_SEARCH, "algorithm": "semantic"})
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["supported_search_types"] == []
+
+
+def test_state_hybrid_serves_pca(provider_url: str) -> None:
+    _state_search_mode_hybrid()
+    resp = _post(
+        provider_url,
+        "/api/v1/search",
+        {**_SEARCH, "algorithm": "hybrid", "include_pca": True},
+    )
+    assert resp.status_code == 200, resp.text
+    pca = resp.json()["pca_data"]
+    assert pca["coordinates_3d"] and pca["query_coords"], resp.text
+
+
+def test_state_hybrid_refuses_semantic_documents(provider_url: str) -> None:
+    _state_search_mode_hybrid()
+    resp = _post(
+        provider_url,
+        "/api/v1/search",
+        {**_SEARCH, "algorithm": "semantic", "granularity": "document"},
+    )
+    assert resp.status_code == 422, resp.text
+    assert resp.json()["error"] == "granularity_unsupported_for_algorithm"
+
+
+def test_state_reranking_holds(provider_url: str) -> None:
+    _state_reranking_configured()
+    resp = _post(
+        provider_url,
+        "/api/v1/search",
+        {**_SEARCH, "algorithm": "hybrid", "rerank": True, "doc_types": ["file"]},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["reranked"] is True
+    first = body["results"][0]
+    assert isinstance(first["rerank_score"], float)
+    assert isinstance(first["relevance"], float)
+    assert "relevance_source" in first
+
+
+def test_state_missing_folder_holds(provider_url: str) -> None:
+    _state_missing_search_folder()
+    resp = _post(
+        provider_url,
+        "/api/v1/search",
+        {**_SEARCH, "algorithm": "hybrid", "path_prefixes": ["/Missing"]},
+    )
+    assert resp.status_code == 400, resp.text
+    assert resp.json()["error"] == "folder_not_found"
+    assert resp.json()["folders"] == ["/Missing"]
+
+
+def test_state_no_app_password_holds(provider_url: str) -> None:
+    _state_no_app_password()
+    resp = _post(provider_url, "/api/v1/search", {**_SEARCH, "algorithm": "hybrid"})
+    assert resp.status_code == 428, resp.text
+
+
+def test_state_admin_can_purge_holds(provider_url: str) -> None:
+    _state_admin_can_purge()
+    resp = _post(provider_url, "/api/v1/vector-sync/purge", {"doc_types": ["file"]})
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["purged"] == {"file": 4}
+
+
+def test_default_world_is_not_admin(provider_url: str) -> None:
+    _reset()
+    resp = _post(provider_url, "/api/v1/vector-sync/purge", {"doc_types": ["file"]})
+    assert resp.status_code == 403, resp.text
+
+
+def test_default_world_queues_a_webhook_event(provider_url: str) -> None:
+    """The state-less webhook interaction: the default world has the ingress
+    configured, so a native file event is queued on the fake producer."""
+    _reset()
+    resp = _post(
+        provider_url,
+        "/webhooks/nextcloud",
+        {
+            "event": {
+                "node": {"id": 42, "path": "/pact-user/files/Notes/todo.md"},
+                "class": "OCP\\Files\\Events\\Node\\NodeWrittenEvent",
+            },
+            "user": {"uid": "pact-user", "displayName": "pact-user"},
+            "time": 1720000000,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["status"] == "queued"
+    assert _WORLD.producer is not None and _WORLD.producer.tasks

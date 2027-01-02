@@ -180,6 +180,10 @@ async def _vector_sync_disabled_algorithm(
     try:
         body = await request.json()
     except Exception:  # an unreadable body asks for no algorithm
+        logger.debug(
+            "Search body unreadable with vector sync off; answering 404",
+            exc_info=True,
+        )
         return _VECTOR_SYNC_OFF_404
     requested = body.get("algorithm") if isinstance(body, dict) else None
     return _VECTOR_SYNC_OFF_404 if requested is None else requested

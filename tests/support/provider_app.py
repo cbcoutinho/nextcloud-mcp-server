@@ -7,8 +7,10 @@ no lifespan. What the lifespan would publish on ``app.state`` is set from a
 :class:`ProviderWorld`, a mutable bag of fakes that the provider states edit.
 
 Only what lies behind the handlers is faked (the token verifier, the stored
-credentials, the Nextcloud client, the task producer); the
-handlers and their validation are the real ones.
+credentials, the Nextcloud client, the query embedder, the reranker, the task
+producer); the vector store is a real ``QdrantVectorStore`` over an in-memory
+Qdrant client seeded with invented points. The handlers and their validation
+are the real ones.
 
 Built to grow: ``get_app()`` mounts the MCP app at ``/`` last, after these
 routes. A verifier for ``POST /mcp`` appends that ``Mount("/", ...)`` to the
@@ -19,6 +21,7 @@ to :class:`FakeTokenVerifier`. This module mounts no ``/mcp``.
 from __future__ import annotations
 
 import time
+import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -77,6 +80,97 @@ class FakeTaskProducer:
         self.tasks.append(task)
 
 
+class FakeReranker:
+    """Stands in for the shared ``RerankClient``: scores every document, the
+    first one highest, so a reranked response carries ``rerank_score``."""
+
+    model = "pact-reranker"
+
+    async def rerank(self, query: str, documents: list[str]) -> list[Any]:
+        from nextcloud_mcp_server.providers.rerank import (  # noqa: PLC0415
+            RerankedIndex,
+        )
+
+        return [
+            RerankedIndex(index=i, score=round(0.9 - 0.1 * i, 3))
+            for i in range(len(documents))
+        ]
+
+
+class FakeEmbedder:
+    """The query embedding provider: one fixed dense vector per query, and a
+    fixed sparse BM25 encoding."""
+
+    def __init__(self, vector: tuple[float, ...]) -> None:
+        self.vector = list(vector)
+
+    async def embed_with_usage(self, _query: str) -> tuple[list[float], int]:
+        return list(self.vector), 3
+
+    async def embed(self, _query: str) -> list[float]:
+        return list(self.vector)
+
+    async def encode_async(self, _query: str) -> dict[str, list]:
+        return {"indices": [1], "values": [1.0]}
+
+
+#: Dimension of the invented dense vectors.
+DENSE_DIM = 4
+
+
+def seeded_store(user: str = TEST_USER, points: int = 3):
+    """A real ``QdrantVectorStore`` over an in-memory client, holding
+    ``points`` invented file chunks owned by ``user``."""
+    import anyio  # noqa: PLC0415
+    from qdrant_client import AsyncQdrantClient  # noqa: PLC0415
+
+    from nextcloud_mcp_server.vector.store.qdrant import (  # noqa: PLC0415
+        QdrantVectorStore,
+    )
+    from nextcloud_mcp_server.vector.store.types import (  # noqa: PLC0415
+        ChunkRecord,
+        SparseVector,
+    )
+
+    store = QdrantVectorStore(
+        AsyncQdrantClient(location=":memory:"), "pact", dense_dimension=DENSE_DIM
+    )
+
+    async def _seed() -> None:
+        await store.ensure_ready()
+        records = []
+        for i in range(points):
+            dense = [0.1] * DENSE_DIM
+            dense[i % DENSE_DIM] = 1.0
+            records.append(
+                ChunkRecord(
+                    # UUID strings, as production point ids are.
+                    id=str(uuid.UUID(int=i + 1)),
+                    dense=tuple(dense),
+                    sparse=SparseVector(indices=(1,), values=(1.0,)),
+                    payload={
+                        "user_id": user,
+                        "owner_id": user,
+                        "doc_id": str(100 + i),
+                        "doc_type": "file",
+                        "is_placeholder": False,
+                        "title": f"Invented report {i}",
+                        "file_path": f"/Docs/Invented report {i}.md",
+                        "excerpt": f"invented excerpt {i} about an award",
+                        "chunk_index": 0,
+                        "total_chunks": 1,
+                        "chunk_start_offset": 0,
+                        "chunk_end_offset": 30,
+                    },
+                )
+            )
+        if records:
+            await store.upsert_chunks(records)
+
+    anyio.run(_seed)
+    return store
+
+
 @dataclass
 class ProviderWorld:
     """The fakes one provider run serves from; provider states edit them.
@@ -90,6 +184,17 @@ class ProviderWorld:
     settings: Any
     verifier: FakeTokenVerifier = field(default_factory=FakeTokenVerifier)
     producer: FakeTaskProducer | None = field(default_factory=FakeTaskProducer)
+    embedder: FakeEmbedder = field(
+        default_factory=lambda: FakeEmbedder((1.0, 0.2, 0.1, 0.0))
+    )
+    reranker: FakeReranker | None = None
+    store: Any = None
+    #: The caller's Nextcloud groups, as the purge's admin check reads them.
+    groups: list[str] = field(default_factory=list)
+    #: Whether the caller has a stored app password (else 428).
+    provisioned: bool = True
+    #: Whether the caller's folder lookup finds the folder.
+    folder_exists: bool = True
     extras: dict[str, Any] = field(default_factory=dict)
 
 
