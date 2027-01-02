@@ -157,13 +157,21 @@ def _state_search_mode_hybrid(**_: object) -> None:
 
 def _state_reranking_configured(**_: object) -> None:
     """Reranking is on (an invented endpoint) and the reranker scores every
-    candidate, so a ``rerank`` request comes back reranked."""
+    candidate, so a ``rerank`` request comes back reranked. The store holds
+    file and note points, so a search restricted to ``doc_types: ["note"]``
+    (the unified search interaction) also finds something to rerank."""
     _reset()
     _set(
         search_rerank_enabled=True,
         search_rerank_url="http://reranker.example.test/rerank",
     )
     _WORLD.reranker = FakeReranker()
+    _WORLD.store = seeded_store(points=3, notes=2)
+    from nextcloud_mcp_server.vector.store.factory import (  # noqa: PLC0415
+        set_vector_store_override,
+    )
+
+    set_vector_store_override(_WORLD.store)
 
 
 def _state_missing_search_folder(**_: object) -> None:
@@ -565,6 +573,34 @@ def test_state_reranking_holds(provider_url: str) -> None:
     assert isinstance(first["rerank_score"], float)
     assert isinstance(first["relevance"], float)
     assert "relevance_source" in first
+
+
+def test_state_reranking_holds_for_notes(provider_url: str) -> None:
+    """The pact's reranked unified search restricts to notes."""
+    _state_reranking_configured()
+    resp = _post(
+        provider_url,
+        "/api/v1/search",
+        {
+            **_SEARCH,
+            "algorithm": "hybrid",
+            "fusion": "rrf",
+            "rerank": True,
+            "doc_types": ["note"],
+            "include_chunks": True,
+            "offset": 0,
+            "score_threshold": 0,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["results"], resp.text
+    assert body["total_found"] >= 1
+    first = body["results"][0]
+    assert first["doc_type"] == "note"
+    assert isinstance(first["relevance"], float)
+    assert isinstance(first["score"], float)
+    assert first["title"]
 
 
 def test_state_missing_folder_holds(provider_url: str) -> None:

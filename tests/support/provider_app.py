@@ -118,9 +118,10 @@ class FakeEmbedder:
 DENSE_DIM = 4
 
 
-def seeded_store(user: str = TEST_USER, points: int = 3):
+def seeded_store(user: str = TEST_USER, points: int = 3, notes: int = 0):
     """A real ``QdrantVectorStore`` over an in-memory client, holding
-    ``points`` invented file chunks owned by ``user``."""
+    ``points`` invented file chunks and ``notes`` invented note chunks, all
+    owned by ``user``."""
     import anyio  # noqa: PLC0415
     from qdrant_client import AsyncQdrantClient  # noqa: PLC0415
 
@@ -157,6 +158,30 @@ def seeded_store(user: str = TEST_USER, points: int = 3):
                         "title": f"Invented report {i}",
                         "file_path": f"/Docs/Invented report {i}.md",
                         "excerpt": f"invented excerpt {i} about an award",
+                        "chunk_index": 0,
+                        "total_chunks": 1,
+                        "chunk_start_offset": 0,
+                        "chunk_end_offset": 30,
+                    },
+                )
+            )
+        for j in range(notes):
+            dense = [0.1] * DENSE_DIM
+            dense[(points + j) % DENSE_DIM] = 0.9
+            records.append(
+                ChunkRecord(
+                    id=str(uuid.UUID(int=1000 + j)),
+                    dense=tuple(dense),
+                    sparse=SparseVector(indices=(1,), values=(1.0,)),
+                    payload={
+                        "user_id": user,
+                        "owner_id": user,
+                        "doc_id": str(200 + j),
+                        "doc_type": "note",
+                        "is_placeholder": False,
+                        "title": f"Invented note {j}",
+                        "category": "Invented",
+                        "excerpt": f"invented note {j} about an award",
                         "chunk_index": 0,
                         "total_chunks": 1,
                         "chunk_start_offset": 0,
