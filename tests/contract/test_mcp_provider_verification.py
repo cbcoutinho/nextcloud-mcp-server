@@ -110,21 +110,27 @@ def _reset() -> ProviderWorld:
     test bearer accepted, a wired producer, a provisioned non-admin caller
     whose folders exist, no reranker, and a store holding three indexed
     points."""
-    from nextcloud_mcp_server.vector.store.factory import (  # noqa: PLC0415
-        set_vector_store_override,
-    )
-
     _WORLD.settings = provider_settings()
+    # Reset in place: the app's oauth_context holds this instance.
     _WORLD.verifier.__init__()
     _WORLD.producer = FakeTaskProducer()
     _WORLD.reranker = None
     _WORLD.groups = []
     _WORLD.provisioned = True
     _WORLD.folder_exists = True
-    _WORLD.store = seeded_store()
-    set_vector_store_override(_WORLD.store)
+    _use_store(seeded_store())
     _WORLD.extras.clear()
     return _WORLD
+
+
+def _use_store(store: object) -> None:
+    """Make ``store`` the world's store and the one the server reads."""
+    from nextcloud_mcp_server.vector.store.factory import (  # noqa: PLC0415
+        set_vector_store_override,
+    )
+
+    _WORLD.store = store
+    set_vector_store_override(store)
 
 
 def _set(**fields: object) -> None:
@@ -147,12 +153,7 @@ def _state_search_mode_hybrid(**_: object) -> None:
     gives a query embedding, so ``include_pca`` returns ``pca_data``."""
     _reset()
     _set(vector_sync_enabled=True)
-    _WORLD.store = seeded_store(points=3)
-    from nextcloud_mcp_server.vector.store.factory import (  # noqa: PLC0415
-        set_vector_store_override,
-    )
-
-    set_vector_store_override(_WORLD.store)
+    _use_store(seeded_store(points=3))
 
 
 def _state_reranking_configured(**_: object) -> None:
@@ -166,12 +167,7 @@ def _state_reranking_configured(**_: object) -> None:
         search_rerank_url="http://reranker.example.test/rerank",
     )
     _WORLD.reranker = FakeReranker()
-    _WORLD.store = seeded_store(points=3, notes=2)
-    from nextcloud_mcp_server.vector.store.factory import (  # noqa: PLC0415
-        set_vector_store_override,
-    )
-
-    set_vector_store_override(_WORLD.store)
+    _use_store(seeded_store(points=3, notes=2))
 
 
 def _state_missing_search_folder(**_: object) -> None:
@@ -192,12 +188,7 @@ def _state_admin_can_purge(**_: object) -> None:
     delete."""
     _reset()
     _WORLD.groups = ["admin"]
-    _WORLD.store = seeded_store(points=4)
-    from nextcloud_mcp_server.vector.store.factory import (  # noqa: PLC0415
-        set_vector_store_override,
-    )
-
-    set_vector_store_override(_WORLD.store)
+    _use_store(seeded_store(points=4))
 
 
 def _state_webhook_ingress_configured(**_: object) -> None:
@@ -653,3 +644,153 @@ def test_default_world_queues_a_webhook_event(provider_url: str) -> None:
     assert resp.status_code == 200, resp.text
     assert resp.json()["status"] == "queued"
     assert _WORLD.producer is not None and _WORLD.producer.tasks
+
+
+# --- the four interactions a maintainer replay found failing, as a pact -----
+
+_TYPE = {"matchers": [{"match": "type"}]}
+_NUMBER = {"matchers": [{"match": "number"}]}
+_NON_EMPTY = {"matchers": [{"match": "type", "min": 1}]}
+_RESULT_RULES = {
+    "$.results": _NON_EMPTY,
+    "$.results[*].doc_type": _TYPE,
+    # Astrolabe's published pact pins an integer here; the server sends a
+    # string on purpose (``SearchResult.id``). The consumer side is wrong and
+    # is fixed in astrolabe, so this local pact uses the string form.
+    "$.results[*].id": _TYPE,
+    "$.results[*].score": _NUMBER,
+    "$.results[*].title": _TYPE,
+    "$.total_found": {"matchers": [{"match": "integer"}]},
+}
+_RESULT = {"doc_type": "note", "id": "12", "score": 0.0328, "title": "Award"}
+
+
+def _interaction(
+    description: str, state: str, path: str, request: dict, body: dict, rules: dict
+) -> dict:
+    return {
+        "description": description,
+        "providerStates": [{"name": state}],
+        "request": {
+            "method": "POST",
+            "path": path,
+            "headers": {"Content-Type": "application/json"},
+            "body": request,
+        },
+        "response": {
+            "status": 200,
+            "headers": {"Content-Type": "application/json"},
+            "body": body,
+            "matchingRules": {"body": rules},
+        },
+    }
+
+
+def _four_interactions() -> list[dict]:
+    search = {
+        "algorithm": "hybrid",
+        "fusion": "rrf",
+        "include_pca": False,
+        "limit": 10,
+        "query": "leadership award",
+        "rerank": True,
+    }
+    reranked_rules = {
+        **_RESULT_RULES,
+        "$.results[*].relevance": _NUMBER,
+        "$.results[*].relevance_source": _TYPE,
+        "$.results[*].rerank_score": _NUMBER,
+    }
+    return [
+        _interaction(
+            "a reranked search request",
+            "the server has reranking configured",
+            "/api/v1/search",
+            search,
+            {
+                "algorithm_used": "hybrid",
+                "reranked": True,
+                "results": [
+                    {
+                        **_RESULT,
+                        "relevance": 0.87,
+                        "relevance_source": "cross_encoder_calibrated",
+                        "rerank_score": 0.91,
+                    }
+                ],
+                "total_found": 1,
+            },
+            reranked_rules,
+        ),
+        _interaction(
+            "a reranked unified search request",
+            "the server has reranking configured",
+            "/api/v1/search",
+            {
+                **search,
+                "doc_types": ["note"],
+                "include_chunks": True,
+                "offset": 0,
+                "score_threshold": 0,
+            },
+            {"results": [{**_RESULT, "relevance": 0.87}], "total_found": 1},
+            {**_RESULT_RULES, "$.results[*].relevance": _NUMBER},
+        ),
+        _interaction(
+            "a search page request with the 3D plot",
+            "the server advertises hybrid search support",
+            "/api/v1/search",
+            {
+                "algorithm": "hybrid",
+                "fusion": "rrf",
+                "include_pca": True,
+                "limit": 10,
+                "query": "leadership award",
+            },
+            {
+                "pca_data": {"coordinates_3d": [[0.12]], "query_coords": [0.0]},
+                "results": [_RESULT],
+                "total_found": 2,
+            },
+            {
+                **_RESULT_RULES,
+                "$.pca_data.coordinates_3d": _NON_EMPTY,
+                "$.pca_data.coordinates_3d[*]": _NON_EMPTY,
+                "$.pca_data.coordinates_3d[*][*]": _NUMBER,
+                "$.pca_data.query_coords": _NON_EMPTY,
+                "$.pca_data.query_coords[*]": _NUMBER,
+            },
+        ),
+        _interaction(
+            "a request to purge a disabled source's doc types",
+            "an admin can purge indexed documents",
+            "/api/v1/vector-sync/purge",
+            {"doc_types": ["file"]},
+            {"purged": {"file": 4}},
+            {"$.purged.file": {"matchers": [{"match": "integer"}]}},
+        ),
+    ]
+
+
+def test_local_pact_verifies_the_four_replayed_interactions(
+    provider_url: str, tmp_path
+) -> None:
+    """The reranked search, the reranked unified search, the 3D plot and the
+    purge, written as a local pact with the request bodies Astrolabe sends,
+    verify end to end through the same verifier, states and bearer as the
+    real run. A handler that raises or a state that does not hold fails it."""
+    import json  # noqa: PLC0415
+
+    (tmp_path / "astrolabe-four.json").write_text(
+        json.dumps(
+            {
+                "consumer": {"name": "astrolabe"},
+                "provider": {"name": PROVIDER_NAME},
+                "interactions": _four_interactions(),
+                "metadata": {"pactSpecification": {"version": "3.0.0"}},
+            }
+        )
+    )
+    verifier = _verifier(provider_url)
+    _add_local_source(verifier, str(tmp_path))
+    verifier.verify()
