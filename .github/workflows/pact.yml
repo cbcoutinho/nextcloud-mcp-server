@@ -117,37 +117,6 @@ jobs:
       - name: Set up the uv environment
         uses: ./.github/actions/uv-env
 
-      # Stand up the MCP server. NOTE: single-user only exposes the *public*
-      # management endpoints (/api/v1/status, /api/v1/vector-sync/status) — see
-      # app.py:2248. The authenticated surface astrolabe also consumes
-      # (/api/v1/search, /webhooks, /apps, /chunk-context) needs
-      # an OAuth-capable profile (login-flow) plus Bearer-token injection into
-      # the verifier (Verifier.add_custom_header). That is the phase-4 follow-up;
-      # this job currently verifies the public-endpoint pacts.
-      - name: Generate ephemeral TOKEN_ENCRYPTION_KEY
-        run: |
-          KEY=$(openssl rand -base64 32 | tr '+/' '-_')
-          echo "TOKEN_ENCRYPTION_KEY=${KEY}" >> "$GITHUB_ENV"
-
-      - name: Start MCP server
-        uses: hoverkraft-tech/compose-action@e8592fde6da0e5061cc1e8db89fbcc18b927787d # v3.2.5
-        with:
-          compose-file: "./docker-compose.yml"
-          compose-flags: "--profile single-user"
-          up-flags: "--build"
-        env:
-          TOKEN_ENCRYPTION_KEY: ${{ env.TOKEN_ENCRYPTION_KEY }}
-
-      - name: Wait for MCP server
-        run: |
-          for i in $(seq 1 30); do
-            code=$(curl -o /dev/null -s -w "%{http_code}" http://localhost:8000/api/v1/status || true)
-            [ "$code" = "200" ] && echo "ready" && exit 0
-            sleep 5
-          done
-          docker compose --profile single-user logs mcp
-          exit 1
-
       - name: Join tailnet
         if: ${{ env.PACT_BROKER != '' }}
         uses: tailscale/github-action@064b10558093f38325e838ddea35486bdc6b1d5c # v4
@@ -160,10 +129,13 @@ jobs:
         if: ${{ env.PACT_BROKER != '' }}
         run: .github/scripts/wait-for-pact-broker.sh
 
+      # The test starts the real /api/v1 and webhook routes in-process, in
+      # login_flow mode with faked backends, so this job needs no stack, only
+      # the broker.
       - name: Verify provider against broker pacts
         if: ${{ env.PACT_BROKER != '' }}
         env:
-          PACT_PROVIDER_URL: http://localhost:8000
+          PACT_VERIFY_API: "true"
           PACT_PROVIDER_VERSION: ${{ github.sha }}
           PACT_PROVIDER_BRANCH: ${{ github.head_ref || github.ref_name }}
           # Published from PRs too, tagged with the PR branch: can-i-deploy on a
@@ -231,11 +203,12 @@ jobs:
 
       # SHADOW MODE: run can-i-deploy for signal but never fail the workflow.
       # It runs on PRs so that, once promoted, the gate blocks the merge rather
-      # than the deploy. Still non-blocking because astrolabe's pact against
-      # this provider has interactions that cannot verify until the
-      # authenticated surface does (#1340). Promote by dropping the
-      # `set +e`/`exit 0` wrapper, adding `--retry-while-unknown`, and marking
-      # the check required in branch protection (Deck #1457).
+      # than the deploy. Still non-blocking because it compares against the
+      # astrolabe release in production, whose pact expects integer search
+      # result ids (the server sends strings). Once a release with the
+      # corrected pact is recorded as deployed and this job passes, promote by
+      # dropping the `set +e`/`exit 0` wrapper, adding `--retry-while-unknown`,
+      # and marking the check required in branch protection (Deck #1457).
       - name: Can I deploy nextcloud-mcp-server? (shadow — non-blocking)
         if: ${{ env.PACT_BROKER != '' }}
         run: |

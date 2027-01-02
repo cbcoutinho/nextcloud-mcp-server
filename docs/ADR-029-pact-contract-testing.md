@@ -84,8 +84,7 @@ Because the integration is bidirectional, each repo plays **both** Pact roles:
       `state_handler`. Each handler resets the world, then makes its name true.
       A state with no handler fails by name: before `verify()` for a local pact
       dir, as a failed state change in broker mode.
-    - Gate: `PACT_PROVIDER_PACT_DIR`, or the broker with `PACT_VERIFY_API=true`
-      (or the legacy `PACT_PROVIDER_URL` opt-in, whose value is ignored).
+    - Gate: `PACT_PROVIDER_PACT_DIR`, or the broker with `PACT_VERIFY_API=true`.
     - `include_pending()`: the broker decides pending status per pact content
       version, so a pact that has never verified as a whole is pending in full.
 
