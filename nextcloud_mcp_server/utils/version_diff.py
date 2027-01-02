@@ -20,13 +20,17 @@ runs only on the lines between the common prefix and suffix, and if that middle
 part is longer than :data:`DIFF_MAX_ALIGNED_LINES` on either side it is shown
 as one replaced block instead (still a correct diff, just a coarse one). The
 rendered diff is cut at ``max_output_bytes``, even inside a single long line.
+
+With ``detail="ranges"`` no diff is rendered: :func:`compare_revisions` returns
+the changed line ranges (:class:`ChangedRange`) built from the same opcodes,
+on the same equality, decoding and coarse decision.
 """
 
 import difflib
 import re
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Literal, cast
 
 #: Largest revision, in bytes, that is downloaded and compared.
 DIFF_MAX_INPUT_BYTES = 1024 * 1024
@@ -36,9 +40,16 @@ DIFF_MAX_OUTPUT_BYTES = 64 * 1024
 DIFF_MAX_ALIGNED_LINES = 2000
 #: Most context lines a caller may ask for around each change.
 DIFF_MAX_CONTEXT_LINES = 20
+#: Changed ranges returned per page when the caller names no limit.
+DIFF_RANGES_DEFAULT_LIMIT = 200
+#: Most changed ranges a caller may ask for in one page. A page of this many
+#: ranges with 7-digit line numbers stays under DIFF_MAX_OUTPUT_BYTES.
+DIFF_RANGES_MAX_LIMIT = 500
 
 ChangeKind = Literal["bom", "line_endings", "final_newline", "whitespace_only"]
 Undiffable = Literal["binary", "not_utf8"]
+DiffDetail = Literal["unified", "ranges"]
+RangeOperation = Literal["insert", "delete", "replace"]
 
 _BOM = b"\xef\xbb\xbf"
 _WHITESPACE = re.compile(r"\s+")
@@ -48,11 +59,29 @@ Opcode = tuple[str, int, int, int, int]
 
 
 @dataclass(frozen=True)
+class ChangedRange:
+    """One changed region, with 1-based line numbers on both sides.
+
+    A side covers lines ``start`` to ``start + count - 1``. When its count is
+    0, ``start`` is the line on that side before which the other side's lines
+    go, and may be that side's line count + 1 (the end of the file).
+    """
+
+    operation: RangeOperation
+    from_start: int
+    from_count: int
+    to_start: int
+    to_count: int
+
+
+@dataclass(frozen=True)
 class RevisionDiff:
     """Outcome of :func:`compare_revisions`.
 
     ``diff`` is ``None`` when the bytes differ but are not UTF-8 text
-    (``undiffable`` says why), and ``""`` when they are equal.
+    (``undiffable`` says why), and ``""`` when they are equal. In ``ranges``
+    detail ``diff`` is always ``None`` and ``ranges`` holds the changed ranges
+    (empty when equal, ``None`` when undiffable).
     """
 
     equal: bool
@@ -62,6 +91,7 @@ class RevisionDiff:
     undiffable: Undiffable | None = None
     change_kinds: tuple[ChangeKind, ...] = ()
     notes: tuple[str, ...] = field(default_factory=tuple)
+    ranges: tuple[ChangedRange, ...] | None = None
 
 
 def undiffable_reason(data: bytes) -> Undiffable | None:
@@ -184,6 +214,21 @@ def _opcodes(a: Sequence[str], b: Sequence[str]) -> tuple[list[Opcode], bool]:
     return codes, coarse
 
 
+def changed_ranges(codes: Sequence[Opcode]) -> list[ChangedRange]:
+    """The non-``equal`` opcodes as 1-based :class:`ChangedRange` values."""
+    return [
+        ChangedRange(
+            operation=cast(RangeOperation, tag),
+            from_start=i1 + 1,
+            from_count=i2 - i1,
+            to_start=j1 + 1,
+            to_count=j2 - j1,
+        )
+        for tag, i1, i2, j1, j2 in codes
+        if tag != "equal"
+    ]
+
+
 def _groups(codes: list[Opcode], n: int) -> Iterator[list[Opcode]]:
     """Hunks with ``n`` lines of context, as ``SequenceMatcher.get_grouped_opcodes``."""
     if not codes:
@@ -281,13 +326,19 @@ def compare_revisions(
     to_label: str,
     context: int = 3,
     max_output_bytes: int = DIFF_MAX_OUTPUT_BYTES,
+    detail: DiffDetail = "unified",
 ) -> RevisionDiff:
     """Compare two complete revisions and render a bounded unified diff.
 
     The caller must pass the complete content of both sides: equality is
-    decided here, on the bytes, and a cut input would make it wrong.
+    decided here, on the bytes, and a cut input would make it wrong. With
+    ``detail="ranges"`` the diff is not rendered and the full list of changed
+    ranges is returned instead (the caller pages it).
     """
+    ranges = detail == "ranges"
     if old == new:
+        if ranges:
+            return RevisionDiff(equal=True, diff=None, ranges=())
         return RevisionDiff(equal=True, diff="")
     reason = undiffable_reason(old) or undiffable_reason(new)
     if reason is not None:
@@ -302,6 +353,15 @@ def compare_revisions(
         notes += (
             f"The changed region is longer than {DIFF_MAX_ALIGNED_LINES} lines, "
             f"so it is shown as one replaced block without line alignment.",
+        )
+    if ranges:
+        return RevisionDiff(
+            equal=False,
+            diff=None,
+            coarse=coarse,
+            change_kinds=kinds,
+            notes=notes,
+            ranges=tuple(changed_ranges(codes)),
         )
     diff, truncated = _bounded(
         render_unified(
