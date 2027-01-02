@@ -5,6 +5,13 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## [0.319.0](https://github.com/cbcoutinho/nextcloud-mcp-server/compare/v0.318.0...v0.319.0) (2027-01-02)
+
+
+### Features
+
+* **lance:** split indexed payload steps into row-bounded rewrite pieces ([#2371](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/2371)) ([4de3f5a](https://github.com/cbcoutinho/nextcloud-mcp-server/commit/4de3f5a0078d9586e11e3ce80550324a679175df))
+
 ## [0.318.0](https://github.com/cbcoutinho/nextcloud-mcp-server/compare/v0.317.0...v0.318.0) (2027-01-02)
 
 
