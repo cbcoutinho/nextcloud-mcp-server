@@ -737,7 +737,8 @@ Known gaps (tracked on board 11):
   `invalid_image` 422s.)
 - There is **no dedicated `e2e` tier** (no `e2e` marker/dir); full-stack behavior
   is spread across `tests/integration/` + `tests/smoke/`.
-- `can-i-deploy` runs in non-blocking **shadow mode**.
+- `can-i-deploy` fails on a failed verification, but only warns when production
+  has not verified a changed pact yet (Deck #1462).
 - Mail **send** (`/apps/mail/api/outbox`) has no passing e2e test:
   `test_send_message_via_outbox` is `xfail`, because Mail returns a 500 for a
   CLI-provisioned GreenMail account. Only the outbox *create* step is

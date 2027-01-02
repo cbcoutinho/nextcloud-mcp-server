@@ -96,9 +96,11 @@ client before touching the broker:
 1. **consumer** — generate pacts, publish to the broker tagged with the branch
    and commit SHA.
 2. **provider** — verify the pacts against the in-process provider (see
-   above), publish verification results (master only).
-3. **can-i-deploy** — gate `master` on `pact broker can-i-deploy … --pacticipant
-   nextcloud-mcp-server --to-environment production`.
+   above), publish verification results, from PRs too.
+3. **can-i-deploy** — check `nextcloud-mcp-server` and
+   `nextcloud-mcp-server-mcp` against `production`, on PRs and `master`
+   (`.github/scripts/can-i-deploy.sh`). A failed verification fails the job. A
+   pact that production has not verified yet only warns (Deck #1462).
 
 Broker-dependent steps are skipped when `PACT_BROKER` is unset (forks).
 
@@ -153,8 +155,7 @@ boundary.
 - **Broker is a homelab dependency**: contract publication/verification needs the
   tailnet and the broker up. Steps degrade to skipped (not failed) on forks,
   where the broker secrets are absent. Everywhere they do run — any non-fork PR
-  as well as `master` — a broker outage fails the `consumer` and `provider` jobs
-  (`can-i-deploy` is currently shadow mode and only warns).
+  as well as `master` — a broker outage fails all three jobs.
 - **Transient tailnet blips are absorbed, outages are named**: `tailscale up`
   returning does not mean MagicDNS/routes have settled, and the pact FFI reports
   a *transport* failure as the misleading `No pacts found for provider ...
