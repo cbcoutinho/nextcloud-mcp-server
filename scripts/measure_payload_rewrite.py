@@ -260,6 +260,7 @@ def _child(uri: str, args: Any, way: str, rows: int) -> dict[str, Any]:
         "fragment_rows": args.fragment_rows,
         "searches": args.searches,
         "piece_rows": args.piece_rows,
+        "search_missing": args.search_missing,
     }
     done = subprocess.run(
         [sys.executable, str(Path(__file__).resolve()), "--child", json.dumps(spec)],
@@ -271,15 +272,86 @@ def _child(uri: str, args: Any, way: str, rows: int) -> dict[str, Any]:
     return json.loads(done.stdout.strip().splitlines()[-1])
 
 
+async def _measure_searches(
+    uri: str, options: dict[str, str], args: Any, sharing: bool, rows: int
+) -> dict[str, Any]:
+    """Peak RSS of 4 parallel filtered vector searches (``--searches`` each)
+    while the scalar indexes miss ``--search-missing`` rows, alone or while
+    one sharing step of ``rows`` chunks runs."""
+    store = await _build(uri, options, args)
+    total = args.fragments * args.fragment_rows
+    if args.search_missing:
+        # Appended after the index update: no index covers these rows.
+        await store.upsert_chunks(_chunks(total, args.search_missing, random.Random(5)))
+    missing = _missing(store._ds(), "acl_principals")
+    store.payload_rewrite_max_rows = int(args.piece_rows or 0) or max(rows, 1)
+    request = SearchRequest(filter=Eq("acl_principals", "user:reader"), limit=10)
+    times: list[float] = []
+
+    async def searcher(seed: int) -> None:
+        rng = random.Random(seed)
+        for _ in range(args.searches):
+            t0 = time.perf_counter()
+            await store.search_dense(_vector(rng), request)
+            times.append(time.perf_counter() - t0)
+
+    jobs = [searcher(seed) for seed in range(4)]
+    if sharing:
+        stride = max(1, total // rows)
+        ids = tuple(range(0, total, stride))[:rows]
+        jobs.append(
+            store.update_payloads(
+                [
+                    PayloadUpdate(
+                        {"acl_principals": ["user:reader", "user:new"]}, ids=ids
+                    )
+                ]
+            )
+        )
+    await asyncio.gather(*jobs)
+    return {
+        "mode": "searches + share" if sharing else "searches",
+        "missing": missing,
+        "share_rows": rows if sharing else 0,
+        "searches": len(times),
+        "median_s": statistics.median(times),
+        "peak_rss_mb": _peak_rss_mb(),
+    }
+
+
 def _run_child(text: str) -> None:
     spec = json.loads(text)
     args = argparse.Namespace(**spec)
     remote = "://" in spec["uri"]
     options = _helpers().storage_options_from_env() if remote else {}
-    result = asyncio.run(
-        _measure(spec["uri"], options, args, spec["way"], spec["rows"])
-    )
+    if spec.get("search_missing") is not None:
+        result = asyncio.run(
+            _measure_searches(
+                spec["uri"], options, args, spec["way"] == "sharing", spec["rows"]
+            )
+        )
+    else:
+        result = asyncio.run(
+            _measure(spec["uri"], options, args, spec["way"], spec["rows"])
+        )
     print(json.dumps(result))
+
+
+def search_summary(kind: str, args: Any, results: list[dict[str, Any]]) -> str:
+    lines = [
+        f"storage: {kind}; {args.fragments} fragments of {args.fragment_rows} "
+        f"rows; 4 parallel filtered vector searches; I/O buffer "
+        f"{args.io_buffer}, read threads {args.io_threads}",
+        "",
+        "| mode | missing acl rows | share rows | searches | median s | peak RSS MB |",
+        "|---|---:|---:|---:|---:|---:|",
+    ]
+    for r in results:
+        lines.append(
+            f"| {r['mode']} | {r['missing']} | {r['share_rows']} | "
+            f"{r['searches']} | {r['median_s']:.3f} | {r['peak_rss_mb']:.0f} |"
+        )
+    return "\n".join(lines)
 
 
 def summary(kind: str, args: Any, results: list[dict[str, Any]]) -> str:
@@ -333,6 +405,14 @@ def main(argv: list[str] | None = None) -> str:
         default="default",
         help="LANCE_IO_THREADS for each child, or default",
     )
+    parser.add_argument(
+        "--search-missing",
+        type=int,
+        default=None,
+        help="search mode: peak RSS of 4 parallel filtered searches while the "
+        "indexes miss this many rows, alone and during a sharing step of the "
+        "first --step-rows (a child process each)",
+    )
     parser.add_argument("--child", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.child:
@@ -351,6 +431,15 @@ def main(argv: list[str] | None = None) -> str:
         root = f"{location.rstrip('/')}/payload-rewrite-bench-{uuid.uuid4().hex[:12]}"
         results: list[dict[str, Any]] = []
         try:
+            if args.search_missing is not None:
+                if kind == "moto":
+                    parser.error("the search mode needs a child process: no --moto")
+                rows = int(args.step_rows.split(",")[0])
+                found = [
+                    _child(f"{root}/{mode}", args, mode, rows)
+                    for mode in ("alone", "sharing")
+                ]
+                return search_summary(kind, args, found)
             for rows in (int(v) for v in args.step_rows.split(",") if v):
                 for way in ways:
                     uri = f"{root}/{way}-{rows}"

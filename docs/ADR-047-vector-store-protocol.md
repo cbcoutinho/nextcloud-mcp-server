@@ -1863,8 +1863,11 @@ answers from the target.
       15.0.0, 2027-01-01) reads all 120 target rows for every piece, so on
       that tiny table the join does scan the target's keys whatever the
       piece's size. This supports the docstring reading but does not measure
-      it at scale. The sweep at 1,000 / 2,000 / 5,000 / 10,000 rows per
-      piece and the parallel-search mode have not run yet. Until they do, no
+      it at scale. `--search-missing N` reports the peak RSS and median of 4
+      parallel filtered vector searches while the indexes miss `N` rows,
+      alone and during one sharing step, each in its own child process. The
+      sweep at 1,000 / 2,000 / 5,000 / 10,000 rows per piece and the search
+      mode at scale have not run yet. Until they do, no
       number here is a measured default, and the cause of the 12.4 GB stays
       unknown.
   - *One list-index update after a large change.* A step that took the

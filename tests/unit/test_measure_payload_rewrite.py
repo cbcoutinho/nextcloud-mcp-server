@@ -94,3 +94,36 @@ def test_run_reports_pieces_phases_and_plan_analysis(tmp_path):
     assert float(cells["peak RSS MB"]) > 0
     assert "I/O buffer 268435456, read threads 8" in text
     assert list(tmp_path.iterdir()) == []
+
+
+def test_search_mode_reports_parallel_searches_alone_and_while_sharing(tmp_path):
+    """Deck card #2978: 4 parallel filtered searches while the indexes miss
+    the given rows, alone and during a sharing step, a child process each."""
+    text = _script().main(
+        [
+            str(tmp_path),
+            "--fragments",
+            "2",
+            "--fragment-rows",
+            "40",
+            "--step-rows",
+            "8",
+            "--searches",
+            "2",
+            "--search-missing",
+            "30",
+        ]
+    )
+    rows = [
+        [c.strip() for c in line.split("|")[1:-1]]
+        for line in text.splitlines()
+        if line.startswith("| searches")
+    ]
+    assert [r[0] for r in rows] == ["searches", "searches + share"]
+    for mode, missing, share, searches, median, peak in rows:
+        assert int(missing) == 30
+        assert int(searches) == 8
+        assert float(median) > 0
+        assert float(peak) > 0
+    assert [r[2] for r in rows] == ["0", "8"]
+    assert list(tmp_path.iterdir()) == []
