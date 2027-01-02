@@ -187,43 +187,23 @@ jobs:
           oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
           tags: tag:github-runner
 
-      # Advisory only (continue-on-error): this job is deliberately non-blocking
-      # (see the shadow-mode note below), so the probe must not become the one
-      # step that fails it. Its value here is diagnostic — it separates "broker
-      # unreachable" from a real incompatibility, which the shadow warning below
-      # would otherwise misreport as the expected bootstrap gap.
       - name: Wait for Pact broker
         if: ${{ env.PACT_BROKER != '' }}
-        continue-on-error: true
         run: .github/scripts/wait-for-pact-broker.sh
 
       - name: Install Pact CLI
         if: ${{ env.PACT_BROKER != '' }}
         run: .github/scripts/install-pact-cli.sh
 
-      # SHADOW MODE: run can-i-deploy for signal but never fail the workflow.
-      # It runs on PRs so that, once promoted, the gate blocks the merge rather
-      # than the deploy. Still non-blocking because it compares against the
-      # astrolabe release in production, whose pact expects integer search
-      # result ids (the server sends strings). Once a release with the
-      # corrected pact is recorded as deployed and this job passes, promote by
-      # dropping the `set +e`/`exit 0` wrapper, adding `--retry-while-unknown`,
-      # and marking the check required in branch protection (Deck #1457).
-      - name: Can I deploy nextcloud-mcp-server? (shadow — non-blocking)
+      # Runs on PRs so that a contract break blocks the merge, not the release.
+      # A failed verification fails the job; a pact nobody has verified yet only
+      # warns until Deck #1462.
+      # Both provider names, because each covers a part of this server's API.
+      - name: Can I deploy nextcloud-mcp-server?
         if: ${{ env.PACT_BROKER != '' }}
         run: |
-          set +e
-          pact broker can-i-deploy \
-            --broker-base-url "$PACT_BROKER" \
-            --broker-username "$PACT_USERNAME" \
-            --broker-password "$PACT_PASSWORD" \
-            --pacticipant nextcloud-mcp-server \
-            --version "$GITHUB_SHA" \
-            --to-environment production
-          rc=$?
-          if [ "$rc" -ne 0 ]; then
-            echo "::warning title=can-i-deploy (shadow)::can-i-deploy exited $rc — NOT gating (shadow mode). See Deck card #1457 for what blocks promotion."
-          else
-            echo "can-i-deploy passed ✅ (shadow mode — not yet gating)"
-          fi
-          exit 0
+          rc=0
+          for pacticipant in nextcloud-mcp-server nextcloud-mcp-server-mcp; do
+            .github/scripts/can-i-deploy.sh "$pacticipant" || rc=1
+          done
+          exit "$rc"
