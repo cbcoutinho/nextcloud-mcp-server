@@ -13,6 +13,24 @@
 | `nc_notes_semantic_search` | Search notes by meaning using vector embeddings (requires vector sync) |
 | `nc_notes_semantic_search_answer` | Search notes semantically and generate a natural language answer via MCP sampling (requires vector sync and sampling-capable MCP client) |
 
+### Confirmed writes (clients that opt in)
+
+`nc_notes_create_note`, `nc_notes_update_note` and `nc_notes_append_content` ask for confirmation **only** when the client opts in by declaring the
+client extension `nextcloud-mcp/confirm-writes` (the Nextcloud Assistant in
+Astrolabe does). For such a request:
+
+- `tools/list` marks these tools with
+  `_meta["nextcloud-mcp/confirmation"] = "elicitation"`;
+- each call asks one form-mode question (a single boolean `confirm`) naming the
+  note (title and category) and showing the new content (the first 2,000 characters), and writes
+  only after an accept with `confirm: true`;
+- any other answer, or a client that opted in but cannot answer a form, returns
+  an error starting `Not changed:` and writes nothing.
+
+Every other client, including one that supports elicitation but does not opt
+in, gets the usual behaviour: no question, same arguments, same result. See
+ADR-043 §4.
+
 ### Keyword search (`nc_notes_search_notes`)
 
 `nc_notes_search_notes` runs the Notes app's own search provider through

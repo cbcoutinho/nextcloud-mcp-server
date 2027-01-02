@@ -125,6 +125,7 @@ from nextcloud_mcp_server.server import (
     configure_capabilities_resource,
 )
 from nextcloud_mcp_server.server.auth_tools import register_auth_tools
+from nextcloud_mcp_server.server.confirm_writes import install_list_tools_marker
 from nextcloud_mcp_server.server.disabled_tools import remove_disabled_tools
 from nextcloud_mcp_server.server.oauth_tools import register_oauth_tools
 from nextcloud_mcp_server.server.tag_exclusion import log_allowlist_mode
@@ -2504,6 +2505,11 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
         logger.info(
             "Dynamic tool filtering enabled for OAuth mode (JWT and Bearer tokens)"
         )
+
+    # Built-in writes publish the confirmation marker only to a request that
+    # opted in (nextcloud-mcp/confirm-writes, ADR-043 §4). Marked entries are
+    # per-request copies; the registered tools stay unchanged.
+    install_list_tools_marker(mcp)
 
     # Client-fleet observability: records the calling client's identity,
     # capabilities and negotiated protocol version, plus whether the SDK

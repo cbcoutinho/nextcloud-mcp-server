@@ -296,6 +296,38 @@ server promises to keep. The server side of that promise is `effect` (§2).
       propose → apply pattern of #1578), bound to the user, the target and the
       etag.
   - An Astrolabe-only flag the server simply trusts is **not** acceptable.
+- **Built-in writes for a client that opted in** (Deck card #2925): the plain
+  write tools `nc_notes_create_note`, `nc_notes_update_note`,
+  `nc_notes_append_content`, `deck_create_card`, `deck_update_card` and
+  `deck_create_card_comment` ask a client that opted in with the client
+  extension `nextcloud-mcp/confirm-writes`, and refuse it when it can't be
+  asked.
+  - **Opt-in:** the client declares `nextcloud-mcp/confirm-writes` with `{}`
+    under `capabilities.extensions` (on 2026-07-28 in each request's `_meta`
+    `io.modelcontextprotocol/clientCapabilities`, on 2025-11-25 in
+    `initialize`). The server reads only whether the key is present, per
+    request. Astrolabe declares it on Assistant connections, always together
+    with form elicitation.
+  - **Marker:** for a request that carries the opt-in, `tools/list` publishes
+    `_meta["nextcloud-mcp/confirmation"] = "elicitation"` on those tools. The
+    marked entries are per-request copies; a listing without the opt-in, or
+    without a request context, is exactly the unmarked one. The tools carry no
+    `effect`, and their annotations and input schemas don't change.
+  - **Call:** with form elicitation, the tool asks one question (a form with a
+    single required boolean `confirm`) before it writes, and writes only after
+    an accept with `confirm: true`. Any other answer, a client without form
+    elicitation, or a question that can't be built (the target can't be read)
+    gives `isError: true` with text starting `Not changed:`, and nothing is
+    written. A caller without the tool's scope gets the scope error and is
+    never asked.
+  - **The question is deterministic:** built from the call's arguments and
+    the target's current state only, with new content cut at 2,000 characters
+    (`CONTENT_LIMIT`) and a line saying how many were left out. Astrolabe's
+    gate binds a Confirm to a digest of that text.
+  - **The opt-in only makes the server stricter.** A client without it gets
+    today's behaviour, also when it declares elicitation; it never skips a
+    question. So it is not the trusted Astrolabe-only flag rejected above.
+    The helper is `nextcloud_mcp_server/server/confirm_writes.py`.
 
 ### 5. Payload rules
 

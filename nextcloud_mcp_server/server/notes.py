@@ -5,8 +5,10 @@ from pathlib import PurePosixPath
 from typing import Annotated, Literal
 
 from httpx2 import HTTPStatusError, RequestError
+from mcp.server.elicitation import ElicitationResult
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ResourceError, ResourceNotFoundError
+from mcp.server.mcpserver.resolve import Resolve
 from mcp.shared.exceptions import MCPError
 from mcp.types import INTERNAL_ERROR, INVALID_PARAMS, ToolAnnotations
 from nextcloud_client import NextcloudClient
@@ -33,6 +35,12 @@ from nextcloud_mcp_server.models.notes import (
 )
 from nextcloud_mcp_server.observability.metrics import instrument_tool
 from nextcloud_mcp_server.request_context import current_context
+from nextcloud_mcp_server.server.confirm_writes import (
+    WriteConfirmation,
+    confirmed_write,
+    cut_content,
+    write_resolver,
+)
 from nextcloud_mcp_server.server.unified_search import note_id_from_url
 from nextcloud_mcp_server.server.webdav import RAW_CONTENT_MAX_BYTES
 
@@ -114,11 +122,79 @@ async def _read_shared_note(client: NextcloudClient, note_id: int) -> Note | Non
     )
 
 
+def _category_text(category: str | None) -> str:
+    return category if category else "(none)"
+
+
+async def _ask_create_note(
+    ctx: Context, title: str, content: str, category: str
+) -> str:
+    return (
+        "Create Note: create a new note?\n"
+        f"Title: {title}\n"
+        f"Category: {_category_text(category)}\n"
+        "\nContent:\n"
+        f"{cut_content(content)}"
+    )
+
+
+async def _current_note(ctx: Context, note_id: int) -> dict:
+    client = await get_client(ctx)
+    return await client.notes.get_note(note_id)
+
+
+async def _ask_update_note(
+    ctx: Context,
+    note_id: int,
+    title: str | None,
+    content: str | None,
+    category: str | None,
+) -> str:
+    note = await _current_note(ctx, note_id)
+    changes = []
+    if title is not None and title != note.get("title"):
+        changes.append(f"Title: {title}")
+    if category is not None and category != note.get("category"):
+        changes.append(f"Category: {_category_text(category)}")
+    if content is not None and content != note.get("content"):
+        changes.append(f"Content:\n{cut_content(content)}")
+    body = "\n".join(changes) if changes else "No field changes."
+    return (
+        "Update Note: change this note?\n"
+        f"Note: {note.get('title', '')}\n"
+        f"Category: {_category_text(note.get('category'))}\n"
+        f"\nChanges:\n{body}"
+    )
+
+
+async def _ask_append_content(ctx: Context, note_id: int, content: str) -> str:
+    note = await _current_note(ctx, note_id)
+    return (
+        "Append to Note: add text to the end of this note?\n"
+        f"Note: {note.get('title', '')}\n"
+        f"Category: {_category_text(note.get('category'))}\n"
+        "\nText to append:\n"
+        f"{cut_content(content)}"
+    )
+
+
+def _confirmation(tool: str, build):
+    return Resolve(write_resolver("notes.write", tool, build))
+
+
 @require_scopes("notes.write")
 @with_links
 @instrument_tool
+@confirmed_write()
 async def nc_notes_create_note(
-    title: str, content: str, category: str, ctx: Context
+    title: str,
+    content: str,
+    category: str,
+    ctx: Context,
+    confirmation: Annotated[
+        ElicitationResult[WriteConfirmation],
+        _confirmation("nc_notes_create_note", _ask_create_note),
+    ] = None,  # type: ignore[assignment]  # ty: ignore[invalid-parameter-default]
 ) -> CreateNoteResponse:
     """Create a new note (requires notes.write scope)"""
     client = await get_client(ctx)
@@ -159,6 +235,7 @@ async def nc_notes_create_note(
 @require_scopes("notes.write")
 @with_links
 @instrument_tool
+@confirmed_write()
 async def nc_notes_update_note(
     note_id: int,
     etag: str,
@@ -166,6 +243,10 @@ async def nc_notes_update_note(
     content: str | None,
     category: str | None,
     ctx: Context,
+    confirmation: Annotated[
+        ElicitationResult[WriteConfirmation],
+        _confirmation("nc_notes_update_note", _ask_update_note),
+    ] = None,  # type: ignore[assignment]  # ty: ignore[invalid-parameter-default]
 ) -> UpdateNoteResponse:
     """Update an existing note's title, content, or category (requires notes.write scope).
 
@@ -219,8 +300,15 @@ async def nc_notes_update_note(
 @require_scopes("notes.write")
 @with_links
 @instrument_tool
+@confirmed_write()
 async def nc_notes_append_content(
-    note_id: int, content: str, ctx: Context
+    note_id: int,
+    content: str,
+    ctx: Context,
+    confirmation: Annotated[
+        ElicitationResult[WriteConfirmation],
+        _confirmation("nc_notes_append_content", _ask_append_content),
+    ] = None,  # type: ignore[assignment]  # ty: ignore[invalid-parameter-default]
 ) -> AppendContentResponse:
     """Append content to an existing note. The tool adds a `\n---\n`
     between the note and what will be appended."""
