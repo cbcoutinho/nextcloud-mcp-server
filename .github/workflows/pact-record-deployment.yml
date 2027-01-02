@@ -70,11 +70,15 @@ jobs:
 
       - name: Record deployment to production
         if: ${{ env.PACT_BROKER != '' }}
+        # One image serves both provider names: /api/v1 and /mcp.
         run: |
-          pact broker record-deployment \
-            --broker-base-url "$PACT_BROKER" \
-            --broker-username "$PACT_USERNAME" \
-            --broker-password "$PACT_PASSWORD" \
-            --pacticipant nextcloud-mcp-server \
-            --version "$(git rev-parse HEAD^1)" \
-            --environment production
+          version="$(git rev-parse HEAD^1)"
+          for pacticipant in nextcloud-mcp-server nextcloud-mcp-server-mcp; do
+            pact broker record-deployment \
+              --broker-base-url "$PACT_BROKER" \
+              --broker-username "$PACT_USERNAME" \
+              --broker-password "$PACT_PASSWORD" \
+              --pacticipant "$pacticipant" \
+              --version "$version" \
+              --environment production
+          done
