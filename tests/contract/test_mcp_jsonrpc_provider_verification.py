@@ -31,7 +31,7 @@ Environment-gated like the ``/api/v1`` verifier; one pact source is needed:
 - ``PACT_MCP_PACT_DIR``: a local directory holding astrolabe's
   ``astrolabe-nextcloud-mcp-server-mcp.json``.
 
-``PACT_PROVIDER_VERSION``, ``PACT_PROVIDER_BRANCH`` and
+``PACT_URL``, ``PACT_PROVIDER_VERSION``, ``PACT_PROVIDER_BRANCH`` and
 ``PACT_PUBLISH_RESULTS`` work as in ``test_mcp_provider_verification.py``.
 
 A provider state with no key in ``_PROVIDER_STATES``:
@@ -419,6 +419,11 @@ def test_verify_astrolabe_mcp_jsonrpc_pact(provider_url: str) -> None:
         # Strict on purpose: a local dir is a pact someone chose to check, so
         # finding none there is an error, unlike an empty broker.
         verifier.add_source(_LOCAL_PACT_DIR)
+    elif pact_url := os.environ.get("PACT_URL"):
+        # One pact version, from a broker webhook (pact.yml, Deck #1462).
+        verifier.add_source(
+            pact_url, username=_BROKER_USERNAME, password=_BROKER_PASSWORD
+        )
     else:
         broker = verifier.broker_source(
             _BROKER_URL,

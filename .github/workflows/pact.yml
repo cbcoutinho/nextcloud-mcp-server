@@ -17,14 +17,35 @@ on:
   push:
     branches:
       - master
+  # Started by a Pact Broker webhook (homelab-terraform, Deck #1462) when a
+  # consumer publishes a changed pact: verify that one pact with our latest
+  # main-branch version and with the version in production.
+  workflow_dispatch:
+    inputs:
+      pact_url:
+        description: The pact version to verify
+        required: true
+      provider_version:
+        description: Commit of this repo to verify it with
+        required: true
+      provider_branch:
+        description: Branch of that commit
+        required: true
+      provider:
+        description: Provider name in the broker
+        required: true
+        type: choice
+        options:
+          - nextcloud-mcp-server
+          - nextcloud-mcp-server-mcp
 
 concurrency:
   # PR runs supersede each other; master pushes get a group per SHA so none is
   # cancelled. A cancelled push never publishes its version, and
   # pact-record-deployment then 404s on the broker. (Per-ref with
   # cancel-in-progress: false is not enough: a newer queued run still evicts
-  # the older pending one.)
-  group: pact-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  # the older pending one.) Webhook runs share master's SHA, so each gets its own.
+  group: pact-${{ github.event_name == 'pull_request' && github.ref || github.event_name == 'push' && github.sha || github.run_id }}
   cancel-in-progress: true
 
 env:
@@ -110,9 +131,29 @@ jobs:
   provider:
     name: Provider verification (astrolabe -> mcp)
     runs-on: ubuntu-latest
-    if: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository }}
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: ${{ github.event_name == 'workflow_dispatch' && '0' || '1' }}
+
+      # Whoever can start this must not be able to run other code with our
+      # secrets: only commits on master run, and only our broker is contacted.
+      - name: Select the version and pact to verify
+        if: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          REQUESTED_PACT: ${{ inputs.pact_url }}
+          VERSION: ${{ inputs.provider_version }}
+        run: |
+          [[ "$VERSION" =~ ^[0-9a-f]{40}$ ]] && git merge-base --is-ancestor "$VERSION" origin/master \
+            || { echo "::error::provider_version is not a commit on master"; exit 1; }
+          [[ "$REQUESTED_PACT" =~ ^https://[^/]+(/pacts/provider/[A-Za-z0-9._~%=/-]+)$ ]] \
+            || { echo "::error::pact_url is not a pact in the broker"; exit 1; }
+          echo "PACT_URL=${PACT_BROKER%/}${BASH_REMATCH[1]}" >> "$GITHUB_ENV"
+          git checkout --detach "$VERSION"
+          for test in tests/contract/test_mcp_provider_verification.py tests/contract/test_mcp_jsonrpc_provider_verification.py; do
+            grep -q PACT_URL "$test" || { echo "::error::$VERSION is too old to verify a single pact"; exit 1; }
+          done
 
       - name: Set up the uv environment
         uses: ./.github/actions/uv-env
@@ -133,11 +174,11 @@ jobs:
       # login_flow mode with faked backends, so this job needs no stack, only
       # the broker.
       - name: Verify provider against broker pacts
-        if: ${{ env.PACT_BROKER != '' }}
+        if: ${{ env.PACT_BROKER != '' && inputs.provider != 'nextcloud-mcp-server-mcp' }}
         env:
           PACT_VERIFY_API: "true"
-          PACT_PROVIDER_VERSION: ${{ github.sha }}
-          PACT_PROVIDER_BRANCH: ${{ github.head_ref || github.ref_name }}
+          PACT_PROVIDER_VERSION: ${{ inputs.provider_version || github.sha }}
+          PACT_PROVIDER_BRANCH: ${{ inputs.provider_branch || github.head_ref || github.ref_name }}
           # Published from PRs too, tagged with the PR branch: can-i-deploy on a
           # PR needs a matrix row for the PR's SHA, and branch-scoped results
           # don't change what master's versions report. Forks never reach here.
@@ -156,11 +197,11 @@ jobs:
       # verifies against an in-process server with faked provider states, so it
       # needs no stack, only the broker. Retried once like the step above.
       - name: Verify /mcp provider against broker pacts
-        if: ${{ env.PACT_BROKER != '' }}
+        if: ${{ env.PACT_BROKER != '' && inputs.provider != 'nextcloud-mcp-server' }}
         env:
           PACT_VERIFY_MCP: "true"
-          PACT_PROVIDER_VERSION: ${{ github.sha }}
-          PACT_PROVIDER_BRANCH: ${{ github.head_ref || github.ref_name }}
+          PACT_PROVIDER_VERSION: ${{ inputs.provider_version || github.sha }}
+          PACT_PROVIDER_BRANCH: ${{ inputs.provider_branch || github.head_ref || github.ref_name }}
           PACT_PUBLISH_RESULTS: "true"
         run: |
           uv run --no-build --no-sync pytest -v -m contract tests/contract/test_mcp_jsonrpc_provider_verification.py && exit 0

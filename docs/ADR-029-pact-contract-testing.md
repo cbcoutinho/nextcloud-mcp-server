@@ -102,6 +102,10 @@ client before touching the broker:
    (`.github/scripts/can-i-deploy.sh`). A failed verification fails the job. A
    pact that production has not verified yet only warns (Deck #1462).
 
+A broker webhook also starts the **provider** job (`workflow_dispatch`) when a
+consumer publishes a changed pact. It verifies only that pact, once with the
+latest `master` version and once with the version in production.
+
 Broker-dependent steps are skipped when `PACT_BROKER` is unset (forks).
 
 ### Infrastructure (other repos / sessions)
