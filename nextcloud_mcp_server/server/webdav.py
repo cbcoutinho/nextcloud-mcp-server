@@ -2497,7 +2497,7 @@ def configure_webdav_tools(mcp: MCPServer):
 
         detail="ranges" returns line ranges instead of the diff: no changed
         text, and not a patch. Each range has 1-based from_start/from_count
-        and to_start/to_count; read the lines of a side with
+        and to_start/to_count. Read the lines of a side with
         nc_webdav_read_version (line_start=start, line_end=start+count-1).
         When a count is 0, start is the line before which the other side's
         lines go and can be the line count + 1 (the end of the file). Ranges

@@ -581,7 +581,7 @@ class DiffRange(BaseModel):
     from_start: int = Field(
         description=(
             "1-based first line of the from version. When from_count is 0, the "
-            "from line before which the to lines go; it can be the line count "
+            "from line before which the to lines go. It can be the line count "
             "+ 1 (the end of the file), which is not a readable line"
         )
     )
@@ -591,7 +591,7 @@ class DiffRange(BaseModel):
     to_start: int = Field(
         description=(
             "1-based first line of the to version. When to_count is 0, the to "
-            "line before which the from lines were; it can be the line count "
+            "line before which the from lines were. It can be the line count "
             "+ 1 (the end of the file), which is not a readable line"
         )
     )
@@ -663,7 +663,7 @@ class DiffVersionsResponse(BaseResponse):
         exclude_if=_is_none,
         description=(
             'detail="ranges" only: one page of changed line ranges, in file '
-            "order. Line numbers only, not a patch: read the lines with "
+            "order. Line numbers only, not a patch. Read the lines with "
             "nc_webdav_read_version (line_start=start, "
             "line_end=start+count-1). Empty when equal, None when no text "
             "comparison was made"
@@ -683,7 +683,7 @@ class DiffVersionsResponse(BaseResponse):
         None,
         exclude_if=_is_none,
         description=(
-            'detail="ranges" only: more ranges follow; call again with '
+            'detail="ranges" only: more ranges follow, call again with '
             "offset=offset+len(ranges)"
         ),
     )

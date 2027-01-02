@@ -225,13 +225,14 @@ async def test_diff_versions(
     # Newest first: historical[0] holds "second\n", historical[1] holds "first".
     middle, oldest = historical[0]["version_id"], historical[1]["version_id"]
 
-    async def diff(from_id: str, to_id: str) -> dict:
+    async def diff(from_id: str, to_id: str, **extra: str) -> dict:
         result = await nc_mcp_client.call_tool(
             "nc_webdav_diff_versions",
             {
                 "path": throwaway_file,
                 "from_version_id": from_id,
                 "to_version_id": to_id,
+                **extra,
             },
         )
         assert result.is_error is False, result.content
@@ -252,6 +253,34 @@ async def test_diff_versions(
     same = await diff(oldest, oldest)
     assert same["result"] == "equal"
     assert same["diff"] == ""
+
+    # detail="ranges" on the same history: one changed line each, no text.
+    one_line = [
+        {
+            "operation": "replace",
+            "from_start": 1,
+            "from_count": 1,
+            "to_start": 1,
+            "to_count": 1,
+        }
+    ]
+    for from_id, to_id, kind in (
+        (middle, current["version_id"], "line_endings"),
+        (oldest, middle, "final_newline"),
+    ):
+        ranged = await diff(from_id, to_id, detail="ranges")
+        assert ranged["result"] == "different"
+        assert kind in ranged["change_kinds"]
+        assert ranged["diff"] is None
+        assert ranged["ranges"] == one_line
+        assert ranged["range_total"] == 1
+        assert ranged["has_more"] is False
+        assert ranged["truncated"] is False
+
+    same_ranges = await diff(oldest, oldest, detail="ranges")
+    assert same_ranges["result"] == "equal"
+    assert same_ranges["ranges"] == []
+    assert same_ranges["range_total"] == 0
 
     _, _, etag_after = await nc_client.webdav.read_file(throwaway_file)
     assert etag_after == etag_before
