@@ -140,44 +140,43 @@ async def _iter_all_points(
     payload_fields: list[str],
     page_size: int = _DELETION_TRACKING_PAGE_SIZE,
 ) -> AsyncIterator[ChunkRecord]:
-    """Yield every point matching the filter, paginating until exhausted.
+    """Yield every point matching the filter, one ``iter_chunks`` batch at a
+    time.
 
-    Replaces the prior single-page ``limit=10_000`` calls that silently
-    dropped points beyond the first page. Pagination follows Qdrant's
-    store contract: ``list_chunks`` returns a page whose ``next_cursor`` is
-    ``None`` once the cursor reaches the end.
+    ``iter_chunks`` reads the listing in one scan (on Lance, of one table
+    version); paging ``list_chunks`` here instead made Lance sort every
+    remaining match on each page, so a full listing read many times the
+    table. Every caller only reads, so the one-version snapshot suits them.
     Errors propagate to the caller — the scanner's outer ``try`` already
     handles them by skipping the deletion-tracking pass for this scan
     (worse: extra-scan latency; never: bad data).
 
-    **Yields page by page and never accumulates.** The earlier version
+    **Yields batch by batch and never accumulates.** The earlier version
     returned ``list[Record]`` of the whole result set, so peak memory scaled
     with the tenant's indexed-point count rather than with ``page_size`` —
     on a large corpus that alone pushed the always-on API Pod (which hosts
     this scanner in-process) past its memory limit into an OOM crashloop,
     taking query serving down with it. Every caller reduces the stream to a
     ``set`` of doc_ids or a scalar, so nothing needs the full list. Keep it
-    that way: consume this in an ``async for`` and reduce as you go — do not
-    re-add a ``list(...)`` around it.
+    that way: consume this (and ``iter_chunks``) in an ``async for`` and
+    reduce as you go — do not re-add a ``list(...)`` around it.
 
     ``_local_mode_file_snapshot`` is the one caller that keeps payloads: only
     metadata, only for tagged files, and only in local mode, which
     qdrant-client warns against past ~20k points.
     """
-    cursor = None
-    while True:
-        page = await store.list_chunks(
-            scroll_filter,
-            cursor,
-            page_size,
-            with_vectors=False,
-            fields=payload_fields,
-        )
-        for point in page.chunks:
-            yield point
-        cursor = page.next_cursor
-        if cursor is None:
-            break
+    batches = store.iter_chunks(
+        scroll_filter,
+        fields=payload_fields,
+        with_vectors=False,
+        batch_size=page_size,
+    )
+    try:
+        async for batch in batches:
+            for point in batch:
+                yield point
+    finally:
+        await batches.aclose()
 
 
 async def _local_mode_file_snapshot(

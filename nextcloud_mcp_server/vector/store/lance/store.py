@@ -31,7 +31,7 @@ import re
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Generator, Iterable, Sequence
+from collections.abc import AsyncGenerator, Callable, Generator, Iterable, Sequence
 from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -679,6 +679,26 @@ def table_location(table_uri: str, collection: str) -> str:
         return f"{table_uri.strip().rstrip('/')}/{collection}.lance"
     base = table_uri.removeprefix("file://")
     return str(Path(base) / f"{collection}.lance")
+
+
+class _BatchReader:
+    """One Lance scan read batch by batch (``LanceVectorStore.iter_chunks``).
+
+    ``read_next`` runs in a worker thread and returns the next batch's rows,
+    or None at the end; ``close`` ends the scan without reading the rest.
+    """
+
+    def __init__(self, reader: pa.RecordBatchReader) -> None:
+        self._reader = reader
+
+    def read_next(self) -> list[dict[str, Any]] | None:
+        try:
+            return self._reader.read_next_batch().to_pylist()
+        except StopIteration:
+            return None
+
+    def close(self) -> None:
+        self._reader.close()
 
 
 class LanceVectorStore:
@@ -2596,6 +2616,65 @@ class LanceVectorStore:
             ],
             next_cursor=decode_id(rest[0]["id"]) if rest else None,
         )
+
+    async def iter_chunks(
+        self,
+        filter: Filter | None = None,
+        *,
+        fields: Sequence[str] | None = None,
+        with_vectors: bool = False,
+        batch_size: int = 1024,
+    ) -> AsyncGenerator[list[ChunkRecord], None]:
+        """Every matching chunk from one scan of one table version, in no
+        order, one batch of at most ``batch_size`` per worker-thread call.
+
+        ``list_chunks`` paging sorts all remaining matches on every page, so
+        a full listing reads far more than the table; this reads it once.
+        The version is opened at the start (a record may be older than the
+        row by the time the caller sees it): for read-only listings. A filter
+        with full-text nodes is not streamed: it pages ``list_chunks`` (the
+        per-leaf workaround in ``_list``). A removed-file error in the middle
+        of the stream is raised, not retried: a restart would yield rows
+        twice. The reader is closed when the consumer stops early.
+        """
+        full_text, _ = _split_full_text(filter)
+        if full_text is not None:
+            cursor = None
+            while True:
+                page = await self.list_chunks(
+                    filter,
+                    cursor,
+                    batch_size,
+                    with_vectors=with_vectors,
+                    fields=fields,
+                )
+                if page.chunks:
+                    yield page.chunks
+                cursor = page.next_cursor
+                if cursor is None:
+                    return
+        reader = await self._run(
+            self._open_reader, filter, with_vectors, fields, batch_size
+        )
+        try:
+            while True:
+                rows = await anyio.to_thread.run_sync(reader.read_next)
+                if rows is None:
+                    return
+                for start in range(0, len(rows), batch_size):
+                    yield [
+                        self._record(r, with_vectors=with_vectors, fields=fields)
+                        for r in rows[start : start + batch_size]
+                    ]
+        finally:
+            reader.close()
+
+    def _open_reader(self, filter, with_vectors, fields, batch_size) -> _BatchReader:
+        ds = self._ds()
+        columns = self._read_columns(ds, with_vectors=with_vectors, fields=fields)
+        where = self._sql(filter, ds) if filter is not None else None
+        scanner = ds.scanner(columns=columns, filter=where, batch_size=batch_size)
+        return _BatchReader(scanner.to_reader())
 
     @store_call("count")
     async def count(self, filter: Filter | None = None, *, exact: bool = True) -> int:

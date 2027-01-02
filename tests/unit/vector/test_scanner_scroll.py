@@ -14,6 +14,7 @@ import pytest
 
 from nextcloud_mcp_server.vector.scanner import _iter_all_points, _scroll_doc_ids
 from nextcloud_mcp_server.vector.store import ChunkPage, Eq
+from tests.unit.vector._iter_chunks import iter_chunks_over
 
 pytestmark = pytest.mark.unit
 
@@ -37,7 +38,9 @@ def _paged_client(pages: list[list[Any]]) -> SimpleNamespace:
         next_cursor = index + 1 if index + 1 < len(pages) else None
         return ChunkPage(chunks=pages[index], next_cursor=next_cursor)
 
-    return SimpleNamespace(list_chunks=list_chunks, calls=calls)
+    return SimpleNamespace(
+        list_chunks=list_chunks, iter_chunks=iter_chunks_over(list_chunks), calls=calls
+    )
 
 
 async def test_scroll_doc_ids_collects_every_page():

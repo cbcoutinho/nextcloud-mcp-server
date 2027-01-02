@@ -236,60 +236,55 @@ async def compute_chunk_density_snapshot(
     uncovered: dict[str, int] = {}
     scanned = 0
     truncated = False
-    cursor = None
-
     doc_filter = all_of(payload_keys.placeholder_filter(), Eq("chunk_index", 0))
 
-    while True:
-        page = await store.list_chunks(
-            filter=doc_filter,
-            cursor=cursor,
-            limit=page_size,
-            fields=["total_chunks", payload_keys.SOURCE_BYTES, "doc_type"],
-            with_vectors=False,
-        )
-        points = page.chunks
-        cursor = page.next_cursor
-        for point in points:
-            payload = point.payload or {}
-            doc_type = payload.get("doc_type") or "unknown"
-            total_chunks = payload.get("total_chunks")
-            source_bytes = payload.get(payload_keys.SOURCE_BYTES)
-            # bool is an int subclass — exclude it so a stray True can't meter as
-            # 1. The isinstance checks are inline (not hoisted into a bool) so the
-            # type checker narrows total_chunks/source_bytes for the division.
-            if (
-                isinstance(total_chunks, int)
-                and not isinstance(total_chunks, bool)
-                and total_chunks > 0
-                and isinstance(source_bytes, (int, float))
-                and not isinstance(source_bytes, bool)
-                and source_bytes > 0
-            ):
-                density = total_chunks / (source_bytes / 1_000_000)
-                counts = bucket_counts.setdefault(doc_type, [0.0] * n_slots)
-                counts[density_bucket_index(density)] += 1
-                gsums[doc_type] = gsums.get(doc_type, 0.0) + density
-                source_bytes_totals[doc_type] = (
-                    source_bytes_totals.get(doc_type, 0.0) + source_bytes
-                )
-            else:
-                uncovered[doc_type] = uncovered.get(doc_type, 0) + 1
-        scanned += len(points)
-        # The end-of-listing signal (next_cursor is None) is authoritative and is
-        # checked FIRST: reaching it means the whole collection was covered, so it
-        # is never truncated — even if the final page pushed ``scanned`` to/over
-        # the cap. Only when there is genuinely more to fetch (offset not None)
-        # AND we have already retrieved *strictly more* than the cap do we stop
-        # early and flag truncation. This tolerates one page of slop and avoids a
-        # false positive when the collection size lands exactly on the cap: Qdrant
-        # returns a non-None next offset even when the following scroll would come
-        # back empty, so ``offset is not None`` alone is not proof of more data.
-        if cursor is None:
-            break
-        if scanned > max_documents:
-            truncated = True
-            break
+    # iter_chunks reads the listing in one scan (on Lance, of one table
+    # version) in no order: a truncated snapshot covers an arbitrary subset of
+    # documents, an untruncated one every document. Read-only, so the
+    # one-version snapshot suits it.
+    batches = store.iter_chunks(
+        doc_filter,
+        fields=["total_chunks", payload_keys.SOURCE_BYTES, "doc_type"],
+        with_vectors=False,
+        batch_size=page_size,
+    )
+    try:
+        async for points in batches:
+            # Truncated only when another batch arrives after strictly more
+            # than the cap was read: reaching the end of the stream means the
+            # whole collection was covered, even when the last batch pushed
+            # ``scanned`` to or over the cap (one batch of slop).
+            if scanned > max_documents:
+                truncated = True
+                break
+            for point in points:
+                payload = point.payload or {}
+                doc_type = payload.get("doc_type") or "unknown"
+                total_chunks = payload.get("total_chunks")
+                source_bytes = payload.get(payload_keys.SOURCE_BYTES)
+                # bool is an int subclass — exclude it so a stray True can't meter as
+                # 1. The isinstance checks are inline (not hoisted into a bool) so the
+                # type checker narrows total_chunks/source_bytes for the division.
+                if (
+                    isinstance(total_chunks, int)
+                    and not isinstance(total_chunks, bool)
+                    and total_chunks > 0
+                    and isinstance(source_bytes, (int, float))
+                    and not isinstance(source_bytes, bool)
+                    and source_bytes > 0
+                ):
+                    density = total_chunks / (source_bytes / 1_000_000)
+                    counts = bucket_counts.setdefault(doc_type, [0.0] * n_slots)
+                    counts[density_bucket_index(density)] += 1
+                    gsums[doc_type] = gsums.get(doc_type, 0.0) + density
+                    source_bytes_totals[doc_type] = (
+                        source_bytes_totals.get(doc_type, 0.0) + source_bytes
+                    )
+                else:
+                    uncovered[doc_type] = uncovered.get(doc_type, 0) + 1
+            scanned += len(points)
+    finally:
+        await batches.aclose()
 
     per_doc_type = {dt: (bucket_counts[dt], gsums[dt]) for dt in bucket_counts}
     return per_doc_type, uncovered, truncated, source_bytes_totals

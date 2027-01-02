@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import AsyncGenerator, Sequence
 from typing import Any, Protocol, runtime_checkable
 
 from nextcloud_mcp_server.vector.store.types import (
@@ -63,6 +63,36 @@ class VectorStore(Protocol):
         ``fields`` limits the payload keys returned (the full payload when
         None). The store's own marker points (collection metadata) never
         appear here, in ``count``, in any search or in ``stats().chunks``.
+
+        Use it for one page or a short listing, and for code that writes or
+        deletes based on what it lists: every page reads the latest data. On
+        Lance each page sorts all remaining matches from ``cursor`` on, so
+        paging through a whole table costs far more than one scan; to read
+        everything, use ``iter_chunks`` (ADR-047 §5).
+        """
+        ...
+
+    def iter_chunks(
+        self,
+        filter: Filter | None = None,
+        *,
+        fields: Sequence[str] | None = None,
+        with_vectors: bool = False,
+        batch_size: int = 1024,
+    ) -> AsyncGenerator[list[ChunkRecord], None]:
+        """Every chunk matching ``filter``, in batches of at most
+        ``batch_size`` records, in no particular order.
+
+        Each chunk that exists for the whole listing is yielded exactly once;
+        one added or deleted meanwhile may or may not appear, but never twice.
+        Marker points never appear. ``fields`` is as for ``list_chunks``.
+
+        For read-only listings. On Lance it reads the one table version it
+        opened at the start, so a record may be older than the row by the
+        time the caller sees it: code that writes or deletes based on what it
+        lists uses ``list_chunks``, or reads the point again before it writes.
+        Consume it in an ``async for`` and reduce as you go; never collect it
+        into a list. Stopping early (``break``) closes the listing.
         """
         ...
 
