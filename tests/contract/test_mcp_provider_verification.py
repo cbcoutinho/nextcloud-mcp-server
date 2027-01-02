@@ -39,7 +39,8 @@ against the broker when ``PACT_BROKER`` (+ ``PACT_USERNAME`` /
 ``PACT_PASSWORD``) is set **and** ``PACT_VERIFY_API=true``. A plain
 ``pytest -m contract`` run (the consumer job) skips it.
 
-Optional: ``PACT_PROVIDER_VERSION``, ``PACT_PROVIDER_BRANCH`` and
+Optional: ``PACT_URL`` verifies only that pact version from the broker.
+``PACT_PROVIDER_VERSION``, ``PACT_PROVIDER_BRANCH`` and
 ``PACT_PUBLISH_RESULTS=true`` publish the verification results.
 """
 
@@ -390,6 +391,13 @@ def test_verify_astrolabe_consumer_pacts(provider_url: str) -> None:
     verifier = _verifier(provider_url)
     if _SOURCE == "local":
         _add_local_source(verifier, os.environ["PACT_PROVIDER_PACT_DIR"])
+    elif pact_url := os.environ.get("PACT_URL"):
+        # One pact version, from a broker webhook (pact.yml, Deck #1462).
+        verifier.add_source(
+            pact_url,
+            username=os.environ["PACT_USERNAME"],
+            password=os.environ["PACT_PASSWORD"],
+        )
     else:
         broker = verifier.broker_source(
             os.environ["PACT_BROKER"],
