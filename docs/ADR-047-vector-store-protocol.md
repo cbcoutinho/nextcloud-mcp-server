@@ -1865,9 +1865,30 @@ answers from the target.
       piece's size. This supports the docstring reading but does not measure
       it at scale. `--search-missing N` reports the peak RSS and median of 4
       parallel filtered vector searches while the indexes miss `N` rows,
-      alone and during one sharing step, each in its own child process. The
-      sweep at 1,000 / 2,000 / 5,000 / 10,000 rows per piece and the search
-      mode at scale have not run yet. Until they do, no
+      alone and during one sharing step, each in its own child process.
+      Local sweep, one run each, 2027-01-02: pylance 15.0.0, Python 3.14, a
+      2 CPU / 4 GiB agent pod, local disk, 5 fragments of 4,000 rows (20,000
+      in all), 16-dimension vectors, one step of 10,000 chunks spread over
+      the table, 256 MiB I/O buffer, default read threads. "Step s" includes
+      the uncommitted `analyze_plan_report` copy of each piece.
+
+      | rows/piece | pieces | step s | reads | MB read / written | target rows read | fragments read | merge s | peak RSS MB |
+      |---:|---:|---:|---:|---|---:|---:|---:|---:|
+      | 1,000 | 10 | 1.83 | 833 | 53.6 / 4.9 | 200,000 | 95 | 0.60 | 817 |
+      | 2,000 | 5 | 1.16 | 392 | 25.6 / 3.8 | 100,000 | 35 | 0.34 | 799 |
+      | 5,000 | 2 | 1.10 | 172 | 10.2 / 3.3 | 40,000 | 11 | 0.19 | 771 |
+      | 10,000 | 1 | 1.16 | 101 | 5.2 / 3.2 | 20,000 | 5 | 0.23 | 800 |
+
+      Every piece reads all 20,000 target rows, whatever its size, and no
+      index is used, so the reads grow with the number of pieces, not with
+      the rows changed. This is the join scan of the docstring reading, and
+      it is the reason for the follow-up of Q-3. It supports fewer, larger
+      pieces and does not contradict the 5,000 default. The peak RSS does not
+      differ at this size. The re-read column (33 to 51 s) is an artifact of
+      the script's synthetic chunks, which lack `is_placeholder`, so the
+      re-read falls back to one read per document. It is not a store cost.
+      The sweep on `--moto`, the search mode and any run at 1 million chunks
+      have not been made yet. The 10-piece bound is still a judgement. Until they do, no
       number here is a measured default, and the cause of the 12.4 GB stays
       unknown.
   - *One list-index update after a large change.* A step that took the
