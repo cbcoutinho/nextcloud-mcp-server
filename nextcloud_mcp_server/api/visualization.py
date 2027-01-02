@@ -167,6 +167,47 @@ def _embedding_unavailable_response(e: QueryEmbeddingUnavailable) -> JSONRespons
     )
 
 
+_VECTOR_SYNC_OFF_404 = object()
+
+
+async def _vector_sync_disabled_algorithm(
+    request: Request, settings: Settings
+) -> object | None:
+    """With vector sync on: ``None``. Off: the explicit ``algorithm`` of the
+    body, or ``_VECTOR_SYNC_OFF_404`` when there is none (or no JSON body)."""
+    if settings.vector_sync_enabled:
+        return None
+    try:
+        body = await request.json()
+    except Exception:  # an unreadable body asks for no algorithm
+        logger.debug(
+            "Search body unreadable with vector sync off; answering 404",
+            exc_info=True,
+        )
+        return _VECTOR_SYNC_OFF_404
+    requested = body.get("algorithm") if isinstance(body, dict) else None
+    return _VECTOR_SYNC_OFF_404 if requested is None else requested
+
+
+def _vector_sync_disabled_response() -> JSONResponse:
+    return JSONResponse(
+        {"error": "Vector sync is disabled on this server"},
+        status_code=404,
+    )
+
+
+def _vector_sync_disabled_refusal(
+    requested: object, settings: Settings
+) -> JSONResponse:
+    """The 422 for an explicit algorithm while vector sync is off: none is
+    supported, so ``select_search_algorithm`` rejects every one."""
+    try:
+        select_search_algorithm(str(requested), settings)
+    except UnsupportedSearchType as e:
+        return _unsupported_search_type_response(e)
+    return _vector_sync_disabled_response()
+
+
 def _unsupported_search_type_response(e: UnsupportedSearchType) -> JSONResponse:
     """Uniform 422 for an explicit unsupported search algorithm.
 
@@ -422,11 +463,12 @@ async def unified_search(request: Request) -> JSONResponse:
     428 when the user has no stored app password to verify results with.
     """
     settings = get_settings()
-    if not settings.vector_sync_enabled:
-        return JSONResponse(
-            {"error": "Vector sync is disabled on this server"},
-            status_code=404,
-        )
+    # Vector sync off: no algorithm asked for is a plain 404, answered before
+    # the token check so an anonymous caller learns nothing new. An explicit
+    # algorithm is checked after it and gets the 422 below (ADR-030).
+    disabled_algorithm = await _vector_sync_disabled_algorithm(request, settings)
+    if disabled_algorithm is _VECTOR_SYNC_OFF_404:
+        return _vector_sync_disabled_response()
 
     # Validate OAuth token and extract user
     try:
@@ -442,6 +484,8 @@ async def unified_search(request: Request) -> JSONResponse:
         )
     if refusal := await search_scope_refusal(request, user_id, validated):
         return refusal
+    if disabled_algorithm is not None:
+        return _vector_sync_disabled_refusal(disabled_algorithm, settings)
 
     # Bound before the try so the error-path metric can label the request even
     # when parsing is what failed. Reading them out of locals() in the handler
@@ -937,11 +981,12 @@ async def vector_search(request: Request) -> JSONResponse:
     """
     _warn_vector_viz_deprecated()
     settings = get_settings()
-    if not settings.vector_sync_enabled:
-        return JSONResponse(
-            {"error": "Vector sync is disabled on this server"},
-            status_code=404,
-        )
+    # Vector sync off: no algorithm asked for is a plain 404, answered before
+    # the token check so an anonymous caller learns nothing new. An explicit
+    # algorithm is checked after it and gets the 422 below (ADR-030).
+    disabled_algorithm = await _vector_sync_disabled_algorithm(request, settings)
+    if disabled_algorithm is _VECTOR_SYNC_OFF_404:
+        return _vector_sync_disabled_response()
 
     # Validate OAuth token and extract user
     try:
@@ -957,6 +1002,8 @@ async def vector_search(request: Request) -> JSONResponse:
         )
     if refusal := await search_scope_refusal(request, user_id, validated):
         return refusal
+    if disabled_algorithm is not None:
+        return _vector_sync_disabled_refusal(disabled_algorithm, settings)
 
     # Bound before the try so the error-path metric can label the request even
     # when parsing is what failed — same reason as unified_search.

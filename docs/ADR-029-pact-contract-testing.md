@@ -62,13 +62,32 @@ Because the integration is bidirectional, each repo plays **both** Pact roles:
     Interactions merge into `tests/contract/pacts/` (git-ignored — pacts are
     published to the broker, not committed).
   - **Provider** (`test_mcp_provider_verification.py`): a `Verifier` harness that
-    replays astrolabe's published pacts against a running MCP server. It is
-    **environment-gated** (`PACT_PROVIDER_URL` + a pact source) so it skips in
-    the consumer-only job and in local runs. Provider-state handlers are
-    registered by `given(...)` string in `_PROVIDER_STATES` and filled in as
-    astrolabe publishes its consumer pacts; unknown states no-op so state-less
-    interactions (`/api/v1/status`, `/api/v1/vector-sync/status`) verify
-    immediately.
+    replays the pacts against `nextcloud-mcp-server` on an **in-process** server
+    it starts itself (uvicorn in a thread on a self-bound port). No compose
+    stack, Nextcloud, IdP or Qdrant. The routes are the production ones:
+    `nextcloud_mcp_server.app.management_routes(settings, mode)`, the function
+    `get_app()` calls, built in `login_flow` mode (Astrolabe's deployment mode)
+    by `tests/support/provider_app.build_provider_app` from a mutable provider
+    world. `get_app()` and its lifespan do not run; the app state the lifespan
+    publishes (`oauth_context`, `task_producer`) comes from the world.
+    - Real: the handlers and their validation, the bearer check against a fake
+      `verify_token_for_management_api`, search-algorithm selection, the rerank
+      gate and the reranking itself, the folder resolution, `purge_doc_types`,
+      PCA, the webhook parser with its secret check, and a real
+      `QdrantVectorStore` over an in-memory Qdrant client seeded with invented
+      points.
+    - Faked: what lies behind them (token verifier, stored credentials, the
+      Nextcloud client with its sharing scope, verify-on-read and the purge's
+      admin-group read, the query embedder, the reranker client, the task
+      producer). No response body is faked.
+    - `_PROVIDER_STATES` is a `dict` (one per surface, merged) passed to
+      `state_handler`. Each handler resets the world, then makes its name true.
+      A state with no handler fails by name: before `verify()` for a local pact
+      dir, as a failed state change in broker mode.
+    - Gate: `PACT_PROVIDER_PACT_DIR`, or the broker with `PACT_VERIFY_API=true`
+      (or the legacy `PACT_PROVIDER_URL` opt-in, whose value is ignored).
+    - `include_pending()`: the broker decides pending status per pact content
+      version, so a pact that has never verified as a whole is pending in full.
 
 ### CI (`.github/workflows/pact.yml`)
 
@@ -77,8 +96,8 @@ client before touching the broker:
 
 1. **consumer** — generate pacts, publish to the broker tagged with the branch
    and commit SHA.
-2. **provider** — stand up the MCP server (single-user compose profile), verify
-   astrolabe's pacts against it, publish verification results (master only).
+2. **provider** — verify the pacts against the in-process provider (see
+   above), publish verification results (master only).
 3. **can-i-deploy** — gate `master` on `pact broker can-i-deploy … --pacticipant
    nextcloud-mcp-server --to-environment production`.
 
@@ -129,9 +148,9 @@ boundary.
   (`nextcloud-mcp-server`, `astrolabe`) must match exactly across both repos and
   the broker. They live in `tests/contract/conftest.py` here and must mirror the
   astrolabe pact tests.
-- **Provider states are deferred work**: the `/api/v1/*` provider verification is
-  only as complete as the state handlers that seed its backends (webhooks DB,
-  Qdrant). These land incrementally as astrolabe publishes its consumer pacts.
+- **Provider states live in the test**: every `given(...)` string needs a
+  handler in `_PROVIDER_STATES` that sets up the provider world; a new consumer
+  state without one fails the provider job by name.
 - **Broker is a homelab dependency**: contract publication/verification needs the
   tailnet and the broker up. Steps degrade to skipped (not failed) on forks,
   where the broker secrets are absent. Everywhere they do run — any non-fork PR

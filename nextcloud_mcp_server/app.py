@@ -1805,6 +1805,215 @@ class OriginCheckMiddleware:
         await self.app(scope, receive, send)
 
 
+def management_routes(settings: Settings, mode: AuthMode) -> list[BaseRoute]:
+    """The webhook, ``/internal/vector-store/*`` and ``/api/v1/*`` routes.
+
+    ``get_app()`` mounts these after the health routes and before the
+    OAuth/PRM routes and the ``/`` MCP mount. Module level so the ``/api/v1``
+    provider verifier (``tests/contract/test_mcp_provider_verification.py``)
+    serves exactly the production route table for a given settings and mode,
+    without running ``get_app()``'s OIDC discovery or lifespan.
+    """
+    routes: list[BaseRoute] = []
+
+    # Add Nextcloud webhook receiver (queues DocumentTasks for vector sync).
+    # Implementation lives in vector/webhook_receiver.py; the handler reads
+    # the send-stream from request.app.state.document_send_stream.
+    #
+    # Security (GHSA-8vh3-g2qg-2h2c): the receiver trusts the attacker-supplied
+    # user.uid in the payload and feeds it to Qdrant, so an unauthenticated
+    # POST could delete/re-index any user's embeddings. The route is therefore
+    # only mounted when WEBHOOK_SECRET is configured; without it the webhook
+    # feature is off and vector sync still reconciles via the polling scanner.
+    if settings.webhook_secret:
+        routes.append(
+            Route(
+                "/webhooks/nextcloud",
+                _lazy_endpoint(
+                    "nextcloud_mcp_server.vector.webhook_receiver",
+                    "handle_nextcloud_webhook",
+                ),
+                methods=["POST"],
+            )
+        )
+        logger.info("Webhook endpoint enabled: /webhooks/nextcloud")
+    else:
+        logger.warning(
+            "Webhook endpoint disabled: WEBHOOK_SECRET is not set. "
+            "/webhooks/nextcloud will return 404; vector sync relies on the "
+            "polling scanner. Set WEBHOOK_SECRET to enable webhook-driven sync."
+        )
+
+    # Which vector store the server uses (Deck #2699): only with vector sync
+    # and VECTOR_STORE_STATUS_TOKEN set; bearer-protected; no probe calls it.
+    from nextcloud_mcp_server.api.vector_store_status import (  # noqa: PLC0415
+        vector_store_status_routes,
+    )
+
+    routes.extend(vector_store_status_routes(settings))
+
+    # Clear failed documents for the control plane (Deck #2826): only with
+    # vector sync and VECTOR_STORE_FAILURES_TOKEN set; its own bearer.
+    from nextcloud_mcp_server.api.vector_store_failures import (  # noqa: PLC0415
+        vector_store_failures_routes,
+    )
+
+    routes.extend(vector_store_failures_routes(settings))
+
+    # Add management API endpoints for Nextcloud PHP app
+    # Tier 1: Public endpoints (no auth required)
+    # These let Astrolabe show basic server status even in single-user BasicAuth mode
+    routes.append(Route("/api/v1/status", get_server_status, methods=["GET"]))
+    routes.append(
+        Route(
+            "/api/v1/vector-sync/status",
+            get_vector_sync_status,
+            methods=["GET"],
+        )
+    )
+    logger.info(
+        "Public management API endpoints enabled: /api/v1/status, /api/v1/vector-sync/status"
+    )
+
+    # Tier 2+: Authenticated management endpoints (OAuth required)
+    # Available in: OAuth modes OR multi-user BasicAuth with offline access
+    enable_authenticated_management_apis = mode == AuthMode.LOGIN_FLOW or (
+        settings.enable_multi_user_basic_auth and settings.enable_offline_access
+    )
+    if enable_authenticated_management_apis:
+        # Admin: one-shot payload backfill (design §10.2). Requires the `admin`
+        # scope (enforced inside the handler via require_admin_scope).
+        routes.append(
+            Route(
+                "/api/v1/admin/payload-backfill",
+                _lazy_endpoint(
+                    "nextcloud_mcp_server.admin.payload_backfill",
+                    "handle_payload_backfill",
+                ),
+                methods=["POST"],
+            )
+        )
+        # Admin: operator re-drive of terminal dead-letter markers (Deck card
+        # #523). Same `admin`-scope gate, enforced inside the handler.
+        routes.append(
+            Route(
+                "/api/v1/admin/dead-letters/redrive",
+                _lazy_endpoint(
+                    "nextcloud_mcp_server.admin.dead_letter_redrive",
+                    "handle_dead_letter_redrive",
+                ),
+                methods=["POST"],
+            )
+        )
+        routes.append(
+            Route(
+                "/api/v1/users/{user_id}/session",
+                get_user_session,
+                methods=["GET"],
+            )
+        )
+        routes.append(
+            Route(
+                "/api/v1/users/{user_id}/revoke",
+                revoke_user_access,
+                methods=["POST"],
+            )
+        )
+        # App password endpoints for multi-user BasicAuth mode
+        routes.append(
+            Route(
+                "/api/v1/users/{user_id}/app-password",
+                provision_app_password,
+                methods=["POST"],
+            )
+        )
+        routes.append(
+            Route(
+                "/api/v1/users/{user_id}/app-password",
+                get_app_password_status,
+                methods=["GET"],
+            )
+        )
+        routes.append(
+            Route(
+                "/api/v1/users/{user_id}/app-password",
+                delete_app_password,
+                methods=["DELETE"],
+            )
+        )
+        viz = "nextcloud_mcp_server.api.visualization"
+        routes.append(
+            Route(
+                "/api/v1/vector-viz/search",
+                _lazy_endpoint(viz, "vector_search"),
+                methods=["POST"],
+            )
+        )
+        routes.append(
+            Route(
+                "/api/v1/chunk-context",
+                _lazy_endpoint(viz, "get_chunk_context"),
+                methods=["GET"],
+            )
+        )
+        # ADR-018: Unified search endpoint for Nextcloud PHP app integration
+        routes.append(
+            Route(
+                "/api/v1/search",
+                _lazy_endpoint(viz, "unified_search"),
+                methods=["POST"],
+            )
+        )
+        routes.append(Route("/api/v1/apps", get_installed_apps, methods=["GET"]))
+        # Vector-sync admin: purge indexed vectors by doc type (admin consent —
+        # called by Astrolabe when a source is disabled for semantic search).
+        # Gated on vector_sync_enabled: without it there is no Qdrant client, so
+        # the purge would 500 rather than no-op.
+        if settings.vector_sync_enabled:
+            from nextcloud_mcp_server.api.vector_sync import (  # noqa: PLC0415
+                purge_doc_types_route,
+            )
+
+            routes.append(
+                Route(
+                    "/api/v1/vector-sync/purge",
+                    purge_doc_types_route,
+                    methods=["POST"],
+                )
+            )
+            logger.info("Vector-sync admin endpoint enabled: /api/v1/vector-sync/purge")
+        # Plugin routes (e.g. SAR, ADR-040), advertised as <name>_available.
+        # Mounted only inside this authenticated-management block: keep it in
+        # step with the `served` gate of api.management._plugin_availability,
+        # or status would advertise routes that are not mounted.
+        routes += plugin_routes(settings)
+        # Access and scope management endpoints (ADR-022)
+        routes.append(
+            Route(
+                "/api/v1/users/{user_id}/access",
+                get_user_access,
+                methods=["GET"],
+            )
+        )
+        routes.append(
+            Route(
+                "/api/v1/users/{user_id}/scopes",
+                update_user_scopes,
+                methods=["PATCH"],
+            )
+        )
+        routes.append(Route("/api/v1/scopes", list_supported_scopes, methods=["GET"]))
+        logger.info(
+            "Authenticated management API endpoints enabled: "
+            "/api/v1/users/{user_id}/session, /api/v1/users/{user_id}/revoke, "
+            "/api/v1/users/{user_id}/app-password, /api/v1/users/{user_id}/access, "
+            "/api/v1/users/{user_id}/scopes, /api/v1/scopes, "
+            "/api/v1/vector-viz/search, /api/v1/search, /api/v1/apps"
+        )
+
+    return routes
+
+
 def _lazy_endpoint(module: str, name: str) -> Callable[[Request], Awaitable[Response]]:
     """A route endpoint that imports its real handler on first request.
 
@@ -3144,200 +3353,7 @@ def get_app(transport: str = "streamable-http", enabled_apps: list[str] | None =
     routes.append(Route("/health/ready", health_ready, methods=["GET"]))
     logger.info("Health check endpoints enabled: /health/live, /health/ready")
 
-    # Add Nextcloud webhook receiver (queues DocumentTasks for vector sync).
-    # Implementation lives in vector/webhook_receiver.py; the handler reads
-    # the send-stream from request.app.state.document_send_stream.
-    #
-    # Security (GHSA-8vh3-g2qg-2h2c): the receiver trusts the attacker-supplied
-    # user.uid in the payload and feeds it to Qdrant, so an unauthenticated
-    # POST could delete/re-index any user's embeddings. The route is therefore
-    # only mounted when WEBHOOK_SECRET is configured; without it the webhook
-    # feature is off and vector sync still reconciles via the polling scanner.
-    if settings.webhook_secret:
-        routes.append(
-            Route(
-                "/webhooks/nextcloud",
-                _lazy_endpoint(
-                    "nextcloud_mcp_server.vector.webhook_receiver",
-                    "handle_nextcloud_webhook",
-                ),
-                methods=["POST"],
-            )
-        )
-        logger.info("Webhook endpoint enabled: /webhooks/nextcloud")
-    else:
-        logger.warning(
-            "Webhook endpoint disabled: WEBHOOK_SECRET is not set. "
-            "/webhooks/nextcloud will return 404; vector sync relies on the "
-            "polling scanner. Set WEBHOOK_SECRET to enable webhook-driven sync."
-        )
-
-    # Which vector store the server uses (Deck #2699): only with vector sync
-    # and VECTOR_STORE_STATUS_TOKEN set; bearer-protected; no probe calls it.
-    from nextcloud_mcp_server.api.vector_store_status import (  # noqa: PLC0415
-        vector_store_status_routes,
-    )
-
-    routes.extend(vector_store_status_routes(settings))
-
-    # Clear failed documents for the control plane (Deck #2826): only with
-    # vector sync and VECTOR_STORE_FAILURES_TOKEN set; its own bearer.
-    from nextcloud_mcp_server.api.vector_store_failures import (  # noqa: PLC0415
-        vector_store_failures_routes,
-    )
-
-    routes.extend(vector_store_failures_routes(settings))
-
-    # Add management API endpoints for Nextcloud PHP app
-    # Tier 1: Public endpoints (no auth required)
-    # These let Astrolabe show basic server status even in single-user BasicAuth mode
-    routes.append(Route("/api/v1/status", get_server_status, methods=["GET"]))
-    routes.append(
-        Route(
-            "/api/v1/vector-sync/status",
-            get_vector_sync_status,
-            methods=["GET"],
-        )
-    )
-    logger.info(
-        "Public management API endpoints enabled: /api/v1/status, /api/v1/vector-sync/status"
-    )
-
-    # Tier 2+: Authenticated management endpoints (OAuth required)
-    # Available in: OAuth modes OR multi-user BasicAuth with offline access
-    enable_authenticated_management_apis = oauth_enabled or (
-        settings.enable_multi_user_basic_auth and settings.enable_offline_access
-    )
-    if enable_authenticated_management_apis:
-        # Admin: one-shot payload backfill (design §10.2). Requires the `admin`
-        # scope (enforced inside the handler via require_admin_scope).
-        routes.append(
-            Route(
-                "/api/v1/admin/payload-backfill",
-                _lazy_endpoint(
-                    "nextcloud_mcp_server.admin.payload_backfill",
-                    "handle_payload_backfill",
-                ),
-                methods=["POST"],
-            )
-        )
-        # Admin: operator re-drive of terminal dead-letter markers (Deck card
-        # #523). Same `admin`-scope gate, enforced inside the handler.
-        routes.append(
-            Route(
-                "/api/v1/admin/dead-letters/redrive",
-                _lazy_endpoint(
-                    "nextcloud_mcp_server.admin.dead_letter_redrive",
-                    "handle_dead_letter_redrive",
-                ),
-                methods=["POST"],
-            )
-        )
-        routes.append(
-            Route(
-                "/api/v1/users/{user_id}/session",
-                get_user_session,
-                methods=["GET"],
-            )
-        )
-        routes.append(
-            Route(
-                "/api/v1/users/{user_id}/revoke",
-                revoke_user_access,
-                methods=["POST"],
-            )
-        )
-        # App password endpoints for multi-user BasicAuth mode
-        routes.append(
-            Route(
-                "/api/v1/users/{user_id}/app-password",
-                provision_app_password,
-                methods=["POST"],
-            )
-        )
-        routes.append(
-            Route(
-                "/api/v1/users/{user_id}/app-password",
-                get_app_password_status,
-                methods=["GET"],
-            )
-        )
-        routes.append(
-            Route(
-                "/api/v1/users/{user_id}/app-password",
-                delete_app_password,
-                methods=["DELETE"],
-            )
-        )
-        viz = "nextcloud_mcp_server.api.visualization"
-        routes.append(
-            Route(
-                "/api/v1/vector-viz/search",
-                _lazy_endpoint(viz, "vector_search"),
-                methods=["POST"],
-            )
-        )
-        routes.append(
-            Route(
-                "/api/v1/chunk-context",
-                _lazy_endpoint(viz, "get_chunk_context"),
-                methods=["GET"],
-            )
-        )
-        # ADR-018: Unified search endpoint for Nextcloud PHP app integration
-        routes.append(
-            Route(
-                "/api/v1/search",
-                _lazy_endpoint(viz, "unified_search"),
-                methods=["POST"],
-            )
-        )
-        routes.append(Route("/api/v1/apps", get_installed_apps, methods=["GET"]))
-        # Vector-sync admin: purge indexed vectors by doc type (admin consent —
-        # called by Astrolabe when a source is disabled for semantic search).
-        # Gated on vector_sync_enabled: without it there is no Qdrant client, so
-        # the purge would 500 rather than no-op.
-        if settings.vector_sync_enabled:
-            from nextcloud_mcp_server.api.vector_sync import (  # noqa: PLC0415
-                purge_doc_types_route,
-            )
-
-            routes.append(
-                Route(
-                    "/api/v1/vector-sync/purge",
-                    purge_doc_types_route,
-                    methods=["POST"],
-                )
-            )
-            logger.info("Vector-sync admin endpoint enabled: /api/v1/vector-sync/purge")
-        # Plugin routes (e.g. SAR, ADR-040), advertised as <name>_available.
-        # Mounted only inside this authenticated-management block: keep it in
-        # step with the `served` gate of api.management._plugin_availability,
-        # or status would advertise routes that are not mounted.
-        routes += plugin_routes(settings)
-        # Access and scope management endpoints (ADR-022)
-        routes.append(
-            Route(
-                "/api/v1/users/{user_id}/access",
-                get_user_access,
-                methods=["GET"],
-            )
-        )
-        routes.append(
-            Route(
-                "/api/v1/users/{user_id}/scopes",
-                update_user_scopes,
-                methods=["PATCH"],
-            )
-        )
-        routes.append(Route("/api/v1/scopes", list_supported_scopes, methods=["GET"]))
-        logger.info(
-            "Authenticated management API endpoints enabled: "
-            "/api/v1/users/{user_id}/session, /api/v1/users/{user_id}/revoke, "
-            "/api/v1/users/{user_id}/app-password, /api/v1/users/{user_id}/access, "
-            "/api/v1/users/{user_id}/scopes, /api/v1/scopes, "
-            "/api/v1/vector-viz/search, /api/v1/search, /api/v1/apps"
-        )
+    routes.extend(management_routes(settings, mode))
 
     # Note: Metrics endpoint is NOT exposed on main HTTP port for security reasons.
     # Metrics are served on dedicated port via setup_metrics() (default: 9090)
