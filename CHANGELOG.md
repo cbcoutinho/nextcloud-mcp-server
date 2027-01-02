@@ -5,6 +5,13 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## [0.318.0](https://github.com/cbcoutinho/nextcloud-mcp-server/compare/v0.317.0...v0.318.0) (2027-01-02)
+
+
+### Features
+
+* **webdav:** add a pageable ranges mode to nc_webdav_diff_versions ([#2372](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/2372)) ([2f367a7](https://github.com/cbcoutinho/nextcloud-mcp-server/commit/2f367a7cf3a85ef2dc26f871cc9787d8d99d4598))
+
 ## [0.317.0](https://github.com/cbcoutinho/nextcloud-mcp-server/compare/v0.316.0...v0.317.0) (2027-01-01)
 
 
