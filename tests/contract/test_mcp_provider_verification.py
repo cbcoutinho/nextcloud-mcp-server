@@ -36,8 +36,7 @@ merged) handed to ``state_handler``, so a state with no handler fails by name:
 
 Gate (see :func:`_gate`): the module runs with ``PACT_PROVIDER_PACT_DIR``, or
 against the broker when ``PACT_BROKER`` (+ ``PACT_USERNAME`` /
-``PACT_PASSWORD``) is set **and** ``PACT_VERIFY_API=true``, or the legacy
-``PACT_PROVIDER_URL`` opt-in (its value is ignored). A plain
+``PACT_PASSWORD``) is set **and** ``PACT_VERIFY_API=true``. A plain
 ``pytest -m contract`` run (the consumer job) skips it.
 
 Optional: ``PACT_PROVIDER_VERSION``, ``PACT_PROVIDER_BRANCH`` and
@@ -79,9 +78,7 @@ def _gate(env: Mapping[str, str]) -> str | None:
     broker = bool(
         env.get("PACT_BROKER") and env.get("PACT_USERNAME") and env.get("PACT_PASSWORD")
     )
-    opted_in = env.get("PACT_VERIFY_API", "").lower() == "true" or bool(
-        env.get("PACT_PROVIDER_URL")  # legacy opt-in; the URL itself is unused
-    )
+    opted_in = env.get("PACT_VERIFY_API", "").lower() == "true"
     return "broker" if broker and opted_in else None
 
 
@@ -93,8 +90,7 @@ _skip_without_source = pytest.mark.skipif(
     _SOURCE is None,
     reason=(
         "/api/v1 provider verification needs PACT_PROVIDER_PACT_DIR, or "
-        "PACT_BROKER (+ PACT_USERNAME/PACT_PASSWORD) with PACT_VERIFY_API=true "
-        "(or the legacy PACT_PROVIDER_URL opt-in)."
+        "PACT_BROKER (+ PACT_USERNAME/PACT_PASSWORD) with PACT_VERIFY_API=true."
     ),
 )
 
@@ -476,15 +472,6 @@ def test_unhandled_state_fails_before_verify(tmp_path) -> None:
                 "PACT_USERNAME": "u",
                 "PACT_PASSWORD": "p",
                 "PACT_VERIFY_API": "true",
-            },
-            "broker",
-        ),
-        (
-            {
-                "PACT_BROKER": "https://broker.example.test",
-                "PACT_USERNAME": "u",
-                "PACT_PASSWORD": "p",
-                "PACT_PROVIDER_URL": "http://localhost:8000",
             },
             "broker",
         ),
