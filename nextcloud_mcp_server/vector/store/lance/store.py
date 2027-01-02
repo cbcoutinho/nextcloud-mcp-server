@@ -2192,37 +2192,9 @@ class LanceVectorStore:
         ``commit(kind, operations, fn, *args)`` makes each step's commit.
         """
         self._writable()
-        # Each step: ("filter", update) or ("ids", fieldset, {id: changes}).
-        steps: list[tuple[Any, ...]] = []
-        owners: list[set[int]] = []
-        for owner, update in updates:
-            _check_changes(update.changes)
-            if update.ids is None:
-                if steps and steps[-1][0] == "filters" and _joins(steps[-1][1], update):
-                    steps[-1][1].append(update)
-                    owners[-1].add(id(owner))
-                else:
-                    steps.append(("filters", [update]))
-                    owners.append({id(owner)})
-                continue
-            fieldset = frozenset(update.changes)
-            ids = [encode_id(i) for i in update.ids]
-            target = _joinable_group(steps, fieldset, set(ids))
-            if target is None:
-                target = {}
-                steps.append(("ids", fieldset, target))
-                owners.append(set())
-            owners[next(n for n, s in enumerate(steps) if s[-1] is target)].add(
-                id(owner)
-            )
-            for row_id in ids:
-                target[row_id] = dict(update.changes)
+        steps, owners = _payload_steps(updates)
         for step, who in zip(steps, owners, strict=True):
-            if (
-                step[0] == "filters"
-                and len(step[1]) == 1
-                and set(step[1][0].changes) == {EXCERPT}
-            ):
+            if step[0] == "filters" and _excerpt_only(step[1]):
                 # Only ``excerpt``, which ``payload`` does not hold: no
                 # read-derived value, so it stays one update(where=...).
                 commit(
@@ -2270,33 +2242,10 @@ class LanceVectorStore:
             planned = fn(ds, *args)
             if planned is None:
                 return
-            mode, pieces = self._pieces(planned)
-            raced = False
             try:
-                for number, piece in enumerate(pieces, start=1):
-                    commit(
-                        batching.UPDATE,
-                        operations,
-                        self._write_piece,
-                        ds,
-                        piece,
-                        mode,
-                        planned,
-                        rows=piece.num_rows,
-                        piece=number,
-                        round=attempt,
-                    )
-                    # The handle holds the new version: read + pieces so far
-                    # unless another commit landed in between (Lance rebased
-                    # onto it). Then the later pieces' values may be stale:
-                    # read again before writing them. After the last piece
-                    # only a filter group cares (a row that commit added may
-                    # match).
-                    if ds.version != read_version + number and (
-                        number < len(pieces) or planned.race_check
-                    ):
-                        raced = True
-                        break
+                raced = self._commit_pieces(
+                    commit, operations, ds, read_version, planned, attempt
+                )
             except BaseException as exc:
                 if attempt == rounds or not is_commit_conflict(exc):
                     raise
@@ -2315,6 +2264,43 @@ class LanceVectorStore:
                     f"update; gave up after {rounds} commits "
                     "(LANCE_WRITE_CONFLICT_ROUNDS)"
                 )
+
+    def _commit_pieces(
+        self,
+        commit: Callable[..., Any],
+        operations: int,
+        ds: Any,
+        read_version: int,
+        planned: _PayloadWrite,
+        attempt: int,
+    ) -> bool:
+        """Commit a step's pieces in order (see :meth:`_read_derived`).
+        Returns ``True`` on a race: the handle is not at ``read_version``
+        plus the pieces committed so far."""
+        mode, pieces = self._pieces(planned)
+        for number, piece in enumerate(pieces, start=1):
+            commit(
+                batching.UPDATE,
+                operations,
+                self._write_piece,
+                ds,
+                piece,
+                mode,
+                planned,
+                rows=piece.num_rows,
+                piece=number,
+                round=attempt,
+            )
+            # The handle holds the new version: read + pieces so far unless
+            # another commit landed in between (Lance rebased onto it). Then
+            # the later pieces' values may be stale: read again before
+            # writing them. After the last piece only a filter group cares
+            # (a row that commit added may match).
+            if ds.version != read_version + number and (
+                number < len(pieces) or planned.race_check
+            ):
+                return True
+        return False
 
     def _pieces(
         self, planned: _PayloadWrite
@@ -3076,6 +3062,42 @@ def _text_column(field: str) -> str:
     if field not in TEXT_FIELDS:
         raise UnsupportedByStore(f"text match on field {field!r}", "lance")
     return field
+
+
+def _payload_steps(
+    updates: list[tuple[Any, PayloadUpdate]],
+) -> tuple[list[tuple[Any, ...]], list[set[int]]]:
+    """The ordered steps of :meth:`LanceVectorStore._update_payloads` and,
+    per step, the operations that queued its updates (order rule there)."""
+    # Each step: ("filter", update) or ("ids", fieldset, {id: changes}).
+    steps: list[tuple[Any, ...]] = []
+    owners: list[set[int]] = []
+    for owner, update in updates:
+        _check_changes(update.changes)
+        if update.ids is None:
+            if steps and steps[-1][0] == "filters" and _joins(steps[-1][1], update):
+                steps[-1][1].append(update)
+                owners[-1].add(id(owner))
+            else:
+                steps.append(("filters", [update]))
+                owners.append({id(owner)})
+            continue
+        fieldset = frozenset(update.changes)
+        ids = [encode_id(i) for i in update.ids]
+        target = _joinable_group(steps, fieldset, set(ids))
+        if target is None:
+            target = {}
+            steps.append(("ids", fieldset, target))
+            owners.append(set())
+        owners[next(n for n, s in enumerate(steps) if s[-1] is target)].add(id(owner))
+        for row_id in ids:
+            target[row_id] = dict(update.changes)
+    return steps, owners
+
+
+def _excerpt_only(group: list[PayloadUpdate]) -> bool:
+    """A filter group of one update that changes only ``excerpt``."""
+    return len(group) == 1 and set(group[0].changes) == {EXCERPT}
 
 
 def _joinable_group(

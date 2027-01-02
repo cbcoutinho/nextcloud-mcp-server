@@ -244,14 +244,32 @@ def _spy_phases(store: LanceVectorStore) -> dict[str, Any]:
     return out
 
 
+def _count(text: str) -> int:
+    """A positive whole number: the only value an I/O setting may take."""
+    value = int(text)
+    if value < 1:
+        raise ValueError(f"expected a positive number, got {value}")
+    return value
+
+
+def _io_value(text: str) -> str:
+    """argparse type of ``--io-buffer``/``--io-threads``: default or a count."""
+    if text == "default":
+        return text
+    try:
+        return str(_count(text))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def _child(uri: str, args: Any, way: str, rows: int) -> dict[str, Any]:
     """One configuration in a child process of its own: its peak RSS is
     that configuration's alone."""
     env = dict(os.environ)
     if args.io_buffer != "default":
-        env["LANCE_DEFAULT_IO_BUFFER_SIZE"] = args.io_buffer
+        env["LANCE_DEFAULT_IO_BUFFER_SIZE"] = str(_count(args.io_buffer))
     if args.io_threads != "default":
-        env["LANCE_IO_THREADS"] = args.io_threads
+        env["LANCE_IO_THREADS"] = str(_count(args.io_threads))
     spec = {
         "uri": uri,
         "way": way,
@@ -262,8 +280,10 @@ def _child(uri: str, args: Any, way: str, rows: int) -> dict[str, Any]:
         "piece_rows": args.piece_rows,
         "search_missing": args.search_missing,
     }
+    # The spec goes on stdin, so no command-line value reaches the child's argv.
     done = subprocess.run(
-        [sys.executable, str(Path(__file__).resolve()), "--child", json.dumps(spec)],
+        [sys.executable, str(Path(__file__).resolve()), "--child"],
+        input=json.dumps(spec),
         env=env,
         check=True,
         capture_output=True,
@@ -398,11 +418,13 @@ def main(argv: list[str] | None = None) -> str:
     parser.add_argument(
         "--io-buffer",
         default="default",
+        type=_io_value,
         help="LANCE_DEFAULT_IO_BUFFER_SIZE in bytes for each child, or default",
     )
     parser.add_argument(
         "--io-threads",
         default="default",
+        type=_io_value,
         help="LANCE_IO_THREADS for each child, or default",
     )
     parser.add_argument(
@@ -413,10 +435,10 @@ def main(argv: list[str] | None = None) -> str:
         "indexes miss this many rows, alone and during a sharing step of the "
         "first --step-rows (a child process each)",
     )
-    parser.add_argument("--child", help=argparse.SUPPRESS)
+    parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.child:
-        _run_child(args.child)
+        _run_child(sys.stdin.read())
         return ""
     ways = [w for w in args.ways.split(",") if w]
     unknown = set(ways) - set(WAYS)

@@ -127,3 +127,13 @@ def test_search_mode_reports_parallel_searches_alone_and_while_sharing(tmp_path)
         assert float(peak) > 0
     assert [r[2] for r in rows] == ["0", "8"]
     assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("option", ["--io-buffer", "--io-threads"])
+@pytest.mark.parametrize("value", ["8; rm -rf /", "-1", "0", "lots"])
+def test_io_settings_accept_only_default_or_a_positive_number(tmp_path, option, value):
+    """An I/O setting reaches the child's environment only as a positive
+    whole number; anything else stops at argument parsing."""
+    with pytest.raises(SystemExit):
+        _script().main([str(tmp_path), option, value])
+    assert list(tmp_path.iterdir()) == []

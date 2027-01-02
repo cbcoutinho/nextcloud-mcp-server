@@ -1012,10 +1012,13 @@ ends with `trigger=settled` (`trigger=threshold` for a threshold run,
 
 - *Why 2,000.* The value must be above what one changed document leaves
   unindexed (about 18 chunks on average on a measured import of 983
-  documents, a few hundred for a large document) and above what one share
-  leaves (at most `LANCE_PAYLOAD_REWRITE_MAX_ROWS` per piece, default 5,000, with the
-  whole-row rewrite of payload updates, #2937; a larger in-place update
-  already reaches `LANCE_UPKEEP_UNINDEXED_ROWS`). It must also stay well below
+  documents, a few hundred for a large document). A share is different since
+  payload steps are split into rewrite pieces of up to
+  `LANCE_PAYLOAD_REWRITE_MAX_ROWS` rows (default 5,000): a typical scanner
+  flush of 1,700 to 2,200 rows already passes 2,000, and so does a larger
+  in-place update, so a large share can start a threshold upkeep run that
+  puts the changed rows back into the indexes. That is intended: the value
+  was not raised to stay above one share. It must also stay well below
   the 7,895 unindexed rows that gave a median search of about 1 s against
   0.35 s after maintenance (dev tenant, server 0.315.0, 2027-01-01, 17,388
   chunks of 1,024 dimensions on object storage, 40 queries). How search time
