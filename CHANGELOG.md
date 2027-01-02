@@ -5,6 +5,13 @@ All notable changes to the Nextcloud MCP Server will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [PEP 440](https://peps.python.org/pep-0440/).
 
+## [0.321.0](https://github.com/cbcoutinho/nextcloud-mcp-server/compare/v0.320.0...v0.321.0) (2027-01-02)
+
+
+### Features
+
+* **confirm-writes:** ask clients that opt in before built-in note and card writes ([#2352](https://github.com/cbcoutinho/nextcloud-mcp-server/issues/2352)) ([4688151](https://github.com/cbcoutinho/nextcloud-mcp-server/commit/4688151bcf5826fec0a8587c60d9f4163c9dd329))
+
 ## [0.320.0](https://github.com/cbcoutinho/nextcloud-mcp-server/compare/v0.319.0...v0.320.0) (2027-01-02)
 
 
