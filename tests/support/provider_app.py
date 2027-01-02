@@ -7,7 +7,7 @@ no lifespan. What the lifespan would publish on ``app.state`` is set from a
 :class:`ProviderWorld`, a mutable bag of fakes that the provider states edit.
 
 Only what lies behind the handlers is faked (the token verifier, the stored
-credentials, the Nextcloud client, the vector store, the task producer); the
+credentials, the Nextcloud client, the task producer); the
 handlers and their validation are the real ones.
 
 Built to grow: ``get_app()`` mounts the MCP app at ``/`` last, after these
