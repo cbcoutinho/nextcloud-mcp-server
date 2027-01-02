@@ -48,6 +48,7 @@ _WITH_COLLECTION = {"count", "search"}
 # store or with ``filter=``.
 _PROTOCOL = {
     "list_chunks",
+    "iter_chunks",
     "search_dense",
     "search_keyword",
     "search_hybrid",

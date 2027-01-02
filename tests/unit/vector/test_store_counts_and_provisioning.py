@@ -26,6 +26,7 @@ from nextcloud_mcp_server.vector.store.factory import set_vector_store_override
 from nextcloud_mcp_server.vector.store.qdrant import QdrantVectorStore
 from nextcloud_mcp_server.vector.store.qdrant import client as qclient
 from nextcloud_mcp_server.vector.store.types import ChunkPage, Eq, StoreStats
+from tests.unit.vector._iter_chunks import iter_chunks_over
 
 pytestmark = [
     pytest.mark.unit,
@@ -308,7 +309,7 @@ async def test_vector_count_falls_back_to_chunks() -> None:
     assert await mp._store_vector_count(store) == 5
 
 
-async def test_density_snapshot_reads_through_list_chunks() -> None:
+async def test_density_snapshot_reads_through_iter_chunks() -> None:
     calls = []
     payload = {
         "total_chunks": 2,
@@ -325,6 +326,9 @@ async def test_density_snapshot_reads_through_list_chunks() -> None:
         async def list_chunks(self, filter=None, cursor=None, limit=100, **kw):
             calls.append((cursor, limit, kw))
             return pages[len(calls) - 1]
+
+        def iter_chunks(self, *args, **kwargs):
+            return iter_chunks_over(self.list_chunks)(*args, **kwargs)
 
     per_type, uncovered, truncated, totals = await mp.compute_chunk_density_snapshot(
         _Store(), max_documents=3

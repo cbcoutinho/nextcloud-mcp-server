@@ -18,6 +18,7 @@ from nextcloud_mcp_server.vector import scanner as scanner_module
 from nextcloud_mcp_server.vector.queue.ports import TaskProducer
 from nextcloud_mcp_server.vector.scanner import _enqueue_deletes_for_disabled_types
 from nextcloud_mcp_server.vector.store import ChunkPage
+from tests.unit.vector._iter_chunks import iter_chunks_over
 
 pytestmark = pytest.mark.unit
 
@@ -48,6 +49,7 @@ def _patch_qdrant(monkeypatch, points_by_type: dict[str, list[str]]):
         return ChunkPage(chunks=points, next_cursor=None)
 
     store.list_chunks.side_effect = fake_list_chunks
+    store.iter_chunks = iter_chunks_over(store.list_chunks)
     monkeypatch.setattr(
         scanner_module, "get_vector_store", AsyncMock(return_value=store)
     )

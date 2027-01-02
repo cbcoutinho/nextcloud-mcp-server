@@ -9,7 +9,7 @@ prefetches and ``RrfQuery`` / ``FusionQuery``, ``query_points_groups`` on
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from dataclasses import replace
 from datetime import datetime
 from typing import Any
@@ -409,6 +409,32 @@ class QdrantVectorStore:
                 else str(next_offset)
             ),
         )
+
+    async def iter_chunks(
+        self,
+        filter: Filter | None = None,
+        *,
+        fields: Sequence[str] | None = None,
+        with_vectors: bool = False,
+        batch_size: int = 1024,
+    ) -> AsyncGenerator[list[ChunkRecord], None]:
+        """Every matching chunk, one ``scroll`` page of ``batch_size`` per
+        batch (``list_chunks`` paging). Each page reads the latest points,
+        and scroll pages by id, so no point is yielded twice."""
+        cursor: ChunkId | None = None
+        while True:
+            page = await self.list_chunks(
+                filter,
+                cursor,
+                batch_size,
+                with_vectors=with_vectors,
+                fields=fields,
+            )
+            if page.chunks:
+                yield page.chunks
+            cursor = page.next_cursor
+            if cursor is None:
+                return
 
     @store_call("count")
     async def count(self, filter: Filter | None = None, *, exact: bool = True) -> int:

@@ -17,6 +17,7 @@ import pytest
 from nextcloud_mcp_server.vector import metrics_publisher as mp
 from nextcloud_mcp_server.vector.ingest_status import IngestPending
 from nextcloud_mcp_server.vector.store.qdrant.store import QdrantVectorStore
+from tests.unit.vector._iter_chunks import iter_chunks_over
 
 pytestmark = pytest.mark.unit
 
@@ -343,20 +344,40 @@ class TestComputeChunkDensitySnapshot:
         def note():
             return _point(doc_type="note", total_chunks=3, source_bytes=1_000_000)
 
-        # cap=2, pages of 2: after page 2 scanned=4 (> cap) with a further page
-        # still to come -> genuinely truncated, stop before fetching page 3.
+        # cap=2, pages of 2: after page 2 scanned=4 (> cap), and a third page
+        # arrives -> the stream has not ended: truncated, the third page is not
+        # tallied and no fourth page is fetched.
         qc.scroll = _scroll_returning(
             [note(), note()],  # scanned=2 (== cap, NOT yet truncated)
-            [note(), note()],  # scanned=4 (> cap) -> truncated
+            [note(), note()],  # scanned=4 (> cap)
+            [note()],  # arrives -> truncated, not tallied
             [note()],  # never fetched
         )
 
-        _, _, truncated, _ = await mp.compute_chunk_density_snapshot(
+        per_type, _, truncated, _ = await mp.compute_chunk_density_snapshot(
             _store(qc), max_documents=2, page_size=2
         )
 
         assert truncated is True
-        assert qc.scroll.await_count == 2  # third page never fetched
+        assert sum(per_type["note"][0]) == 4
+        assert qc.scroll.await_count == 3  # the fourth page is never fetched
+
+    async def test_not_truncated_when_the_stream_ends_over_the_cap(self) -> None:
+        # The last page pushes scanned over the cap, but the stream ends there:
+        # every document was covered, so the snapshot is not truncated.
+        qc = AsyncMock()
+
+        def note():
+            return _point(doc_type="note", total_chunks=3, source_bytes=1_000_000)
+
+        qc.scroll = _scroll_returning([note(), note()], [note(), note()])
+
+        per_type, _, truncated, _ = await mp.compute_chunk_density_snapshot(
+            _store(qc), max_documents=2, page_size=2
+        )
+
+        assert truncated is False
+        assert sum(per_type["note"][0]) == 4
 
     async def test_exact_cap_boundary_is_not_truncated(self) -> None:
         # Regression for the false-positive flagged in review: Qdrant can return a
@@ -395,6 +416,7 @@ class TestPublishChunkDensitySnapshot:
             chunks=[_point(doc_type="note", total_chunks=3, source_bytes=1_000_000)],
             next_cursor=None,
         )
+        qc.iter_chunks = iter_chunks_over(qc.list_chunks)
         monkeypatch.setattr(mp, "get_vector_store", AsyncMock(return_value=qc))
         published = MagicMock()
         monkeypatch.setattr(mp, "update_qdrant_chunk_density_snapshot", published)
