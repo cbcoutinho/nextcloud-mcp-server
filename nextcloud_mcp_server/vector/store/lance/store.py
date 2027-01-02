@@ -228,6 +228,34 @@ def _notify_upkeep() -> None:
     maintenance.notify_commit()
 
 
+PAYLOAD_PIECES_MAX = 10
+"""Most pieces one payload step is rewritten in (ADR-047 §11). A step that
+needs more is patched in place as one commit plus one list-index update: a
+piece took 80 to 130 s at 1 million chunks (2027-01-01), so 10 pieces already
+take about 15 minutes. A judgement, not a measurement."""
+
+
+@dataclasses.dataclass
+class _PayloadWrite:
+    """The rows one payload step writes, as computed from its read."""
+
+    table: pa.Table
+    changed: frozenset[str]
+    docs: list[tuple[str, str]]
+    """``(doc_type, doc_id)`` of each row, in table order (the split)."""
+    race_check: bool = False
+    replayable: bool = False
+
+
+def _doc_key(payload: dict[str, Any], row_id: str) -> tuple[str, str]:
+    """A row's document: its ``doc_type`` and ``doc_id``; a row without them
+    is a document of its own."""
+    doc_id = payload.get("doc_id")
+    if doc_id is None:
+        return ("", row_id)
+    return (str(payload.get("doc_type") or ""), str(doc_id))
+
+
 def _notify_list_indexes(changed: Iterable[str], mode: str) -> None:
     """After an in-place payload patch of a list column, ask the upkeep
     runner for one update of the list indexes it invalidated (ADR-047 §11)."""
@@ -332,6 +360,7 @@ def _commit_span(
     rows: int | None,
     split: bool,
     round: int | None,
+    piece: int | None = None,
 ) -> Generator[Any]:
     """The ``vector_store.lance.commit`` span of one Lance commit: counts
     only, and an error status with the exception type (set by the caller),
@@ -350,6 +379,8 @@ def _commit_span(
         attributes["vector_store.rows"] = rows
     if round is not None:
         attributes["vector_store.commit.round"] = round
+    if piece is not None:
+        attributes["vector_store.commit.piece"] = piece
     with tracer.start_as_current_span(
         "vector_store.lance.commit",
         attributes=attributes,
@@ -687,7 +718,7 @@ class LanceVectorStore:
         write_max_wait_seconds: float = 0.0,
         write_min_rows: int = 500,
         write_queue_max_rows: int | None = None,
-        payload_rewrite_max_rows: int = 1_000,
+        payload_rewrite_max_rows: int = 5_000,
     ) -> None:
         # Each upsert call is at least one commit, which takes seconds on
         # object storage: the processor sends calls of this many rows.
@@ -882,6 +913,7 @@ class LanceVectorStore:
         rows: int | None = None,
         split: bool = False,
         round: int | None = None,
+        piece: int | None = None,
     ) -> Any:
         """One Lance commit, with its metrics and its
         ``vector_store.lance.commit`` span (a child of the batch span);
@@ -892,7 +924,7 @@ class LanceVectorStore:
         stats = _batch_stats.get()
         if stats is not None:
             stats["commits"] += 1
-        with _commit_span(kind, operations, rows, split, round) as span:
+        with _commit_span(kind, operations, rows, split, round, piece) as span:
             start = time.perf_counter()
             try:
                 self._before_commit(kind, operations)
@@ -2160,32 +2192,19 @@ class LanceVectorStore:
         ``commit(kind, operations, fn, *args)`` makes each step's commit.
         """
         self._writable()
-        # Each step: ("filter", update) or ("ids", fieldset, {id: changes}).
-        steps: list[tuple[Any, ...]] = []
-        owners: list[set[int]] = []
-        for owner, update in updates:
-            _check_changes(update.changes)
-            if update.ids is None:
-                if steps and steps[-1][0] == "filters" and _joins(steps[-1][1], update):
-                    steps[-1][1].append(update)
-                    owners[-1].add(id(owner))
-                else:
-                    steps.append(("filters", [update]))
-                    owners.append({id(owner)})
-                continue
-            fieldset = frozenset(update.changes)
-            ids = [encode_id(i) for i in update.ids]
-            target = _joinable_group(steps, fieldset, set(ids))
-            if target is None:
-                target = {}
-                steps.append(("ids", fieldset, target))
-                owners.append(set())
-            owners[next(n for n, s in enumerate(steps) if s[-1] is target)].add(
-                id(owner)
-            )
-            for row_id in ids:
-                target[row_id] = dict(update.changes)
+        steps, owners = _payload_steps(updates)
         for step, who in zip(steps, owners, strict=True):
+            if step[0] == "filters" and _excerpt_only(step[1]):
+                # Only ``excerpt``, which ``payload`` does not hold: no
+                # read-derived value, so it stays one update(where=...).
+                commit(
+                    batching.UPDATE,
+                    len(who),
+                    self._update_where,
+                    self._ds(),
+                    step[1][0],
+                )
+                continue
             fn = self._update_filters if step[0] == "filters" else self._update_ids
             self._read_derived(commit, len(who), fn, *step[1:])
 
@@ -2194,31 +2213,45 @@ class LanceVectorStore:
     ) -> None:
         """Run one update step, whose write may hold values read before.
 
+        ``fn`` reads the step's rows at the handle's version and returns a
+        :class:`_PayloadWrite` (or ``None``: nothing to write). The rows are
+        written in pieces (:meth:`_pieces`), each one matched-only
+        ``merge_insert`` and one Lance commit (``commit``), all before the
+        next step starts.
+
         Such a write runs with ``conflict_retries(0)``: Lance would replay
         the values it holds on the newer version and overwrite a concurrent
-        commit. After a commit conflict the step opens the latest version,
-        reads and computes again (filters included) and commits anew, at
-        most ``write_conflict_rounds`` commits in all; then the conflict is
-        raised to its callers and nothing of the step is applied later.
+        commit. After a commit conflict on any piece, the pieces before it
+        stay committed; the step opens the latest version, reads and
+        computes again (filters included), skips the rows that already hold
+        their values and commits the rest, at most ``write_conflict_rounds``
+        rounds in all; then the conflict is raised to its callers.
 
-        Race check: a filter group returns True when another commit landed
-        between its read and its commit (``_update_filters``); a row that
-        commit added may match. The group then runs again on the latest
-        version, writing only the rows that do not hold its values yet,
-        until a commit lands on its read version or no row is left. Race
-        rounds and conflict rounds count against the one limit."""
+        Race check: a step counts a race when another commit landed between
+        its read and a piece that has later pieces (a version other than
+        ``read_version + pieces committed``): the later pieces hold values
+        read before it. A filter group also counts one after its last piece:
+        a row that commit added may match. The step then runs again on the
+        latest version, writing only the rows that do not hold their values
+        yet, until its pieces land on its read version or no row is left. Race rounds and conflict rounds count
+        against the one limit."""
         rounds = max(1, self.write_conflict_rounds)
         for attempt in range(1, rounds + 1):
+            ds = self._ds()
+            read_version = ds.version
+            planned = fn(ds, *args)
+            if planned is None:
+                return
             try:
-                raced = commit(
-                    batching.UPDATE, operations, fn, self._ds(), *args, round=attempt
+                raced = self._commit_pieces(
+                    commit, operations, ds, read_version, planned, attempt
                 )
             except BaseException as exc:
                 if attempt == rounds or not is_commit_conflict(exc):
                     raise
                 logger.info(
                     "Lance commit conflict on a payload update; reading "
-                    "again (commit %d of %d)",
+                    "again (round %d of %d)",
                     attempt + 1,
                     rounds,
                 )
@@ -2232,87 +2265,159 @@ class LanceVectorStore:
                     "(LANCE_WRITE_CONFLICT_ROUNDS)"
                 )
 
-    def _merged_payloads(
+    def _commit_pieces(
+        self,
+        commit: Callable[..., Any],
+        operations: int,
+        ds: Any,
+        read_version: int,
+        planned: _PayloadWrite,
+        attempt: int,
+    ) -> bool:
+        """Commit a step's pieces in order (see :meth:`_read_derived`).
+        Returns ``True`` on a race: the handle is not at ``read_version``
+        plus the pieces committed so far."""
+        mode, pieces = self._pieces(planned)
+        for number, piece in enumerate(pieces, start=1):
+            commit(
+                batching.UPDATE,
+                operations,
+                self._write_piece,
+                ds,
+                piece,
+                mode,
+                planned,
+                rows=piece.num_rows,
+                piece=number,
+                round=attempt,
+            )
+            # The handle holds the new version: read + pieces so far unless
+            # another commit landed in between (Lance rebased onto it). Then
+            # the later pieces' values may be stale: read again before
+            # writing them. After the last piece only a filter group cares
+            # (a row that commit added may match).
+            if ds.version != read_version + number and (
+                number < len(pieces) or planned.race_check
+            ):
+                return True
+        return False
+
+    def _pieces(
+        self, planned: _PayloadWrite
+    ) -> tuple[Literal["auto", "rewrite_rows"], list[pa.Table]]:
+        """Split a step's rows into pieces of at most
+        ``payload_rewrite_max_rows`` rows, filled with whole documents in a
+        stable order (``doc_type``, ``doc_id``, then ``id``); a document
+        above the limit gets pieces of its own, in ``id`` order. Returns the
+        write mode and the pieces: ``rewrite_rows`` when the step changes an
+        indexed field and needs at most ``PAYLOAD_PIECES_MAX`` pieces, else
+        one in-place piece (ADR-047 §11)."""
+        table = planned.table
+        limit = self.payload_rewrite_max_rows
+        if limit <= 0 or INDEXED_PAYLOAD_FIELDS.isdisjoint(planned.changed):
+            return self._payload_write_mode(planned.changed, 1), [table]
+        ids = table.column("id").to_pylist()
+        docs: dict[tuple[str, str], list[int]] = {}
+        for n, doc in enumerate(planned.docs):
+            docs.setdefault(doc, []).append(n)
+        pieces: list[list[int]] = []
+        current: list[int] = []
+        for doc in sorted(docs):
+            rows = sorted(docs[doc], key=lambda n: ids[n])
+            if len(rows) > limit:
+                if current:
+                    pieces.append(current)
+                    current = []
+                pieces.extend(rows[i : i + limit] for i in range(0, len(rows), limit))
+                continue
+            if len(current) + len(rows) > limit:
+                pieces.append(current)
+                current = []
+            current.extend(rows)
+        if current:
+            pieces.append(current)
+        mode = self._payload_write_mode(planned.changed, len(pieces))
+        if mode == "auto":
+            return mode, [table]
+        return mode, [table.take(rows) for rows in pieces]
+
+    def _write_piece(
         self,
         ds: lance.LanceDataset,
-        where: str,
-        loose: dict[str, dict[str, Any]],
-    ) -> dict[str, str]:
-        """Read ``id`` and ``payload`` (never ``excerpt`` or a vector) and
-        apply each row's changes (``_apply``): typed keys too, as ``payload``
-        holds them (PAYLOAD_FORMAT)."""
-        table = ds.to_table(columns=["id", "payload"], filter=where)
-        out: dict[str, str] = {}
-        for row_id, text in zip(
-            table.column("id").to_pylist(),
-            table.column("payload").to_pylist(),
-            strict=True,
-        ):
-            payload = json.loads(text) if text else {}
-            _apply(payload, loose[row_id])
-            out[row_id] = _json(payload)
-        return out
+        table: pa.Table,
+        mode: Literal["auto", "rewrite_rows"],
+        planned: _PayloadWrite,
+    ) -> Any:
+        """One piece: a single matched-only ``merge_insert`` on ``id``, one
+        Lance commit that deletes and writes its rows at once (never a
+        separate delete and insert). An id deleted meanwhile is not created
+        again."""
+        builder = ds.merge_insert("id").when_matched_update_all().write_mode(mode)
+        if planned.replayable:
+            builder = builder.retry_timeout(self.write_retry_timeout)
+        else:
+            # Values come from a read: never replayed (_read_derived).
+            builder = builder.conflict_retries(0)
+        returned = builder.execute(table)
+        _notify_list_indexes(planned.changed, mode)
+        return returned
 
     def _update_ids(
         self,
         ds: lance.LanceDataset,
         fieldset: frozenset[str],
         rows: dict[str, dict[str, Any]],
-    ) -> None:
+    ) -> _PayloadWrite | None:
+        """Read the rows of one id-selected group and compute their new
+        values; rows that already hold them are left out, so a repeat after
+        a conflict writes only the rest."""
         typed_keys = sorted(k for k in fieldset if k in TYPED_FIELDS)
         # Every key but ``excerpt`` is in ``payload``: a read-modify-write.
         loose_keys = sorted(k for k in fieldset if k != EXCERPT)
-        source: dict[str, list[Any]] = {"id": list(rows)}
         schema_fields = [ds.schema.field("id")]
-        for key in typed_keys:
-            source[key] = [_typed_value(key, rows[i][key]) for i in rows]
-            schema_fields.append(ds.schema.field(key))
-        if loose_keys:
-            where = "id IN (" + ", ".join(_quote(i) for i in rows) + ")"
-            merged = self._merged_payloads(
-                ds,
-                where,
-                {i: {k: rows[i][k] for k in loose_keys} for i in rows},
+        schema_fields += [ds.schema.field(k) for k in typed_keys]
+        if not loose_keys:
+            # ``excerpt`` alone: nothing read, Lance may replay it.
+            source: dict[str, list[Any]] = {"id": list(rows)}
+            for key in typed_keys:
+                source[key] = [_typed_value(key, rows[i][key]) for i in rows]
+            table = pa.Table.from_pydict(source, schema=pa.schema(schema_fields))
+            return _PayloadWrite(
+                table, fieldset, [("", i) for i in rows], replayable=True
             )
-            ids = [i for i in rows if i in merged]
-            source = {
-                k: [v for i, v in zip(rows, vals, strict=True) if i in merged]
-                for k, vals in source.items()
-            }
-            source["id"] = ids
-            source["payload"] = [merged[i] for i in ids]
-            schema_fields.append(ds.schema.field("payload"))
-            if not ids:
-                return
-        table = pa.Table.from_pydict(source, schema=pa.schema(schema_fields))
-        # Matched rows only: an id deleted meanwhile is not created again.
-        builder = ds.merge_insert("id").when_matched_update_all()
-        mode = self._payload_write_mode(fieldset, table.num_rows)
-        builder = builder.write_mode(mode)
-        if loose_keys:
-            # ``payload`` comes from a read: never replayed (_read_derived).
-            builder = builder.conflict_retries(0)
-        else:
-            builder = builder.retry_timeout(self.write_retry_timeout)
-        builder.execute(table)
-        _notify_list_indexes(fieldset, mode)
+        where = "id IN (" + ", ".join(_quote(i) for i in rows) + ")"
+        stored = ds.to_table(columns=["id", *typed_keys, "payload"], filter=where)
+        out: list[dict[str, Any]] = []
+        docs: list[tuple[str, str]] = []
+        for scanned in stored.to_pylist():
+            row_id = scanned["id"]
+            changes = rows[row_id]
+            payload = json.loads(scanned["payload"]) if scanned["payload"] else {}
+            before = dict(payload)
+            _apply(payload, {k: changes[k] for k in loose_keys})
+            row = {"id": row_id}
+            for key in typed_keys:
+                row[key] = _typed_value(key, changes[key])
+            if payload == before and all(row[k] == scanned[k] for k in typed_keys):
+                continue  # already holds its values
+            row["payload"] = _json(payload)
+            out.append(row)
+            docs.append(_doc_key(before, row_id))
+        if not out:
+            return None
+        schema_fields.append(ds.schema.field("payload"))
+        table = pa.Table.from_pylist(out, schema=pa.schema(schema_fields))
+        return _PayloadWrite(table, fieldset, docs)
 
     def _update_filters(
         self, ds: lance.LanceDataset, updates: list[PayloadUpdate]
-    ) -> bool:
+    ) -> _PayloadWrite | None:
         """One group of filter-selected updates (``_joins``): one scan of
         the rows any filter matches, the updates applied in order per row in
-        memory, and one matched-only ``merge_insert``. No filter of the group
-        reads a field the group changes, so each filter's matches at the read
-        version are its matches when its turn comes. Only rows whose values
-        change are written. Returns whether another commit landed between
-        the read and the commit (the race check of ``_read_derived``)."""
-        if len(updates) == 1 and set(updates[0].changes) == {EXCERPT}:
-            # Only ``excerpt``, which ``payload`` does not hold: no read-derived
-            # value, so it stays one update(where=...).
-            self._update_where(ds, updates[0])
-            return False
-        read_version = ds.version
+        memory. No filter of the group reads a field the group changes, so
+        each filter's matches at the read version are its matches when its
+        turn comes. Only rows whose values change are returned, with the
+        race check of ``_read_derived`` asked for."""
         changed = {k for u in updates for k in u.changes}
         typed_keys = sorted(k for k in changed if k in TYPED_FIELDS)
         loose = any(k != EXCERPT for k in changed)
@@ -2333,8 +2438,9 @@ class LanceVectorStore:
             filter=" OR ".join(f"({q})" for q in sql),
         )
         if not table.num_rows:
-            return False
+            return None
         rows = []
+        docs: list[tuple[str, str]] = []
         for scanned in table.to_pylist():
             row = {c: scanned[c] for c in columns}
             before = dict(row)
@@ -2352,29 +2458,23 @@ class LanceVectorStore:
             if loose:
                 row["payload"] = _json(payload)
             rows.append(row)
+            docs.append(_doc_key(stored, row["id"]))
         if not rows:
-            return False
+            return None
         schema = pa.schema([ds.schema.field(c) for c in columns])
-        table = pa.Table.from_pylist(rows, schema=schema)
-        # Rows and values come from a read: never replayed (_read_derived).
-        mode = self._payload_write_mode(changed, table.num_rows)
-        (
-            ds.merge_insert("id")
-            .when_matched_update_all()
-            .write_mode(mode)
-            .conflict_retries(0)
-            .execute(table)
+        return _PayloadWrite(
+            pa.Table.from_pylist(rows, schema=schema),
+            frozenset(changed),
+            docs,
+            race_check=True,
         )
-        _notify_list_indexes(changed, mode)
-        # The handle now holds the new version: read + 1 unless another
-        # commit landed in between (Lance rebased onto it).
-        return ds.version != read_version + 1
 
     def _payload_write_mode(
-        self, changed: Iterable[str], rows: int
+        self, changed: Iterable[str], pieces: int
     ) -> Literal["auto", "rewrite_rows"]:
-        """``rewrite_rows`` for a step of at most ``payload_rewrite_max_rows``
-        rows that changes an indexed column, else ``auto``.
+        """``rewrite_rows`` for a step that changes an indexed column and
+        splits into at most ``PAYLOAD_PIECES_MAX`` pieces of at most
+        ``payload_rewrite_max_rows`` rows, else ``auto``.
 
         On pylance 15.0.0 a partial-schema ``merge_insert`` on the indexed
         ``id`` patches the columns in place, and every fragment it touches
@@ -2382,10 +2482,11 @@ class LanceVectorStore:
         changed. ``rewrite_rows`` deletes the matched rows and writes them
         whole into a new fragment (Lance fills in the columns the source
         lacks), so the indexes miss only those rows. Larger steps keep the
-        in-place patch: rewriting their text and vectors costs too much
-        (ADR-047 §11)."""
+        in-place patch as one commit: rewriting them piece by piece takes
+        longer than the patch plus one list-index update (ADR-047 §11)."""
         if (
-            0 < rows <= self.payload_rewrite_max_rows
+            self.payload_rewrite_max_rows > 0
+            and 0 < pieces <= PAYLOAD_PIECES_MAX
             and not INDEXED_PAYLOAD_FIELDS.isdisjoint(changed)
         ):
             return "rewrite_rows"
@@ -2961,6 +3062,42 @@ def _text_column(field: str) -> str:
     if field not in TEXT_FIELDS:
         raise UnsupportedByStore(f"text match on field {field!r}", "lance")
     return field
+
+
+def _payload_steps(
+    updates: list[tuple[Any, PayloadUpdate]],
+) -> tuple[list[tuple[Any, ...]], list[set[int]]]:
+    """The ordered steps of :meth:`LanceVectorStore._update_payloads` and,
+    per step, the operations that queued its updates (order rule there)."""
+    # Each step: ("filter", update) or ("ids", fieldset, {id: changes}).
+    steps: list[tuple[Any, ...]] = []
+    owners: list[set[int]] = []
+    for owner, update in updates:
+        _check_changes(update.changes)
+        if update.ids is None:
+            if steps and steps[-1][0] == "filters" and _joins(steps[-1][1], update):
+                steps[-1][1].append(update)
+                owners[-1].add(id(owner))
+            else:
+                steps.append(("filters", [update]))
+                owners.append({id(owner)})
+            continue
+        fieldset = frozenset(update.changes)
+        ids = [encode_id(i) for i in update.ids]
+        target = _joinable_group(steps, fieldset, set(ids))
+        if target is None:
+            target = {}
+            steps.append(("ids", fieldset, target))
+            owners.append(set())
+        owners[next(n for n, s in enumerate(steps) if s[-1] is target)].add(id(owner))
+        for row_id in ids:
+            target[row_id] = dict(update.changes)
+    return steps, owners
+
+
+def _excerpt_only(group: list[PayloadUpdate]) -> bool:
+    """A filter group of one update that changes only ``excerpt``."""
+    return len(group) == 1 and set(group[0].changes) == {EXCERPT}
 
 
 def _joinable_group(

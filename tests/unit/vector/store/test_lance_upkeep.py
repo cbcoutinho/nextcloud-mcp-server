@@ -646,6 +646,32 @@ def test_io_buffer_default_where_the_upkeep_runs(
         assert build.IO_BUFFER_ENV not in os.environ
 
 
+@pytest.mark.parametrize("queue", ["postgres", ""])
+def test_io_buffer_default_in_the_scanning_api_server(monkeypatch, queue):
+    """Deck card #2978: the API server that runs the scans gets the 256 MiB
+    buffer with either queue; ``LANCE_IO_THREADS`` stays unset; a worker
+    with the Postgres queue that runs the upkeep gets it, one that runs no
+    scan with the memory queue does not."""
+    import os
+
+    from nextcloud_mcp_server.vector.store.lance import build
+
+    monkeypatch.delenv(build.IO_BUFFER_ENV, raising=False)
+    monkeypatch.delenv(build.IO_THREADS_ENV, raising=False)
+    settings = SimpleNamespace(
+        vector_backend="lance", ingest_queue=queue, vector_sync_enabled=True
+    )
+    m.default_io_buffer_here(settings, worker=True)  # type: ignore[arg-type]
+    assert (build.IO_BUFFER_ENV in os.environ) is (queue == "postgres")
+    monkeypatch.delenv(build.IO_BUFFER_ENV, raising=False)
+    m.default_io_buffer_here(settings, worker=False)  # type: ignore[arg-type]
+    assert os.environ[build.IO_BUFFER_ENV] == str(256 * 1024 * 1024)
+    assert build.IO_THREADS_ENV not in os.environ
+    monkeypatch.setenv(build.IO_BUFFER_ENV, "12345")
+    m.default_io_buffer_here(settings, worker=False)  # type: ignore[arg-type]
+    assert os.environ[build.IO_BUFFER_ENV] == "12345"
+
+
 def test_io_buffer_keeps_the_operators_value(monkeypatch):
     import os
 

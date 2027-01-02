@@ -336,7 +336,7 @@ def test_invalid_settled_upkeep_setting_stops_startup(tmp_path, field, name, val
 
 def test_payload_rewrite_max_rows_default_and_off(tmp_path):
     s = _lance(lance_table_uri=str(tmp_path / "t"))
-    assert s.lance_payload_rewrite_max_rows_value() == 1_000
+    assert s.lance_payload_rewrite_max_rows_value() == 5_000
     off = _lance(lance_table_uri=str(tmp_path / "t"), lance_payload_rewrite_max_rows=0)
     assert off.lance_payload_rewrite_max_rows_value() == 0
 

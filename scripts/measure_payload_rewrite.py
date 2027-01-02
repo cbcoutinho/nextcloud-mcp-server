@@ -17,7 +17,23 @@ on a fresh table. It reports per way and step size:
 - the process's peak RSS so far (monotonic over the run, so read it per
   row in the order measured);
 - the median of ``--searches`` filtered vector searches before any index
-  update.
+  update;
+- per step (Deck card #2978): the pieces written, the seconds of the flush
+  re-read (``PayloadBuffer._reread`` of the step's documents), of the step's
+  scan (its read) and of the ``merge_insert`` pieces, and from
+  ``MergeInsertBuilder.analyze_plan_report`` on each piece (an uncommitted
+  copy, summed over the pieces): ``target_rows_read``, the fragments read,
+  whether an index was used and the bytes written. If ``target_rows_read``
+  follows the table's row count rather than the piece's, the join scan is
+  where a piece's time and memory go.
+
+On a local folder or ``s3://`` each configuration (way, rows per piece,
+``--io-buffer``, ``--io-threads``) runs in a child process of its own, and
+the peak RSS reported is that child's (``ru_maxrss``). With ``--moto`` (an
+in-process server) the configurations run in this process and the peak RSS
+is monotonic over the run. The flush re-read of ``PayloadBuffer`` is not
+timed on its own (``re-read s``) before the step, which the script sends
+as id-selected updates.
 
 Usage::
 
@@ -36,15 +52,19 @@ from __future__ import annotations
 import argparse
 import asyncio
 import importlib.util
+import json
+import os
 import random
 import resource
 import statistics
+import subprocess
 import sys
 import time
 import uuid
 from pathlib import Path
 from typing import Any
 
+from nextcloud_mcp_server.vector.payload_buffer import PayloadBuffer
 from nextcloud_mcp_server.vector.store import (
     ChunkRecord,
     Eq,
@@ -133,11 +153,18 @@ async def _build(uri: str, options: dict[str, str], args: Any) -> LanceVectorSto
 
 async def _measure(uri, options, args, way: str, rows: int) -> dict[str, Any]:
     store = await _build(uri, options, args)
-    store.payload_rewrite_max_rows = 0 if way == "in_place" else max(rows, 1)
+    limit = int(getattr(args, "piece_rows", 0) or 0) or max(rows, 1)
+    store.payload_rewrite_max_rows = 0 if way == "in_place" else limit
+    phases = _spy_phases(store)
     total = args.fragments * args.fragment_rows
     stride = max(1, total // rows)
     ids = tuple(range(0, total, stride))[:rows]
     ds = store._ds()
+    # The flush re-read PayloadBuffer makes first: one record per document.
+    docs = sorted({("file", f"doc{i // CHUNKS_PER_DOC}") for i in ids})
+    t0 = time.perf_counter()
+    await PayloadBuffer(store)._reread(store, docs)
+    phases["reread_s"] = time.perf_counter() - t0
     ds.io_stats_incremental()
     started = time.perf_counter()
     await store.update_payloads(
@@ -162,20 +189,202 @@ async def _measure(uri, options, args, way: str, rows: int) -> dict[str, Any]:
         "written_mb": getattr(stats, "written_bytes", 0) / 1e6,
         "peak_rss_mb": _peak_rss_mb(),
         "search_s": statistics.median(times),
+        "piece_rows": 0 if way == "in_place" else limit,
+        **phases,
     }
     for column in INDEXES:
         result[f"missing_{column}"] = _missing(after, column)
     return result
 
 
+def _spy_phases(store: LanceVectorStore) -> dict[str, Any]:
+    """Time the step's scan and its pieces, and analyse each piece's
+    ``merge_insert`` on an uncommitted copy first."""
+    out: dict[str, Any] = {
+        "pieces": 0,
+        "reread_s": 0.0,
+        "scan_s": 0.0,
+        "merge_s": 0.0,
+        "target_rows_read": 0,
+        "fragments_read": 0,
+        "index_used": False,
+        "analyzed_bytes_written": 0,
+    }
+    read, write = store._update_ids, store._write_piece
+
+    def timed_read(*a: Any) -> Any:
+        t0 = time.perf_counter()
+        try:
+            return read(*a)
+        finally:
+            out["scan_s"] += time.perf_counter() - t0
+
+    def timed_write(ds: Any, table: Any, mode: Any, planned: Any) -> Any:
+        report = (
+            ds.merge_insert("id")
+            .when_matched_update_all()
+            .write_mode(mode)
+            .analyze_plan_report(table)
+        )
+        counts = report.get("counts") or {}
+        out["target_rows_read"] += int(report.get("target_rows_read") or 0)
+        out["fragments_read"] += int(counts.get("fragments_scanned") or 0)
+        out["index_used"] |= bool(counts.get("indices_loaded"))
+        stats = report.get("stats") or {}
+        out["analyzed_bytes_written"] += int(stats.get("bytes_written") or 0)
+        t0 = time.perf_counter()
+        try:
+            return write(ds, table, mode, planned)
+        finally:
+            out["merge_s"] += time.perf_counter() - t0
+            out["pieces"] += 1
+
+    store._update_ids = timed_read  # type: ignore[method-assign]
+    store._write_piece = timed_write  # type: ignore[method-assign]
+    return out
+
+
+def _count(text: str) -> int:
+    """A positive whole number: the only value an I/O setting may take."""
+    value = int(text)
+    if value < 1:
+        raise ValueError(f"expected a positive number, got {value}")
+    return value
+
+
+def _io_value(text: str) -> str:
+    """argparse type of ``--io-buffer``/``--io-threads``: default or a count."""
+    if text == "default":
+        return text
+    try:
+        return str(_count(text))
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
+def _child(uri: str, args: Any, way: str, rows: int) -> dict[str, Any]:
+    """One configuration in a child process of its own: its peak RSS is
+    that configuration's alone."""
+    env = dict(os.environ)
+    if args.io_buffer != "default":
+        env["LANCE_DEFAULT_IO_BUFFER_SIZE"] = str(_count(args.io_buffer))
+    if args.io_threads != "default":
+        env["LANCE_IO_THREADS"] = str(_count(args.io_threads))
+    spec = {
+        "uri": uri,
+        "way": way,
+        "rows": rows,
+        "fragments": args.fragments,
+        "fragment_rows": args.fragment_rows,
+        "searches": args.searches,
+        "piece_rows": args.piece_rows,
+        "search_missing": args.search_missing,
+    }
+    # The spec goes on stdin, so no command-line value reaches the child's argv.
+    done = subprocess.run(
+        [sys.executable, str(Path(__file__).resolve()), "--child"],
+        input=json.dumps(spec),
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return json.loads(done.stdout.strip().splitlines()[-1])
+
+
+async def _measure_searches(
+    uri: str, options: dict[str, str], args: Any, sharing: bool, rows: int
+) -> dict[str, Any]:
+    """Peak RSS of 4 parallel filtered vector searches (``--searches`` each)
+    while the scalar indexes miss ``--search-missing`` rows, alone or while
+    one sharing step of ``rows`` chunks runs."""
+    store = await _build(uri, options, args)
+    total = args.fragments * args.fragment_rows
+    if args.search_missing:
+        # Appended after the index update: no index covers these rows.
+        await store.upsert_chunks(_chunks(total, args.search_missing, random.Random(5)))
+    missing = _missing(store._ds(), "acl_principals")
+    store.payload_rewrite_max_rows = int(args.piece_rows or 0) or max(rows, 1)
+    request = SearchRequest(filter=Eq("acl_principals", "user:reader"), limit=10)
+    times: list[float] = []
+
+    async def searcher(seed: int) -> None:
+        rng = random.Random(seed)
+        for _ in range(args.searches):
+            t0 = time.perf_counter()
+            await store.search_dense(_vector(rng), request)
+            times.append(time.perf_counter() - t0)
+
+    jobs = [searcher(seed) for seed in range(4)]
+    if sharing:
+        stride = max(1, total // rows)
+        ids = tuple(range(0, total, stride))[:rows]
+        jobs.append(
+            store.update_payloads(
+                [
+                    PayloadUpdate(
+                        {"acl_principals": ["user:reader", "user:new"]}, ids=ids
+                    )
+                ]
+            )
+        )
+    await asyncio.gather(*jobs)
+    return {
+        "mode": "searches + share" if sharing else "searches",
+        "missing": missing,
+        "share_rows": rows if sharing else 0,
+        "searches": len(times),
+        "median_s": statistics.median(times),
+        "peak_rss_mb": _peak_rss_mb(),
+    }
+
+
+def _run_child(text: str) -> None:
+    spec = json.loads(text)
+    args = argparse.Namespace(**spec)
+    remote = "://" in spec["uri"]
+    options = _helpers().storage_options_from_env() if remote else {}
+    if spec.get("search_missing") is not None:
+        result = asyncio.run(
+            _measure_searches(
+                spec["uri"], options, args, spec["way"] == "sharing", spec["rows"]
+            )
+        )
+    else:
+        result = asyncio.run(
+            _measure(spec["uri"], options, args, spec["way"], spec["rows"])
+        )
+    print(json.dumps(result))
+
+
+def search_summary(kind: str, args: Any, results: list[dict[str, Any]]) -> str:
+    lines = [
+        f"storage: {kind}; {args.fragments} fragments of {args.fragment_rows} "
+        f"rows; 4 parallel filtered vector searches; I/O buffer "
+        f"{args.io_buffer}, read threads {args.io_threads}",
+        "",
+        "| mode | missing acl rows | share rows | searches | median s | peak RSS MB |",
+        "|---|---:|---:|---:|---:|---:|",
+    ]
+    for r in results:
+        lines.append(
+            f"| {r['mode']} | {r['missing']} | {r['share_rows']} | "
+            f"{r['searches']} | {r['median_s']:.3f} | {r['peak_rss_mb']:.0f} |"
+        )
+    return "\n".join(lines)
+
+
 def summary(kind: str, args: Any, results: list[dict[str, Any]]) -> str:
     lines = [
         f"storage: {kind}; {args.fragments} fragments of {args.fragment_rows} "
-        f"rows; median of {args.searches} filtered vector searches",
+        f"rows; median of {args.searches} filtered vector searches; I/O "
+        f"buffer {args.io_buffer}, read threads {args.io_threads}",
         "",
         "| way | rows/step | missing acl / folder / path | write s | reads "
-        "| MB read / written | peak RSS MB | search s |",
-        "|---|---:|---|---:|---:|---|---:|---:|",
+        "| MB read / written | peak RSS MB | search s | rows/piece | pieces "
+        "| re-read s | scan s | merge s | target rows read | fragments read | index used "
+        "| analysed MB written |",
+        "|---|---:|---|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|",
     ]
     for r in results:
         lines.append(
@@ -183,7 +392,10 @@ def summary(kind: str, args: Any, results: list[dict[str, Any]]) -> str:
             f"{r['missing_folder_ancestors']} / {r['missing_file_path']} | "
             f"{r['seconds']:.2f} | {r['reads']} | {r['read_mb']:.2f} / "
             f"{r['written_mb']:.2f} | {r['peak_rss_mb']:.0f} | "
-            f"{r['search_s']:.3f} |"
+            f"{r['search_s']:.3f} | {r['piece_rows']} | {r['pieces']} | "
+            f"{r['reread_s']:.3f} | {r['scan_s']:.3f} | {r['merge_s']:.3f} | {r['target_rows_read']} | "
+            f"{r['fragments_read']} | {r['index_used']} | "
+            f"{r['analyzed_bytes_written'] / 1e6:.3f} |"
         )
     return "\n".join(lines)
 
@@ -197,7 +409,37 @@ def main(argv: list[str] | None = None) -> str:
     parser.add_argument("--step-rows", default="4,40,400,2000", help="rows/step")
     parser.add_argument("--ways", default=",".join(WAYS))
     parser.add_argument("--searches", type=int, default=5)
+    parser.add_argument(
+        "--piece-rows",
+        type=int,
+        default=0,
+        help="rows per piece of the rewrite (0: the step's rows, one piece)",
+    )
+    parser.add_argument(
+        "--io-buffer",
+        default="default",
+        type=_io_value,
+        help="LANCE_DEFAULT_IO_BUFFER_SIZE in bytes for each child, or default",
+    )
+    parser.add_argument(
+        "--io-threads",
+        default="default",
+        type=_io_value,
+        help="LANCE_IO_THREADS for each child, or default",
+    )
+    parser.add_argument(
+        "--search-missing",
+        type=int,
+        default=None,
+        help="search mode: peak RSS of 4 parallel filtered searches while the "
+        "indexes miss this many rows, alone and during a sharing step of the "
+        "first --step-rows (a child process each)",
+    )
+    parser.add_argument("--child", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.child:
+        _run_child(sys.stdin.read())
+        return ""
     ways = [w for w in args.ways.split(",") if w]
     unknown = set(ways) - set(WAYS)
     if unknown or not (args.moto or args.location):
@@ -211,10 +453,24 @@ def main(argv: list[str] | None = None) -> str:
         root = f"{location.rstrip('/')}/payload-rewrite-bench-{uuid.uuid4().hex[:12]}"
         results: list[dict[str, Any]] = []
         try:
+            if args.search_missing is not None:
+                if kind == "moto":
+                    parser.error("the search mode needs a child process: no --moto")
+                rows = int(args.step_rows.split(",")[0])
+                found = [
+                    _child(f"{root}/{mode}", args, mode, rows)
+                    for mode in ("alone", "sharing")
+                ]
+                return search_summary(kind, args, found)
             for rows in (int(v) for v in args.step_rows.split(",") if v):
                 for way in ways:
                     uri = f"{root}/{way}-{rows}"
-                    results.append(asyncio.run(_measure(uri, options, args, way, rows)))
+                    if kind == "moto":
+                        results.append(
+                            asyncio.run(_measure(uri, options, args, way, rows))
+                        )
+                    else:
+                        results.append(_child(uri, args, way, rows))
         finally:
             try:
                 helpers._remove(root)

@@ -310,7 +310,7 @@ _DEFAULTS: dict[str, Any] = {
     "lance_upkeep_settled_unindexed_rows": 2_000,
     "lance_index_build_stall_timeout": "15m",
     "lance_key_index_unindexed_rows": 2_000,
-    "lance_payload_rewrite_max_rows": 1_000,
+    "lance_payload_rewrite_max_rows": 5_000,
     # None: 50,000 in the API server when it runs the upkeep, else 200,000.
     "lance_upkeep_vector_build_max_rows": None,
     # Qdrant
@@ -1956,7 +1956,7 @@ class Settings:
     # A payload-update step that changes an indexed column and writes at
     # most this many rows rewrites whole rows (ADR-047 §11), so only those
     # rows leave the indexes, not their fragments (0 = off).
-    lance_payload_rewrite_max_rows: int | str = 1_000
+    lance_payload_rewrite_max_rows: int | str = 5_000
     # The upkeep builds a missing vector index on a table of at most this
     # many rows (0 = it never builds); above it the daily job builds.
     lance_upkeep_vector_build_max_rows: int | str | None = None
